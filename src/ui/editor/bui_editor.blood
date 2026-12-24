@@ -10,6 +10,9 @@ priv struct BEdRow {
     serial:u64
     key:str
     lang:str
+    // The displayed revision can lag behind the note after undo or a remote edit.
+    // SharedDocument keeps its bytes private. Mirror only accepted replacements.
+    text:str
     book:ui.SharedDocument
     pane:ui.authority.Owner
     /// The displayed field, or none while folded, previewed or not yet drawn.
@@ -81,6 +84,10 @@ priv const BED_COLOR_MAX:u64 = 262144
 priv const BED_DETECT_MAX:u64 = 16384
 priv const BED_GROUP_NS:u64 = 1000000000
 
+priv fn bed_revision(r:BEdRow)->u64 {
+    if r.book.session(r.pane) is .Some(s) { s.rev } else { 0 }
+}
+
 priv fn bed_sel(r:BEdRow)->ui.doc.Selection {
     if r.book.session(r.pane) is .Some(s) { s.selection } else { ui.doc.Selection {} }
 }
@@ -100,7 +107,7 @@ priv fn bed_row(serial:u64,key:str,block:Block,f:BEdFont,width:f32)->Option<BEdR
     let id=ui.key("scratch-editor").child("$serial")
     let book=ui.SharedDocument.new(id,block.text.clone(),ui.doc.HistoryLimit {edits:0,bytes:0},1)?
     let pane=book.mount(id.child("pane"),BED_WINDOW)?
-    let row=BEdRow {serial,key:key.clone(),lang:block.lang.clone(),book:move book,pane,font:f,width}
+    let row=BEdRow {serial,key:key.clone(),lang:block.lang.clone(),text:block.text.clone(),book:move book,pane,font:f,width}
     bed_reflow(mut row)
     .Some(move row)
 }
@@ -178,7 +185,7 @@ priv fn bui_editor_sync(mut b:Bui) {
             b.editor.rows[i].toks=[]
             b.editor.rows[i].stale=true
         }
-        b.editor.rows[i].behind=b.editor.rows[i].book.doc.text!=b.s.doc.blocks[i].text
+        b.editor.rows[i].behind=b.editor.rows[i].text!=b.s.doc.blocks[i].text
         // Nothing on screen to keep, so start over with the new text.
         if b.editor.rows[i].behind && b.editor.rows[i].field.is_none() { let _=bed_rebuild(mut b,i) }
     }
@@ -231,8 +238,8 @@ priv fn bui_editor_select(mut b:Bui,i:u64,start:u64,end:u64) {
 
 /// Move the selection. Ends any run of typing, so undo stops here.
 priv fn bed_place(mut b:Bui,i:u64,anchor:u64,caret:u64,trail:bool)->bool {
-    let n=b.editor.rows[i].book.doc.text.len()
-    let rev=b.editor.rows[i].book.doc.rev()
+    let n=b.editor.rows[i].text.len()
+    let rev=bed_revision(b.editor.rows[i])
     let pane=b.editor.rows[i].pane
     let to=ui.doc.Selection {anchor:std.num.min(anchor,n),caret:std.num.min(caret,n)}
     if !b.editor.rows[i].book.position(pane,rev,to,0.0) { return false }
@@ -245,7 +252,7 @@ priv fn bed_place(mut b:Bui,i:u64,anchor:u64,caret:u64,trail:bool)->bool {
 
 priv fn bed_store_cursor(mut b:Bui,i:u64) {
     let caret=bed_sel(b.editor.rows[i]).caret
-    b.store.cursor=utf16_width(b.editor.rows[i].book.doc.text[0..caret])
+    b.store.cursor=utf16_width(b.editor.rows[i].text[0..caret])
 }
 
 /// Carry colors across an edit until the block is highlighted again.
@@ -267,12 +274,15 @@ priv fn bed_shift(mut toks:Vec<BEdTok>,at:u64,deleted:u64,inserted:u64) {
 priv fn bed_commit(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str)->Option<ui.doc.EditDelta> {
     let field=b.editor.rows[i].field
     if field.is_none() { return .None }
-    let rev=b.editor.rows[i].book.doc.rev()
+    let rev=bed_revision(b.editor.rows[i])
     let range=ui.doc.Selection {anchor:lo,caret:hi}
     let delta=w.edit_document(mut b.editor.rows[i].book,field,rev,.Replace {selection:range,text:text.clone()})?
+    let old=b.editor.rows[i].text
+    let end=delta.at+delta.deleted_len
+    b.editor.rows[i].text="${old[..delta.at]}$text${old[end..]}"
     let row=std.mem.take(mut b.editor.rows[i].lines)
     let width=bed_inner(b.editor.rows[i],b.editor.rows[i].width)
-    bed_relayout_mode(mut row,b.editor.rows[i].book.doc.text,delta.at,delta.deleted_len,delta.inserted_len,width,b.editor.rows[i].font,b.editor.rows[i].lang=="Markdown")
+    bed_relayout_mode(mut row,b.editor.rows[i].text,delta.at,delta.deleted_len,delta.inserted_len,width,b.editor.rows[i].font,b.editor.rows[i].lang=="Markdown")
     b.editor.rows[i].tops=[]
     b.editor.rows[i].lines=move row
     bed_shift(mut b.editor.rows[i].toks,delta.at,delta.deleted_len,delta.inserted_len)
@@ -287,13 +297,13 @@ priv fn bed_commit(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str)-
 priv fn bed_settle(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64)->bool {
     if !b.editor.rows[i].behind { return true }
     let next=b.s.doc.blocks[i].text.clone()
-    let old=b.editor.rows[i].book.doc.text.clone()
+    let old=b.editor.rows[i].text.clone()
     let (prefix,suffix)=common_affixes(old,next)
     let lo=ui.doc.boundary(old,prefix,.Before)
     let hi=if old.len()-suffix==lo { lo } else { ui.doc.boundary(old,old.len()-suffix,.After) }
     let end=next.len()+hi-old.len()
     if next.is_char_boundary(lo) && next.is_char_boundary(end) && lo<=end
-        && bed_commit(mut b,mut w,i,lo,hi,next[lo..end]) is .Some(_) && b.editor.rows[i].book.doc.text==next {
+        && bed_commit(mut b,mut w,i,lo,hi,next[lo..end]) is .Some(_) && b.editor.rows[i].text==next {
         b.editor.rows[i].behind=false
         // Undo leaves the caret where the text changed.
         if i==b.active { let _=bed_place(mut b,i,end,end,false) }
@@ -305,12 +315,12 @@ priv fn bed_settle(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64)->bool {
 /// Replace `lo..hi` of a block with `text`: the document, the note, its undo
 /// history, its language and its inline pictures. `group` joins a run of typing.
 priv fn bed_replace(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str,group:u64)->bool needs {Mac} {
-    let from=ui.doc.boundary(b.editor.rows[i].book.doc.text,lo,.Before)
-    let to=if hi<=lo { from } else { ui.doc.boundary(b.editor.rows[i].book.doc.text,hi,.After) }
-    let removed=b.editor.rows[i].book.doc.text[from..to].clone()
+    let from=ui.doc.boundary(b.editor.rows[i].text,lo,.Before)
+    let to=if hi<=lo { from } else { ui.doc.boundary(b.editor.rows[i].text,hi,.After) }
+    let removed=b.editor.rows[i].text[from..to].clone()
     let .Some(delta)=bed_commit(mut b,mut w,i,from,to,text) else { return false }
     let caret=delta.at+delta.inserted_len
-    let next=b.editor.rows[i].book.doc.text.clone()
+    let next=b.editor.rows[i].text.clone()
     let was=b.s.doc.blocks[i].text.len()
 
     let pictures=removed.contains("\u{FFFC}") && b.s.doc.blocks[i].images.is_some()
@@ -332,7 +342,7 @@ priv fn bed_replace(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str,
     if switched || stamp || pictures || whole {
         let before=if whole { [] } else { b.s.doc.blocks.slice(i,i+1) }
         if pictures {
-            let first=image_slots(b.editor.rows[i].book.doc.text[0..delta.at])
+            let first=image_slots(b.editor.rows[i].text[0..delta.at])
             let gone=image_slots(removed)
             let leaves:Vec<str> = []
             let k:u64=0

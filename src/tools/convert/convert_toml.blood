@@ -1,8 +1,6 @@
 namespace scratch
 
-// TOML 1.0 subset used for JSON <-> TOML. JSON null is rejected because TOML
-// has no null; dates/times, non-finite floats, multi-line strings and
-// multi-line inline tables are rejected instead of being silently guessed.
+// JSON null, TOML dates and non-finite floats have no direct counterpart.
 
 priv fn cv_toml_inline(v: CvJson) -> Option<str> {
     match v {
@@ -119,576 +117,104 @@ priv fn cv_json_to_toml(input: str) -> Option<str> {
     .Some(out)
 }
 
-// ---- TOML parser -----------------------------------------------------------
-
-priv fn cv_toml_put(
-    mut members: Vec<CvMember>,
-    path: Vec<str>,
-    pos: u64,
-    value: CvJson,
-) -> Option<()> {
-    let key = path[pos]
-    let found: i64 = -1
-    for i in 0..members.len() {
-        if members[i].key == key {
-            found = i.to_i64()
-            break
-        }
-    }
-    if pos + 1 == path.len() {
-        if found >= 0 { return .None }
-        members.push(CvMember { key: key.clone(), value: value.clone() })
-        return .Some(())
-    }
-    if found >= 0 {
-        let idx = found.to_u64()
-        let sub = members[idx].value.clone()
-        let next = cv_toml_obj_put(move sub, path, pos + 1, value.clone())?
-        members[idx].value = next
-        return .Some(())
-    }
-    let child: Vec<CvMember> = []
-    cv_toml_put(mut child, path, pos + 1, value.clone())?
-    members.push(CvMember { key: key.clone(), value: CvJson.Obj(move child) })
-    .Some(())
+// TOML's semantic tree resolves dotted keys and arrays of tables, but its
+// floats are binary64. Index their source spans by resolved address so that
+// long decimals survive conversion even when tables are visited out of order.
+// Intern prefixes so a long table name isn't copied for every array element.
+priv struct CvTomlNumbers {
+    paths: Map<str,u64> = Map.new()
+    spans: Map<u64,toml.Span> = Map.new()
 }
 
-priv fn cv_toml_obj_put(move v: CvJson, path: Vec<str>, pos: u64, value: CvJson) -> Option<CvJson> {
-    let .Obj(members) = move v else { return .None }
-    cv_toml_put(mut members, path, pos, value)?
-    .Some(CvJson.Obj(move members))
+priv fn cv_toml_child(mut numbers:CvTomlNumbers, parent:u64, key:str) -> u64 {
+    let step = "$parent/$key"
+    if numbers.paths.lookup(step) is .Some(id) { return id }
+    let id = numbers.paths.len()+1
+    numbers.paths.insert(move step,id)
+    id
 }
 
-priv struct CvTNode {
-    names: Vec<str> = [],
-    kinds: Vec<u8> = [], // 0 scalar, 1 table, 2 array of tables
-    scalars: Vec<CvJson> = [],
-    children: Vec<u64> = [],
-    lists: Vec<Vec<u64>> = [],
-}
-
-priv fn cv_tnode_add(
-    mut tables: Vec<CvTNode>,
-    node: u64,
-    key: str,
-    kind: u8,
-    move scalar: CvJson,
-    child: u64,
-    move list: Vec<u64>,
-) -> Option<()> {
-    for i in 0..tables[node].names.len() {
-        if tables[node].names[i] == key { return .None }
-    }
-    tables[node].names.push(key.clone())
-    tables[node].kinds.push(kind)
-    tables[node].scalars.push(scalar)
-    tables[node].children.push(child)
-    tables[node].lists.push(list)
-    .Some(())
-}
-
-priv fn cv_tnode_index(tables: Vec<CvTNode>, node: u64, key: str) -> Option<u64> {
-    for i in 0..tables[node].names.len() {
-        if tables[node].names[i] == key { return .Some(i) }
-    }
-    .None
-}
-
-/// Find or create a table walking `path[pos..]`, starting at `node`.
-/// Coming through an array-of-tables selects its last element.
-priv fn cv_tnode_table(
-    mut tables: Vec<CvTNode>,
-    node: u64,
-    path: Vec<str>,
-    pos: u64,
-) -> Option<u64> {
-    if pos >= path.len() { return .Some(node) }
-    let key = path[pos]
-    let found = cv_tnode_index(tables, node, key)
-    if found is .Some(i) {
-        let kind = tables[node].kinds[i]
-        let next = if kind == 1 {
-            tables[node].children[i]
-        } else if kind == 2 {
-            let list = tables[node].lists[i]
-            if list.len() == 0 { return .None }
-            list[list.len() - 1]
-        } else {
-            return .None
-        }
-        return cv_tnode_table(mut tables, next, path, pos + 1)
-    }
-    let child = tables.len()
-    tables.push(CvTNode {})
-    cv_tnode_add(mut tables, node, key, 1, CvJson.Null, child, [])?
-    cv_tnode_table(mut tables, child, path, pos + 1)
-}
-
-priv fn cv_tnode_final_is_array(tables: Vec<CvTNode>, node: u64, path: Vec<str>, pos: u64) -> bool {
-    let found = cv_tnode_index(tables, node, path[pos])
-    if found is .Some(i) {
-        let kind = tables[node].kinds[i]
-        if pos + 1 == path.len() { return kind == 2 }
-        if kind == 1 { return cv_tnode_final_is_array(tables, tables[node].children[i], path, pos + 1) }
-        if kind == 2 {
-            let list = tables[node].lists[i]
-            if list.len() == 0 { return false }
-            return cv_tnode_final_is_array(tables, list[list.len() - 1], path, pos + 1)
-        }
-    }
-    false
-}
-
-priv fn cv_tnode_set(
-    mut tables: Vec<CvTNode>,
-    node: u64,
-    path: Vec<str>,
-    pos: u64,
-    move value: CvJson,
-) -> Option<()> {
-    let key = path[pos]
-    let found = cv_tnode_index(tables, node, key)
-    if pos + 1 == path.len() {
-        if found is .Some(_) { return .None }
-        cv_tnode_add(mut tables, node, key, 0, value, 0, [])?
-        return .Some(())
-    }
-    let child: u64 = 0
-    if found is .Some(i) {
-        let kind = tables[node].kinds[i]
-        if kind == 1 {
-            child = tables[node].children[i]
-        } else if kind == 2 {
-            let list = tables[node].lists[i]
-            if list.len() == 0 { return .None }
-            child = list[list.len() - 1]
-        } else {
-            return .None
-        }
-    } else {
-        child = tables.len()
-        tables.push(CvTNode {})
-        cv_tnode_add(mut tables, node, key, 1, CvJson.Null, child, [])?
-    }
-    cv_tnode_set(mut tables, child, path, pos + 1, move value)
-}
-
-priv fn cv_tnode_append_array(
-    mut tables: Vec<CvTNode>,
-    root: u64,
-    path: Vec<str>,
-) -> Option<u64> {
-    if path.len() == 0 { return .None }
-    let parent_path: Vec<str> = []
-    for i in 0..(path.len() - 1) { parent_path.push(path[i].clone()) }
-    let parent = cv_tnode_table(mut tables, root, parent_path, 0)?
-    let key = path[path.len() - 1]
-    let found = cv_tnode_index(tables, parent, key)
-    if found is .Some(i) {
-        if tables[parent].kinds[i] != 2 { return .None }
-    } else {
-        cv_tnode_add(mut tables, parent, key, 2, CvJson.Null, 0, [])?
-    }
-    let slot = cv_tnode_index(tables, parent, key)?
-    let node = tables.len()
-    tables.push(CvTNode {})
-    tables[parent].lists[slot].push(node)
-    .Some(node)
-}
-
-priv fn cv_tnode_json(tables: Vec<CvTNode>, node: u64, depth: u64) -> Option<CvJson> {
-    if depth > 128 { return .None }
-    let members: Vec<CvMember> = []
-    for i in 0..tables[node].names.len() {
-        let key = tables[node].names[i].clone()
-        let kind = tables[node].kinds[i]
-        if kind == 0 {
-            let value = tables[node].scalars[i].clone()
-            members.push(CvMember { key, value })
-        } else if kind == 1 {
-            let child = tables[node].children[i]
-            let value = cv_tnode_json(tables, child, depth + 1)?
-            members.push(CvMember { key, value })
-        } else {
-            let list = tables[node].lists[i]
-            let items: Vec<CvJson> = []
-            for j in 0..list.len() {
-                let item = cv_tnode_json(tables, list[j], depth + 1)?
-                items.push(item)
+priv fn cv_toml_spans(mut numbers:CvTomlNumbers, parent:u64, keys:Vec<toml.KeySegment>, value:toml.CstValue) {
+    let path = parent
+    for key in keys { path = cv_toml_child(mut numbers,path,key.name) }
+    match value {
+        .Scalar(span) => { numbers.spans.insert(path,span) }
+        .Array(arr) => {
+            for i in 0..arr.items.len() {
+                let item = cv_toml_child(mut numbers,path,"$i")
+                cv_toml_spans(mut numbers,item,[],arr.items[i].value)
             }
-            members.push(CvMember { key, value: CvJson.Arr(move items) })
+        }
+        .InlineTable(table) => {
+            for e in table.entries { cv_toml_spans(mut numbers,path,e.keys,e.value) }
         }
     }
-    .Some(CvJson.Obj(move members))
 }
 
-priv fn cv_toml_skip_ws(s: str, mut at: u64) {
-    while at < s.len() && (s.byte(at) == 32 || s.byte(at) == 9) { at += 1 }
-}
-
-priv fn cv_toml_skip_comment(s: str, mut at: u64) {
-    if at < s.len() && s.byte(at) == 35 {
-        while at < s.len() && s.byte(at) != 10 { at += 1 }
-    }
-}
-
-priv fn cv_toml_require_eol(s: str, mut at: u64) -> Option<()> {
-    cv_toml_skip_ws(s, mut at)
-    cv_toml_skip_comment(s, mut at)
-    if at == s.len() { return .Some(()) }
-    if s.byte(at) == 10 {
-        at += 1
-        return .Some(())
-    }
-    if s.byte(at) == 13 {
-        at += 1
-        if at < s.len() && s.byte(at) == 10 { at += 1 }
-        return .Some(())
-    }
-    .None
-}
-
-priv fn cv_toml_bare_char(b: u8) -> bool {
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
-}
-
-priv fn cv_toml_literal_string(s: str, mut at: u64) -> Option<str> {
-    if at >= s.len() || s.byte(at) != 39 { return .None }
-    at += 1
-    let start = at
-    while at < s.len() {
-        let b = s.byte(at)
-        if b == 39 {
-            let out = s[start..at].clone()
-            at += 1
-            return .Some(out)
+priv fn cv_toml_numbers(input:str) -> Option<CvTomlNumbers> {
+    let doc = toml.parse_cst_bytes_with(input,.V1_0) ?? return .None
+    let numbers = CvTomlNumbers {}
+    for section in doc.sections {
+        let path:u64 = 0
+        for part in section.addr {
+            path = cv_toml_child(mut numbers,path,part.key)
+            if part.aot_index is .Some(i) { path = cv_toml_child(mut numbers,path,"$i") }
         }
-        if b == 10 || b == 13 || b < 9 { return .None }
-        at += 1
-    }
-    .None
-}
-
-priv fn cv_toml_key_segment(s: str, mut at: u64) -> Option<str> {
-    if at >= s.len() { return .None }
-    let b = s.byte(at)
-    if b == 34 {
-        if at + 2 < s.len() && s.byte(at + 1) == 34 && s.byte(at + 2) == 34 { return .None }
-        return cv_json_read_string(s, mut at)
-    }
-    if b == 39 {
-        if at + 2 < s.len() && s.byte(at + 1) == 39 && s.byte(at + 2) == 39 { return .None }
-        return cv_toml_literal_string(s, mut at)
-    }
-    let start = at
-    while at < s.len() && cv_toml_bare_char(s.byte(at)) { at += 1 }
-    if at == start { return .None }
-    .Some(s[start..at].clone())
-}
-
-priv fn cv_toml_key_path(s: str, mut at: u64) -> Option<Vec<str>> {
-    let path: Vec<str> = []
-    cv_toml_skip_ws(s, mut at)
-    let first = cv_toml_key_segment(s, mut at)?
-    path.push(first)
-    while true {
-        cv_toml_skip_ws(s, mut at)
-        if at < s.len() && s.byte(at) == 46 {
-            at += 1
-            cv_toml_skip_ws(s, mut at)
-            let next = cv_toml_key_segment(s, mut at)?
-            path.push(next)
-        } else {
-            break
+        for item in section.items {
+            if item is .Entry(entry) { cv_toml_spans(mut numbers,path,entry.keys,entry.value) }
         }
     }
-    .Some(path)
+    .Some(move numbers)
 }
 
-priv fn cv_toml_clean_digits(s: str) -> Option<str> {
-    if s.is_empty() { return .None }
-    let out = ""
-    let prev_us = true
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == 95 {
-            if prev_us { return .None }
-            prev_us = true
-        } else if b >= 48 && b <= 57 {
-            prev_us = false
-            out.push(s[i..(i + 1)].clone())
-        } else {
-            return .None
-        }
+priv fn cv_toml_has_float(value:toml.Value) -> bool {
+    match value {
+        .Float(_) => true
+        .Table(entries) => { for e in entries { if cv_toml_has_float(e.value) { return true } }; false }
+        .Array(items) => { for v in items { if cv_toml_has_float(v) { return true } }; false }
+        _ => false
     }
-    if prev_us || out.is_empty() { return .None }
-    .Some(out)
 }
 
-priv fn cv_toml_radix_int(s: str) -> Option<str> {
-    let radix: u8 = 0
-    if s.starts_with("0x") || s.starts_with("0X") { radix = 16 }
-    else if s.starts_with("0o") || s.starts_with("0O") { radix = 8 }
-    else if s.starts_with("0b") || s.starts_with("0B") { radix = 2 }
-    else { return .None }
-    if s.len() <= 2 { return .None }
-    let cleaned = ""
-    let prev_us = true
-    for i in 2..s.len() {
-        let b = s.byte(i)
-        if b == 95 {
-            if prev_us || i + 1 == s.len() { return .None }
-            prev_us = true
-            continue
-        }
-        prev_us = false
-        let v = cv_hex_val(b)
-        if v == 255 || v >= radix { return .None }
-        cleaned.push(s[i..(i + 1)].clone())
-    }
-    let n = std.num.parse_u64_radix(cleaned, radix) ?? return .None
-    if n > 9223372036854775807 { return .None }
-    .Some("${n}")
-}
-
-priv fn cv_toml_number(token: str) -> Option<CvJson> {
-    if token.is_empty() { return .None }
-    if token == "true" { return .Some(CvJson.Bool(true)) }
-    if token == "false" { return .Some(CvJson.Bool(false)) }
-    if token == "inf" || token == "+inf" || token == "-inf" || token == "nan" || token == "+nan" || token == "-nan" {
-        return .None
-    }
-    if token.starts_with("0x") || token.starts_with("0o") || token.starts_with("0b")
-        || token.starts_with("0X") || token.starts_with("0O") || token.starts_with("0B") {
-        let n = cv_toml_radix_int(token)?
-        return .Some(CvJson.Num(n))
-    }
-    let neg = token.byte(0) == 45
-    let start: u64 = if neg || token.byte(0) == 43 { 1 } else { 0 }
-    if start >= token.len() { return .None }
-    let body = token[start..token.len()].clone()
-    let i: u64 = 0
-    let int_start = i
-    while i < body.len() {
-        let b = body.byte(i)
-        if (b >= 48 && b <= 57) || b == 95 { i += 1 } else { break }
-    }
-    let int_clean = cv_toml_clean_digits(body[int_start..i].clone())?
-    if int_clean.len() > 1 && int_clean.byte(0) == 48 { return .None }
-    let has_dot = i < body.len() && body.byte(i) == 46
-    let frac_clean: str = ""
-    if has_dot {
-        i += 1
-        let fstart = i
-        while i < body.len() {
-            let b = body.byte(i)
-            if (b >= 48 && b <= 57) || b == 95 { i += 1 } else { break }
-        }
-        frac_clean = cv_toml_clean_digits(body[fstart..i].clone())?
-    }
-    let has_exp = i < body.len() && (body.byte(i) == 101 || body.byte(i) == 69)
-    let exp_clean: str = ""
-    let exp_sign: str = ""
-    if has_exp {
-        i += 1
-        if i < body.len() && (body.byte(i) == 43 || body.byte(i) == 45) {
-            exp_sign = body[i..(i + 1)].clone()
-            i += 1
-        } else {
-            exp_sign = ""
-        }
-        let estart = i
-        while i < body.len() {
-            let b = body.byte(i)
-            if (b >= 48 && b <= 57) || b == 95 { i += 1 } else { break }
-        }
-        exp_clean = cv_toml_clean_digits(body[estart..i].clone())?
-    }
-    if i != body.len() { return .None }
-    if !has_dot && !has_exp {
-        let signed = if neg { "-${int_clean}" } else { int_clean }
-        let n = cv_parse_i64_str(signed)?
-        return .Some(CvJson.Num("${n}"))
-    }
-    let out = ""
-    if neg { out.push("-") }
-    out.push(int_clean)
-    if has_dot {
-        out.push(".")
-        out.push(frac_clean)
-    }
-    if has_exp {
-        out.push("e")
-        out.push(exp_sign)
-        out.push(exp_clean)
-    }
-    let check: u64 = 0
-    let parsed = cv_json_number(out, mut check)
-    if parsed is .None || check != out.len() { return .None }
-    if cv_parse_f64_str(out).is_none() { return .None }
-    .Some(CvJson.Num(out))
-}
-
-priv fn cv_toml_value(s: str, mut at: u64, depth: u64) -> Option<CvJson> {
+priv fn cv_toml_json(value:toml.Value,input:str,numbers:CvTomlNumbers,path:u64,depth:u64) -> Option<CvJson> {
     if depth > 64 { return .None }
-    cv_toml_skip_ws(s, mut at)
-    if at >= s.len() { return .None }
-    let b = s.byte(at)
-    if b == 34 {
-        if at + 2 < s.len() && s.byte(at + 1) == 34 && s.byte(at + 2) == 34 { return .None }
-        let text = cv_json_read_string(s, mut at)?
-        return .Some(CvJson.Str(text))
-    }
-    if b == 39 {
-        if at + 2 < s.len() && s.byte(at + 1) == 39 && s.byte(at + 2) == 39 { return .None }
-        let text = cv_toml_literal_string(s, mut at)?
-        return .Some(CvJson.Str(text))
-    }
-    if b == 91 {
-        at += 1
-        let items: Vec<CvJson> = []
-        while true {
-            while at < s.len() {
-                let c = s.byte(at)
-                if c == 32 || c == 9 || c == 10 || c == 13 { at += 1 }
-                else if c == 35 { cv_toml_skip_comment(s, mut at) }
-                else { break }
-            }
-            if at >= s.len() { return .None }
-            if s.byte(at) == 93 {
-                at += 1
-                break
-            }
-            let item = cv_toml_value(s, mut at, depth + 1)?
-            items.push(item)
-            while at < s.len() {
-                let c = s.byte(at)
-                if c == 32 || c == 9 || c == 10 || c == 13 { at += 1 }
-                else if c == 35 { cv_toml_skip_comment(s, mut at) }
-                else { break }
-            }
-            if at >= s.len() { return .None }
-            let c = s.byte(at)
-            if c == 44 {
-                at += 1
-                continue
-            }
-            if c == 93 {
-                at += 1
-                break
-            }
-            return .None
+    match value {
+        .Str(v) => .Some(.Str(v.clone()))
+        .Int(v) => .Some(.Num("$v"))
+        .Bool(v) => .Some(.Bool(v))
+        .DateTime { .. } => .None
+        .Float(v) => {
+            if !std.f64.is_finite(v) { return .None }
+            let span = numbers.spans.lookup(path)?
+            let start = if input.byte(span.start)==43 { span.start+1 } else { span.start }
+            let raw = input[start..span.end].clone().replace("_","")
+            .Some(.Num(move raw))
         }
-        return .Some(CvJson.Arr(move items))
-    }
-    if b == 123 {
-        at += 1
-        let pairs: Vec<CvMember> = []
-        let paths: Vec<Vec<str>> = []
-        cv_toml_skip_ws(s, mut at)
-        if at < s.len() && s.byte(at) == 125 {
-            at += 1
-            return .Some(CvJson.Obj([]))
-        }
-        while true {
-            cv_toml_skip_ws(s, mut at)
-            let path = cv_toml_key_path(s, mut at)?
-            cv_toml_skip_ws(s, mut at)
-            if at >= s.len() || s.byte(at) != 61 { return .None }
-            at += 1
-            let value = cv_toml_value(s, mut at, depth + 1)?
-            pairs.push(CvMember { key: "", value })
-            paths.push(path)
-            cv_toml_skip_ws(s, mut at)
-            if at >= s.len() { return .None }
-            let c = s.byte(at)
-            if c == 125 {
-                at += 1
-                break
+        .Array(items) => {
+            let arr:Vec<CvJson> = []
+            for i in 0..items.len() {
+                let child = if numbers.paths.len()==0 { 0u64 } else { numbers.paths.lookup("$path/$i")? }
+                arr.push(cv_toml_json(items[i],input,numbers,child,depth+1)?)
             }
-            if c != 44 { return .None }
-            at += 1
+            .Some(.Arr(move arr))
         }
-        let members: Vec<CvMember> = []
-        for i in 0..pairs.len() {
-            cv_toml_put(mut members, paths[i], 0, pairs[i].value.clone())?
+        .Table(entries) => {
+            let obj:Vec<CvMember> = []
+            for e in entries {
+                let child = if numbers.paths.len()==0 { 0u64 } else { numbers.paths.lookup("$path/${e.key}")? }
+                let v = cv_toml_json(e.value,input,numbers,child,depth+1)?
+                obj.push(CvMember { key:e.key.clone(),value:move v })
+            }
+            .Some(.Obj(move obj))
         }
-        return .Some(CvJson.Obj(move members))
     }
-    let start = at
-    while at < s.len() {
-        let c = s.byte(at)
-        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 93 || c == 125 || c == 35 { break }
-        at += 1
-    }
-    if at == start { return .None }
-    let token = s[start..at].clone()
-    cv_toml_number(token)
 }
 
-priv fn cv_toml_same_path(a: Vec<str>, b: Vec<str>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
-priv fn cv_toml_has_header(headers: Vec<Vec<str>>, path: Vec<str>) -> bool {
-    for h in headers {
-        if cv_toml_same_path(h, path) { return true }
-    }
-    false
-}
-
-priv fn cv_toml_to_json(input: str) -> Option<str> {
-    let tables: Vec<CvTNode> = [CvTNode {}]
-    let headers: Vec<Vec<str>> = []
-    let current: u64 = 0
-    let at: u64 = 0
-    let s = input
-    while true {
-        while at < s.len() {
-            let b = s.byte(at)
-            if b == 32 || b == 9 || b == 10 || b == 13 { at += 1 }
-            else if b == 35 { cv_toml_skip_comment(s, mut at) }
-            else { break }
-        }
-        if at >= s.len() { break }
-        let b = s.byte(at)
-        if b == 91 {
-            at += 1
-            let is_array = at < s.len() && s.byte(at) == 91
-            if is_array { at += 1 }
-            let path = cv_toml_key_path(s, mut at)?
-            cv_toml_skip_ws(s, mut at)
-            if at >= s.len() || s.byte(at) != 93 { return .None }
-            at += 1
-            if is_array {
-                if at >= s.len() || s.byte(at) != 93 { return .None }
-                at += 1
-            }
-            cv_toml_require_eol(s, mut at)?
-            if is_array {
-                current = cv_tnode_append_array(mut tables, 0, path)?
-            } else {
-                if cv_toml_has_header(headers, path) { return .None }
-                if cv_tnode_final_is_array(tables, 0, path, 0) { return .None }
-                headers.push(path.clone())
-                current = cv_tnode_table(mut tables, 0, path, 0)?
-            }
-            continue
-        }
-        let path = cv_toml_key_path(s, mut at)?
-        cv_toml_skip_ws(s, mut at)
-        if at >= s.len() || s.byte(at) != 61 { return .None }
-        at += 1
-        let value = cv_toml_value(s, mut at, 0)?
-        cv_toml_require_eol(s, mut at)?
-        cv_tnode_set(mut tables, current, path, 0, move value)?
-    }
-    let v = cv_tnode_json(tables, 0, 0)?
-    let out = cv_json_encode(v, true)
+priv fn cv_toml_to_json(input:str) -> Option<str> {
+    let tree = toml.parse_with(input,.V1_0) ?? return .None
+    let numbers = if cv_toml_has_float(tree) { cv_toml_numbers(input)? } else { CvTomlNumbers {} }
+    let value = cv_toml_json(tree,input,numbers,0,0)?
+    let out = cv_json_encode(value,true)
     out.push("\n")
     .Some(out)
 }

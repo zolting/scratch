@@ -98,138 +98,32 @@ priv fn ic_parse(src: str) -> IcParse {
         res.error = "CSV is too large for the inspector (limit 1 MiB)"
         return res
     }
-    let start: u64 = 0
-    if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
-        res.table.bom = true
-        start = 3
-    }
+    let start = csv.bom_len(src)
+    res.table.bom = start != 0
     if start >= src.len() || src[start..src.len()].trim().is_empty() {
         res.empty = true
         return res
     }
     res.table.delimiter = ic_detect_delimiter(src, start)
     res.table.newline = ic_detect_newline(src, start)
-    let delim = res.table.delimiter
-    let rows: Vec<Vec<str>> = []
-    let row: Vec<str> = []
-    let field = std.bytes.Bytes.with_capacity(64)
-    let i = start
-    let in_quotes = false
-    let after_quote = false
-    let field_touched = false
-    let record_touched = false
-    let ended_with_newline = false
-    let open_quote_at = start
-    let max_cols: u64 = 0
-    while i < src.len() {
-        let b = src.byte(i)
-        if in_quotes {
-            if b == 34 {
-                if i + 1 < src.len() && src.byte(i + 1) == 34 {
-                    field.push_byte(34)
-                    i += 2
-                    continue
-                }
-                in_quotes = false
-                after_quote = true
-                i += 1
-                continue
-            }
-            field.push_byte(b)
-            i += 1
-            continue
+    let opts = csv.Options { delimiter:res.table.delimiter,max_fields_per_row:IC_MAX_COLS }
+    let cur = csv.Cursor.new(start,1)
+    let spans:Vec<csv.FieldSpan> = []
+    let rows:Vec<Vec<str>> = []
+    let max_cols:u64 = 0
+    loop {
+        let next = try { csv_read_row(src,mut cur,opts,mut spans)? } catch {
+            csv.Error.UnclosedQuote { offset,.. } => return ic_finish_parse(src,offset-1,"Unclosed quoted field")
+            csv.Error.BareQuote { offset,.. } => return ic_finish_parse(src,offset-1,"Unexpected quote in unquoted field")
+            csv.Error.TrailingAfterQuote { offset,.. } => return ic_finish_parse(src,offset-1,"Unexpected character after closing quote")
+            csv.Error.TooManyFields { offset,.. } => return ic_finish_parse(src,offset-1,"CSV has more than 128 columns")
+            csv.Error.FieldTooLarge { offset,.. } => return ic_finish_parse(src,offset-1,"CSV field is too large")
         }
-        if after_quote {
-            if b == delim {
-                row.push(std.bytes.Bytes.into_str(move field) ?? "")
-                field = std.bytes.Bytes.new()
-                record_touched = true
-                field_touched = false
-                after_quote = false
-                i += 1
-                continue
-            }
-            if b == 13 || b == 10 {
-                row.push(std.bytes.Bytes.into_str(move field) ?? "")
-                field = std.bytes.Bytes.new()
-                if row.len() > IC_MAX_COLS {
-                    return ic_finish_parse(src, i, "CSV has more than 128 columns")
-                }
-                if row.len() > max_cols { max_cols = row.len() }
-                rows.push(move row)
-                row = Vec.new()
-                if rows.len() > IC_MAX_ROWS {
-                    return ic_finish_parse(src, i, "CSV has more than 20000 rows")
-                }
-                record_touched = false
-                field_touched = false
-                after_quote = false
-                if b == 13 && i + 1 < src.len() && src.byte(i + 1) == 10 { i += 2 } else { i += 1 }
-                ended_with_newline = i >= src.len()
-                continue
-            }
-            if b == 32 || b == 9 { i += 1; continue }
-            return ic_finish_parse(src, i, "Unexpected character after closing quote")
-        }
-        if b == delim {
-            row.push(std.bytes.Bytes.into_str(move field) ?? "")
-            field = std.bytes.Bytes.new()
-            field_touched = false
-            record_touched = true
-            i += 1
-            continue
-        }
-        if b == 13 || b == 10 {
-            if record_touched || field.len() > 0 || !row.is_empty() {
-                row.push(std.bytes.Bytes.into_str(move field) ?? "")
-                field = std.bytes.Bytes.new()
-                if row.len() > IC_MAX_COLS {
-                    return ic_finish_parse(src, i, "CSV has more than 128 columns")
-                }
-                if row.len() > max_cols { max_cols = row.len() }
-                rows.push(move row)
-                row = Vec.new()
-                if rows.len() > IC_MAX_ROWS {
-                    return ic_finish_parse(src, i, "CSV has more than 20000 rows")
-                }
-            }
-            record_touched = false
-            field_touched = false
-            after_quote = false
-            ended_with_newline = true
-            if b == 13 && i + 1 < src.len() && src.byte(i + 1) == 10 { i += 2 } else { i += 1 }
-            continue
-        }
-        if b == 34 {
-            if field.len() == 0 && !field_touched {
-                in_quotes = true
-                field_touched = true
-                record_touched = true
-                open_quote_at = i
-                i += 1
-                continue
-            }
-            return ic_finish_parse(src, i, "Unexpected quote in unquoted field")
-        }
-        field.push_byte(b)
-        field_touched = true
-        record_touched = true
-        ended_with_newline = false
-        i += 1
-    }
-    if in_quotes {
-        return ic_finish_parse(src, open_quote_at, "Unclosed quoted field")
-    }
-    if record_touched || field.len() > 0 || !row.is_empty() {
-        row.push(std.bytes.Bytes.into_str(move field) ?? "")
-        if row.len() > IC_MAX_COLS {
-            return ic_finish_parse(src, src.len(), "CSV has more than 128 columns")
-        }
-        if row.len() > max_cols { max_cols = row.len() }
+        let .Some(row) = next else { break }
+        if row.is_empty() { continue }
+        if rows.len() >= IC_MAX_ROWS { return ic_finish_parse(src,spans[0].start,"CSV has more than 20000 rows") }
+        max_cols = std.num.max(max_cols,row.len())
         rows.push(move row)
-        if rows.len() > IC_MAX_ROWS {
-            return ic_finish_parse(src, src.len(), "CSV has more than 20000 rows")
-        }
     }
     if rows.is_empty() {
         res.empty = true
@@ -238,17 +132,9 @@ priv fn ic_parse(src: str) -> IcParse {
     res.table.rows = move rows
     res.table.max_cols = max_cols
     res.table.header = res.table.rows.len() >= 2
-    res.table.final_newline = ended_with_newline
+    res.table.final_newline = src.ends_with("\n") || src.ends_with("\r")
     res.ok = true
     res
-}
-
-priv fn ic_needs_quote(field: str, delim: u8) -> bool {
-    for i in 0..field.len() {
-        let b = field.byte(i)
-        if b == delim || b == 34 || b == 10 || b == 13 { return true }
-    }
-    false
 }
 
 priv fn ic_serialize(t: IcTable) -> str {
@@ -265,16 +151,8 @@ priv fn ic_serialize(t: IcTable) -> str {
         for c in 0..row.len() {
             if c > 0 { out.push_byte(t.delimiter) }
             let field = row[c]
-            if ic_needs_quote(field, t.delimiter) {
-                out.push_byte(34)
-                for j in 0..field.len() {
-                    let b = field.byte(j)
-                    if b == 34 { out.push_str("\"\"") } else { out.push_byte(b) }
-                }
-                out.push_byte(34)
-            } else {
-                out.push_str(field)
-            }
+            if row.len()==1 && field.is_empty() { out.push_str("\"\"") }
+            else { csv.write_field(mut out,field,csv.Options { delimiter:t.delimiter }) }
         }
     }
     if t.final_newline && t.rows.len() > 0 { out.push_str(t.newline) }
