@@ -1,0 +1,643 @@
+namespace scratch
+
+// The chat prompt: a few lines of plain text that grow, then scroll. Like the
+// note editor, an unseen framework field carries focus, the input method and
+// screen readers, and this file paints the text. Anything that depends on where
+// lines break is worked out in the draw that saw them, so `drafts_compose_on`
+// only ever handles byte offsets.
+
+priv const DRAFT_LINE:f32 = 20.0
+priv const DRAFT_PAD_X:f32 = 12.0
+priv const DRAFT_PAD_Y:f32 = 10.0
+priv const DRAFT_FOOT:f32 = 40.0
+/// What one message may hold, and what the field accepts before refusing.
+priv const DRAFT_SEND_MAX:u64 = 4096
+priv const DRAFT_FIELD_MAX:u64 = 32768
+/// Longer text is wrapped by its letters alone, without measuring each word.
+priv const DRAFT_EXACT_MAX:u64 = 6144
+priv const DRAFT_UNDO:u64 = 64
+priv const DRAFT_GROUP_NS:u64 = 750000000
+
+priv struct DraftPast { value:str, anchor:u64, caret:u64 }
+
+pub struct DraftComposer {
+    value:str = ""
+    /// Goes up with every change to `value`.
+    rev:u64 = 0
+    anchor:u64 = 0
+    caret:u64 = 0
+    /// The caret sits at the end of a wrapped line, not the start of the next.
+    trail:bool = false
+    /// The x that Up and Down keep to.
+    goal:Option<f32> = .None
+    /// Scroll offset in points. `follow` keeps the caret in view.
+    top:f32 = 0.0
+    follow:bool = true
+    /// Text being composed. It covers the selection and isn't in `value` yet.
+    mark:str = ""
+    mark_caret:u64 = 0
+    composed:bool = false
+    /// A composition ended here, and the system still has to be told.
+    unmark:bool = false
+    /// Whether this field set the system's input position.
+    ime:bool = false
+    focused:bool = false
+    /// 0 none, 1 by character, 2 by word, 3 by line, from `drag_a..drag_b`.
+    drag:u64 = 0
+    drag_a:u64 = 0
+    drag_b:u64 = 0
+    undo:Vec<DraftPast> = []
+    redo:Vec<DraftPast> = []
+    /// The undo entry still being typed: 0 none, 1 typing, 2 backspace, 3 delete.
+    group:u64 = 0
+    group_ns:u64 = 0
+}
+
+// ---- Text ------------------------------------------------------------------
+
+/// Start over with `text`. Undo never brings back an earlier message.
+pub fn DraftComposer.set(mut c:DraftComposer,text:str) {
+    let value=draft_clean(text)
+    let end=value.len()
+    c=DraftComposer {value:move value,rev:c.rev+1,anchor:end,caret:end,focused:c.focused,ime:c.ime,unmark:c.unmark || !c.mark.is_empty()}
+}
+
+/// Line feeds are the only breaks, and no control characters or picture
+/// placeholders get in.
+priv fn draft_clean(text:str)->str {
+    let out=""
+    let cr=false
+    for ch in text.chars() {
+        let after=cr
+        cr=ch==13
+        if ch==10 && after { continue }
+        if ch==13 || ch==10 || ch==0x85 || ch==0x2028 || ch==0x2029 { out.push("\n"); continue }
+        if (ch<32 && ch!=9) || (ch>=127 && ch<160) || ch==0xFFFC { continue }
+        out.push(std.text.from_scalar(ch))
+    }
+    out
+}
+
+priv fn draft_low(c:DraftComposer)->u64 { std.num.min(c.anchor,c.caret) }
+priv fn draft_high(c:DraftComposer)->u64 { std.num.max(c.anchor,c.caret) }
+
+priv fn draft_place(mut c:DraftComposer,anchor:u64,caret:u64,trail:bool) {
+    c.anchor=ui.doc.boundary(c.value,std.num.min(anchor,c.value.len()),.Before)
+    c.caret=ui.doc.boundary(c.value,std.num.min(caret,c.value.len()),.Before)
+    c.trail=trail
+    c.goal=.None
+    c.group=0
+    c.follow=true
+}
+
+/// Every edit comes through here. False when the text would be too long, in
+/// which case nothing changes.
+priv fn draft_replace(mut c:DraftComposer,from:u64,to:u64,text:str,group:u64,ns:u64)->bool {
+    if from==to && text.is_empty() { return true }
+    if c.value.len()-(to-from)+text.len()>DRAFT_FIELD_MAX && text.len()>to-from { return false }
+    let joined=group!=0 && group==c.group && c.anchor==c.caret && ns>=c.group_ns && ns-c.group_ns<=DRAFT_GROUP_NS && !c.undo.is_empty()
+    if !joined {
+        if c.undo.len()>=DRAFT_UNDO { let _=c.undo.try_remove(0) }
+        c.undo.push(DraftPast {value:c.value.clone(),anchor:c.anchor,caret:c.caret})
+    }
+    c.redo=[]
+    let out=c.value[0..from].clone()
+    out.push(text)
+    out.push(c.value[to..])
+    c.value=move out
+    c.rev+=1
+    // A joiner can merge what is on both sides of the edit.
+    let at=ui.doc.boundary(c.value,from+text.len(),.After)
+    draft_place(mut c,at,at,false)
+    c.group=group
+    c.group_ns=ns
+    true
+}
+
+/// Replace the selection. `typed` text joins a run of typing.
+priv fn draft_insert(mut c:DraftComposer,raw:str,typed:bool,ns:u64)->bool {
+    let whole=c.composed || !c.mark.is_empty()
+    c.mark=""
+    c.composed=false
+    let text=draft_clean(raw)
+    if text.is_empty() { return true }
+    let one=std.text.next_grapheme(text,0)==text.len() && text!="\n"
+    let (lo,hi)=(draft_low(c),draft_high(c))
+    draft_replace(mut c,lo,hi,text,if typed && one && !whole {1} else {0},ns)
+}
+
+/// A click or lost focus ends a composition the way AppKit does, by keeping
+/// what was typed.
+priv fn draft_settle(mut c:DraftComposer) {
+    if c.mark.is_empty() { return }
+    let text=c.mark.clone()
+    c.unmark=true
+    let _=draft_insert(mut c,text,false,0)
+}
+
+priv fn draft_history(mut c:DraftComposer,redo:bool) {
+    let .Some(past)=(if redo {c.redo.try_pop()} else {c.undo.try_pop()}) else { return }
+    let now=DraftPast {value:c.value.clone(),anchor:c.anchor,caret:c.caret}
+    if redo { c.undo.push(move now) } else { c.redo.push(move now) }
+    c.value=past.value.clone()
+    c.rev+=1
+    draft_place(mut c,past.anchor,past.caret,false)
+}
+
+/// The paragraph around `at`, without its line break.
+priv fn draft_para(text:str,at:u64)->(u64,u64) {
+    let a=at
+    while a>0 && text.byte(a-1)!=10 { a-=1 }
+    let e=at
+    while e<text.len() && text.byte(e)!=10 { e+=1 }
+    (a,e)
+}
+
+/// The word or paragraph around `at`, for double and triple clicks.
+priv fn draft_around(text:str,at:u64,by:u64)->(u64,u64) {
+    if by<=1 { return (at,at) }
+    let (a,e)=draft_para(text,at)
+    if by>=3 { return (a,std.num.min(e+1,text.len())) }
+    let bytes:[u8]=text
+    let (s,t)=ui.edit_run(bytes,a,e-a,at-a)
+    (a+s,a+t)
+}
+
+// ---- Layout ----------------------------------------------------------------
+
+priv struct DraftComposerLayout {
+    font:BEdFont
+    /// What is on screen: `value`, with any composition in place.
+    text:str
+    lines:Vec<BEdLine>
+    caret:u64
+    /// The first line shown, and how many fit.
+    first:u64
+    rows:u64
+    width:f32
+}
+
+priv fn draft_font()->BEdFont { BEdFont {size:14.0,face:0,adv:7.0,mono:false,line:DRAFT_LINE,tab:4} }
+
+priv fn draft_rtl(text:str)->bool {
+    for c in text.chars() {
+        if (c>=0x590 && c<0x900) || (c>=0xFB1D && c<0xFE00) || (c>=0xFE70 && c<0xFEFF) { return true }
+    }
+    false
+}
+
+/// Wrap `text` by its real widths. Each word is measured whole, so kerning is
+/// right, and its letters share that width out for the caret.
+priv fn draft_lines(mut v:ui.View<BMsg>,text:str,width:f32)->Vec<BEdLine> {
+    let f=draft_font()
+    let font=ui.Font.sized(f.size,f.face)
+    let exact=text.len()<=DRAFT_EXACT_MAX
+    let ascii:Vec<f32>=[]
+    for _ in 0..128 { ascii.push(-1.0) }
+    let out:Vec<BEdLine>=[]
+    let cs:Vec<u64>=[]
+    let ws:Vec<f32>=[]
+    let a=0u64
+    loop {
+        let (_,e)=draft_para(text,a)
+        bed_clusters(text,a,e,f,mut cs,mut ws)
+        let from=0u64
+        while from<ws.len() {
+            let to=from
+            let sum:f32=0.0
+            while to<ws.len() {
+                let c=text.byte(cs[to])
+                if (c==32 || c==9) && to>from { break }
+                if c>32 && c<127 && cs[to+1]==cs[to]+1 || c==32 {
+                    if ascii[c.to_u64()]<0.0 { ascii[c.to_u64()]=v.measure_text(text[cs[to]..cs[to]+1],font) }
+                    ws[to]=ascii[c.to_u64()]
+                }
+                sum+=ws[to]
+                to+=1
+                if c==32 || c==9 { break }
+            }
+            if exact && to>from+1 && sum>0.0 {
+                let real=v.measure_text(text[cs[from]..cs[to]],font)
+                for k in from..to { ws[k]=ws[k]*real/sum }
+            } else if exact && text.byte(cs[from])>127 { ws[from]=v.measure_text(text[cs[from]..cs[to]],font) }
+            from=to
+        }
+        let rtl=draft_rtl(text[a..e])
+        let start=out.len()
+        bed_wrap_wide(text,cs,ws,width,f,false,rtl,mut out)
+        if rtl {
+            // Read from the right: the first letter has the largest x.
+            for k in start..out.len() {
+                let wide=out[k].xs[out[k].xs.len()-1]
+                for n in 0..out[k].xs.len() { out[k].xs[n]=wide-out[k].xs[n] }
+            }
+        }
+        if e>=text.len() { return move out }
+        a=e+1
+    }
+}
+
+priv fn draft_layout(c:DraftComposer,mut v:ui.View<BMsg>,width:f32,most:u64)->DraftComposerLayout {
+    let text=c.value.clone()
+    let caret=c.caret
+    if !c.mark.is_empty() {
+        text=c.value[0..draft_low(c)].clone()
+        text.push(c.mark)
+        text.push(c.value[draft_high(c)..])
+        caret=draft_low(c)+c.mark_caret
+    }
+    let lines=draft_lines(mut v,text,width)
+    let rows=std.num.clamp(lines.len(),1,most)
+    let last=lines.len()-rows
+    let first=std.num.min((c.top/DRAFT_LINE).round().to_u64(),last)
+    if c.follow {
+        let at=bed_line_at(lines,caret,c.trail)
+        if at<first { first=at }
+        if at>=first+rows { first=at+1-rows }
+    }
+    DraftComposerLayout {font:draft_font(),text:move text,lines:move lines,caret,first,rows,width}
+}
+
+/// The caret in the field's own points.
+priv fn draft_caret(c:DraftComposer,l:DraftComposerLayout)->Option<ui.Rect> {
+    let at=bed_line_at(l.lines,l.caret,c.trail && c.mark.is_empty())
+    if at<l.first || at>=l.first+l.rows { return .None }
+    // Spaces hang past the edge; the caret stays in sight.
+    let x=std.num.min<f32>(bed_x(l.lines[at],l.caret,l.font),l.width)
+    .Some(ui.Rect {x:DRAFT_PAD_X+std.num.max<f32>(x-1.0,0.0),y:DRAFT_PAD_Y+(at-l.first).to_f32()*DRAFT_LINE,w:2.0,h:DRAFT_LINE})
+}
+
+/// The byte under a point, and whether it trails a wrapped line. Text above
+/// and below the field continues the scroll.
+priv fn draft_hit(l:DraftComposerLayout,x:f32,y:f32)->(u64,bool) {
+    let row=((y-DRAFT_PAD_Y)/DRAFT_LINE).floor()
+    let up=if row<0.0 {std.num.min((0.0-row).to_u64(),l.first)} else {0}
+    let at=std.num.min(l.first-up+(if row>0.0 {row.to_u64()} else {0}),l.lines.len()-1)
+    let byte=bed_at_x(l.lines[at],x-DRAFT_PAD_X,l.font)
+    (byte,!l.lines[at].hard && byte==l.lines[at].end)
+}
+
+// ---- Input -----------------------------------------------------------------
+
+/// What a message was worked out from: composer, text revision, scroll, time,
+/// and for a move its trail and goal.
+priv fn draft_tag(c:DraftComposer,l:DraftComposerLayout,j:u64,ns:u64,trail:bool,goal:Option<f32>)->str {
+    let keep=if goal is .Some(x) {"${(std.num.max<f32>(x,0.0)*4.0).round().to_u64()}"} else {""}
+    "$j:${c.rev}:${l.first*DRAFT_LINE.to_u64()*4}:$ns:${if trail {1u64} else {0u64}}:$keep"
+}
+
+priv fn draft_step(c:DraftComposer,l:DraftComposerLayout,at:u64,unit:str,right:bool)->u64 {
+    let n=c.value.len()
+    match unit {
+        "g" => if right {if at<n {std.text.next_grapheme(c.value,at)} else {n}} else if at>0 {std.text.prev_grapheme(c.value,at)} else {0}
+        "w" => {
+            let from=at
+            let (a,e)=draft_para(c.value,at)
+            // At a paragraph's edge, go on with the next one.
+            if right && at==e && e<n { from=e+1 }
+            if !right && at==a && a>0 { from=a-1 }
+            let (s,t)=draft_para(c.value,from)
+            let bytes:[u8]=c.value
+            s+ui.edit_step(bytes,s,t-s,from-s,right,.Word)
+        }
+        "a" => {
+            let (a,e)=draft_para(c.value,at)
+            if right { if at==e && e<n { draft_para(c.value,e+1).1 } else { e } }
+            else if at==a && a>0 { draft_para(c.value,a-1).0 } else { a }
+        }
+        "d" => if right {n} else {0}
+        _ => {
+            let line=bed_line_at(l.lines,at,c.trail)
+            if right {l.lines[line].end} else {l.lines[line].at}
+        }
+    }
+}
+
+priv fn draft_move(c:DraftComposer,l:DraftComposerLayout,j:u64,ns:u64,unit:str,right:bool,extend:bool)->BMsg {
+    let lo=draft_low(c)
+    let hi=draft_high(c)
+    let to=c.caret
+    let trail=false
+    let goal:Option<f32>=.None
+    if unit=="v" || unit=="p" {
+        let from=if extend {c.caret} else if right {hi} else {lo}
+        let at=bed_line_at(l.lines,from,c.trail)
+        let x=c.goal ?? bed_x(l.lines[at],from,l.font)
+        let by=if unit=="p" {l.rows} else {1}
+        if right && at+1==l.lines.len() { to=c.value.len() }
+        else if !right && at==0 { to=0 }
+        else {
+            let line=if right {std.num.min(at+by,l.lines.len()-1)} else {at-std.num.min(at,by)}
+            to=bed_at_x(l.lines[line],x,l.font)
+            trail=!l.lines[line].hard && to==l.lines[line].end
+        }
+        goal=.Some(x)
+    } else if unit=="g" && !extend && lo<hi { to=if right {hi} else {lo} }
+    else {
+        to=draft_step(c,l,c.caret,unit,right)
+        if unit=="l" && right { trail=!l.lines[bed_line_at(l.lines,c.caret,c.trail)].hard }
+    }
+    BMsg {op:"drafts-compose-place",i:if extend {c.anchor} else {to},j:to,value:draft_tag(c,l,j,ns,trail,goal)}
+}
+
+priv fn draft_erase(c:DraftComposer,l:DraftComposerLayout,j:u64,ns:u64,unit:str,right:bool)->BMsg {
+    let lo=draft_low(c)
+    let hi=draft_high(c)
+    let kind="0"
+    if lo==hi {
+        let to=draft_step(c,l,lo,unit,right)
+        // At a line's edge, deleting the line takes the break.
+        if to==lo && unit=="l" { to=draft_step(c,l,lo,"g",right) }
+        lo=std.num.min(lo,to)
+        hi=std.num.max(hi,to)
+        if unit=="g" { kind=if right {"3"} else {"2"} }
+    }
+    BMsg {op:"drafts-compose-erase",i:lo,j:hi,text:move kind,value:draft_tag(c,l,j,ns,false,.None)}
+}
+
+/// Turn one event into a message. This runs inside a draw, so it only reads.
+priv fn draft_event(c:DraftComposer,l:DraftComposerLayout,j:u64,send:BMsg,ready:bool,move e:ui.InputEvent)->ui.Reply<BMsg> {
+    let ns=e.time_ns
+    let plain=draft_tag(c,l,j,ns,false,.None)
+    match move e.kind {
+        .Down {button,clicks} => {
+            if !(button is .Left) || e.mods.ctrl { return .Pass }
+            // This ends a composition first, which makes `l.text` the value.
+            let (at,trail)=draft_hit(l,e.x,e.y)
+            let by=if e.mods.shift {1u64} else {std.num.clamp(clicks.to_u64(),1,3)}
+            let (a,z)=draft_around(l.text,at,by)
+            .Send(BMsg {op:"drafts-compose-down",i:if e.mods.shift {c.anchor} else {a},j:z,text:"$by",value:draft_tag(c,l,j,ns,trail && by==1,.None)})
+        }
+        .Move => {
+            if c.drag==0 { return .Pass }
+            let (at,trail)=draft_hit(l,e.x,e.y)
+            let (a,z)=draft_around(c.value,at,c.drag)
+            let back=a<c.drag_a
+            .Send(BMsg {op:"drafts-compose-drag",i:if back {c.drag_b} else {c.drag_a},j:if back {a} else {z},value:draft_tag(c,l,j,ns,trail && c.drag==1,.None)})
+        }
+        .Up {button:_} => if c.drag!=0 {.Send(BMsg {op:"drafts-compose-up",value:move plain})} else {.Pass}
+        .Cancel => if c.drag!=0 {.Send(BMsg {op:"drafts-compose-up",value:move plain})} else {.Pass}
+        .Wheel {dy,..} => {
+            // Text that fits has nothing to scroll.
+            let last=(l.lines.len()-l.rows).to_f32()*DRAFT_LINE
+            if last<=0.0 { return .Pass }
+            let from=if c.follow {l.first.to_f32()*DRAFT_LINE} else {std.num.min<f32>(c.top,last)}
+            let to=std.num.clamp<f32>(from+dy,0.0,last)
+            .Send(BMsg {op:"drafts-compose-wheel",i:(to*4.0).round().to_u64(),value:move plain})
+        }
+        .Text {text} => .Send(BMsg {op:"drafts-compose-text",text:move text,value:move plain})
+        .Composing {text,caret} => .Send(BMsg {op:"drafts-compose-mark",i:caret,text:move text,value:move plain})
+        .Focus => .Send(BMsg {op:"drafts-compose-focus",value:move plain})
+        .Blur => .Send(BMsg {op:"drafts-compose-blur",value:move plain})
+        .Key {key,repeat} => {
+            // The input method owns the keyboard until it is done. Above all,
+            // Enter picks a candidate and must never send half a word.
+            if !c.mark.is_empty() {
+                return if key is .Escape {.Send(BMsg {op:"drafts-compose-unmark",value:move plain})} else if key is .Tab {.Pass} else {.Take}
+            }
+            // Tab moves on to Send, so the keyboard is never trapped here.
+            if key is .Tab || key is .Escape { return .Pass }
+            if key is .Enter {
+                if e.mods.ctrl { return .Pass }
+                if !e.mods.cmd && (e.mods.shift || e.mods.opt) { return .Send(BMsg {op:"drafts-compose-newline",value:move plain}) }
+                if e.mods.shift || e.mods.opt { return .Pass }
+                return if ready && !repeat {.Send(send.clone())} else {.Take}
+            }
+            let m=bed_key(key,e.mods)
+            match m.op {
+                "editor-move" => .Send(draft_move(c,l,j,ns,m.value,m.j%2==1,m.j>=2))
+                "editor-erase" => .Send(draft_erase(c,l,j,ns,m.value,m.j==1))
+                "editor-text" => .Send(BMsg {op:"drafts-compose-text",text:m.text.clone(),value:move plain})
+                "editor-all" | "editor-copy" | "editor-cut" | "editor-paste" | "editor-undo" | "editor-redo" =>
+                    .Send(BMsg {op:"drafts-compose-${m.op["editor-".len()..]}",value:move plain})
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+/// Copy the selection. False if there is none, or the clipboard refused it.
+priv fn draft_copy(mut b:Bui,k:u64)->bool needs {Mac} {
+    let c=b.drafts.clients[k].field
+    let text=c.value[draft_low(c)..draft_high(c)].clone()
+    if text.is_empty() { return false }
+    if linux_host() { b.pending.push(BMsg {op:"clipboard-write",text:move text}); return true }
+    let board=bed_board(b)
+    if board==0 { return false }
+    let _=get(board,c"clearContents")
+    Mac.pair(board,Mac.sel(c"setString:forType:"),ns(text),ns("public.utf8-plain-text"))&0xFF!=0
+}
+
+/// Run a "drafts-compose-" message. A message without a `value` goes to the
+/// composer on screen, so "drafts-compose-insert" with a `text` is a paste.
+priv fn drafts_compose_on(mut b:Bui,move m:BMsg) needs {Mac} {
+    let k=b.drafts.selected
+    let rev:Option<u64>=.None
+    let top:Option<f32>=.None
+    let ns=0u64
+    let trail=false
+    let goal:Option<f32>=.None
+    if !m.value.is_empty() {
+        let tag=m.value.split(":")
+        if tag.len()!=6 { return }
+        k=std.num.parse_u64(tag[0]) ?? return
+        rev=.Some(std.num.parse_u64(tag[1]) ?? return)
+        top=.Some((std.num.parse_u64(tag[2]) ?? return).to_f32()/4.0)
+        ns=std.num.parse_u64(tag[3]) ?? return
+        trail=tag[4]=="1"
+        if !tag[5].is_empty() { goal=.Some((std.num.parse_u64(tag[5]) ?? return).to_f32()/4.0) }
+    }
+    if k>=b.drafts.clients.len() { return }
+    let what=m.op["drafts-compose-".len()..].clone()
+    // Offsets from an older text mean nothing in this one.
+    let aimed=what=="place" || what=="down" || what=="drag" || what=="erase"
+    if aimed && rev!=.Some(b.drafts.clients[k].field.rev) { return }
+    // Scroll from what was on screen, so a caret in view never moves the text.
+    if b.drafts.clients[k].field.follow && top is .Some(y) { b.drafts.clients[k].field.top=y }
+    let fits=true
+    match what {
+        "text" => fits=draft_insert(mut b.drafts.clients[k].field,m.text,true,ns)
+        "insert" => fits=draft_insert(mut b.drafts.clients[k].field,m.text,false,ns)
+        "newline" => fits=draft_insert(mut b.drafts.clients[k].field,"\n",false,ns)
+        "paste" => {
+            // On Linux the host reads the clipboard and sends an insert.
+            if linux_host() { return }
+            let text=capture_pasteboard_text(bed_board(b))
+            if draft_clean(text).is_empty() { b.notice="Chat accepts only text. There’s none on the clipboard."; return }
+            fits=draft_insert(mut b.drafts.clients[k].field,text,false,ns)
+        }
+        "copy" => { let _=draft_copy(mut b,k) }
+        // A failed copy must never erase the text.
+        "cut" => if draft_copy(mut b,k) {
+            let lo=draft_low(b.drafts.clients[k].field)
+            let hi=draft_high(b.drafts.clients[k].field)
+            let _=draft_replace(mut b.drafts.clients[k].field,lo,hi,"",0,ns)
+        }
+        "erase" => {
+            let n=b.drafts.clients[k].field.value.len()
+            if m.i<=m.j && m.j<=n { let _=draft_replace(mut b.drafts.clients[k].field,m.i,m.j,"",std.num.parse_u64(m.text) ?? 0,ns) }
+        }
+        "all" => { let n=b.drafts.clients[k].field.value.len(); draft_place(mut b.drafts.clients[k].field,0,n,false) }
+        "undo" => draft_history(mut b.drafts.clients[k].field,false)
+        "redo" => draft_history(mut b.drafts.clients[k].field,true)
+        "place" | "drag" => {
+            draft_place(mut b.drafts.clients[k].field,m.i,m.j,trail)
+            b.drafts.clients[k].field.goal=goal
+        }
+        "down" => {
+            draft_settle(mut b.drafts.clients[k].field)
+            draft_place(mut b.drafts.clients[k].field,m.i,m.j,trail)
+            b.drafts.clients[k].field.drag=std.num.parse_u64(m.text) ?? 1
+            b.drafts.clients[k].field.drag_a=m.i
+            b.drafts.clients[k].field.drag_b=if m.text=="1" {m.i} else {m.j}
+            b.drafts.clients[k].field.focused=true
+        }
+        "up" => b.drafts.clients[k].field.drag=0
+        "wheel" => { b.drafts.clients[k].field.top=m.i.to_f32()/4.0; b.drafts.clients[k].field.follow=false }
+        "mark" => {
+            let text=draft_clean(m.text)
+            if !text.is_empty() { b.drafts.clients[k].field.composed=true }
+            b.drafts.clients[k].field.mark_caret=text.floor_char_boundary(std.num.min(m.i,text.len()))
+            b.drafts.clients[k].field.mark=move text
+            b.drafts.clients[k].field.follow=true
+        }
+        "unmark" => { b.drafts.clients[k].field.mark=""; b.drafts.clients[k].field.composed=false; b.drafts.clients[k].field.unmark=true }
+        "focus" => b.drafts.clients[k].field.focused=true
+        "blur" => {
+            draft_settle(mut b.drafts.clients[k].field)
+            b.drafts.clients[k].field.focused=false
+            b.drafts.clients[k].field.drag=0
+        }
+        _ => return
+    }
+    if !fits { b.notice="That’s too long for a chat message. Attach a block instead." }
+    b.field_changed=true
+}
+
+// ---- Window ----------------------------------------------------------------
+
+/// Tell the system where composed text goes, so candidate windows open at the
+/// caret and dead keys work. Call after each presented frame, once the note
+/// editor has done the same. True asks for another frame.
+priv fn drafts_compose_frame(mut b:Bui,w:ui.Scene<BMsg>,mut sh:ui.Window)->bool needs {ui.WindowHost} {
+    let again=false
+    let live=sh.host_handle()!=0
+    let shown=b.drafts.open && b.panel.is_empty()
+    for i in 0..b.drafts.clients.len() {
+        let on=shown && i==b.drafts.selected && w.focused()==drafts_prompt(i)
+        if on!=b.drafts.clients[i].field.focused { b.drafts.clients[i].field.focused=on; again=true }
+        if !on {
+            b.drafts.clients[i].field.drag=0
+            if !b.drafts.clients[i].field.mark.is_empty() { draft_settle(mut b.drafts.clients[i].field); again=true }
+        }
+        if b.drafts.clients[i].field.unmark {
+            b.drafts.clients[i].field.unmark=false
+            if live { let _=sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+            again=true
+        }
+        if !on && b.drafts.clients[i].field.ime {
+            b.drafts.clients[i].field.ime=false
+            // Another field that took the keyboard has set its own.
+            if live && !b.editor.ime && sh.core.ime_cursor.active==0 { let _=sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+        }
+    }
+    let k=b.drafts.selected
+    if k>=b.drafts.clients.len() || !b.drafts.clients[k].field.focused || !live { return again }
+    let prompt=drafts_prompt(k)
+    let .Some(home)=w.rect_of(prompt) else { return again }
+    // Scrolled out of sight, the caret still belongs to this field.
+    let at=w.rect_of(draft_caret_id(k)) ?? ui.Rect {x:home.x+DRAFT_PAD_X,y:home.y+DRAFT_PAD_Y,w:2.0,h:DRAFT_LINE}
+    let c=b.drafts.clients[k].field
+    let (a,_)=draft_para(c.value,draft_low(c))
+    let from=utf16_width(c.value[a..draft_low(c)])
+    let to=from+utf16_width(c.value[draft_low(c)..draft_high(c)])
+    let _=sh.set_ime_cursor(ui.ImeCursor.at(at,from.to_u32(),to.to_u32()))
+    b.drafts.clients[k].field.ime=true
+    again
+}
+
+priv fn draft_caret_id(j:u64)->ui.Id {
+    ui.key("root").child("workspace").child("drafts").child("body").child("composer-$j").child("caret-at").child("caret")
+}
+
+// ---- Drawing ---------------------------------------------------------------
+
+priv fn draft_paint(b:Bui,c:DraftComposer,l:DraftComposerLayout,mut v:ui.View<BMsg>,hint:str) {
+    let t=b.t
+    let f=l.font
+    if l.text.is_empty() { bed_ink(mut v,hint,DRAFT_PAD_X,DRAFT_PAD_Y,l.width-f.size*2.0,f,t.subtle); return }
+    let marking=!c.mark.is_empty()
+    let lo=draft_low(c)
+    let hi=if marking {lo+c.mark.len()} else {draft_high(c)}
+    for n in l.first..std.num.min(l.first+l.rows,l.lines.len()) {
+        let line=l.lines[n]
+        let y=DRAFT_PAD_Y+(n-l.first).to_f32()*DRAFT_LINE
+        if lo<hi && line.end>=lo && line.at<hi {
+            let (x0,x1)=bed_span(line,std.num.max(lo,line.at),std.num.min(hi,line.end),f)
+            // Trailing spaces may hang past the edge, and a selected line
+            // break shows as a sliver.
+            let more:f32=if !marking && line.hard && hi>line.end {4.0} else {0.0}
+            let wide=std.num.max<f32>(std.num.min<f32>(x1+more,l.width+4.0)-x0,0.0)
+            let at=if marking {ui.Rect {x:DRAFT_PAD_X+x0,y:y+DRAFT_LINE-2.0,w:wide,h:1.0}} else {ui.Rect {x:DRAFT_PAD_X+x0,y,w:wide,h:DRAFT_LINE}}
+            let _=v.paint_rect(ui.PaintRect {at,fill:if marking {t.muted} else {t.accent.scale_alpha(if c.focused {0.28} else {0.14})}})
+        }
+        // Tabs have their own stops, so paint between them.
+        let a=line.at
+        while a<line.end {
+            let z=a
+            while z<line.end && (line.whole || l.text.byte(z)!=9) { z+=1 }
+            let x=if line.whole {0.0} else {bed_x(line,a,f)}
+            if z>a { bed_ink(mut v,l.text[a..z],DRAFT_PAD_X+x,y,if line.whole {l.width} else {bed_x(line,z,f)-x},f,t.text) }
+            a=z+1
+        }
+    }
+    if l.lines.len()>l.rows {
+        let room=l.rows.to_f32()*DRAFT_LINE
+        let h=std.num.max<f32>(room*l.rows.to_f32()/l.lines.len().to_f32(),16.0)
+        let y=DRAFT_PAD_Y+(room-h)*l.first.to_f32()/(l.lines.len()-l.rows).to_f32()
+        let _=v.paint_rect(ui.PaintRect {at:ui.Rect {x:l.width+DRAFT_PAD_X*2.0-7.0,y,w:3.0,h},fill:t.text.scale_alpha(0.22),radius:1.5})
+    }
+}
+
+/// The prompt and its Send button. `width` is the room for the whole box.
+priv fn drafts_composer(b:Bui,d:Drafts,mut v:ui.View<BMsg>,width:f32) {
+    let t=b.t
+    let j=b.drafts.selected
+    let c=d.field
+    let ready=drafts_ready(d)
+    let send=BMsg {op:"drafts-send",i:d.turns.len(),j}
+    let most=std.num.clamp((b.height*0.28/DRAFT_LINE).to_u64(),3,8)
+    let l=draft_layout(c,mut v,std.num.max<f32>(width-DRAFT_PAD_X*2.0,40.0),most)
+    let high=l.rows.to_f32()*DRAFT_LINE+DRAFT_PAD_Y*2.0
+    let box=v.style(ui.Style {bg:.Some(t.surface),border:.Some(if c.focused {bsr_tint(t.accent,0.55,t.surface)} else {t.border}),border_w:1.0,radius:10.0,clip_children:true})
+    v.stack("composer-$j",ui.Box {style:box,w:.Fixed(width),h:.Fixed(high+DRAFT_FOOT)}) { mut v =>
+        draft_paint(b,c,l,mut v,if d.turns.is_empty() {"Ask ${d.name}"} else {"Reply to ${d.name}"})
+        // The field carries the text for routing and screen readers.
+        let clear=ui.Color.clear()
+        let unseen=v.style(ui.Style {font:ui.Font.sized(0.0,0),pad:ui.Insets.zero(),bg:.Some(clear),hover_bg:.Some(clear),pressed_bg:.Some(clear),color:.Some(clear)})
+        let id=ui.key("scratch-draft").child("$j")
+        if ui.SharedDocument.new(id,c.value.clone(),ui.doc.HistoryLimit {edits:0,bytes:0},1) is .Some(book) {
+            if book.mount(id.child("pane"),BED_WINDOW) is .Some(pane) {
+                let _=book.position(pane,0,ui.doc.Selection {anchor:c.anchor,caret:c.caret},0.0)
+                v.editor_in_styled("prompt","Message ${d.name}",.Fill,.Fixed(high),unseen,book,pane)
+                v.on_input(|move e| draft_event(c,l,j,send,ready,move e))
+            }
+        }
+        if draft_caret(c,l) is .Some(at) {
+            let ink=v.style(ui.Style {bg:.Some(if c.focused && (c.anchor==c.caret || !c.mark.is_empty()) {t.accent} else {clear}),radius:1.0})
+            v.col("caret-at",ui.Box {w:.Hug,h:.Hug,pad:ui.Insets {left:at.x,top:at.y+2.0,right:0.0,bottom:0.0}}) { mut v =>
+                v.rect("caret",ui.Box {w:.Fixed(at.w),h:.Fixed(at.h-4.0),style:ink})
+                v.decorative()
+            }
+        }
+        v.col("foot",ui.Box {h:.Fill,justify:.End}) { mut v =>
+            v.row("act",ui.Box {h:.Fixed(DRAFT_FOOT),gap:8.0,align:.Center,pad:ui.Insets {left:DRAFT_PAD_X,top:0.0,right:7.0,bottom:0.0}}) { mut v =>
+                let over=c.value.len()>DRAFT_SEND_MAX
+                let note=if over {"Too long. Shorten it or attach a block."} else {bui_menu_keys("⇧↩ New line")}
+                bsr_text(mut v,"note",note,if over {bui_alert(t)} else {t.subtle},12.0,0,.Fill)
+                bsr_action(mut v,"send",if d.turns.is_empty() {"Send"} else {"Reply"},ready,true,t,send.clone())
+            }
+        }
+    }
+}

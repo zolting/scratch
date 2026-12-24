@@ -1,0 +1,225 @@
+namespace scratch
+
+test "Drafts send only one prompt at a time and keep typed follow-ups" {
+    let d=Drafts {fd:7}
+    d.field.set("  ")
+    assert !drafts_ready(d)
+    d.field.set("Make this shorter")
+    d.attachment="Line one\nLine two · 夜"
+    drafts_send(mut d,100)
+    let msg=std.json.decode<DraftMessage>(d.wire)?
+    assert msg.number==1 && msg.attachment=="Line one\nLine two · 夜"
+    assert d.pending && d.attachment.is_empty() && d.field.value.is_empty()
+    d.field.set("What changed?")
+    drafts_send(mut d,200)
+    assert d.turns.len()==1 && d.field.value=="What changed?"
+    assert drafts_event(mut d,std.json.encode(DraftResult {number:1,answer:"Two lines."}))
+    assert d.field.value=="What changed?" && drafts_ready(d)
+    drafts_send(mut d,300)
+    assert d.turns.len()==2 && d.turns[1].message.attachment.is_empty()
+    assert d.turns[0].answer=="Two lines." && d.turns[1].message.number==2
+    assert drafts_event(mut d,std.json.encode(DraftResult {number:2,answer:"I condensed it."}))
+    assert drafts_event(mut d,"{}") && d.failed
+}
+
+test "Drafts reject mismatched, empty or malformed replies without resending" {
+    for bad in ["", "{}",std.json.encode(DraftResult {number:2,answer:"Old reply"}),std.json.encode(DraftResult {number:1,answer:" "})] {
+        let d=Drafts {fd:7}
+        d.field.set("Continue")
+        drafts_send(mut d,0)
+        assert drafts_event(mut d,bad)
+        d.field.set("Try again")
+        assert d.failed && !d.pending && !drafts_ready(d) && d.wire.is_empty()
+        assert d.turns.len()==1 && d.turns[0].answer.is_empty()
+    }
+}
+
+test "Drafts never overwrite the note and pin a copy only on explicit attachment" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed } {
+        let b=Bui {}
+        b.s.doc.blocks[0].text="My private text"
+        assert b.panel.is_empty()
+        assert drafts_connect(mut b.drafts,"7,8,9,10",0)
+        b.drafts.clients[0].loading=false
+        drafts_on(mut b,BMsg {op:"drafts-open"})
+        b.drafts.clients[0].field.set("Write a paragraph")
+        drafts_on(mut b,BMsg {op:"drafts-send"})
+        assert !b.drafts.clients[0].wire.contains("private")
+        assert drafts_event(mut b.drafts.clients[0],std.json.encode(DraftResult {number:1,answer:"First draft"}))
+        assert b.s.doc.blocks.len()==1 && !b.s.dirty
+        drafts_on(mut b,BMsg {op:"drafts-insert",text:"Scratchpad"})
+        drafts_on(mut b,BMsg {op:"drafts-insert",text:"Scratchpad"})
+        assert b.s.doc.blocks.len()==2 && b.active==1 && b.s.doc.blocks[1].text=="First draft"
+        b.s.doc.blocks[1].text="My edit"
+        drafts_on(mut b,BMsg {op:"drafts-open"})
+        drafts_on(mut b,BMsg {op:"drafts-attach"})
+        b.s.doc.blocks[1].text="A later edit"
+        assert b.drafts.clients[0].attachment=="My edit" && b.drafts.clients[0].turns[0].answer=="First draft"
+        drafts_on(mut b,BMsg {op:"drafts-remove"})
+        assert b.drafts.clients[0].attachment.is_empty()
+    }
+}
+
+test "Drafts recognize partial UTF-8 and multiple messages in a single read" {
+    let d=Drafts {fd:7,loading:true}
+    let history="{\"kind\":\"history\",\"number\":1,\"prompt\":\"Should I?\",\"answer\":\"夜\"}\n{\"kind\":\"ready\",\"resumable\":true}\n"
+    let bytes:[u8]=history
+    let at=history.find("夜")?+1
+    assert !drafts_consume(mut d,bytes[0..at]) && d.loading
+    assert drafts_consume(mut d,bytes[at..bytes.len()]) && !d.loading && d.resumable
+    assert d.turns.len()==1 && d.turns[0].answer=="夜"
+    d.field.set("more")
+    drafts_send(mut d,10)
+    assert drafts_consume(mut d,"{\"kind\":\"started\",\"number\":2}\n{\"kind\":\"partial\",\"number\":2,\"answer\":\"A\"}\n")
+    assert d.working && d.pending && d.turns[1].answer=="A"
+    assert drafts_consume(mut d,"{\"kind\":\"done\",\"number\":2,\"answer\":\"A valid result\"}\n")
+    assert !d.pending && !d.working && d.turns[1].answer=="A valid result"
+}
+
+test "Four independent chat sessions keep unsent text, stops and attachments private" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let b=Bui {}
+        assert !drafts_connect(mut b.drafts,"7,7,8,9",0)
+        assert drafts_connect(mut b.drafts,"7,8,9,10",0)
+        for i in 0..4 {
+            b.drafts.clients[i].loading=false
+            drafts_on(mut b,BMsg {op:"drafts-select",i})
+            b.drafts.clients[i].field.set("For provider $i")
+            b.s.doc.blocks[0].text="Only $i"
+            drafts_on(mut b,BMsg {op:"drafts-attach",j:i})
+        }
+        assert b.drafts.clients[3].name=="Gemini"
+        drafts_on(mut b,BMsg {op:"drafts-send",j:2})
+        assert !b.drafts.clients[3].pending && !b.drafts.clients[2].pending
+        for i in 0..4 {
+            drafts_on(mut b,BMsg {op:"drafts-select",i})
+            assert b.drafts.clients[i].field.value=="For provider $i" && b.drafts.clients[i].attachment=="Only $i"
+            drafts_on(mut b,BMsg {op:"drafts-send",j:i})
+            assert b.drafts.clients[i].pending && b.drafts.clients[i].turns[0].message.attachment=="Only $i"
+        }
+        drafts_on(mut b,BMsg {op:"drafts-stop",j:3,i:1})
+        assert b.drafts.clients[3].stopping && b.drafts.clients[3].wire.contains("stop")
+        assert drafts_event(mut b.drafts.clients[3],"{\"kind\":\"stopped\",\"number\":1,\"resumable\":false}")
+        assert !b.drafts.clients[3].resumable && !b.drafts.clients[3].pending
+        assert b.drafts.clients[0].pending && !b.drafts.clients[0].stopping
+        drafts_on(mut b,BMsg {op:"drafts-fresh",j:3})
+        assert b.drafts.clients[3].confirm_fresh && !b.drafts.clients[3].starting_fresh
+        drafts_on(mut b,BMsg {op:"drafts-fresh",i:1,j:3})
+        assert drafts_event(mut b.drafts.clients[3],"{\"kind\":\"fresh\"}")
+        assert b.drafts.clients[3].turns.is_empty() && b.drafts.clients[3].resumable
+        assert b.drafts.clients[1].turns.len()==1
+    }
+}
+
+test "Typing in the note survives a reply, provider switches and sidebar layout" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        assert drafts_connect(mut b.drafts,"7,8,9,10",0)
+        b.drafts.clients[0].loading=false
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+        bedt_app_settle(mut b,mut sh,mut w)
+        assert w.rect_of(drafts_prompt(0)).is_some()
+        assert bui_lib_room(b)+bui_library_side(b)+drafts_width(b)==b.width
+        let target=w.focused()
+        assert target==b.editor.rows[0].field
+        b.drafts.clients[0].field.set("Hello")
+        drafts_send(mut b.drafts.clients[0],0)
+        for i in 0..10 {
+            bedt_app_event(mut b,mut sh,mut w,.Commit {text:std.text.repeat("a",100)})
+            if i==4 { assert drafts_event(mut b.drafts.clients[0],std.json.encode(DraftResult {number:1,answer:"Here you go"})) }
+            w.invalidate()
+            bedt_app_settle(mut b,mut sh,mut w)
+            assert w.focused()==target
+        }
+        assert b.s.doc.blocks[0].text.len()==1000
+        assert bed_sel(b.editor.rows[0]).caret==1000
+        b.width=850.0
+        assert bui_library_side(b)==0.0 && !drafts_compact(b)
+        b.width=600.0
+        assert drafts_compact(b)
+        drafts_on(mut b,BMsg {op:"drafts-close"})
+        assert !drafts_compact(b) && bui_aux_width(b)==0.0
+    }
+}
+
+test "A saved composer never sends a turn, and typing beats a late restore" {
+    let d=Drafts {fd:7,loading:true}
+    assert drafts_event(mut d,"{\"kind\":\"ready\",\"resumable\":true,\"prompt\":\"My draft\",\"attachment\":\"The text\",\"context\":\"private\"}")
+    assert d.field.value=="My draft" && d.attachment=="The text" && d.context=="private" && !d.pending
+    d.save_at=50
+    drafts_queue_save(mut d,49)
+    assert d.wire.is_empty()
+    drafts_queue_save(mut d,50)
+    let save=std.json.decode<DraftSave>(d.wire)?
+    assert save.op=="draft" && save.prompt=="My draft" && d.turns.is_empty()
+    d.sent=3
+    drafts_send(mut d,80)
+    assert d.sent==3 && d.wire.split("\n").len()>=2
+    assert d.turns[0].message.context=="private" && d.context.is_empty()
+    let other=Drafts {fd:8,loading:true}
+    other.field.set("Just typed")
+    assert drafts_event(mut other,"{\"kind\":\"ready\",\"resumable\":true,\"prompt\":\"Earlier\"}")
+    assert other.field.value=="Just typed"
+}
+
+test "Failed saves retain the completed reply and confirmed stops allow follow-ups" {
+    let d=Drafts {fd:7}
+    d.field.set("Share")
+    drafts_send(mut d,100)
+    assert drafts_event(mut d,"{\"kind\":\"failed\",\"number\":1,\"answer\":\"Keep this\",\"error\":\"Save failed\",\"resumable\":true}")
+    assert d.turns[0].answer=="Keep this" && d.turns[0].error=="Save failed"
+    d.field.set("Continue")
+    drafts_send(mut d,200)
+    assert drafts_event(mut d,"{\"kind\":\"stopped\",\"number\":2,\"resumable\":true}")
+    d.field.set("Reply")
+    assert drafts_ready(d)
+}
+
+test "Cumulative live reply layout agrees with one pass after rewrap or a replaced suffix" {
+    provide {ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let flow=DraftLayout {}
+        let original=std.text.repeat("A longer line with  spaces. 新しい\n  ",25)
+        drafts_flow(mut flow,original,150.0,sh)
+        for text in ["${original}💡e","${original}💡é plus text\n","\tNew answer\n\nEnd"] {
+            drafts_flow(mut flow,text,150.0,sh)
+            let all=DraftLayout {}
+            drafts_flow(mut all,text,150.0,sh)
+            assert flow.rows.len()==all.rows.len()
+            for i in 0..all.rows.len() {
+                assert flow.rows[i].start==all.rows[i].start && flow.rows[i].end==all.rows[i].end
+            }
+        }
+    }
+}
+
+test "A staged block keeps its source across note switches and never leaks to another composer" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let b=Bui {}
+        b.s.doc.blocks[0].text="My original paragraph"
+        ag_ensure(mut b.s.doc)
+        assert drafts_connect(mut b.drafts,"7,8,-1,-1",0)
+        b.drafts.clients[0].loading=false
+        b.drafts.clients[1].loading=false
+        drafts_on(mut b,BMsg {op:"drafts-attach"})
+        let source=std.json.decode<DraftSource>(b.drafts.clients[0].context)?
+        assert b.s.doc.uid==.Some(source.note.clone()) && source.block==workspace_uid(b.s.doc,0)
+        let name=b.name.clone()
+        b.name="Somewhere else"
+        b.s.doc.blocks[0].text="Later"
+        drafts_on(mut b,BMsg {op:"drafts-preview"})
+        assert source.title==name && !b.drafts.clients[0].preview
+        drafts_on(mut b,BMsg {op:"drafts-select",i:1})
+        assert b.drafts.clients[1].context.is_empty()
+        drafts_on(mut b,BMsg {op:"drafts-select",i:0})
+        assert b.drafts.clients[0].attachment=="My original paragraph"
+        b.drafts.composing=true
+        b.width=500.0
+        drafts_on(mut b,BMsg {op:"drafts-back"})
+        assert !b.drafts.open && !b.drafts.composing && b.editor.want
+    }
+}

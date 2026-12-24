@@ -1,0 +1,166 @@
+namespace scratch
+
+// Index proposal targets only when the set changes. A proposal is immutable
+// until settled. Keep the full delta and its authority in the existing store.
+priv struct BAgPins {
+    note:str=""
+    ids:Vec<str>=[]
+    // One bit per pending proposal (AG_PENDING_MAX is 12).
+    mask:Map<str,u64> = Map.new()
+}
+priv fn bag_anchor(mut pins:BAgPins,block:str,i:u64) {
+    if block.is_empty() { return }
+    let bits=pins.mask.lookup(block) ?? 0
+    pins.mask.insert(block.clone(),bits|(1u64<<i))
+}
+priv fn bag_index_proposals(mut b:Bui) {
+    let list=b.agent.a.pending
+    if list.is_empty() && b.agent.pins.ids.is_empty() { return }
+    let note=b.s.doc.uid ?? ""
+    let same=b.agent.pins.note==note && b.agent.pins.ids.len()==list.len()
+    if same {
+        for i in 0..list.len() {
+            if b.agent.pins.ids[i]!=list[i].id { same=false; break }
+        }
+    }
+    if same { return }
+    let pins=BAgPins {note:note.clone()}
+    for i in 0..list.len() {
+        let p=list[i]
+        pins.ids.push(p.id.clone())
+        if p.uid!=note { continue }
+        for e in p.delta.edits {
+            if e.before.is_some() || e.moved { bag_anchor(mut pins,e.id,i) }
+        }
+        for run in p.delta.runs {
+            bag_anchor(mut pins,if run.prev.is_empty() {run.next} else {run.prev},i)
+        }
+    }
+    b.agent.pins=move pins
+}
+
+priv fn bag_beside(b:Bui)->bool {
+    if b.agent.review is .Some(r) { r.beside && !b.drafts.open } else { false }
+}
+priv fn bag_beside_width(b:Bui)->f32 {
+    if !bag_beside(b) { return 0.0 }
+    std.num.min(660.0f32,(b.width*0.49).round())
+}
+priv fn bag_pinned(b:Bui,block:str)->u64 {
+    let pins=b.agent.pins
+    if pins.ids.is_empty() || b.s.doc.uid!=.Some(pins.note.clone()) { return 0 }
+    let mask=pins.mask.lookup(block) ?? return 0
+    let valid=0u64
+    for i in 0..std.num.min(pins.ids.len(),b.agent.a.pending.len()) {
+        if mask&(1u64<<i)!=0 && pins.ids[i]==b.agent.a.pending[i].id && b.agent.a.pending[i].buffer==b.name {
+            valid|=1u64<<i
+        }
+    }
+    valid
+}
+
+// Show only the most recent real edit. A permission or open connection
+// alone says nothing about whether an agent is at work.
+priv fn bag_recent(b:Bui,block:str)->Option<str> {
+    if !b.agent.started || b.agent.a.acts.is_empty() { return .None }
+    let last=b.agent.a.acts[b.agent.a.acts.len()-1]
+    if (last.kind!="edit" && last.kind!="accept") || b.agent.wall-last.at>60.0 ||
+        b.s.doc.uid!=.Some(last.uid.clone()) || b.s.history.undo.is_empty() { return .None }
+    let top=b.s.history.undo[b.s.history.undo.len()-1]
+    if last.steps.is_empty() || last.steps[last.steps.len()-1].owner!=top.owner { return .None }
+    for hit in last.touches { if hit.id==block { return .Some(last.agent.clone()) } }
+    .None
+}
+
+priv fn bag_beside_open(mut b:Bui,id:str) needs {std.sys.Fs} {
+    if !b.panel.is_empty() || bui_editor_busy(b) { return }
+    let i=bag_pending(b.agent.a,id) ?? return
+    let p=b.agent.a.pending[i]
+    if p.buffer!=b.name || b.s.doc.uid!=.Some(p.uid.clone()) { return }
+    drafts_hide(mut b.drafts)
+    let page=if b.agent.review is .Some(r) && r.id==id { r.page } else { 0 }
+    b.agent.review=.Some(BAgReview {id:id.clone(),beside:true,page})
+    bag_review_tick(mut b)
+    b.focus=ui.Id.none()
+    bui_editor_focus(mut b)
+}
+
+priv fn bag_beside_tick(mut b:Bui) needs {std.sys.Fs} {
+    let .Some(r)=b.agent.review else { return }
+    if !r.beside { return }
+    let at=bag_pending(b.agent.a,r.id)
+    if b.drafts.open || at.is_none() {
+        b.agent.review=.None
+        b.agent.rev+=1
+        return
+    }
+    let i=at ?? return
+    let p=b.agent.a.pending[i]
+    if p.buffer!=b.name || b.s.doc.uid!=.Some(p.uid.clone()) {
+        b.agent.review=.None
+        b.agent.rev+=1
+        return
+    }
+    if b.width<BLIB_WIDE || b.panel=="agents" {
+        let .Some(review)=std.mem.replace(mut b.agent.review,.None) else { return }
+        review.beside=false
+        b.agent.review=.Some(move review)
+        if b.panel.is_empty() { b.pending.push(BMsg {op:"panel",text:"agents"}) }
+        b.agent.rev+=1
+        return
+    }
+    if !r.ready { return }
+    if !bag_current(b.book,p) { bag_review_tick(mut b); return }
+    if r.stale || (r.generation==b.generation && r.history==b.s.history.generation) { return }
+    let changed=!bag_target_unchanged(r,p,b.s.doc)
+    let .Some(review)=std.mem.replace(mut b.agent.review,.None) else { return }
+    review.generation=b.generation
+    review.history=b.s.history.generation
+    if changed {
+        review.stale=true
+        review.issue="The note changed while you were reviewing. Compare again before applying."
+        b.agent.rev+=1
+    }
+    b.agent.review=.Some(move review)
+}
+
+priv fn bag_beside_draw(b:Bui,mut v:ui.View<BMsg>) {
+    let .Some(r)=b.agent.review else { return }
+    let i=bag_pending(b.agent.a,r.id) ?? return
+    let p=b.agent.a.pending[i]
+    let t=b.t
+    let rule=v.style(ui.Style {bg:.Some(t.border)})
+    let bg=v.style(ui.Style {bg:.Some(t.bg)})
+    v.rect("review-divider",ui.Box {w:.Fixed(1.0),h:.Fill,style:rule})
+    v.col("proposal",ui.Box {w:.Fixed(bag_beside_width(b)-1.0),h:.Fill,style:bg,pad:ui.Insets.xy(15.0,12.0),gap:10.0}) { mut v =>
+        v.row("nav",ui.Box {align:.Center,gap:8.0}) { mut v =>
+            bsr_text(mut v,"kind","Proposed by ${p.agent}",t.accent,13.0,1,.Fill)
+            bsr_button(mut v,"later","Later","Close and keep this proposal",false,t,BMsg {op:"agent-review-close"})
+        }
+        bsr_rule(mut v,"top",t)
+        v.scroll("proposal-${r.id}-${r.page}",ui.Box {h:.Fill,gap:10.0}) { mut v =>
+            bag_text(mut v,"title",p.title,t.text,18.0,1)
+            if !r.summary.is_empty() { bag_text(mut v,"summary",r.summary,t.muted,13.0,0) }
+            if !r.issue.is_empty() { bag_text(mut v,"issue",r.issue,t.accent,13.0,1) }
+            else if r.stale || r.empty { bag_text(mut v,"notice",r.notice,t.muted,13.0,0) }
+            bag_draw_cards(b,r,mut v)
+        }
+        if r.pages>1 {
+            v.row("pages",ui.Box {align:.Center,gap:8.0}) { mut v =>
+                bsr_action(mut v,"prev","Previous",r.page>0,false,t,BMsg {op:"agent-page",i:r.page-std.num.min(1,r.page)})
+                bsr_text(mut v,"page","${r.page+1} of ${r.pages}",t.muted,12.5,0,.Fill)
+                bsr_action(mut v,"next","Next",r.page+1<r.pages,false,t,BMsg {op:"agent-page",i:r.page+1})
+            }
+        }
+        bsr_rule(mut v,"bottom",t)
+        v.row("decide",ui.Box {align:.Center,gap:6.0}) { mut v =>
+            bsr_action(mut v,"discard","Discard",true,false,t,BMsg {op:"agent-reject",text:r.id.clone()})
+            v.space()
+            if r.ready && !r.stale {
+                bsr_action(mut v,"accept",if r.empty {"Done"} else {"Apply proposal"},!b.s.save_blocked,true,t,BMsg {op:"agent-accept",text:r.id.clone(),value:r.revision.clone()})
+            } else if r.stale {
+                bsr_action(mut v,"refresh","Compare again",true,false,t,BMsg {op:"agent-beside",text:r.id.clone()})
+            }
+        }
+    }
+}

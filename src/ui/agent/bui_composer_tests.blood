@@ -1,0 +1,242 @@
+namespace scratch
+
+/// The composer inside the real shell: the app's own draw, routing and drain.
+/// `fd` is never written to, because the host loop owns the sockets.
+priv struct DraftRig { b:Bui, w:ui.Scene<BMsg>, sh:ui.Window }
+
+priv fn draftt_rig()->DraftRig needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    let b=Bui {base:"pad"}
+    assert bui_store_start(mut b)
+    if !linux_host() { b.editor.board=Mac.one(Mac.cls(c"NSPasteboard"),Mac.sel(c"pasteboardWithName:"),ns("scratch.composer.tests")) }
+    b.drafts=DraftPane {clients:[Drafts {name:"Codex",fd:7},Drafts {name:"Claude",fd:8}],open:true}
+    b.width=1200.0
+    b.height=800.0
+    let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+    let r=DraftRig {b:move b,w:move w,sh:ui.Window.headless(.Dark)}
+    draftt_settle(mut r)
+    draftt_focus(mut r,0)
+    move r
+}
+priv fn draftt_settle(mut r:DraftRig) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    for _ in 0..40 {
+        if r.b.reset { bui_prepare(mut r.b,mut r.sh,mut r.w) }
+        let _=r.w.step_with(r.b,mut r.sh,ui.OutlineText {},bui_draw)
+        let again=bui_editor_frame(mut r.b,mut r.w,mut r.sh)
+        if drafts_compose_frame(mut r.b,r.w,mut r.sh) { r.w.invalidate(); again=true }
+        if !r.b.focus.is_none() { ui.dispatch_with(mut r.w,mut r.b,BMsg {op:"request-focus"},bui_draw,bui_receive); again=true }
+        if !r.b.pending.is_empty() { bui_drain(mut r.b,mut r.sh,mut r.w); again=true }
+        if !again && !r.b.reset { return }
+    }
+    assert false
+}
+priv fn draftt_focus(mut r:DraftRig,j:u64) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    r.b.pending=[BMsg {op:"drafts-select",i:j}]
+    bui_drain(mut r.b,mut r.sh,mut r.w)
+    draftt_settle(mut r)
+    assert r.w.focused()==drafts_prompt(j)
+}
+priv fn draftt_event(mut r:DraftRig,ev:ui.Input) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    r.w.input_with(mut r.b,ev,bui_draw,bui_receive)
+    if !r.b.pending.is_empty() { bui_drain(mut r.b,mut r.sh,mut r.w) }
+    draftt_settle(mut r)
+}
+priv fn draftt_type(mut r:DraftRig,text:str) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    for c in text.chars() { draftt_event(mut r,.Commit {text:std.text.from_scalar(c)}) }
+}
+priv fn draftt_key(mut r:DraftRig,key:ui.KeyIn,mods:ui.Mods) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,ui.desktop.Host} { draftt_event(mut r,.Key {key,mods}) }
+priv fn draftt_rect(r:DraftRig,id:ui.Id)->ui.Rect {
+    let at=r.w.rect_of(id)
+    assert at.is_some()
+    at ?? ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+}
+priv fn draftt_value(r:DraftRig,j:u64)->str { r.b.drafts.clients[j].field.value.clone() }
+
+test "composer sends with Enter and Command-Enter, and Shift-Enter starts a line" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=draftt_rig()
+        // Nothing to send yet.
+        draftt_key(mut r,.Enter,ui.Mods {})
+        assert r.b.drafts.clients[0].turns.is_empty() && draftt_value(r,0)==""
+        draftt_type(mut r,"one")
+        draftt_key(mut r,.Enter,ui.Mods {shift:true})
+        draftt_type(mut r,"two")
+        assert draftt_value(r,0)=="one\ntwo" && r.b.drafts.clients[0].turns.is_empty()
+        draftt_key(mut r,.Enter,ui.Mods {})
+        assert r.b.drafts.clients[0].turns.len()==1 && r.b.drafts.clients[0].turns[0].message.prompt=="one\ntwo"
+        assert draftt_value(r,0)=="" && r.w.focused()==drafts_prompt(0)
+        // While waiting, Enter neither sends nor breaks the line.
+        draftt_type(mut r,"next")
+        draftt_key(mut r,.Enter,ui.Mods {})
+        assert draftt_value(r,0)=="next" && r.b.drafts.clients[0].turns.len()==1
+        // The note was never touched, and undo can't bring the sent text back.
+        assert r.b.s.doc.blocks[0].text=="" && !r.b.s.dirty
+        for _ in 0..5 { draftt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true}) }
+        assert draftt_value(r,0)==""
+        draftt_focus(mut r,1)
+        draftt_type(mut r,"hi")
+        draftt_key(mut r,.Enter,ui.Mods {cmd:true})
+        assert r.b.drafts.clients[1].turns.len()==1 && r.b.drafts.clients[1].turns[0].message.prompt=="hi"
+        // Without focus on the prompt, Command-Enter isn't the composer's.
+        r.b.drafts.clients[1].pending=false
+        r.b.drafts.clients[1].field.set("unsent")
+        r.b.drafts.open=false
+        bui_editor_focus(mut r.b)
+        r.w.invalidate()
+        draftt_settle(mut r)
+        draftt_key(mut r,.Enter,ui.Mods {cmd:true})
+        assert r.b.drafts.clients[1].turns.len()==1 && draftt_value(r,1)=="unsent"
+    }
+}
+
+test "composing never sends, keeps the selection until it commits, and stays with its agent" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=draftt_rig()
+        draftt_type(mut r,"ab")
+        draftt_key(mut r,.Left,ui.Mods {shift:true})
+        draftt_event(mut r,.Preedit {text:"にほ",cursor_start:6,cursor_end:6})
+        assert r.b.drafts.clients[0].field.mark=="にほ" && draftt_value(r,0)=="ab"
+        draftt_key(mut r,.Enter,ui.Mods {})
+        draftt_key(mut r,.Enter,ui.Mods {cmd:true})
+        draftt_key(mut r,.Backspace,ui.Mods {})
+        assert r.b.drafts.clients[0].turns.is_empty() && draftt_value(r,0)=="ab"
+        // Cancelled, the selection is still there.
+        draftt_event(mut r,.Preedit {text:""})
+        assert draft_low(r.b.drafts.clients[0].field)==1 && draft_high(r.b.drafts.clients[0].field)==2
+        draftt_event(mut r,.Preedit {text:"にほ",cursor_start:6,cursor_end:6})
+        draftt_event(mut r,.Preedit {text:""})
+        draftt_event(mut r,.Commit {text:"日本",composed:true})
+        assert draftt_value(r,0)=="a日本"
+        draftt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true})
+        assert draftt_value(r,0)=="ab"
+        // Switching agents keeps what was composed, in the right field.
+        draftt_event(mut r,.Preedit {text:"か",cursor_start:3,cursor_end:3})
+        draftt_focus(mut r,1)
+        assert draftt_value(r,0)=="aか" && r.b.drafts.clients[0].field.mark.is_empty()
+        assert draftt_value(r,1)=="" && r.b.drafts.clients[1].field.mark.is_empty()
+        draftt_type(mut r,"x")
+        assert draftt_value(r,0)=="aか" && draftt_value(r,1)=="x"
+    }
+}
+
+test "composer edits by character, word and line, and undoes by run" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=draftt_rig()
+        let none=ui.Mods {}
+        draftt_type(mut r,"one two")
+        draftt_key(mut r,.Enter,ui.Mods {shift:true})
+        draftt_type(mut r,"é👨‍👩‍👧")
+        draftt_key(mut r,.Backspace,none)
+        assert draftt_value(r,0)=="one two\né"
+        draftt_key(mut r,.Up,none)
+        assert r.b.drafts.clients[0].field.caret<7
+        draftt_key(mut r,.Up,none)
+        assert r.b.drafts.clients[0].field.caret==0
+        draftt_key(mut r,.End,none)
+        assert r.b.drafts.clients[0].field.caret==7
+        draftt_key(mut r,.Backspace,ui.Mods {opt:true})
+        assert draftt_value(r,0)=="one \né"
+        draftt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true})
+        assert draftt_value(r,0)=="one two\né" && r.b.drafts.clients[0].field.caret==7
+        draftt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true,shift:true})
+        assert draftt_value(r,0)=="one \né"
+        draftt_key(mut r,.Char {ch:'a'},ui.Mods {cmd:true})
+        draftt_type(mut r,"z")
+        assert draftt_value(r,0)=="z"
+        // Tab leaves the field instead of trapping the keyboard in it.
+        draftt_key(mut r,.Tab,none)
+        assert draftt_value(r,0)=="z" && r.w.focused()!=drafts_prompt(0)
+        assert !r.b.drafts.clients[0].field.focused
+    }
+}
+
+test "composer copies, cuts and pastes cleaned text as single undo steps" {
+    if linux_host() { return }
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=draftt_rig()
+        let cmd=ui.Mods {cmd:true}
+        draftt_type(mut r,"keep")
+        draftt_key(mut r,.Char {ch:'a'},cmd)
+        draftt_key(mut r,.Char {ch:'x'},cmd)
+        assert draftt_value(r,0)=="" && capture_pasteboard_text(r.b.editor.board)=="keep"
+        // Copying nothing leaves the clipboard alone.
+        draftt_key(mut r,.Char {ch:'c'},cmd)
+        assert capture_pasteboard_text(r.b.editor.board)=="keep"
+        let _=get(r.b.editor.board,c"clearContents")
+        let _=Mac.pair(r.b.editor.board,Mac.sel(c"setString:forType:"),ns("a\r\nb\rc\u{FFFC}\u{7}\t夜"),ns("public.utf8-plain-text"))
+        draftt_key(mut r,.Char {ch:'v'},cmd)
+        // A pasted line break never sends.
+        assert draftt_value(r,0)=="a\nb\nc\t夜" && r.b.drafts.clients[0].turns.is_empty()
+        draftt_key(mut r,.Char {ch:'z'},cmd)
+        assert draftt_value(r,0)==""
+        // An empty clipboard keeps the selection.
+        draftt_type(mut r,"safe")
+        draftt_key(mut r,.Char {ch:'a'},cmd)
+        let _=get(r.b.editor.board,c"clearContents")
+        draftt_key(mut r,.Char {ch:'v'},cmd)
+        assert draftt_value(r,0)=="safe" && !r.b.notice.is_empty()
+        // So does text beyond what the field holds.
+        drafts_compose_on(mut r.b,BMsg {op:"drafts-compose-insert",text:"x".repeat(DRAFT_FIELD_MAX+1)})
+        assert draftt_value(r,0)=="safe"
+    }
+}
+
+test "composer grows to a limit, then scrolls with the caret and the wheel" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=draftt_rig()
+        let prompt=drafts_prompt(0)
+        let small=draftt_rect(r,prompt).h
+        assert small==DRAFT_LINE+DRAFT_PAD_Y*2.0
+        drafts_compose_on(mut r.b,BMsg {op:"drafts-compose-insert",text:"a\nb\nc"})
+        r.w.invalidate()
+        draftt_settle(mut r)
+        assert draftt_rect(r,prompt).h==small+DRAFT_LINE*2.0
+        drafts_compose_on(mut r.b,BMsg {op:"drafts-compose-insert",text:"\nline".repeat(40)})
+        r.w.invalidate()
+        draftt_settle(mut r)
+        let home=draftt_rect(r,prompt)
+        assert home.h==DRAFT_LINE*8.0+DRAFT_PAD_Y*2.0
+        // The caret shows inside the field, at the last line.
+        let caret=draftt_rect(r,draft_caret_id(0))
+        assert caret.y>home.y+DRAFT_LINE*7.0 && caret.y+caret.h<home.y+home.h
+        draftt_event(mut r,.Wheel {x:home.x+20.0,y:home.y+20.0,dy:-100.0})
+        assert !r.b.drafts.clients[0].field.follow && r.b.drafts.clients[0].field.top==600.0
+        // One line up from the end is still in view, so nothing scrolls.
+        draftt_key(mut r,.Up,ui.Mods {})
+        let near=draftt_rect(r,draft_caret_id(0))
+        assert near.y>home.y+DRAFT_LINE*7.0
+        // A click lands on the line under the pointer, and a drag selects.
+        draftt_key(mut r,.Up,ui.Mods {cmd:true})
+        draftt_event(mut r,.Down {x:home.x+DRAFT_PAD_X,y:home.y+DRAFT_PAD_Y+DRAFT_LINE*1.5})
+        assert r.b.drafts.clients[0].field.caret==2
+        draftt_event(mut r,.Move {x:home.x+DRAFT_PAD_X+60.0,y:home.y+DRAFT_PAD_Y+DRAFT_LINE*2.5})
+        draftt_event(mut r,.Up {x:home.x+DRAFT_PAD_X+60.0,y:home.y+DRAFT_PAD_Y+DRAFT_LINE*2.5})
+        assert r.b.drafts.clients[0].field.anchor==2 && r.b.drafts.clients[0].field.caret==5 && r.b.drafts.clients[0].field.drag==0
+    }
+}
+
+test "composer ignores offsets worked out from older text" {
+    provide {Mac} {
+        let b=Bui {}
+        b.drafts=DraftPane {clients:[Drafts {name:"Codex",fd:7}],open:true}
+        b.drafts.clients[0].field.set("héllo")
+        let rev=b.drafts.clients[0].field.rev
+        drafts_compose_on(mut b,BMsg {op:"drafts-compose-erase",i:0,j:3,text:"0",value:"0:${rev-1}:0:0:0:"})
+        drafts_compose_on(mut b,BMsg {op:"drafts-compose-erase",i:0,j:99,text:"0",value:"0:$rev:0:0:0:"})
+        assert b.drafts.clients[0].field.value=="héllo"
+        // An offset inside a character snaps to its start.
+        drafts_compose_on(mut b,BMsg {op:"drafts-compose-place",i:2,j:2,value:"0:$rev:0:0:0:"})
+        assert b.drafts.clients[0].field.caret==1
+        drafts_compose_on(mut b,BMsg {op:"drafts-compose-text",text:"x",value:"9:0:0:0:0:"})
+        assert b.drafts.clients[0].field.value=="héllo"
+    }
+}

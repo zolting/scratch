@@ -1,0 +1,270 @@
+namespace scratch
+
+// Compares text with a suggested edit. "same"+"remove" parts rebuild the first
+// text byte for byte, and "same"+"add" parts rebuild the second. Tokens are words,
+// runs of spaces, and single graphemes, so no part splits a grapheme cluster.
+priv struct DraftPart { kind:str, text:str }
+priv struct DraftDiff { added:u64=0, removed:u64=0, parts:Vec<DraftPart>=[] }
+
+// The shortest edit search stops at this many edits or when its fuel runs out.
+priv const DRAFT_DIFF_EDITS:u64=512
+priv const DRAFT_DIFF_GAP_EDITS:u64=64
+// A longer unbroken word (a hash, Thai, minified code) is compared by grapheme.
+priv const DRAFT_DIFF_WORD:u64=32
+// Unchanged text this short between two replacements joins them.
+priv const DRAFT_DIFF_JOIN:u64=12
+priv const DRAFT_DIFF_NONE:u32=4294967295
+
+// Token k is id[k] and spans at[k]..at[k+1]. count[k] graphemes precede it.
+priv struct DraftTokens { id:Vec<u32>=[], at:Vec<u64>=[], count:Vec<u64>=[] }
+// Token ranges, half open: a in the first text and b in the second.
+@derive(Copy)
+priv struct DraftHunk { a0:u64, a1:u64, b0:u64, b1:u64 }
+
+priv fn diff_token_class(lead:u8)->u8 {
+    if lead==32 || lead==9 { return 1 }
+    let word=(lead>=48 && lead<=57) || (lead>=65 && lead<=90) || (lead>=97 && lead<=122) || lead==95
+    // Leads from E2 are mostly typographic marks, CJK and emoji.
+    if word || (lead>=128 && lead<0xE2) { 2 } else { 0 }
+}
+
+priv fn diff_tokens(s:str,mut ids:std.SecureMap<str,()>)->DraftTokens {
+    let t=DraftTokens {}
+    let pos=0u64
+    let count=0u64
+    while pos<s.len() {
+        let class=diff_token_class(s.byte(pos))
+        let end=std.text.next_grapheme(s,pos)
+        let n=1u64
+        while class!=0 && end<s.len() && diff_token_class(s.byte(end))==class {
+            end=std.text.next_grapheme(s,end)
+            n+=1
+        }
+        let split=class==2 && n>DRAFT_DIFF_WORD
+        while pos<end {
+            let next=if split {std.text.next_grapheme(s,pos)} else {end}
+            t.id.push(ids.ensure_str(s[pos..next],()).to_u32())
+            t.at.push(pos)
+            t.count.push(count)
+            count+=if split {1} else {n}
+            pos=next
+        }
+    }
+    t.at.push(pos)
+    t.count.push(count)
+    t
+}
+
+// Myers' greedy search over one hunk. Records matches in `to` and returns true,
+// or leaves `to` alone and returns false when the edit is too large.
+priv fn diff_myers(a:Vec<u32>,b:Vec<u32>,h:DraftHunk,edits:u64,mut fuel:u64,mut to:Vec<u32>)->bool {
+    let n=(h.a1-h.a0).to_i64()
+    let m=(h.b1-h.b0).to_i64()
+    let max=std.num.min(edits,h.a1-h.a0+h.b1-h.b0).to_i64()
+    if (n-m).abs()>max { return false }
+    let off=max+1
+    let far:Vec<i64>=Vec.filled((2*max+3).to_u64(),0i64)
+    // Row d keeps the d+1 furthest points reached with d edits.
+    let trace:Vec<u32>=[]
+    let d=0i64
+    let found=false
+    while d<=max && !found {
+        let k=0-d
+        while k<=d {
+            let down=k==0-d || (k!=d && far[(off+k-1).to_u64()]<far[(off+k+1).to_u64()])
+            let x=if d==0 {0i64} else if down {far[(off+k+1).to_u64()]} else {far[(off+k-1).to_u64()]+1}
+            let y=x-k
+            while x<n && y<m && a[h.a0+x.to_u64()]==b[h.b0+y.to_u64()] {
+                if fuel==0 { return false }
+                fuel-=1
+                x+=1
+                y+=1
+            }
+            if fuel==0 { return false }
+            fuel-=1
+            far[(off+k).to_u64()]=x
+            trace.push(x.to_u32())
+            if x>=n && y>=m { found=true; break }
+            k+=2
+        }
+        d+=1
+    }
+    if !found { return false }
+    d-=1
+    let x=n
+    let y=m
+    while d>0 {
+        let k=x-y
+        let row=(d*(d-1)/2).to_u64()
+        // Entry i of the previous row is diagonal 2i-(d-1).
+        let right=((k+d)/2).to_u64()
+        let down=k==0-d || (k!=d && trace[row+right-1]<trace[row+right])
+        let from=if down {trace[row+right]} else {trace[row+right-1]}
+        let px=from.to_i64()
+        let py=px-(if down {k+1} else {k-1})
+        while x>px && y>py {
+            x-=1
+            y-=1
+            to[h.a0+x.to_u64()]=(h.b0+y.to_u64()).to_u32()
+        }
+        x=px
+        y=py
+        d-=1
+    }
+    while x>0 {
+        x-=1
+        to[h.a0+x.to_u64()]=(h.b0+x.to_u64()).to_u32()
+    }
+    true
+}
+
+// Matches equal ends and returns what is left between them.
+priv fn diff_trim(a:Vec<u32>,b:Vec<u32>,h:DraftHunk,mut to:Vec<u32>)->DraftHunk {
+    let r=h
+    while r.a0<r.a1 && r.b0<r.b1 && a[r.a0]==b[r.b0] {
+        to[r.a0]=r.b0.to_u32()
+        r.a0+=1
+        r.b0+=1
+    }
+    while r.a0<r.a1 && r.b0<r.b1 && a[r.a1-1]==b[r.b1-1] {
+        r.a1-=1
+        r.b1-=1
+        to[r.a1]=r.b1.to_u32()
+    }
+    r
+}
+
+// Gives every run of five tokens an id.
+priv fn diff_windows(id:Vec<u32>,from:u64,to:u64,mut pairs:std.SecureMap<u64,()>)->Vec<u32> {
+    let out:Vec<u32>=[]
+    if to-from<5 { return out }
+    for i in from..to-4 {
+        let w=id[i]
+        for j in 1..5 { w=pairs.put(((w.to_u64()*5+j)<<32)|id[i+j].to_u64(),()).to_u32() }
+        out.push(w)
+    }
+    out
+}
+
+// Finds runs of five tokens that occur once on each side, keeping the longest
+// set that is in order on both. They anchor edits too large to search whole.
+priv fn diff_anchors(a:Vec<u32>,b:Vec<u32>,h:DraftHunk)->Vec<(u64,u64)> {
+    let pairs:std.SecureMap<u64,()>=std.SecureMap.with_key(diff_key())
+    let wa=diff_windows(a,h.a0,h.a1,mut pairs)
+    let wb=diff_windows(b,h.b0,h.b1,mut pairs)
+    let seen_a:Vec<u32>=Vec.filled(pairs.len(),0u32)
+    let seen_b:Vec<u32>=Vec.filled(pairs.len(),0u32)
+    let where_b:Vec<u64>=Vec.filled(pairs.len(),0u64)
+    for w in wa { seen_a[w.to_u64()]+=1 }
+    for i in 0..wb.len() {
+        seen_b[wb[i].to_u64()]+=1
+        where_b[wb[i].to_u64()]=h.b0+i
+    }
+    let found:Vec<(u64,u64)>=[]
+    for i in 0..wa.len() {
+        let w=wa[i].to_u64()
+        if seen_a[w]==1 && seen_b[w]==1 { found.push((h.a0+i,where_b[w])) }
+    }
+    // tails[n] ends the lowest increasing chain of n+1 anchors.
+    let tails:Vec<u64>=[]
+    let prior:Vec<u64>=[]
+    for i in 0..found.len() {
+        let lo=0u64
+        let hi=tails.len()
+        while lo<hi {
+            let mid=(lo+hi)/2
+            if found[tails[mid]].1<found[i].1 { lo=mid+1 } else { hi=mid }
+        }
+        prior.push(if lo>0 {tails[lo-1]} else {i})
+        if lo==tails.len() { tails.push(i) } else { tails[lo]=i }
+    }
+    let out:Vec<(u64,u64)>=[]
+    if tails.is_empty() { return out }
+    let at=tails[tails.len()-1]
+    for _ in 0..tails.len() {
+        out.push(found[at])
+        at=prior[at]
+    }
+    out.reverse()
+    out
+}
+
+// A fixed key keeps the diff pure. Collisions could slow it down, never make it wrong.
+priv fn diff_key()->std.crypto.SipKey { std.crypto.SipKey.from_bytes([83u8;16]) }
+
+// For each token of a, its match in b or DRAFT_DIFF_NONE. Matches keep their order.
+priv fn diff_match(a:Vec<u32>,b:Vec<u32>)->Vec<u32> {
+    let to:Vec<u32>=Vec.filled(a.len(),DRAFT_DIFF_NONE)
+    let h=diff_trim(a,b,DraftHunk {a0:0,a1:a.len(),b0:0,b1:b.len()},mut to)
+    if h.a0==h.a1 || h.b0==h.b1 { return to }
+    let budget=(a.len()+b.len())*32+65536
+    let fuel=budget
+    if diff_myers(a,b,h,DRAFT_DIFF_EDITS,mut fuel,mut to) { return to }
+    let anchors=diff_anchors(a,b,h)
+    anchors.push((h.a1,h.b1))
+    fuel=budget
+    for (i,j) in anchors {
+        let gap=diff_trim(a,b,DraftHunk {a0:h.a0,a1:i,b0:h.b0,b1:j},mut to)
+        if gap.a0<gap.a1 && gap.b0<gap.b1 {
+            let _=diff_myers(a,b,gap,DRAFT_DIFF_GAP_EDITS,mut fuel,mut to)
+        }
+        h.a0=i
+        h.b0=j
+    }
+    to
+}
+
+// Lists the changes in order, joining replacements split by a few equal tokens.
+priv fn diff_hunks(a:DraftTokens,b:DraftTokens,to:Vec<u32>)->Vec<DraftHunk> {
+    let out:Vec<DraftHunk>=[]
+    let i=0u64
+    let j=0u64
+    while i<a.id.len() || j<b.id.len() {
+        if i<a.id.len() && to[i].to_u64()==j { i+=1; j+=1; continue }
+        let h=DraftHunk {a0:i,a1:i,b0:j,b1:j}
+        while h.a1<a.id.len() && to[h.a1]==DRAFT_DIFF_NONE { h.a1+=1 }
+        h.b1=if h.a1<a.id.len() {to[h.a1].to_u64()} else {b.id.len()}
+        i=h.a1
+        j=h.b1
+        while !out.is_empty() {
+            let last=out[out.len()-1]
+            if last.a0==last.a1 || last.b0==last.b1 || h.a0==h.a1 || h.b0==h.b1 { break }
+            let equal=a.count[h.a0]-a.count[last.a1]
+            let before=std.num.max(a.count[last.a1]-a.count[last.a0],b.count[last.b1]-b.count[last.b0])
+            let after=std.num.max(a.count[h.a1]-a.count[h.a0],b.count[h.b1]-b.count[h.b0])
+            if equal>DRAFT_DIFF_JOIN || equal>before || equal>after { break }
+            h.a0=last.a0
+            h.b0=last.b0
+            out.truncate(out.len()-1)
+        }
+        out.push(h)
+    }
+    out
+}
+
+priv fn diff_part(mut d:DraftDiff,kind:str,s:str,from:u64,to:u64) {
+    if from<to { d.parts.push(DraftPart {kind:kind.clone(),text:s[from..to].clone()}) }
+}
+
+priv fn drafts_diff(before:str,after:str)->DraftDiff {
+    let d=DraftDiff {}
+    if before==after {
+        diff_part(mut d,"same",before,0,before.len())
+        return d
+    }
+    let ids:std.SecureMap<str,()>=std.SecureMap.with_key(diff_key())
+    let a=diff_tokens(before,mut ids)
+    let b=diff_tokens(after,mut ids)
+    let to=diff_match(a.id,b.id)
+    let from=0u64
+    for h in diff_hunks(a,b,to) {
+        diff_part(mut d,"same",before,a.at[from],a.at[h.a0])
+        diff_part(mut d,"remove",before,a.at[h.a0],a.at[h.a1])
+        diff_part(mut d,"add",after,b.at[h.b0],b.at[h.b1])
+        d.removed+=a.count[h.a1]-a.count[h.a0]
+        d.added+=b.count[h.b1]-b.count[h.b0]
+        from=h.a1
+    }
+    diff_part(mut d,"same",before,a.at[from],before.len())
+    d
+}

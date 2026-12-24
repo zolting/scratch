@@ -2,6 +2,8 @@
 
 Scratch has one local command interface for the CLI, the MCP stdio adapter and live collaborators. The running app owns its library and services requests on its native event loop. Clients do not edit files or drive the mouse.
 
+These incoming connections are available in the macOS app. To message an agent directly on macOS or Linux, use [Chat](agent-turns.md#chat-alongside-a-note). It works with connections turned off.
+
 ## Start a session
 
 1. Open Scratch. Choose **Agents → Install Scratch CLI…** to create a link in `~/.local/bin`. Alternatively use the local build as `./scratch`. Keep the app in place if using the link.
@@ -96,9 +98,9 @@ scratch transaction --revision "$REV" --steps '[
 ]' --json
 ```
 
-For review, refresh the revision and use `scratch proposal new --title 'Measurements' --revision "$REV" --steps '…'` with the same array. Click **Review proposals** in the status bar or choose **Agents → Review Proposals…**. If several proposals are pending, choose one by buffer, agent and title. Reviewing another buffer switches tabs. **Later** keeps the proposal available. Acceptance requires a click. Long proposals are split into pages. The header counts every change, and **←** and **→** move between pages, so nothing is hidden before you accept.
+To propose a change, refresh the revision and use `scratch proposal new --title 'Measurements' --revision "$REV" --steps '…'` with the same array. Click the mark on an affected block to compare the proposal while you keep writing. **Later** keeps the proposal pending. **Review** in the footer opens the full list. Choose a proposal there to review additions or changes in another note. Long proposals are split into pages.
 
-A proposal records only the blocks it changes, by ID. If you or another agent edit other blocks in the meantime, Accept keeps those edits and adds the proposal as one undo step. The review compares against the buffer as it is now.
+Acceptance always requires a click. A replacement of one block can follow edits elsewhere in the note. Scratch checks the displayed block again before applying it. If the comparison has changed, review the new version first. Structural changes and the full Agents panel require the same whole-note revision. An accepted change is one undo step.
 
 A proposal conflicts if a block it changes was edited, moved or removed, if the place for a new or moved block is no longer the same, or if a block name is already taken. One conflict holds the whole proposal. The review shows the newer edit next to the suggested one and Accept is unavailable. `scratch proposal ls` returns `changes`, `stale` and `conflicts` for each proposal. Each conflict has the block `id` and a `reason`: `removed`, `edited`, `moved`, `position`, `name`, `exists`, `empty` or `identity`. An agent should re-read the buffer and submit a new proposal.
 

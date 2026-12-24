@@ -14,9 +14,11 @@ wget --timeout=20 --tries=3 -qO "$tmp/runtime" "https://github.com/AppImage/type
 echo "$sha  $tmp/runtime" | sha256sum -c -
 app=$tmp/AppDir
 mkdir -p "$app" dist
+bash packaging/bridge/build.sh
 install -m755 "${SCRATCH_BINARY:-scratch}" "$app/scratch"
 install -m755 packaging/linux/updater.py "$app/AppRun"
 cp packaging/linux/update.pub /usr/local/lib/libwgpu_native.so "$app/"
+cp -a dist/bridge "$app/bridge"
 cp docs/images/icon.png "$app/scratch.png"
 ln -s scratch.png "$app/.DirIcon"
 printf '%s %s\n' "$tag" "$channel" > "$app/version"

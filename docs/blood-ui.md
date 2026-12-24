@@ -19,7 +19,8 @@ SCRATCH_FILE="$demo/Studio.json" ./scratch
 - With Rex shortcuts off, **⌘ D** selects a word and then its next occurrence. **⇧ ⌘ L** selects matching text in the block. Type to replace the selections together. Escape leaves one caret.
 - **⌘ F** searches the current note. **⇧ ⌘ F** searches across notes. A result opens the matching block in source mode and selects the text.
 - **⇧ ⌘ R** opens References. Keep a reference next to the editor in a window at least 900 points wide.
-- **⇧ ⌘ J** opens the data inspector. **⌘ K** opens tools and transformations. **⇧ ⌘ B** draws on an image block or starts a drawing. **⇧ ⌘ A** opens Agents.
+- **⇧ ⌘ J** opens the data inspector. **⌘ K** opens tools and transformations. **⇧ ⌘ B** draws on an image block or starts a drawing. **⇧ ⌘ A** opens Agents on macOS.
+- **⌥ ⌘ A** on Mac or **Ctrl+Alt+A** on Linux toggles [Chat](agent-turns.md#chat-alongside-a-note). Choose **Suggest edit in Chat** from a text block’s menu to request a rewrite. Click the mark on that block to compare versions.
 - **⌘ O** imports text or a Heynote document. **⇧ ⌘ I** inserts an image. **⇧ ⌥ ⌘ E** exports Heynote text.
 
 ## Liquid Glass on Mac

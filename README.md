@@ -103,6 +103,10 @@ Choose **Workspace → Save Workspace…** to remember open tabs, tile proportio
 
 ## Work with agents
 
+Open **Chat** to talk to Codex, OpenCode, Claude or Gemini while writing. Choose **Attach block** to preview and share a copy of the current text. **Suggest edit** lets you [compare a rewrite](docs/agent-turns.md#review-a-rewrite-while-you-work) without interrupting your own edits. [Chat setup and storage](docs/agent-turns.md#chat-alongside-a-note) covers sign-in, saved conversations and how to start fresh.
+
+### Connect an external agent on macOS
+
 Choose **Agents → Install Scratch CLI…** to link the bundled executable. **Enable Connections** starts a local listener for this library. It is off at launch. Even remembered agents need your approval each time they reconnect.
 
 Open **Agent Activity…** to follow changes by agent and buffer, jump to a block or disconnect one agent. Click the status bar indicator or choose **Review Proposals…** to inspect a proposal. Accepting keeps unrelated edits and creates one undo step. If a change conflicts, the whole proposal stays pending.
@@ -319,6 +323,7 @@ blood lint
 blood test
 blood test --release
 blood run --release -- --ui-stress
+blood run --release -- --ui-stress --drafts
 blood run --release -- --benchmark
 blood run --release -- --stress
 ```
@@ -335,6 +340,8 @@ cp packaging/macos/Info.plist Scratch.app/Contents/
 cp packaging/macos/Scratch.icns Scratch.app/Contents/Resources/
 blood build --release -o scratch
 cp scratch Scratch.app/Contents/MacOS/Scratch
+bash packaging/bridge/build.sh
+ditto dist/bridge Scratch.app/Contents/Resources/bridge
 codesign --force --sign - Scratch.app
 codesign --verify --strict Scratch.app
 ditto -c -k --keepParent Scratch.app Scratch-macOS-arm64.zip

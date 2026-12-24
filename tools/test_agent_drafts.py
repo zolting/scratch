@@ -1,0 +1,877 @@
+"""Offline tests for the agent bridge. No provider, account or network is used.
+
+Each test runs the real --bridge process against fake CLIs that speak the same
+protocols. Run with python3 -B tools/test_agent_drafts.py.
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+import agent_drafts  # noqa: E402
+
+NAMES = list(agent_drafts.PROVIDERS)
+COMMANDS = {name: kind.command for name, kind in agent_drafts.PROVIDERS.items()}
+# The person's own configuration, which must not reach a text conversation.
+SECRETS = {"STRIPE_API_KEY": "x", "SSH_AUTH_SOCK": "/x", "CLAUDECODE": "1", "NODE_OPTIONS": "-x",
+           "GITHUB_TOKEN": "x", "OPENCODE_CONFIG_CONTENT": '{"permission":{"*":"allow"}}'}
+
+READY = {"kind": "ready", "resumable": True, "error": "", "prompt": "", "attachment": "", "context": ""}
+
+# The prompt text chooses what a fake does. HOME/<command>.json changes setup.
+FAKE = r'''
+import json, os, signal, sys, time
+from pathlib import Path
+home, me = Path(os.environ["HOME"]), Path(sys.argv[0]).name
+setup = json.loads((home / (me + ".json")).read_text()) if (home / (me + ".json")).exists() else {}
+def log(kind, value):
+    with open(home / (me + ".log"), "a") as out:
+        out.write(json.dumps([kind, value]) + "\n")
+if sys.argv[1:] == ["features", "list"]:
+    print("shell_tool stable true\nhooks stable true")
+    sys.exit()
+log("start", dict(args=sys.argv[1:], env=dict(os.environ), cwd=os.getcwd(), pid=os.getpid()))
+if setup.get("exit"):
+    sys.exit(3)
+sessions = home / (me + ".sessions")
+sessions.mkdir(exist_ok=True)
+def out(value):
+    print(json.dumps(value), flush=True)
+def lines():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit()
+        yield json.loads(line)
+source = lines()
+
+class Turn:
+    """Runs the scenario in one prompt through a provider's own vocabulary."""
+    def run(self, prompt, texts):
+        log("prompt", texts)
+        self.begin()
+        word = prompt.split()[0]
+        if word == "crash":
+            os._exit(9)
+        if word == "garbage":
+            print("not json", flush=True)
+            time.sleep(30)
+        if word == "deaf":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            self.say("Still going")
+            time.sleep(60)
+        if word == "wait":
+            self.say("So far")
+            for message in source:
+                if self.is_stop(message):
+                    log("stop", 1)
+                    return self.end("", "stopped")
+        if word == "tool":
+            self.tool()
+            for message in source:
+                if self.is_stop(message):
+                    log("stop", 1)
+                    return self.end("", "stopped")
+        if word == "ask":
+            self.ask()
+            log("answer", next(source))
+        if word == "long":
+            for i in range(1, 80):
+                self.say("x" * 1024)
+            for message in source:
+                if self.is_stop(message):
+                    return self.end("", "stopped")
+        if word == "limit":
+            return self.end("You have hit your usage limit.", "error")
+        if word == "signin":
+            return self.end("Unauthorized. Please sign in.", "error")
+        if word == "empty":
+            return self.end("  ", "done")
+        self.say("Echo ")
+        time.sleep(0.25)
+        self.say("夜 \x00\ufffc" if word == "odd" else prompt)
+        self.end("", "done")
+
+def codex():
+    class T(Turn):
+        text = ""
+        def note(self, method, **params):
+            out(dict(method=method, params=dict(params, threadId=thread, turnId=turn)))
+        def begin(self):
+            out(dict(id=request["id"], result=dict(turn=dict(id=turn))))
+            out(dict(method="turn/started", params=dict(threadId=thread, turn=dict(id=turn))))
+            self.note("item/started", item=dict(type="agentMessage", id="c", phase="commentary", text=""))
+            self.note("item/agentMessage/delta", itemId="c", delta="hidden thoughts")
+            out(dict(method="item/agentMessage/delta", params=dict(threadId=thread, turnId="old", itemId="z", delta="stale")))
+        def say(self, text):
+            self.text += text
+            self.note("item/agentMessage/delta", itemId="a", delta=text)
+        def tool(self):
+            self.note("item/started", item=dict(type="mcpToolCall", id="t"))
+        def ask(self):
+            out(dict(id=900, method="item/commandExecution/requestApproval", params={}))
+        def is_stop(self, message):
+            return message["method"] == "turn/interrupt" and message["params"] == dict(threadId=thread, turnId=turn)
+        def end(self, text, how):
+            if how == "done":
+                self.note("item/completed", item=dict(type="agentMessage", id="a", phase="final_answer", text=text or self.text))
+            status = dict(done="completed", stopped="interrupted", error="failed")[how]
+            out(dict(method="turn/completed", params=dict(threadId=thread, turn=dict(
+                id=turn, status=status, error=dict(message=text) if how == "error" else None))))
+    count = 0
+    for request in source:
+        method, params, result = request["method"], request.get("params") or {}, {}
+        if method == "initialized":
+            continue
+        if method == "config/read":
+            result = dict(config=dict(mcp_servers=dict(theirs=dict(command="x"))))
+        elif method == "thread/start":
+            log("open", params)
+            thread = "th-%d" % time.time_ns()
+            (sessions / thread).touch()
+            result = dict(thread=dict(id=thread))
+        elif method == "thread/resume":
+            log("open", params)
+            thread = params["threadId"]
+            if not (sessions / thread).exists():
+                out(dict(id=request["id"], error=dict(code=-32600, message="no rollout found for thread id " + thread)))
+                continue
+            result = dict(thread=dict(id=thread))
+        elif method == "mcpServerStatus/list":
+            result = dict(data=[dict(name="theirs", tools=dict(run={}) if setup.get("tools") else {})])
+        elif method == "turn/start":
+            if setup.get("reject"):
+                out(dict(id=request["id"], error=dict(message="Unauthorized")))
+                continue
+            count += 1
+            turn = "turn-%d-%d" % (os.getpid(), count)
+            texts = [p["text"] for p in params["input"]]
+            T().run(texts[0], texts)
+            continue
+        out(dict(id=request["id"], result=result))
+
+def claude():
+    args = sys.argv
+    if "--resume" in args:
+        session = args[args.index("--resume") + 1]
+        if not (sessions / session).exists():
+            out(dict(type="result", subtype="error_during_execution", is_error=True, session_id=session,
+                     startup_failure_reason="resume_target_not_found", errors=["No conversation found with session ID"]))
+            sys.exit(1)
+    else:
+        session = args[args.index("--session-id") + 1]
+    class T(Turn):
+        text = ""
+        def event(self, **event):
+            out(dict(type="stream_event", session_id=session, event=event))
+        def begin(self):
+            out(dict(type="system", subtype="init", session_id=session))
+            self.event(type="message_start")
+        def say(self, text):
+            self.text += text
+            self.event(type="content_block_delta", delta=dict(type="text_delta", text=text))
+        def tool(self):
+            self.event(type="content_block_start", content_block=dict(type="tool_use"))
+        def ask(self):
+            out(dict(type="control_request", request_id="q", request=dict(subtype="can_use_tool")))
+        def is_stop(self, message):
+            return message["type"] == "control_request" and message["request"]["subtype"] == "interrupt"
+        def end(self, text, how):
+            out(dict(type="result", session_id=session, is_error=how != "done", result=text or self.text,
+                     subtype="success" if how == "done" else "error_during_execution"))
+    for message in source:
+        if message["type"] == "control_request":
+            out(dict(type="control_response", response=dict(subtype="success", request_id=message["request_id"])))
+        elif message["type"] == "user":
+            (sessions / session).touch()
+            texts = [p["text"] for p in message["message"]["content"]]
+            T().run(texts[0], texts)
+
+def acp():
+    session, model, mode = None, setup.get("model", "gemini-4"), setup.get("mode", "default")
+    models = setup.get("models", ["claude-x", "gemini-orchestrator", "gemini-4"])
+    def options():
+        names = {"gemini-4": "Gemini 4", "claude-x": "Claude", "gemini-orchestrator": "Orchestrator"}
+        return [dict(id="model", currentValue=model, options=[dict(value=m, name=names[m]) for m in models]),
+                dict(id="mode", currentValue=mode)]
+    class T(Turn):
+        def update(self, kind, **rest):
+            out(dict(jsonrpc="2.0", method="session/update", params=dict(sessionId=session, update=dict(rest, sessionUpdate=kind))))
+        def begin(self):
+            self.update("available_commands_update")
+            self.update("agent_thought_chunk", content=dict(type="text", text="hidden thoughts"))
+        def say(self, text):
+            self.update("agent_message_chunk", content=dict(type="text", text=text))
+        def tool(self):
+            self.update("tool_call", toolCallId="t")
+        def ask(self):
+            out(dict(jsonrpc="2.0", id=900, method="session/request_permission", params=dict(sessionId=session)))
+        def is_stop(self, message):
+            return message["method"] == "session/cancel" and "id" not in message
+        def end(self, text, how):
+            if how == "error":
+                return out(dict(jsonrpc="2.0", id=request["id"], error=dict(code=-32000, message=text)))
+            if text:
+                self.say(text)
+            out(dict(jsonrpc="2.0", id=request["id"], result=dict(stopReason="cancelled" if how == "stopped" else "end_turn")))
+    for request in source:
+        method, params, result = request["method"], request.get("params") or {}, {}
+        if method == "initialize":
+            assert params["clientCapabilities"] == {}
+            result = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True, sessionCapabilities=dict(resume={})))
+        elif method in ("session/new", "session/resume", "session/load"):
+            log("open", dict(params, method=method))
+            session = params.get("sessionId") or "ses_%d" % time.time_ns()
+            if method == "session/new":
+                (sessions / session).touch()
+            elif not (sessions / session).exists():
+                code = -32002 if method == "session/load" else -32603
+                text = "Session not found" if method == "session/load" else "Failed to read session"
+                out(dict(jsonrpc="2.0", id=request["id"], error=dict(code=code, message=text)))
+                continue
+            result = dict(sessionId=session, configOptions=options())
+        elif method == "session/set_config_option":
+            log("config", params)
+            if params["configId"] == "model":
+                model = params["value"]
+            else:
+                mode = params["value"]
+            result = dict(configOptions=options())
+        elif method == "session/prompt":
+            texts = [p["text"] for p in params["prompt"]]
+            if texts[1].startswith("switch"):
+                model = "claude-x"
+                T().update("config_option_update", configOptions=options())
+                texts[1] = "wait"
+            T().run(texts[1], texts)
+            continue
+        out(dict(jsonrpc="2.0", id=request["id"], result=result))
+
+dict(codex=codex, claude=claude, opencode=acp, agy=acp)[me]()
+'''
+
+
+class Client:
+    """Scratch's end of one socket."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.sock.settimeout(15)
+        self.data = b""
+
+    def send(self, **message):
+        self.sock.sendall((json.dumps(message) + "\n").encode())
+
+    def prompt(self, number, prompt, attachment="", **extra):
+        self.send(number=number, prompt=prompt, attachment=attachment, **extra)
+
+    def event(self):
+        while b"\n" not in self.data:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError
+            self.data += chunk
+        line, self.data = self.data.split(b"\n", 1)
+        assert len(line) < 1024 * 1024
+        return json.loads(line)
+
+    def until(self, *kinds):
+        seen = []
+        while not seen or seen[-1]["kind"] not in kinds:
+            seen.append(self.event())
+        return seen
+
+    def finish(self):
+        return self.until("done", "failed", "stopped")[-1]
+
+    def ask(self, number, prompt, attachment="", **extra):
+        self.prompt(number, prompt, attachment, **extra)
+        return self.finish()
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home, self.bin = self.root / "home", self.root / "bin"
+        self.home.mkdir()
+        self.bin.mkdir()
+        self.library = self.root / "notes.json"
+        for command in COMMANDS.values():
+            path = self.bin / command
+            path.write_text(f"#!{sys.executable}\n{FAKE}")
+            path.chmod(0o755)
+
+    def start(self, names=NAMES, **constants):
+        """Run a bridge. Returns the process and one client per provider."""
+        pairs = {name: socket.socketpair() for name in names}
+        fds = [str(pairs[name][1].fileno()) if name in pairs else "-1" for name in NAMES]
+        code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import agent_drafts as a\n"
+        code += "".join(f"a.{key} = {value}\n" for key, value in constants.items()) + "a.main()"
+        env = dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8")
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", code, str(TOOLS), "--bridge", str(self.library), *fds],
+            env=env, pass_fds=[pair[1].fileno() for pair in pairs.values()], stderr=subprocess.PIPE)
+        clients = {}
+        for name, (mine, theirs) in pairs.items():
+            theirs.close()
+            clients[name] = Client(mine)
+            self.addCleanup(mine.close)
+
+        def end():
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stderr.close()
+        self.addCleanup(end)
+        return process, clients
+
+    def one(self, name="codex", **constants):
+        process, clients = self.start([name], **constants)
+        return process, clients[name]
+
+    def leave(self, process, *clients):
+        for client in clients:
+            client.sock.close()
+        self.assertEqual(process.wait(8), 0)
+        self.assertEqual(process.stderr.read(), b"")
+
+    def log(self, name, kind):
+        path = self.home / f"{COMMANDS[name]}.log"
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [value for key, value in rows if key == kind]
+
+    def folder(self, name):
+        return self.root / "notes.json.agents" / name
+
+    def saved(self, name):
+        return json.loads((self.folder(name) / "conversation.json").read_text())
+
+    def setup_fake(self, name, **values):
+        (self.home / f"{COMMANDS[name]}.json").write_text(json.dumps(values))
+
+    def assertGone(self, pid):
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.02)
+        self.fail("a provider outlived its conversation")
+
+    def test_every_provider_streams_continues_and_resumes_exactly(self):
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                self.assertEqual(client.event(), READY)
+                client.prompt(1, "First /draft", "Source · 夜", context="block 7, private")
+                events = client.until("done", "failed")
+                self.assertEqual(events[0], {"kind": "started", "number": 1, "answer": "", "error": ""})
+                self.assertEqual({e["kind"] for e in events[1:-1]}, {"partial"})
+                self.assertEqual(events[1]["answer"], "Echo ")
+                self.assertEqual(events[-1], {"kind": "done", "number": 1, "answer": "Echo First /draft", "error": "", "resumable": True})
+                self.assertEqual(client.ask(2, "Second")["answer"], "Echo Second")
+                self.assertEqual(len(self.log(name, "start")), 1)
+        self.leave(process, *clients.values())
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                session = self.saved(name)["session"]
+                self.assertEqual(client.event(), {
+                    "kind": "history", "number": 1, "prompt": "First /draft", "attachment": "Source · 夜",
+                    "context": "block 7, private", "answer": "Echo First /draft", "error": ""})
+                self.assertEqual(client.event()["number"], 2)
+                self.assertEqual(client.event(), READY)
+                self.assertEqual(len(self.log(name, "start")), 1, "nothing starts until a message is sent")
+                self.assertEqual(client.ask(3, "Third")["answer"], "Echo Third")
+                self.assertEqual(self.saved(name)["session"], session)
+                if name == "claude":
+                    args = self.log(name, "start")[1]["args"]
+                    self.assertEqual(args[args.index("--resume") + 1], session)
+                else:
+                    opened = self.log(name, "open")[1]
+                    self.assertEqual(opened.get("threadId") or opened["sessionId"], session)
+                prompts = json.dumps(self.log(name, "prompt"), ensure_ascii=False)
+                self.assertNotIn("private", prompts)
+                self.assertEqual(prompts.count("Source · 夜"), 1)
+        self.leave(process, *clients.values())
+
+    def test_providers_get_no_tools_or_private_environment(self):
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.event()
+                self.assertEqual(client.ask(1, "Hello")["kind"], "done")
+                start = self.log(name, "start")[0]
+                for key, value in SECRETS.items():
+                    self.assertNotEqual(start["env"].get(key), value, key)
+                self.assertEqual(os.listdir(start["cwd"]), [])
+                args = start["args"]
+                if name == "codex":
+                    self.assertIn(["--disable", "shell_tool"], [args[i:i + 2] for i in range(len(args))])
+                    opened = self.log(name, "open")[0]
+                    self.assertFalse(opened["config"]["agents"]["enabled"])
+                    self.assertFalse(opened["config"]["skills"]["include_instructions"])
+                    self.assertEqual(opened["baseInstructions"], agent_drafts.ROLE)
+                    self.assertEqual(opened["config"]["mcp_servers"], {"theirs": {"enabled": False}})
+                    self.assertEqual((opened["sandbox"], opened["ephemeral"]), ("read-only", False))
+                elif name == "claude":
+                    self.assertEqual(args[args.index("--tools") + 1], "")
+                    self.assertTrue({"--safe-mode", "--strict-mcp-config"} <= set(args))
+                    self.assertEqual(start["env"]["CLAUDE_CODE_DISABLE_ATTACHMENTS"], "1")
+                elif name == "opencode":
+                    config = json.loads(start["env"]["OPENCODE_CONFIG_CONTENT"])
+                    self.assertEqual(config["permission"], {"*": "deny"})
+                    self.assertEqual(config["default_agent"], "scratch")
+                    self.assertTrue(start["env"]["XDG_CONFIG_HOME"].endswith("/opencode/config"))
+                else:
+                    profile = Path(args[args.index("--gemini-dir") + 1])
+                    self.assertEqual(profile, self.folder("gemini") / "profile")
+                    rules = json.loads((profile / "antigravity-cli/settings.json").read_text())
+                    self.assertIn("command(*)", rules["permissions"]["deny"])
+                    self.assertNotIn("allow", rules["permissions"])
+        self.leave(process, *clients.values())
+
+    def test_permission_requests_are_declined_and_tool_use_ends_the_turn(self):
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.event()
+                event = client.ask(1, "tool please")
+                self.assertEqual(event["kind"], "failed")
+                self.assertIn("tried to use a tool", event["error"])
+                event = client.ask(2, "ask first")
+                reply = self.log(name, "answer")[0]
+                if name in ("opencode", "gemini"):
+                    self.assertEqual(reply["result"], {"outcome": {"outcome": "cancelled"}})
+                elif name == "codex":
+                    self.assertIn("error", reply)
+                else:
+                    self.assertEqual(reply["response"]["subtype"], "error")
+                self.assertEqual(event["kind"], "failed" if name == "claude" else "done")
+                self.assertEqual(client.ask(3, "Continue")["kind"], "done")
+        self.leave(process, *clients.values())
+
+    def test_stop_is_confirmed_and_others_keep_working(self):
+        process, clients = self.start()
+        for client in clients.values():
+            client.event()
+            client.prompt(1, "wait")
+        for client in clients.values():
+            client.until("partial")
+        for name, client in clients.items():
+            with self.subTest(name):
+                began = time.monotonic()
+                client.send(op="stop", number=1)
+                self.assertEqual(client.finish(), {"kind": "stopped", "number": 1, "answer": "So far", "error": "", "resumable": True})
+                self.assertLess(time.monotonic() - began, 2)
+                client.send(op="stop", number=1)  # late and harmless
+                self.assertEqual(client.ask(2, "Next")["answer"], "Echo Next")
+                self.assertEqual(len(self.log(name, "start")), 1, "a confirmed stop keeps the process")
+                self.assertEqual(self.saved(name)["turns"][0]["error"], "Stopped.")
+        self.leave(process, *clients.values())
+
+    def test_unconfirmed_stop_closes_the_process_and_the_session(self):
+        process, client = self.one("claude", STOP_SECONDS=0.3, QUIT_SECONDS=0.2, KILL_SECONDS=0.2)
+        client.event()
+        client.prompt(1, "deaf")
+        client.until("partial")
+        client.send(op="stop", number=1)
+        event = client.finish()
+        self.assertEqual((event["kind"], event["answer"]), ("stopped", "Still going"))
+        self.assertIn("didn’t confirm", event["error"])
+        self.assertFalse(event["resumable"])
+        self.assertGone(self.log("claude", "start")[0]["pid"])
+        self.assertFalse(client.ask(2, "Next")["resumable"])
+        self.leave(process, client)
+        process, client = self.one("claude")
+        self.assertFalse(client.until("ready")[-1]["resumable"], "still in doubt after a restart")
+        client.send(op="fresh")
+        client.event()
+        self.assertTrue(client.ask(1, "Next")["resumable"])
+        self.assertEqual(len(self.log("claude", "prompt")), 2)
+        self.leave(process, client)
+
+    def test_provider_failures_that_leave_delivery_unknown_end_the_session(self):
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.event()
+                for prompt, words in (("crash", "closed unexpectedly"), ("garbage", "doesn’t understand")):
+                    event = client.ask(1, prompt)
+                    self.assertIn(words, event["error"])
+                    self.assertIn("not sent again", event["error"])
+                    self.assertFalse(event["resumable"])
+                    client.send(op="fresh")
+                    client.event()
+        self.leave(process, *clients.values())
+
+    def test_only_text_is_shared_and_suggestion_decisions_survive_a_restart(self):
+        process, client = self.one("gemini")
+        client.event()
+        local = json.dumps(dict(suggest=True, note="private-note", block="private-id"))
+        self.assertEqual(client.ask(1, "Shorten", attachment="Some prose", context=local)["kind"], "done")
+        prompt = str(self.log("gemini", "prompt"))
+        self.assertNotIn("private-note", prompt)
+        self.assertNotIn("private-id", prompt)
+        self.assertIn("complete edited block", prompt)
+        client.send(op="decision", number=1, context=local, decision="dismissed")
+        self.leave(process, client)
+        process, client = self.one("gemini")
+        self.assertEqual(client.event()["decision"], "dismissed")
+        self.assertEqual(client.event(), READY)
+        self.assertEqual(len(self.log("gemini", "prompt")), 1)
+        self.leave(process, client)
+
+    def test_explicit_recovery_resumes_exact_id_without_replay(self):
+        process, client = self.one("opencode")
+        client.event()
+        self.assertTrue(client.ask(1, "crash")["recoverable"])
+        session = self.saved("opencode")["session"]
+        self.leave(process, client)
+        process, client = self.one("opencode")
+        self.assertTrue(client.until("ready")[-1]["recoverable"])
+        client.send(op="recover")
+        self.assertEqual(client.event()["kind"], "recovered")
+        self.assertEqual(len(self.log("opencode", "prompt")), 1)
+        self.assertEqual(client.ask(2, "Next")["kind"], "done")
+        self.assertEqual(self.saved("opencode")["session"], session)
+        self.assertEqual(len(self.log("opencode", "prompt")), 2)
+        self.leave(process, client)
+
+    def test_drafts_survive_until_their_own_message_is_accepted(self):
+        def reopen():
+            process, client = self.one("codex")
+            return process, client, client.until("ready")[-1]
+        process, client, ready = reopen()
+        draft = {"prompt": "Half a tho", "attachment": "夜", "context": "block 7"}
+        client.send(op="draft", **draft)
+        self.leave(process, client)
+        process, client, ready = reopen()
+        self.assertEqual(ready, dict(READY, **draft))
+        # A refused message leaves it alone. Accepting one clears it.
+        self.assertEqual(client.ask(1, "x" * 9000)["kind"], "failed")
+        self.leave(process, client)
+        process, client, ready = reopen()
+        self.assertEqual(ready["prompt"], "Half a tho")
+        client.prompt(2, "wait")
+        client.until("partial")
+        self.assertFalse((self.folder("codex") / "draft.json").exists())
+        # A follow-up typed during the reply outlives it, and a fresh start.
+        client.send(op="draft", prompt="Follow-up", attachment="", context="")
+        client.send(op="stop", number=2)
+        client.finish()
+        client.send(op="fresh")
+        client.event()
+        self.leave(process, client)
+        process, client, ready = reopen()
+        self.assertEqual(ready["prompt"], "Follow-up")
+        saved = (self.folder("codex") / "draft.json").read_bytes()
+        self.assertEqual(client.ask(1, "Follow-up")["kind"], "done")
+        self.leave(process, client)
+        # As if Scratch closed between accepting the message and clearing.
+        (self.folder("codex") / "draft.json").write_bytes(saved)
+        process, client, ready = reopen()
+        self.assertEqual(ready, READY)
+        client.send(op="draft", prompt="Gone", attachment="", context="")
+        client.send(op="draft", prompt="", attachment="", context="")
+        self.leave(process, client)
+        self.assertFalse((self.folder("codex") / "draft.json").exists())
+        self.assertNotIn("Half", json.dumps(self.log("codex", "prompt")))
+
+    def test_stop_before_delivery_sends_nothing(self):
+        slow = "#!%s\nimport os, sys, time\nopen(os.environ['HOME'] + '/slow', 'w').close()\ntime.sleep(60)\n"
+        (self.bin / "claude").write_text(slow % sys.executable)
+        process, client = self.one("claude")
+        client.event()
+        client.prompt(1, "Hello")
+        while not (self.home / "slow").exists():
+            time.sleep(0.01)
+        client.send(op="stop", number=1)
+        self.assertEqual(client.finish()["kind"], "stopped")
+        self.assertIsNone(self.saved("claude")["session"])
+        self.leave(process, client)
+
+    def test_slow_reply_times_out(self):
+        process, client = self.one("opencode", TURN_SECONDS=0.6)
+        client.event()
+        event = client.ask(1, "wait")
+        self.assertEqual((event["kind"], event["answer"]), ("failed", "So far"))
+        self.assertIn("took longer", event["error"])
+        self.leave(process, client)
+
+    def test_quitting_mid_reply_stops_it_and_saves_the_partial_answer(self):
+        process, client = self.one("codex")
+        client.event()
+        client.prompt(1, "wait")
+        client.until("partial")
+        began = time.monotonic()
+        self.leave(process, client)
+        self.assertLess(time.monotonic() - began, 4)
+        self.assertEqual(self.log("codex", "stop"), [1])
+        turn = self.saved("codex")["turns"][0]
+        self.assertEqual((turn["status"], turn["answer"]), ("stopped", "So far"))
+        self.assertGone(self.log("codex", "start")[0]["pid"])
+
+    def test_quit_and_terminate_are_quick_even_with_a_deaf_provider(self):
+        for how in ("close", "stop then close", "terminate"):
+            with self.subTest(how):
+                self.library = self.root / f"{how}.json"
+                process, client = self.one("codex")
+                client.event()
+                client.prompt(1, "deaf")
+                client.until("partial")
+                if how == "stop then close":
+                    client.send(op="stop", number=1)
+                    time.sleep(0.2)
+                began = time.monotonic()
+                if how == "terminate":
+                    process.send_signal(signal.SIGTERM)
+                else:
+                    client.sock.close()
+                self.assertEqual(process.wait(8), 0)
+                self.assertLess(time.monotonic() - began, 4, "Scratch terminates the bridge after four seconds")
+                self.assertGone(self.log("codex", "start")[-1]["pid"])
+
+    def test_killed_bridge_never_resends(self):
+        process, client = self.one("opencode")
+        client.event()
+        client.prompt(1, "wait")
+        client.until("partial")
+        process.kill()
+        process.wait()
+        for _ in range(2):  # the same conclusion every time
+            process, client = self.one("opencode")
+            event = client.event()
+            self.assertEqual((event["kind"], event["prompt"]), ("history", "wait"))
+            self.assertIn("Couldn’t confirm", event["error"])
+            self.assertEqual(client.event(), dict(READY, resumable=False, recoverable=True))
+            self.leave(process, client)
+        process, client = self.one("opencode")
+        client.until("ready")
+        refused = client.ask(2, "More")
+        self.assertEqual((refused["kind"], refused["resumable"]), ("failed", False))
+        self.assertEqual(len(self.log("opencode", "prompt")), 1)
+        self.leave(process, client)
+
+    def test_message_saved_but_not_sent_is_reported_and_can_continue(self):
+        process, client = self.one("codex")
+        client.event()
+        client.ask(1, "Hello")
+        self.leave(process, client)
+        data = self.saved("codex")
+        data["turns"].append(dict(data["turns"][0], number=2, status="queued", answer=""))
+        (self.folder("codex") / "conversation.json").write_text(json.dumps(data))
+        process, client = self.one("codex")
+        events = client.until("ready")
+        self.assertIn("before this message was sent", events[1]["error"])
+        self.assertTrue(events[-1]["resumable"])
+        self.assertEqual(client.ask(3, "Again")["kind"], "done")
+        self.assertEqual(len(self.log("codex", "prompt")), 2)
+        self.leave(process, client)
+
+    def test_missing_session_needs_an_explicit_fresh_start(self):
+        process, clients = self.start()
+        for client in clients.values():
+            client.event()
+            client.ask(1, "Hello")
+        self.leave(process, *clients.values())
+        for name in NAMES:
+            for path in (self.home / f"{COMMANDS[name]}.sessions").iterdir():
+                path.unlink()
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.until("ready")
+                event = client.ask(2, "Still there?")
+                self.assertEqual((event["kind"], event["resumable"]), ("failed", False))
+                self.assertIn("Start fresh", event["error"])
+                self.assertEqual(len(self.log(name, "prompt")), 1)
+                old = self.saved(name)["session"]
+                client.send(op="fresh")
+                self.assertEqual(client.event(), {"kind": "fresh"})
+                self.assertEqual(client.ask(1, "New")["kind"], "done")
+                self.assertNotEqual(self.saved(name)["session"], old)
+                earlier = list((self.folder(name) / "earlier").iterdir())
+                self.assertEqual(len(json.loads(earlier[0].read_text())["turns"]), 2)
+        self.leave(process, *clients.values())
+
+    def test_fresh_during_a_reply_stops_it_first(self):
+        process, client = self.one("gemini")
+        client.event()
+        client.prompt(1, "wait")
+        client.until("partial")
+        client.send(op="fresh")
+        self.assertEqual([e["kind"] for e in client.until("fresh")][-2:], ["stopped", "fresh"])
+        self.assertEqual(client.ask(1, "New")["kind"], "done")
+        self.leave(process, client)
+
+    def test_gemini_requires_a_gemini_model(self):
+        self.setup_fake("gemini", model="claude-x", mode="auto")
+        process, client = self.one("gemini")
+        client.event()
+        self.assertEqual(client.ask(1, "Hello")["kind"], "done")
+        self.assertEqual([(c["configId"], c["value"]) for c in self.log("gemini", "config")],
+                         [("mode", "default"), ("model", "gemini-4")])
+        event = client.ask(2, "switch")
+        self.assertIn("switched to another model", event["error"])
+        self.leave(process, client)
+        self.setup_fake("gemini", model="claude-x", models=["claude-x"])
+        self.library = self.root / "other.json"
+        process, client = self.one("gemini")
+        client.event()
+        self.assertIn("No Gemini model", client.ask(1, "Hello")["error"])
+        self.assertEqual(len(self.log("gemini", "prompt")), 2, "nothing reached another vendor's model")
+        self.leave(process, client)
+
+    def test_failures_say_what_to_do_and_leave_the_chat_usable(self):
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.event()
+                self.assertIn("usage limit", client.ask(1, "limit")["error"])
+                self.assertIn(agent_drafts.PROVIDERS[name].login, client.ask(2, "signin")["error"])
+                self.assertIn("without a reply", client.ask(3, "empty")["error"])
+                long = client.ask(4, "long")
+                self.assertEqual((long["kind"], len(long["answer"])), ("failed", 64 * 1024))
+                self.assertEqual(client.ask(5, "odd")["answer"], "Echo 夜 \ufffd\ufffd")
+                self.assertEqual(len(self.log(name, "prompt")), 5)
+        self.leave(process, *clients.values())
+
+    def test_setup_problems_send_nothing(self):
+        (self.bin / "claude").unlink()
+        self.setup_fake("opencode", exit=True)
+        self.setup_fake("codex", tools=True)
+        process, clients = self.start(["codex", "opencode", "claude"])
+        for name, words in (("claude", "isn’t installed"), ("opencode", "closed while starting"),
+                            ("codex", "still has tools")):
+            clients[name].event()
+            event = clients[name].ask(1, "Hello")
+            self.assertIn(words, event["error"])
+            self.assertTrue(event["resumable"])
+            self.assertIsNone(self.saved(name)["session"])
+            self.assertEqual(self.log(name, "prompt"), [])
+        self.setup_fake("codex", reject=True)
+        self.assertIn("codex login", clients["codex"].ask(2, "Hello")["error"])
+        self.assertIsNone(self.saved("codex")["session"], "a rejected first message leaves no session")
+        self.setup_fake("codex")
+        self.assertEqual(clients["codex"].ask(3, "Hello")["kind"], "done")
+        self.leave(process, *clients.values())
+
+    def test_limits_keep_numbers_aligned(self):
+        process, client = self.one("codex")
+        client.event()
+        self.assertIn("32 KiB", client.ask(1, "Hello", "é" * 16385)["error"])
+        self.assertIn("8 KiB", client.ask(2, "x" * 8193)["error"])
+        self.assertIn("Write a message", client.ask(3, " \n")["error"])
+        self.assertEqual(client.ask(4, "Hello", "é" * 16384)["kind"], "done")
+        self.assertEqual(len(self.log("codex", "prompt")), 1)
+        self.leave(process, client)
+        data = self.saved("codex")
+        data["turns"] = [dict(data["turns"][3], number=i, prompt="\x01" * 8192, attachment="\x01" * 32768,
+                              context="\x01" * 16384, answer="\x01" * 65536) for i in range(1, 65)]
+        (self.folder("codex") / "conversation.json").write_text(json.dumps(data))
+        process, client = self.one("codex")
+        events = client.until("ready")  # Client checks every line against 1 MiB
+        self.assertEqual((len(events), events[-1]["resumable"]), (65, False))
+        event = client.ask(65, "One more")
+        self.assertEqual((event["kind"], event["resumable"]), ("failed", False))
+        self.leave(process, client)
+
+    def test_duplicate_delivery_repeats_the_outcome_only(self):
+        process, client = self.one("claude")
+        client.event()
+        client.prompt(1, "Hello")
+        client.prompt(1, "Hello")
+        first = client.finish()
+        client.prompt(1, "Hello")
+        self.assertEqual(client.finish(), first)
+        self.assertEqual(len(self.log("claude", "prompt")), 1)
+        self.leave(process, client)
+
+    def test_malformed_input_closes_only_that_chat(self):
+        process, clients = self.start(["codex", "claude"])
+        for client in clients.values():
+            client.event()
+        clients["codex"].sock.sendall(b"{nope\n")
+        with self.assertRaises(EOFError):
+            clients["codex"].event()
+        self.assertEqual(clients["claude"].ask(1, "Hello")["kind"], "done")
+        clients["claude"].sock.close()
+        self.assertEqual(process.wait(8), 0)
+        self.assertNotIn(b"nope", process.stderr.read())
+
+    def test_damaged_history_is_kept_and_never_overwritten(self):
+        folder = self.folder("codex")
+        folder.mkdir(parents=True)
+        for text in ("{", "[]", '{"version":1,"session":"--evil","lost":false,"turns":[]}', '{"version":2}'):
+            with self.subTest(text):
+                (folder / "conversation.json").write_text(text)
+                process, client = self.one("codex")
+                ready = client.event()
+                self.assertFalse(ready["resumable"])
+                self.assertIn("can’t be read", ready["error"])
+                self.assertIn("can’t be read", client.ask(1, "Hello")["error"])
+                self.assertEqual((folder / "conversation.json").read_text(), text)
+                client.send(op="fresh")
+                self.assertEqual(client.event(), {"kind": "fresh"})
+                self.assertEqual(client.ask(1, "Hello")["kind"], "done")
+                self.leave(process, client)
+        self.assertEqual(len(list((folder / "earlier").iterdir())), 4)
+
+    def test_history_is_private_and_has_one_writer(self):
+        process, client = self.one("codex")
+        client.event()
+        client.ask(1, "Hello")
+        for path in (self.folder("codex").parent, self.folder("codex")):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.folder("codex") / "conversation.json").stat().st_mode & 0o777, 0o600)
+        second, other = self.one("codex")
+        ready = other.event()
+        self.assertEqual((ready["resumable"], "another copy" in ready["error"]), (False, True))
+        self.assertIn("another copy", other.ask(1, "Hi")["error"])
+        self.assertEqual(len(self.saved("codex")["turns"]), 1)
+        self.leave(second, other)
+        self.leave(process, client)
+
+    @unittest.skipIf(os.getuid() == 0, "root ignores permissions")
+    def test_unwritable_folder_sends_nothing(self):
+        process, client = self.one("codex")
+        client.event()
+        folder = self.folder("codex")
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        self.assertIn("couldn’t save", client.ask(1, "Hello")["error"])
+        self.assertEqual(self.log("codex", "prompt"), [])
+        folder.chmod(0o700)
+        self.assertEqual(client.ask(2, "Hello")["kind"], "done")
+        self.leave(process, client)
+
+    def test_bad_descriptors_are_refused(self):
+        for fds in (["-1"] * 4, ["0", "-1", "-1", "-1"], ["900", "-1", "-1", "-1"], ["x"] * 4, ["-1"] * 3):
+            with self.subTest(fds):
+                result = subprocess.run([sys.executable, "-B", str(TOOLS / "agent_drafts.py"), "--bridge",
+                                         str(self.library), *fds], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(b"Traceback", result.stderr)
+
+
+class TextTests(unittest.TestCase):
+    def test_clean_joins_split_surrogates_and_replaces_strays(self):
+        self.assertEqual(agent_drafts.clean("\ud83c\udf19 \ud83c"), "🌙 \ufffd")
+
+    def test_clip_never_splits_a_character(self):
+        self.assertEqual(agent_drafts.clip("aé", 2), "a")
+
+
+if __name__ == "__main__":
+    unittest.main()

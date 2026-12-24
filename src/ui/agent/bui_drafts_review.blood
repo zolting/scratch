@@ -1,0 +1,205 @@
+namespace scratch
+
+// A review pins the version the person saw. Only an explicit decision can
+// mutate the note. A provider never has a Scratch grant or a write tool.
+priv struct DraftReview {
+    client:u64
+    turn:u64
+    note:str
+    block:str
+    live:Block
+    conflict:bool
+    mode:str="draft"
+    diff:DraftDiff = DraftDiff {}
+    page:u64=0
+}
+
+@derive(std.Json)
+priv struct DraftDecision { op:str="decision",number:u64,decision:str,context:str }
+
+priv fn drafts_metadata(block:Block)->str {
+    let metadata=block.clone()
+    metadata.text=""
+    metadata.folded=.None
+    metadata.preview=.None
+    revision_signature(std.json.encode(metadata))
+}
+
+priv fn drafts_capture(mut b:Bui,k:u64,i:u64,suggest:bool) {
+    let block=b.s.doc.blocks[i]
+    let source=DraftSource {note:b.s.doc.uid.clone() ?? "",block:workspace_uid(b.s.doc,i),
+        title:b.name.clone(),index:i,lang:block.lang.clone(),suggest,metadata:drafts_metadata(block)}
+    if b.drafts.clients[k].loading {
+        b.drafts.clients[k].staged=.Some(DraftSave {prompt:"",attachment:block.text.clone(),context:std.json.encode(source)})
+        b.editor.want=false
+        return
+    }
+    b.drafts.clients[k].context=std.json.encode(source)
+    b.drafts.clients[k].attachment=block.text.clone()
+    b.drafts.clients[k].preview=true
+    b.drafts.clients[k].save_at=1
+    b.editor.want=false
+    b.focus=drafts_prompt(k)
+}
+
+priv fn drafts_target(doc:Document,src:DraftSource)->Option<u64> {
+    if src.note.is_empty() || doc.uid!=.Some(src.note.clone()) || src.block.is_empty() { return .None }
+    let i=ag_index(doc,src.block)?
+    let block=doc.blocks[i]
+    if block.lang!=src.lang || block.lang=="Image" || block.images.is_some() { return .None }
+    .Some(i)
+}
+
+// Index each reply once, including restored history. A successful revision
+// supersedes this provider’s earlier offers for the same block.
+priv fn drafts_index_suggestion(mut d:Drafts) {
+    let n=d.turns.len()-1
+    let turn=d.turns[n]
+    let .Some(src)=turn.source.clone() else { return }
+    let different=turn.answer!=turn.message.attachment
+    if !src.suggest || !turn.error.is_empty() || turn.answer.trim().is_empty() { return }
+    for i in 0..n {
+        if d.turns[i].source is .Some(old) && old.block==src.block && old.note==src.note {
+            d.turns[i].suggestion=false
+        }
+    }
+    d.turns[n].suggestion=different
+    d.offers.insert(src.block.clone(),n)
+}
+
+priv fn drafts_comparable(d:Drafts,n:u64)->bool {
+    !d.starting_fresh && !d.loading && n<d.turns.len() && d.turns[n].suggestion
+}
+
+priv fn drafts_proposal(d:Drafts,n:u64)->bool {
+    drafts_comparable(d,n) && d.turns[n].decision.is_empty()
+}
+
+priv fn drafts_finish(mut b:Bui,k:u64,n:u64,choice:str) needs {std.sys.Clock} {
+    b.drafts.review=.None
+    let d=b.drafts.clients[k]
+    if !d.turns[n].decision.is_empty() { return }
+    let record=DraftDecision {number:n+1,decision:choice.clone(),context:d.turns[n].message.context.clone()}
+    b.drafts.clients[k].turns[n].decision=choice.clone()
+    b.drafts.clients[k].wire.push(std.json.encode(record))
+    b.drafts.clients[k].wire.push("\n")
+    if !b.drafts.clients[k].pending { b.drafts.clients[k].until=std.sys.Clock.now()+30000000000 }
+}
+
+priv fn drafts_compare(mut b:Bui,k:u64,n:u64) {
+    let turn=b.drafts.clients[k].turns[n].clone()
+    let .Some(src)=turn.source else { return }
+    let i=drafts_target(b.s.doc,src) ?? { b.notice="Open the original text block to compare this draft."; return }
+    let text=b.s.doc.blocks[i].text
+    if text.len()>65536 { b.notice="This block is too large to compare. Insert a copy instead."; return }
+    b.drafts.serial+=1
+    b.drafts.review=.Some(DraftReview {client:k,turn:n,note:src.note.clone(),block:src.block.clone(),
+        live:b.s.doc.blocks[i].clone(),conflict:text!=turn.message.attachment || src.metadata!=drafts_metadata(b.s.doc.blocks[i])})
+    b.drafts.composing=false
+    b.drafts.focus_when_ready=false
+    b.focus=ui.Id.none()
+    if !drafts_compact(b) && b.active!=i {
+        b.active=i
+        bui_editor_focus(mut b)
+    }
+}
+
+priv fn drafts_use(mut b:Bui,r:DraftReview,src:DraftSource,i:u64,answer:str) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if !b.s.loaded || b.s.save_blocked || disk_changed(b.s) {
+        b.notice="Save or reload this note before applying the draft."
+        return
+    }
+    if b.blocks.lift.moving || b.blocks.cut.on || b.data.edit.on || bui_sketch_unsaved(b.sketch) {
+        b.notice="Finish editing before applying this draft."
+        return
+    }
+    if r.note!=src.note || r.block!=src.block || !same_block(r.live,b.s.doc.blocks[i]) {
+        b.notice="The block changed. Compare it again before applying."
+        return
+    }
+    if answer==r.live.text {
+        drafts_finish(mut b,r.client,r.turn,"applied")
+        b.notice="Your block already matches the draft."
+        return
+    }
+    let next=b.s.doc.clone()
+    next.blocks[i].text=answer.clone()
+    if !ag_block_ok(next.blocks[i],src.block) || blocks_size(next.blocks)>33554432 {
+        b.notice="This block can’t hold the suggested text."
+        return
+    }
+    let before=ag_revision(b.s.doc)
+    let delta=ag_delta(b.s.doc,next)
+    let since=b.s.history.generation
+    let reply=ag_commit(mut b.s,move next)
+    if !reply.ok { b.notice=reply.error; return }
+    let owner=ag_own(mut b.agent.a,mut b.s.history,since)
+    ag_note_delta(mut b.agent.a,"accept",b.drafts.clients[r.client].name,b.name,src.note,delta,before,ag_revision(b.s.doc),ag_wall(),owner)
+    b.generation+=1
+    b.reset=true
+    b.agent.rev+=1
+    drafts_finish(mut b,r.client,r.turn,"applied")
+    b.notice="Draft applied. Undo restores your text."
+}
+
+priv fn drafts_review_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    let k=m.j
+    let n=m.i
+    if k>=b.drafts.clients.len() || n>=b.drafts.clients[k].turns.len() || bui_editor_busy(b) { return }
+    let turn=b.drafts.clients[k].turns[n].clone()
+    let .Some(src)=turn.source else { return }
+    if b.drafts.clients[k].starting_fresh || b.drafts.clients[k].loading { return }
+    if m.op=="drafts-mark" {
+        if drafts_target(b.s.doc,src).is_none() { return }
+        b.drafts.open=true
+        b.drafts.selected=k
+        b.drafts.clients[k].shown=n
+        b.drafts.clients[k].preview=false
+        b.drafts.clients[k].expanded=false
+        if n+1==b.drafts.clients[k].turns.len() { b.drafts.clients[k].unread=false }
+        b.drafts.review=.None
+        if drafts_proposal(b.drafts.clients[k],n) { drafts_compare(mut b,k,n) }
+        return
+    }
+    if !b.drafts.open || b.drafts.selected!=k || b.drafts.clients[k].shown!=n { return }
+    if m.op=="drafts-review-back" { b.drafts.review=.None; return }
+    if !drafts_comparable(b.drafts.clients[k],n) { return }
+    if b.drafts.clients[k].failed && (m.op=="drafts-review-apply" || m.op=="drafts-review-revise" || m.op=="drafts-review-dismiss") { return }
+    if m.op=="drafts-review-dismiss" { drafts_finish(mut b,k,n,"dismissed"); return }
+    if m.op=="drafts-review-open" { drafts_compare(mut b,k,n); return }
+    let .Some(review)=b.drafts.review.clone() else { return }
+    if review.client!=k || review.turn!=n { return }
+    if m.op=="drafts-review-view" || m.op=="drafts-review-next" || m.op=="drafts-review-prev" {
+        if m.op=="drafts-review-view" {
+            review.mode=m.text.clone()
+            review.page=0
+            if review.mode=="changes" && review.diff.parts.is_empty() {
+                review.diff=drafts_excerpts(drafts_diff(review.live.text,turn.answer))
+            }
+        }
+        if m.op=="drafts-review-next" && (review.page+1)*16<review.diff.parts.len() { review.page+=1 }
+        if m.op=="drafts-review-prev" && review.page>0 { review.page-=1 }
+        b.drafts.review=.Some(move review)
+        return
+    }
+    let i=drafts_target(b.s.doc,src) ?? { b.notice="The original block is no longer available here."; return }
+    if m.op=="drafts-review-apply" {
+        // Every refresh invalidates queued clicks without copying two long
+        // strings into the button on every frame.
+        if review.mode!="draft" || m.value!="${b.drafts.serial}" { return }
+        drafts_use(mut b,review,src,i,turn.answer)
+    } else if m.op=="drafts-review-revise" {
+        let d=b.drafts.clients[k]
+        if !d.attachment.is_empty() || !d.field.value.is_empty() || d.pending || !d.resumable {
+            b.notice="Finish your current message first."
+            return
+        }
+        if b.s.doc.blocks[i].text.is_empty() || b.s.doc.blocks[i].text.len()>32768 {
+            b.notice="Choose a nonempty source up to 32 KiB."
+            return
+        }
+        b.drafts.review=.None
+        drafts_capture(mut b,k,i,true)
+        b.drafts.clients[k].field.set("Revise your draft using this version. Keep my latest edits.")
+    }
+}

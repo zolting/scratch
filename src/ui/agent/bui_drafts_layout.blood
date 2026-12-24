@@ -1,0 +1,128 @@
+namespace scratch
+
+// Only one reply is on screen. Keep its line starts across streaming updates,
+// including when the provider delivers a cumulative snapshot at each tick.
+@derive(Copy)
+priv struct DraftLine { start:u64, end:u64 }
+priv struct DraftLayout {
+    text:str=""
+    width:f32=0.0
+    rows:Vec<DraftLine>=[]
+    advances:[f32;128]=[0.0;128]
+    glyphs:[u64;256]=[0;256]
+    widths:[f32;256]=[0.0;256]
+    scroll:f32=0.0
+    first:u64=0
+    limit:u64=0
+}
+
+priv fn drafts_flow(mut cache:DraftLayout,value:str,width:f32,sh:ui.Window) needs {ui.WindowHost} {
+    if cache.width==width && cache.text==value { return }
+    let from=0u64
+    // A combining mark or completing a word can alter the preceding break.
+    if cache.width==width && value.starts_with(cache.text) && cache.rows.len()>2 {
+        let keep=cache.rows.len()-2
+        from=cache.rows[keep].start
+        cache.rows.truncate(keep)
+    } else { cache.rows.clear() }
+    cache.text=value.clone()
+    cache.width=width
+    let pos=from
+    let brk=from
+    let x:f32=0.0
+    while pos<value.len() {
+        let c=value.byte(pos)
+        if c==10 {
+            cache.rows.push(DraftLine {start:from,end:pos})
+            pos+=1
+            from=pos
+            brk=pos
+            x=0.0
+            continue
+        }
+        let simple=c<128 && (pos+1==value.len() || value.byte(pos+1)<128)
+        let next=if simple {pos+1} else {std.text.next_grapheme(value,pos)}
+        // Cache repeated graphemes by their exact bytes. Collisions only
+        // cause a remeasurement. Never split a composite character.
+        let single=next==pos+1 && c<128
+        let adv=if single {cache.advances[c.to_u64()]} else {0.0}
+        let glyph=0u64
+        let slot=0u64
+        if !single && next-pos<=8 {
+            for k in pos..next { glyph=(glyph<<8)|value.byte(k).to_u64() }
+            slot=(glyph^(glyph>>8)^(glyph>>16)^(glyph>>24))&255
+            if cache.glyphs[slot]==glyph { adv=cache.widths[slot] }
+        }
+        if adv==0.0 {
+            adv=if c==9 {24.0} else {sh.measure_text(value[pos..next],14.0,0,"")}
+            if single { cache.advances[c.to_u64()]=adv }
+            else if glyph!=0 { cache.glyphs[slot]=glyph; cache.widths[slot]=adv }
+        }
+        let space=c==32 || c==9
+        if pos>from && x+adv>width && !space {
+            let cut=if brk>from {brk} else {pos}
+            cache.rows.push(DraftLine {start:from,end:cut})
+            from=cut
+            pos=cut
+            brk=cut
+            x=0.0
+            continue
+        }
+        x+=adv
+        if space || (c>=0xE3 && c<=0xED) { brk=next }
+        pos=next
+    }
+    cache.rows.push(DraftLine {start:from,end:value.len()})
+}
+
+priv fn drafts_reader(j:u64,d:Drafts)->str {
+    let part:u64=if d.preview {2} else if d.expanded {1} else {0}
+    "read-$j-${d.shown}-$part"
+}
+
+priv fn drafts_track(mut b:Bui,mut w:ui.Scene<BMsg>,sh:ui.Window) needs {ui.WindowHost} {
+    if !b.drafts.open || !b.panel.is_empty() { return }
+    let j=b.drafts.selected
+    let d=b.drafts.clients[j]
+    let text=if b.drafts.review is .Some(r) {
+        if r.mode=="changes" || r.client!=j || r.turn>=d.turns.len() { return }
+        if r.mode=="mine" {r.live.text} else if r.mode=="source" {d.turns[r.turn].message.attachment} else {d.turns[r.turn].answer}
+    } else if d.preview && !d.attachment.is_empty() && !d.failed {d.attachment} else if d.shown>=d.turns.len() {return}
+        else if d.expanded {d.turns[d.shown].message.attachment} else {d.turns[d.shown].answer}
+    if text.len()<4096 { return }
+    let key=if b.drafts.review is .Some(r) {"compare-$j-${r.turn}-${r.mode}-${r.page}"} else {drafts_reader(j,d)}
+    let id=ui.key("root").child("workspace").child("drafts").child("body").child(key)
+    let scroll=w.scroll_of(id)
+    let width=drafts_width(b)-49.0
+    let offset=if w.rect_of(id) is .Some(r) && w.rect_of(id.child("answer")) is .Some(a) {
+        r.y-a.y+scroll-b.drafts.layout.scroll
+    } else {scroll}
+    let first=(std.num.max<f32>(0.0,offset/21.0-12.0)).to_u64()
+    let limit=first+26+(b.height/21.0).to_u64()
+    drafts_flow(mut b.drafts.layout,text,width,sh)
+    b.drafts.layout.scroll=scroll
+    if b.drafts.layout.first!=first || b.drafts.layout.limit!=limit {
+        b.drafts.layout.first=first
+        b.drafts.layout.limit=limit
+        w.invalidate()
+    }
+}
+
+priv fn drafts_answer(b:Bui,mut v:ui.View<BMsg>,value:str,width:f32) {
+    let c=b.drafts.layout
+    if value.len()<4096 || c.width!=width || c.text!=value {
+        drafts_prose(mut v,"answer",value,width,b.t.text)
+        return
+    }
+    let first=std.num.min(c.first,c.rows.len())
+    let limit=std.num.min(c.limit,c.rows.len())
+    v.col("answer",ui.Box {}) { mut v =>
+        let face=v.style(ui.Style {font:ui.Font.sized(14.0,0),color:.Some(b.t.text)})
+        if first>0 { v.spacer("before",.Fill,.Fixed(21.0*first.to_f32())) }
+        for i in first..limit {
+            let row=c.rows[i]
+            v.text_box("line-$i",value[row.start..row.end],.Fill,.Fixed(21.0),face)
+        }
+        if limit<c.rows.len() { v.spacer("after",.Fill,.Fixed(21.0*(c.rows.len()-limit).to_f32())) }
+    }
+}

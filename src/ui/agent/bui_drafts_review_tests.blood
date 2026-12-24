@@ -1,0 +1,140 @@
+namespace scratch
+
+priv fn draft_proposed(mut b:Bui,k:u64,answer:str) needs {Mac,std.sys.Clock,std.sys.Fs} {
+    drafts_on(mut b,BMsg {op:"drafts-select",i:k})
+    b.drafts.clients[k].loading=false
+    drafts_on(mut b,BMsg {op:"drafts-suggest",j:k})
+    b.drafts.clients[k].field.set("Tighten the paragraph")
+    drafts_on(mut b,BMsg {op:"drafts-send",j:k})
+    assert b.drafts.clients[k].pending
+    assert drafts_event(mut b.drafts.clients[k],std.json.encode(DraftResult {number:1,answer:answer.clone()}))
+    assert drafts_proposal(b.drafts.clients[k],0)
+}
+
+priv fn draft_fixture()->Bui needs {Mac} {
+    let b=Bui {}
+    b.s.loaded=true
+    b.s.doc.blocks[0].text="Four people stayed outside."
+    b.s.doc.blocks.push(Block {lang:"Markdown",text:"Notes"})
+    ag_ensure(mut b.s.doc)
+    assert drafts_connect(mut b.drafts,"7,8,9,10",0)
+    move b
+}
+
+test "A reviewed draft follows the block through a move and undo keeps other edits" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let b=draft_fixture()
+        let original=b.s.doc.blocks[0].text.clone()
+        draft_proposed(mut b,0,"Four people waited.")
+        assert !b.s.dirty && b.s.doc.blocks[0].text==original
+        drafts_on(mut b,BMsg {op:"drafts-mark"})
+        assert b.drafts.review.is_some()
+        b.s.doc.blocks.swap(0,1)
+        b.s.doc.blocks[0].text="Notes I am still typing"
+        b.active=0
+        let m=BMsg {op:"drafts-review-apply",text:original.clone(),value:"${b.drafts.serial}"}
+        drafts_on(mut b,m.clone())
+        assert b.active==0 && b.s.doc.blocks[1].text=="Four people waited." && b.s.dirty
+        assert b.drafts.review.is_none() && b.drafts.clients[0].turns[0].decision=="applied"
+        assert b.drafts.clients[0].wire.contains("decision")
+        assert b.agent.a.acts.len()==1
+        drafts_on(mut b,m.clone())
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some()
+        assert b.s.doc.blocks[1].text==original && b.s.doc.blocks[0].text=="Notes I am still typing"
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_none()
+    }
+}
+
+test "Competing agents cannot overwrite a later human edit or one another" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let b=draft_fixture()
+        draft_proposed(mut b,0,"Four waited.")
+        draft_proposed(mut b,3,"They waited.")
+        drafts_on(mut b,BMsg {op:"drafts-mark",j:0})
+        let stale=BMsg {op:"drafts-review-apply",text:b.s.doc.blocks[0].text.clone(),value:"${b.drafts.serial}"}
+        b.s.doc.blocks[0].text="My later edit"
+        drafts_on(mut b,stale.clone())
+        assert !b.s.dirty && b.drafts.review.is_some()
+        drafts_on(mut b,BMsg {op:"drafts-review-open"})
+        drafts_on(mut b,stale.clone())
+        assert !b.s.dirty && b.s.doc.blocks[0].text=="My later edit"
+        if b.drafts.review is .Some(r) { assert r.conflict } else { assert false }
+        drafts_on(mut b,BMsg {op:"drafts-review-revise"})
+        assert b.drafts.review.is_none() && b.drafts.clients[0].attachment=="My later edit"
+        assert !b.drafts.clients[0].pending && !b.drafts.clients[0].field.value.is_empty()
+        drafts_on(mut b,BMsg {op:"drafts-mark",j:3})
+        drafts_on(mut b,BMsg {op:"drafts-review-dismiss",j:3})
+        assert b.drafts.clients[3].turns[0].decision=="dismissed"
+        assert drafts_proposal(b.drafts.clients[0],0) && !b.s.dirty
+    }
+}
+
+test "A proposal cannot cross notes or replace a deleted block, image or changed language" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        for scenario in ["note","removed","language","image","saving","composing","disk"] {
+            let b=draft_fixture()
+            draft_proposed(mut b,2,"Four waited.")
+            drafts_on(mut b,BMsg {op:"drafts-review-open",j:2})
+            let action=BMsg {op:"drafts-review-apply",j:2,text:b.s.doc.blocks[0].text.clone(),value:"${b.drafts.serial}"}
+            match scenario {
+                "note" => b.s.doc.uid=.Some("another-note")
+                "removed" => b.s.doc.blocks[0].uid=.Some("another-block")
+                "language" => b.s.doc.blocks[0].lang="Markdown"
+                "image" => b.s.doc.blocks[0].lang="Image"
+                "saving" => b.s.save_blocked=true
+                "composing" => b.editor.mark="pending"
+                _ => { b.s.watching=true; b.s.path="pad"; std.sys.Fs.write_atomic("pad","changed")? }
+            }
+            drafts_on(mut b,action.clone())
+            assert !b.s.dirty && b.s.doc.blocks[0].text==action.text
+            assert drafts_proposal(b.drafts.clients[2],0)
+        }
+    }
+}
+
+test "A newer draft retires its predecessor and dismissed suggestions remain comparable" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let b=draft_fixture()
+        draft_proposed(mut b,0,"Four waited.")
+        drafts_on(mut b,BMsg {op:"drafts-suggest"})
+        b.drafts.clients[0].field.set("Shorter")
+        drafts_on(mut b,BMsg {op:"drafts-send",i:1})
+        assert drafts_event(mut b.drafts.clients[0],std.json.encode(DraftResult {number:2,answer:"Waiting."}))
+        assert !drafts_proposal(b.drafts.clients[0],0) && drafts_proposal(b.drafts.clients[0],1)
+        drafts_on(mut b,BMsg {op:"drafts-review-dismiss",i:1})
+        let bytes=b.drafts.clients[0].wire.len()
+        drafts_on(mut b,BMsg {op:"drafts-review-open",i:1})
+        assert b.drafts.review.is_some()
+        drafts_on(mut b,BMsg {op:"drafts-review-apply",i:1,value:"${b.drafts.serial}"})
+        assert b.s.doc.blocks[0].text=="Waiting." && b.drafts.clients[0].wire.len()==bytes
+        b.drafts.clients[0].starting_fresh=true
+        drafts_on(mut b,BMsg {op:"drafts-mark",i:1})
+        assert b.drafts.review.is_none()
+    }
+}
+
+test "Changes keeps punctuation, spaces and nearby replacements in one readable pair" {
+    let old="Twelve photographers went outside at dusk and waited."
+    let new="Four photographers went out at night, then waited."
+    let diff=drafts_excerpts(drafts_diff(old,new))
+    assert diff.parts.len()==2 && diff.parts[0].text==old && diff.parts[1].text==new
+    assert drafts_excerpts(drafts_diff(old,old)).parts.is_empty()
+}
+
+test "The block menu stages the chosen copy while Chat opens and preserves saved work" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        for saved in ["","Already writing"] {
+            let b=draft_fixture()
+            let items=bui_blocks_items(b,1)
+            let j=items.find_index({ item => item.msg.op=="drafts-block" }) ?? { assert false; return }
+            drafts_on(mut b,items[j].msg.clone())
+            assert b.drafts.clients[0].staged.is_some()
+            b.s.doc.blocks[1].text="Later edit"
+            assert drafts_event(mut b.drafts.clients[0],"{\"kind\":\"ready\",\"prompt\":\"${saved}\",\"resumable\":true}")
+            let d=b.drafts.clients[0]
+            assert d.field.value==saved && !d.pending && d.turns.is_empty()
+            if saved.is_empty() { assert d.preview && d.attachment=="Notes" }
+            else { assert d.attachment.is_empty() && !d.warning.is_empty() }
+        }
+    }
+}

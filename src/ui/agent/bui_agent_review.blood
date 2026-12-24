@@ -38,11 +38,11 @@ priv fn bag_review_tick(mut b:Bui) needs { std.sys.Fs } {
     let id=r.id.clone()
     let page=r.page
     let .Some(i)=bag_pending(b.agent.a,id) else { b.agent.review=.None; b.agent.rev+=1; return }
-    let p=b.agent.a.pending[i].clone()
+    let p=b.agent.a.pending[i]
     let live=bag_current(b.book,p)
     let stamp="${b.name}/${b.s.doc.uid ?? ""}/${b.generation}/${b.s.history.generation}/${b.s.loaded}/$live/${p.buffer}"
     if r.stamp==stamp { return }
-    let next=BAgReview {id:id.clone(),stamp:move stamp,page}
+    let next=BAgReview {id:id.clone(),stamp:move stamp,page,beside:r.beside,generation:b.generation,history:b.s.history.generation}
     if !live { next.issue="Project access ended after ${p.agent} suggested this, so it can’t be applied. Your note stays unchanged." }
     else if p.buffer!=b.name { next.issue=if bag_uid(b,p.buffer)==p.uid { "Open “${p.buffer}” to review this." } else { "“${p.buffer}” was moved, deleted or replaced. Discard the proposal or restore the original note." } }
     else if !b.s.loaded || b.s.doc.uid!=.Some(p.uid.clone()) { next.issue="“${p.buffer}” is a different note now. Discard the proposal or restore the original note." }
@@ -51,6 +51,8 @@ priv fn bag_review_tick(mut b:Bui) needs { std.sys.Fs } {
         if next.revision==r.revision && r.ready {
             let .Some(same)=std.mem.replace(mut b.agent.review,.None) else { return }
             same.stamp=next.stamp.clone()
+            same.generation=b.generation
+            same.history=b.s.history.generation
             b.agent.review=.Some(move same)
             return
         }
@@ -90,24 +92,49 @@ priv fn bag_page(mut r:BAgReview,page:u64) {
     r.place=move place
     r.page=at
 }
+// Only the simplest edit can follow independent typing. Match the block
+// in the displayed comparison, including a target already equal to the offer.
+priv fn bag_target_unchanged(r:BAgReview,p:AgProposal,doc:Document)->bool {
+    if !r.beside || r.empty || !p.delta.runs.is_empty() || p.delta.edits.len()!=1 { return false }
+    let e=p.delta.edits[0]
+    if e.moved || e.before.is_none() || e.after.is_none() { return false }
+    let .Some(deck)=r.deck else { return false }
+    let i=ag_index(deck.before,e.id) ?? return false
+    let j=ag_index(doc,e.id) ?? return false
+    ag_equal(deck.before.blocks[i],doc.blocks[j])
+}
+
+priv fn bag_undo_action(b:Bui)->BMsg {
+    let h=b.s.history.undo
+    BMsg {op:"agent-undo",text:b.s.doc.uid.clone() ?? "",i:if h.is_empty() {0} else {h[h.len()-1].owner}}
+}
+
 /// Apply a reviewed proposal as one undo step. Empty when it was applied.
 priv fn bag_accept(mut b:Bui,id:str)->str needs { Mac,std.sys.Fs } {
     let .Some(r)=b.agent.review else { return "Open the proposal before accepting it." }
-    if r.id!=id || !r.ready || r.stale || b.panel!="agents" { return "Open the proposal before accepting it." }
+    if r.id!=id || !r.ready || r.stale || !(b.panel=="agents" || (bag_beside(b) && b.panel.is_empty())) { return "Open the proposal before accepting it." }
     let .Some(i)=bag_pending(b.agent.a,id) else { return "The proposal is no longer pending." }
     let p=b.agent.a.pending[i].clone()
-    if b.agent.busy { return "Finish editing, then accept the proposal." }
+    if b.agent.busy || bui_editor_busy(b) || b.s.save_blocked { return "Finish editing and save this note before applying." }
     if p.buffer!=b.name || !b.s.loaded || b.s.doc.uid!=.Some(p.uid.clone()) { return "This proposal belongs to a different note." }
     if !bag_current(b.book,p) { return "Project access ended after this was suggested. Nothing was applied." }
     if disk_changed(b.s) { return "This note changed on disk. Save or reload it, then review the proposal again." }
     let before=ag_revision(b.s.doc)
-    if before!=r.revision {
-        b.agent.review=.Some(BAgReview {id:id.clone(),page:r.page})
+    // A block replacement can follow unrelated typing. Structural moves,
+    // inserts and deletes still need a fresh comparison of the whole note.
+    if before!=r.revision && !bag_target_unchanged(r,p,b.s.doc) {
+        b.agent.review=.Some(BAgReview {id:id.clone(),page:r.page,beside:r.beside,generation:b.generation,history:b.s.history.generation})
         bag_review_tick(mut b)
-        return "The note changed while you were reading. The proposal is compared again below."
+        return "The note changed. Review the updated comparison before applying."
     }
     let merged=ag_merge(p.delta,b.s.doc)
-    if !merged.ok || !valid(merged.doc) { return "The note changed in the same place. Nothing was applied." }
+    if !merged.ok || !valid(merged.doc) {
+        if r.beside {
+            b.agent.review=.Some(BAgReview {id:id.clone(),page:r.page,beside:true})
+            bag_review_tick(mut b)
+        }
+        return "The note changed in the same place. Nothing was applied."
+    }
     let after=ag_revision(merged.doc)
     if before!=after {
         let old=bag_active_id(b)
@@ -117,10 +144,13 @@ priv fn bag_accept(mut b:Bui,id:str)->str needs { Mac,std.sys.Fs } {
         if !applied.ok { return applied.error }
         let owner=ag_own(mut b.agent.a,mut b.s.history,since)
         bag_follow(mut b,old)
+        b.reset=true
         b.generation+=1
         ag_note_delta(mut b.agent.a,"accept",p.agent,p.buffer,p.uid,delta,before,after,ag_wall(),owner)
     }
-    if bag_settle(mut b,i,"accept") { bag_say(mut b,"Proposal applied. ⌘Z undoes it.") }
+    if bag_settle(mut b,i,"accept") {
+        bag_say(mut b,if before==after { "The note already matches the proposal." } else { "Proposal applied. ⌘Z undoes it." })
+    }
     else { bag_warn(mut b,"Proposal applied, but the saved copy is out of date. ${ag_store_why(b.agent.a)}, so it may appear again after relaunch.") }
     ""
 }
@@ -232,7 +262,12 @@ priv fn bui_agent_on(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs } {
             }
         }
         "agent-forget" => if !m.text.is_empty() && !ag_forget(mut b.agent.a,b.base,m.text) { bag_warn(mut b,"Could not update the remembered agents") }
-        "agent-undo" => bag_undo(mut b)
+        "agent-undo" => {
+            let current=bag_undo_action(b)
+            if m.i==0 || m.i!=current.i || m.text!=current.text { bag_say(mut b,"The latest edit changed. Check Activity before undoing."); return }
+            bag_undo(mut b)
+        }
+        "agent-beside" => bag_beside_open(mut b,m.text)
         "agent-review" => bag_open_review(mut b,m.text)
         "agent-review-close" => b.agent.review=.None
         "agent-page" => if std.mem.replace(mut b.agent.review,.None) is .Some(r) {
@@ -241,6 +276,7 @@ priv fn bui_agent_on(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs } {
             b.agent.review=.Some(move next)
         }
         "agent-accept" => {
+            if b.agent.review is .Some(r) && r.revision!=m.value { return }
             let issue=bag_accept(mut b,m.text)
             if !issue.is_empty() { bag_warn(mut b,issue) }
         }

@@ -1,0 +1,553 @@
+namespace scratch
+
+// Each socket belongs to one provider session. The UI owns only
+// immutable exchanges, the pending composer and an explicit text attachment.
+@derive(std.Json)
+priv struct DraftSource { note:str, block:str, title:str, index:u64, lang:str, suggest:bool=false, metadata:str="" }
+@derive(std.Json)
+priv struct DraftMessage { number:u64, prompt:str, attachment:str, context:str="" }
+@derive(std.Json)
+priv struct DraftSave { op:str="draft", prompt:str, attachment:str, context:str }
+@derive(std.Json)
+priv struct DraftResult { number:u64, answer:str, kind:str="done" }
+priv struct DraftTurn {
+    message:DraftMessage
+    source:Option<DraftSource> = .None
+    answer:str=""
+    error:str=""
+    decision:str=""
+    suggestion:bool=false
+}
+priv struct DraftPane {
+    serial:u64=0
+    layout:DraftLayout = DraftLayout {}
+    review:Option<DraftReview> = .None
+    clients:Vec<Drafts> = []
+    selected:u64 = 0
+    focus_when_ready:bool = false
+    composing:bool = false
+    open:bool = false
+}
+
+priv struct Drafts {
+    name:str = "Codex"
+    fd:i32 = -1
+    turns:Vec<DraftTurn> = []
+    offers:Map<str,u64> = Map.new()
+    staged:Option<DraftSave> = .None
+    shown:u64 = 0
+    expanded:bool = false
+    preview:bool = false
+    field:DraftComposer = DraftComposer {}
+    attachment:str = ""
+    context:str = ""
+    save_at:u64 = 0
+    draining:bool = false
+    loading:bool = false
+    resumable:bool = true
+    recoverable:bool = false
+    recovering:bool = false
+    starting_fresh:bool = false
+    confirm_fresh:bool = false
+    working:bool = false
+    stopping:bool = false
+    pending:bool = false
+    warning:str = ""
+    failed:bool = false
+    unread:bool = false
+    wire:str = ""
+    sent:u64 = 0
+    incoming:std.bytes.Bytes = std.bytes.Bytes.new()
+    buffer:std.bytes.Bytes = std.bytes.Bytes.new()
+    until:u64 = 0
+}
+
+priv fn drafts_source(context:str)->Option<DraftSource> {
+    if context.is_empty() { return .None }
+    .Some(std.json.decode<DraftSource>(context) ?? return .None)
+}
+
+priv fn drafts_ready(d:Drafts)->bool {
+    d.fd>=0 && !d.loading && !d.pending && !d.failed && d.resumable && !d.confirm_fresh && !d.starting_fresh && d.turns.len()<64 &&
+        d.field.mark.is_empty() && !d.field.value.trim().is_empty() && d.field.value.len()<=DRAFT_SEND_MAX && d.attachment.len()<=32768
+}
+
+priv fn drafts_send(mut d:Drafts,now:u64) {
+    if !drafts_ready(d) { return }
+    d.shown=d.turns.len()
+    d.expanded=false
+    d.preview=false
+    let message=DraftMessage {number:d.shown+1,prompt:d.field.value.clone(),attachment:std.mem.replace(mut d.attachment,""),context:std.mem.replace(mut d.context,"")}
+    d.field.set("")
+    d.save_at=0
+    d.wire.push(std.json.encode(message))
+    d.wire.push("\n")
+    d.turns.push(DraftTurn {source:drafts_source(message.context),message:move message})
+    d.pending=true
+    d.until=now+1830000000000
+}
+
+priv fn drafts_fail(mut d:Drafts)->bool {
+    if d.pending && !d.turns.is_empty() {
+        d.turns[d.turns.len()-1].error="Delivery uncertain. No retry was sent."
+    }
+    d.pending=false
+    d.working=false
+    d.stopping=false
+    d.recovering=false
+    d.failed=true
+    d.draining=false
+    d.loading=false
+    d.starting_fresh=false
+    d.wire=""
+    true
+}
+
+priv fn drafts_event(mut d:Drafts,raw:str)->bool {
+    let event=std.json.Value.parse(raw) ?? return drafts_fail(mut d)
+    let kind=ag_str(event,"kind")
+    let number=ag_num(event,"number",0)
+    let answer=ag_str(event,"answer")
+    let error=ag_str(event,"error")
+    if answer.len()>65536 || has_nul(answer) || answer.contains("\u{FFFC}") || error.len()>2048 { return drafts_fail(mut d) }
+    if kind=="ready" || kind=="stopped" || kind=="failed" || kind=="fresh" {
+        d.recoverable=ag_mcp_get_bool(event,"recoverable") ?? false
+    }
+    if d.recovering && (kind=="recovered" || kind=="recovery-failed") {
+        d.recovering=false
+        d.resumable=kind=="recovered"
+        d.recoverable=!d.resumable
+        d.warning=move error
+        return true
+    }
+    if kind=="warning" { d.warning=move error; return true }
+    if d.loading {
+        if kind=="ready" {
+            let prompt=ag_str(event,"prompt")
+            let attachment=ag_str(event,"attachment")
+            let context=ag_str(event,"context")
+            if prompt.len()>DRAFT_FIELD_MAX || attachment.len()>32768 || context.len()>16384 { return drafts_fail(mut d) }
+            if d.save_at==0 && d.field.value.is_empty() && d.attachment.is_empty() {
+                d.field.set(prompt)
+                d.attachment=move attachment
+                d.context=move context
+            }
+            d.warning=move error
+            d.resumable=ag_mcp_get_bool(event,"resumable") ?? false
+            if std.mem.replace(mut d.staged,.None) is .Some(copy) {
+                if d.attachment.is_empty() && d.field.value.is_empty() && d.resumable && d.warning.is_empty() {
+                    d.attachment=copy.attachment.clone()
+                    d.context=copy.context.clone()
+                    d.preview=true
+                    d.save_at=1
+                } else if d.warning.is_empty() { d.warning="Your previous message is still here. Finish it before requesting a new edit." }
+            }
+            d.loading=false
+            return true
+        }
+        if kind!="history" || number!=d.turns.len()+1 || number>64 { return drafts_fail(mut d) }
+        let message=DraftMessage {number,prompt:ag_str(event,"prompt"),attachment:ag_str(event,"attachment"),context:ag_str(event,"context")}
+        if message.prompt.len()>8192 || message.attachment.len()>32768 || message.context.len()>16384 { return drafts_fail(mut d) }
+        d.shown=d.turns.len()
+        d.turns.push(DraftTurn {source:drafts_source(message.context),message:move message,answer:move answer,error:move error,decision:ag_str(event,"decision")})
+        drafts_index_suggestion(mut d)
+        return false
+    }
+    if kind=="failed" && d.starting_fresh {
+        d.starting_fresh=false
+        d.warning=move error
+        return true
+    }
+    if kind=="fresh" && d.starting_fresh {
+        d.warning=""
+        d.turns=[]
+        d.offers=Map.new()
+        d.shown=0
+        d.resumable=true
+        d.unread=false
+        d.starting_fresh=false
+        return true
+    }
+    if !d.pending || number!=d.turns.len() || number==0 { return drafts_fail(mut d) }
+    if kind=="started" { d.working=true; return true }
+    if kind=="partial" {
+        d.working=true
+        d.turns[number-1].answer=move answer
+        return true
+    }
+    if kind=="done" && !answer.trim().is_empty() {
+        d.turns[number-1].answer=move answer
+        drafts_index_suggestion(mut d)
+    } else if kind=="failed" || kind=="stopped" {
+        if !answer.is_empty() { d.turns[number-1].answer=move answer }
+        d.turns[number-1].error=if !error.is_empty() {move error} else if kind=="stopped" {"Stopped."} else {"The agent could not finish."}
+        d.resumable=ag_mcp_get_bool(event,"resumable") ?? false
+    } else { return drafts_fail(mut d) }
+    d.working=false
+    d.stopping=false
+    d.pending=false
+    true
+}
+
+// Each session has one private stream. A read can include half a UTF-8
+// character, a batch of restored turns, or multiple delta notifications.
+priv fn drafts_consume(mut d:Drafts,bytes:[u8])->bool {
+    let changed=false
+    let from=0u64
+    for i in 0..bytes.len() {
+        if bytes[i]!=10 { continue }
+        if d.incoming.len()+i-from>1048576 { return drafts_fail(mut d) }
+        d.incoming.push_bytes(bytes[from..i])
+        let line=std.mem.replace(mut d.incoming,std.bytes.Bytes.new())
+        if drafts_event(mut d,std.bytes.Bytes.into_str(move line) ?? "") { changed=true }
+        if d.failed { return true }
+        from=i+1
+    }
+    if d.incoming.len()+bytes.len()-from>1048576 { return drafts_fail(mut d) }
+    d.incoming.push_bytes(bytes[from..bytes.len()])
+    changed
+}
+
+// Debounce local edits. A draft frame never starts a provider turn. Keep
+// a partially written frame in order if Send arrives during a save.
+priv fn drafts_queue_save(mut d:Drafts,now:u64) {
+    if d.save_at==0 || d.save_at>now || d.loading || d.failed || !d.wire.is_empty() { return }
+    let save=DraftSave {prompt:d.field.value.clone(),attachment:d.attachment.clone(),context:d.context.clone()}
+    d.wire=std.json.encode(save)
+    d.wire.push("\n")
+    d.save_at=0
+    if !d.pending && !d.starting_fresh { d.until=now+30000000000 }
+}
+
+priv fn drafts_write(mut d:Drafts) needs {Mac} {
+    if d.wire.is_empty() { return }
+    let bytes:[u8]=d.wire
+    while d.sent<bytes.len() {
+        let n=Mac.bridge_write(d.fd,bytes[d.sent..bytes.len()],1)
+        if n<0 { return }
+        if n==0 {
+            let _=drafts_fail(mut d)
+            if d.sent==0 && !d.turns.is_empty() && d.turns[d.turns.len()-1].error=="Delivery uncertain. No retry was sent." {
+                d.turns[d.turns.len()-1].error="Disconnected before sending. Copy your message and reconnect."
+            }
+            return
+        }
+        d.sent+=n.to_u64()
+    }
+    if d.sent==bytes.len() { d.wire=""; d.sent=0 }
+}
+
+priv fn drafts_flush(pane:DraftPane)->bool {
+    for d in pane.clients { if d.fd>=0 && !d.failed && (d.save_at!=0 || !d.wire.is_empty()) { return true } }
+    false
+}
+
+priv fn drafts_close(mut pane:DraftPane) needs {Mac,std.sys.Clock} {
+    if !drafts_flush(pane) { return }
+    for i in 0..pane.clients.len() {
+        if pane.clients[i].save_at!=0 { pane.clients[i].save_at=1 }
+    }
+    let end=std.sys.Clock.now()+500000000
+    while drafts_flush(pane) && std.sys.Clock.now()<end {
+        let _=drafts_poll(mut pane,false)
+        std.sys.Clock.sleep(std.time.Duration {ns:1000000})
+    }
+}
+
+priv fn drafts_tick(mut d:Drafts)->bool needs {Mac,std.sys.Clock} {
+    if d.fd<0 || d.failed { return false }
+    let now=std.sys.Clock.now()
+    drafts_queue_save(mut d,now)
+    if d.loading || d.pending || d.recovering || d.starting_fresh || !d.wire.is_empty() {
+        if d.until==0 { d.until=now+30000000000 }
+        if now>=d.until { return drafts_fail(mut d) }
+    }
+    drafts_write(mut d)
+    if d.failed { return true }
+    let buf=std.mem.replace(mut d.buffer,std.bytes.Bytes.new())
+    if buf.is_empty() { buf=std.bytes.Bytes.zeroed(32768) }
+    let changed=false
+    d.draining=false
+    for i in 0..8 {
+        let n=Mac.bridge_read(d.fd,mut buf.slice_mut(0,32768),0)
+        if n<0 { break }
+        if n==0 { changed=drafts_fail(mut d); break }
+        if drafts_consume(mut d,buf.view_of()[0..n.to_u64()]) { changed=true }
+        if d.failed || !(d.loading || d.pending || d.recovering || d.starting_fresh) { break }
+        if d.loading { d.until=now+30000000000 }
+        if i==7 || std.sys.Clock.now()-now>=750000 { d.draining=true; break }
+    }
+    d.buffer=move buf
+    changed
+}
+
+priv fn drafts_connect(mut pane:DraftPane,handles:str,index:u64)->bool {
+    let names=["Codex","OpenCode","Claude","Gemini"]
+    let parts=handles.split(",")
+    if parts.len()!=names.len() || index>=parts.len() { return false }
+    let clients:Vec<Drafts>=[]
+    for i in 0..parts.len() {
+        let fd=std.num.parse_i64(parts[i]) ?? return false
+        if fd!= -1 && (fd<3 || fd>1048576) { return false }
+        for existing in clients { if fd>=0 && existing.fd==fd.to_i32() { return false } }
+        clients.push(Drafts {name:names[i].clone(),fd:fd.to_i32(),loading:fd>=0})
+    }
+    if clients[index].fd<0 { return false }
+    pane=DraftPane {clients:move clients,selected:index,open:true}
+    true
+}
+
+priv fn drafts_poll(mut pane:DraftPane,visible:bool)->bool needs {Mac,std.sys.Clock} {
+    let changed=false
+    for i in 0..pane.clients.len() {
+        let pending=pane.clients[i].pending
+        let streaming=pending && pane.clients[i].working
+        if !drafts_tick(mut pane.clients[i]) { continue }
+        let reading=visible && pane.open && pane.selected==i && pane.review.is_none() &&
+            !pane.clients[i].preview && !pane.clients[i].expanded && pane.clients[i].shown+1==pane.clients[i].turns.len()
+        if !streaming || !pane.clients[i].pending || reading { changed=true }
+        if pane.review is .Some(r) && r.client==i && (!drafts_comparable(pane.clients[i],r.turn)) {
+            pane.review=.None
+        }
+        if !pending || pane.clients[i].pending { continue }
+        pane.clients[i].unread=!reading
+    }
+    changed
+}
+
+priv fn drafts_status(pane:DraftPane)->str {
+    for d in pane.clients {
+        if d.unread {
+            if d.failed { return "${d.name} offline" }
+            if !d.turns.is_empty() && !d.turns[d.turns.len()-1].error.is_empty() { return "Check ${d.name}" }
+            return "${d.name} replied"
+        }
+    }
+    for d in pane.clients { if d.pending { return "${d.name}…" } }
+    if pane.open {"Hide chat"} else {"Chat"}
+}
+
+priv fn drafts_prompt(index:u64)->ui.Id {
+    ui.key("root").child("workspace").child("drafts").child("body").child("composer-$index").child("prompt")
+}
+
+priv fn drafts_hide(mut pane:DraftPane) {
+    pane.review=.None
+    pane.open=false
+    pane.composing=false
+    pane.focus_when_ready=false
+}
+
+priv fn drafts_idle(pane:DraftPane)->bool {
+    for d in pane.clients { if d.loading || d.pending || d.recovering || d.starting_fresh { return false } }
+    true
+}
+
+priv fn drafts_reconnect(mut b:Bui) needs {Mac,std.sys.Clock} {
+    if !b.bridge.owned || b.bridge.reconnecting || !drafts_idle(b.drafts) { return }
+    b.bridge.reconnecting=true
+    b.bridge.closed=false
+    b.bridge.stage=0
+    b.bridge.deadline=std.sys.Clock.now()+500000000
+    for d in mut b.drafts.clients { if d.save_at!=0 { d.save_at=1 } }
+}
+
+priv fn drafts_restore(mut pane:DraftPane,mut old:DraftPane) {
+    pane.selected=old.selected
+    pane.open=old.open
+    pane.serial=old.serial
+    for i in 0..old.clients.len() {
+        let d=old.clients[i]
+        if d.loading || (d.field.value.is_empty() && d.attachment.is_empty() && d.save_at==0) { continue }
+        pane.clients[i].preview=d.preview
+        pane.clients[i].attachment=d.attachment.clone()
+        pane.clients[i].context=d.context.clone()
+        pane.clients[i].field=std.mem.replace(mut old.clients[i].field,DraftComposer {})
+        pane.clients[i].save_at=1
+    }
+}
+
+// The host keeps servicing edits, saves and input while the old process exits.
+priv fn drafts_reconnect_tick(mut b:Bui)->bool needs {Mac,std.sys.Clock} {
+    if !b.bridge.reconnecting { return false }
+    let now=std.sys.Clock.now()
+    if !b.bridge.closed {
+        if drafts_flush(b.drafts) && now<b.bridge.deadline { return false }
+        drafts_disconnect(b.drafts)
+        for d in mut b.drafts.clients { d.fd= -1; d.failed=true }
+        b.bridge.closed=true
+        b.bridge.deadline=now+4000000000
+    }
+    let signal=0u8
+    if now>=b.bridge.deadline && b.bridge.stage<2 {
+        b.bridge.stage+=1
+        signal=b.bridge.stage
+        b.bridge.deadline=now+1000000000
+    }
+    if Mac.bridge_reap(b.bridge.pid,signal)==0 { return false }
+    b.bridge=DraftBridge {owned:true}
+    let old=std.mem.replace(mut b.drafts,DraftPane {})
+    if !drafts_launch(mut b) {
+        b.drafts=move old
+        return true
+    }
+    drafts_restore(mut b.drafts,mut old)
+    true
+}
+
+priv fn drafts_can_attach(b:Bui)->bool {
+    if b.active>=b.s.doc.blocks.len() || bui_editor_busy(b) { return false }
+    let block=b.s.doc.blocks[b.active]
+    block.lang!="Image" && block.images.is_none() && block.text.len()<=32768 && !block.text.is_empty()
+}
+
+priv fn drafts_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Clock,std.sys.Fs} {
+    if !b.panel.is_empty() { return }
+    if b.drafts.clients.is_empty() {
+        if (m.op!="drafts-open" && m.op!="drafts-block") || bui_editor_busy(b) || !drafts_launch(mut b) { return }
+    }
+    if b.bridge.reconnecting && m.op!="drafts-close" && m.op!="drafts-back" { return }
+    if m.op=="drafts-block" {
+        if bui_editor_busy(b) || m.i>=b.s.doc.blocks.len() || workspace_uid(b.s.doc,m.i)!=m.value || m.text!=b.name { return }
+        let k=b.drafts.selected
+        b.drafts.open=true
+        b.drafts.review=.None
+        b.active=m.i
+        let d=b.drafts.clients[k]
+        if d.fd<0 || d.failed || d.starting_fresh { b.notice="Choose an available agent in Chat, then select Suggest edit."; return }
+        if !d.attachment.is_empty() || !d.field.value.is_empty() || d.confirm_fresh {
+            b.notice="Finish your current message before requesting another edit."
+            return
+        }
+        if drafts_can_attach(b) {
+            drafts_capture(mut b,k,m.i,true)
+            b.drafts.focus_when_ready=b.drafts.clients[k].loading
+        }
+        return
+    }
+    if m.op=="drafts-mark" || m.op.starts_with("drafts-review-") {
+        drafts_review_on(mut b,move m)
+        return
+    }
+    if m.op=="drafts-close" || m.op=="drafts-back" {
+        if m.op=="drafts-close" || drafts_compact(b) { drafts_hide(mut b.drafts) }
+        b.drafts.focus_when_ready=false
+        b.focus=ui.Id.none()
+        bui_editor_focus(mut b)
+        return
+    }
+    if m.op=="drafts-open" || m.op=="drafts-select" {
+        if bui_editor_busy(b) { return }
+        b.drafts.review=.None
+        if m.op=="drafts-select" {
+            if m.i>=b.drafts.clients.len() { return }
+            b.drafts.selected=m.i
+        }
+        if m.op=="drafts-open" && !b.drafts.open {
+            for i in 0..b.drafts.clients.len() {
+                if b.drafts.clients[i].unread { b.drafts.selected=i; break }
+            }
+        }
+        b.drafts.open=true
+        let k=b.drafts.selected
+        if b.drafts.clients[k].unread {
+            b.drafts.clients[k].preview=false
+            b.drafts.clients[k].expanded=false
+            b.drafts.clients[k].shown=b.drafts.clients[k].turns.len()-1
+        }
+        b.drafts.clients[k].unread=false
+        b.editor.want=false
+        b.drafts.focus_when_ready=b.drafts.clients[k].loading
+        if !b.drafts.focus_when_ready { b.focus=drafts_prompt(k) }
+        return
+    }
+    let k=b.drafts.selected
+    if !b.drafts.open || b.drafts.review.is_some() { return }
+    if m.op.starts_with("drafts-compose-") {
+        let rev=b.drafts.clients[k].field.rev
+        drafts_compose_on(mut b,move m)
+        if b.drafts.clients[k].field.rev!=rev { b.drafts.clients[k].save_at=std.sys.Clock.now()+250000000 }
+        b.field_changed=true
+        return
+    }
+    if m.j!=k { return }
+    match m.op {
+        "drafts-recover" => {
+            if b.drafts.clients[k].recoverable && !b.drafts.clients[k].recovering {
+                b.drafts.clients[k].wire.push("{\"op\":\"recover\"}\n")
+                b.drafts.clients[k].recovering=true
+                b.drafts.clients[k].until=std.sys.Clock.now()+30000000000
+            }
+        }
+        "drafts-reconnect" => drafts_reconnect(mut b)
+        "drafts-stop" => {
+            if b.drafts.clients[k].pending && !b.drafts.clients[k].stopping && m.i==b.drafts.clients[k].turns.len() {
+                b.drafts.clients[k].wire.push("{\"op\":\"stop\",\"number\":${m.i}}\n")
+                b.drafts.clients[k].stopping=true
+            }
+        }
+        "drafts-fresh" => {
+            if b.drafts.clients[k].pending || b.drafts.clients[k].loading || b.drafts.clients[k].starting_fresh { return }
+            if b.drafts.clients[k].confirm_fresh && m.i==1 {
+                b.drafts.clients[k].wire.push("{\"op\":\"fresh\"}\n")
+                b.drafts.clients[k].starting_fresh=true
+                b.drafts.clients[k].until=std.sys.Clock.now()+30000000000
+            }
+            b.drafts.clients[k].confirm_fresh=m.i==0
+        }
+        "drafts-send" => {
+            if m.i==b.drafts.clients[k].turns.len() && drafts_ready(b.drafts.clients[k]) {
+                b.drafts.clients[k].unread=false
+                drafts_send(mut b.drafts.clients[k],std.sys.Clock.now())
+                b.focus=drafts_prompt(k)
+            }
+        }
+        "drafts-expand" => {
+            if m.i==b.drafts.clients[k].shown { b.drafts.clients[k].expanded=!b.drafts.clients[k].expanded }
+        }
+        "drafts-show" => {
+            if m.i<b.drafts.clients[k].turns.len() {
+                b.drafts.clients[k].expanded=false
+                b.drafts.clients[k].shown=m.i
+                if m.i+1==b.drafts.clients[k].turns.len() { b.drafts.clients[k].unread=false }
+            }
+        }
+        "drafts-preview" => {
+            if !b.drafts.clients[k].attachment.is_empty() { b.drafts.clients[k].preview=!b.drafts.clients[k].preview }
+        }
+        "drafts-remove" => { b.drafts.clients[k].preview=false; b.drafts.clients[k].attachment=""; b.drafts.clients[k].context=""; b.drafts.clients[k].save_at=1 }
+        "drafts-attach" | "drafts-suggest" => {
+            if drafts_can_attach(b) && b.drafts.clients[k].attachment.is_empty() {
+                drafts_capture(mut b,k,b.active,m.op=="drafts-suggest")
+            }
+        }
+        "drafts-copy-prompt" => {
+            let d=b.drafts.clients[k]
+            if m.i!=d.shown || m.i>=d.turns.len() { return }
+            let text=d.turns[m.i].message.prompt
+            if linux_host() { b.pending.push(BMsg {op:"clipboard-write",text:text.clone()}) } else { bsd_clipboard(text) }
+        }
+        "drafts-copy" => {
+            let d=b.drafts.clients[k]
+            if m.i!=d.shown || m.i>=d.turns.len() || (d.pending && m.i+1==d.turns.len()) { return }
+            let text=d.turns[m.i].answer
+            if linux_host() { b.pending.push(BMsg {op:"clipboard-write",text:text.clone()}) }
+            else { bsd_clipboard(text) }
+        }
+        "drafts-insert" => {
+            if m.i!=b.drafts.clients[k].shown || m.i>=b.drafts.clients[k].turns.len() || b.s.save_blocked || bui_editor_busy(b) { return }
+            if b.name!=m.text || workspace_uid(b.s.doc,b.active)!=m.value { return }
+            if (b.drafts.clients[k].pending && m.i+1==b.drafts.clients[k].turns.len()) || !b.drafts.clients[k].turns[m.i].error.is_empty() { return }
+            let answer=b.drafts.clients[k].turns[m.i].answer.clone()
+            if answer.is_empty() { return }
+            if drafts_compact(b) { drafts_hide(mut b.drafts) }
+            b.focus=ui.Id.none()
+            bui_new_block(mut b,b.active+1,"Text",answer)
+        }
+        _ => ()
+    }
+}
+
+priv fn drafts_disconnect(pane:DraftPane) needs {Mac} {
+    for d in pane.clients { if d.fd>=0 { let _=Mac.ag_close(d.fd) } }
+}

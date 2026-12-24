@@ -12,6 +12,7 @@
 | Notes and projects | [Library and persistence](library/), [Blood UI store](ui/store/), [projects](projects/), [workspace and tiles](workspace/) |
 | Navigation and capture | [Search and palette](search/), [capture](capture/), [Blood UI navigation](ui/library/) |
 | Interactive documents | [Folio](folio/), [components](folio/components/), [Mermaid](folio/mermaid/), [Blood UI rendering](ui/folio/) |
+| Chat | [Conversation state](ui/agent/bui_drafts.blood), [composer](ui/agent/bui_composer.blood), [draft review](ui/agent/bui_drafts_review.blood), [external proposals](ui/agent/bui_agent_beside.blood), [launcher](agents/bridge.c), [providers and history](../tools/agent_drafts.py) |
 | Agent commands | [CLI](agents/transport/agent_cli.blood), [MCP](agents/transport/agent_mcp.blood), [dispatch](agents/agent_dispatch.blood), [Blood UI handlers](ui/agent/) |
 | Other block features | [Images and canvas](media/), [calculators, conversions and inspectors](tools/), [syntax highlighting](editor/syntax/) |
 | Platform and appearance | [macOS bindings](macos/), [themes](appearance/), [classic window](classic/), [bundle resources](../packaging/macos/) |
