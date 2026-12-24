@@ -14,6 +14,14 @@ priv struct BBlocks {
     bottom:f32 = 0.0
     menu_bounds:Option<ui.Rect> = .None
     zoom:str = ""
+    float:BBlockFloat = BBlockFloat {}
+    front:str = ""
+    hint:BBlockHint = BBlockHint {}
+    list_height:f32 = 0.0
+    list_generation:u64 = 0
+    saved_scroll:Option<f32> = .None
+    saved_view:ui.Id = ui.Id.none()
+    saved_inner:f32 = 0.0
     cut:BBlockHold = BBlockHold {}
     lift:BBlockLift = BBlockLift {}
     // Header controls are drawn for blocks in `lo..hi`, and for `keep`.
@@ -29,6 +37,7 @@ priv struct BBlocks {
 @derive(Copy)
 priv struct BBlockSlot {
     i:u64
+    floating:bool = false
     x:f32 = 0.0
     y:f32 = 0.0
     w:f32 = 0.0
@@ -48,27 +57,49 @@ priv fn bui_blocks_find(keys:Vec<str>,key:str)->Option<u64> {
     .None
 }
 
-/// Slots are always in note order. Only their positions change between the list
-/// and the tiles, so each block keeps one identity for its editor and scroll.
+/// A view change never rewrites the note. The floating slot draws last,
+/// keeping its original key and its editor and scroll identity.
+priv fn bui_blocks_full(b:Bui)->bool {
+    if b.blocks.zoom.is_empty() || b.active>=b.s.doc.blocks.len() || (b.s.doc.blocks[b.active].folded ?? false) { return false }
+    b.blocks.zoom==(b.s.doc.blocks[b.active].uid ?? "b_pending_${b.active}")
+}
+
 priv fn bui_blocks_plan(b:Bui,keys:Vec<str>,width:f32,height:f32)->BBlockPlan {
     let plan=BBlockPlan {}
+    if b.active<keys.len() && keys[b.active]==b.blocks.zoom {
+        return BBlockPlan {tiled:true,height,slots:[BBlockSlot {i:b.active,w:width,h:height}]}
+    }
     if tile_enabled(b.s.doc) {
-        if bui_blocks_find(keys,b.blocks.zoom) is .Some(i) && i==b.active {
-            return BBlockPlan {tiled:true,height,slots:[BBlockSlot {i,w:width,h:height}]}
-        }
         let tokens=tile_tokens(b.s.doc,keys)
+        let source:Vec<u64>=[]
+        if keys.len()>1 && !b.blocks.float.key.is_empty() { source=bui_float_tree(mut tokens,b.blocks.float.key) }
         let at:Map<str,u64> = Map.new()
         for j in 0..tokens.len() { at.insert(tokens[j].clone(),j) }
         let place=tile_place(tokens,width.to_f64(),height.to_f64())
+        let front:Option<BBlockSlot> = .None
+        let over:Option<BBlockSlot> = .None
         for i in 0..keys.len() {
+            if !source.is_empty() && keys[i]==b.blocks.float.key {
+                let slot=bui_float_slot(b.blocks.float,i,width,height)
+                // Stay in the same keyed stack as the docked editor but use
+                // viewport coordinates, even when removing a row shortens it.
+                slot.y+=std.num.clamp(b.blocks.scroll,0.0,std.num.max(0.0,place.height.to_f32()-height))
+                over=.Some(slot)
+                continue
+            }
             let j=at.get(keys[i]) ?? break
             let r=place.boxes[j]
-            plan.slots.push(BBlockSlot {i,x:r.x.to_f32(),y:r.y.to_f32(),w:r.w.to_f32(),h:r.h.to_f32()})
+            let slot=BBlockSlot {i,x:r.x.to_f32(),y:r.y.to_f32(),w:r.w.to_f32(),h:r.h.to_f32()}
+            if bui_blocks_glides(b) && keys[i]==b.blocks.front { front=.Some(slot) }
+            else { plan.slots.push(slot) }
         }
+        if front is .Some(slot) { plan.slots.push(slot) }
+        if over is .Some(slot) { plan.slots.push(slot) }
         if plan.slots.len()==keys.len() {
             plan.tiled=true
             plan.height=place.height.to_f32()
             plan.cuts=bui_blocks_cuts(tokens,place)
+            if !source.is_empty() { for cut in mut plan.cuts { cut.j=source[cut.j] } }
             return plan
         }
         plan.slots.clear()
@@ -125,40 +156,46 @@ priv fn bui_blocks_summary(text:str)->str {
 priv fn bui_blocks_previews(lang:str)->bool { reader_language(lang) || lang=="Mermaid" }
 
 /// Icon button. The label is what a screen reader speaks.
-priv fn bui_blocks_tool(mut v:ui.View<BMsg>,key:str,label:str,symbol:str,t:ui.Theme,on:bool,move msg:BMsg) {
+priv fn bui_blocks_tool(mut v:ui.View<BMsg>,key:str,label:str,symbol:str,t:ui.Theme,on:bool,move msg:BMsg,selected:bool=false) {
     v.stack(key,ui.Box {w:.Fixed {pt:26.0},h:.Fixed {pt:26.0}}) { mut v =>
         let face=v.style(ui.Style {
             font:ui.Font.sized(0.0,0),pad:ui.Insets.zero(),radius:6.0
-            bg:.Some(ui.Color.clear()),hover_bg:.Some(t.border),focus_for:v.scope_id().child("press")
+            bg:.Some(if selected {t.accent.scale_alpha(0.12)} else {ui.Color.clear()})
+            hover_bg:.Some(if selected {t.accent.scale_alpha(0.2)} else {t.text.scale_alpha(0.085)})
+            pressed_bg:.Some(t.accent.scale_alpha(0.22)),focus_for:v.scope_id().child("press")
         })
         v.button_box("press",label,.Fill,.Fill,face,move msg)
-        bui_blocks_glyph(mut v,symbol,if on {t.text} else {t.muted},26.0)
+        bui_blocks_glyph(mut v,symbol,if selected {t.accent} else if on {t.text} else {t.muted},26.0)
     }
 }
 priv fn bui_blocks_glyph(mut v:ui.View<BMsg>,symbol:str,ink:ui.Color,size:f32) {
     v.col("glyph",ui.Box {w:.Fixed {pt:size},h:.Fixed {pt:size},pad:ui.Insets.all((size-14.0)*0.5)}) { mut v =>
         v.decorative()
-        v.system_symbol("icon",symbol,14.0,12.0,1,.Color {color:ink})
+        if !bui_layout_icon(mut v,symbol,ink,(size-14.0)*0.5) {
+            v.system_symbol("icon",symbol,14.0,12.0,1,.Color {color:ink})
+        }
     }
 }
 
-priv fn bui_blocks_header(b:Bui,mut v:ui.View<BMsg>,i:u64,key:str) {
+priv fn bui_blocks_header(b:Bui,mut v:ui.View<BMsg>,i:u64,key:str,width:f32,floating:bool) {
     let block=b.s.doc.blocks[i]
     let on=i==b.active
     let folded=block.folded ?? false
     let high:f32=if b.prefs.compact {30.0} else {36.0}
     v.row("header",ui.Box {h:.Fixed {pt:high},gap:2.0,align:.Center,pad:ui.Insets.xy(6.0,0.0)}) { mut v =>
-        v.on_click(BMsg {op:"block",i})
-        v.on_drag(|e| bui_blocks_drag(i,e))
+        v.on_click(BMsg {op:"block",i,value:"keep-view"})
+        let full=on && b.blocks.zoom==key
+        if floating { v.on_drag(|e| bui_float_drag(i,e)) }
+        else if !full { v.on_drag(|e| bui_blocks_drag(i,e)) }
         v.describe(if on {ui.SELECTABLE | ui.SELECTED} else {ui.SELECTABLE},"${block.lang} block ${i+1}")
         if !bui_blocks_shown(b,i,key) { return }
-        if b.prefs.fold_controls || folded {
+        if (b.prefs.fold_controls && !full && !floating && width>=260.0) || folded {
             bui_blocks_tool(mut v,"fold",if folded {"Expand block"} else {"Collapse block"},
                 if folded {"chevron.right"} else {"chevron.down"},b.t,false,BMsg {op:"fold",i})
         }
         let face=v.style(ui.Style {
             font:ui.Font.sized(13.0,1),pad:ui.Insets.xy(6.0,4.0),radius:6.0,bg:.Some(ui.Color.clear())
-            hover_bg:.Some(b.t.border),color:.Some(if on {b.t.text} else {b.t.muted})
+            hover_bg:.Some(b.t.text.scale_alpha(0.085)),pressed_bg:.Some(b.t.accent.scale_alpha(0.22)),color:.Some(if on {b.t.text} else {b.t.muted})
         })
         let pick=if block.lang=="Image" {BMsg {op:"block",i}} else {BMsg {op:"blocks-language",i}}
         v.button_box("language",block.lang,.Hug,.Fixed {pt:26.0},face,move pick)
@@ -171,26 +208,54 @@ priv fn bui_blocks_header(b:Bui,mut v:ui.View<BMsg>,i:u64,key:str) {
                 v.text_box("text",title,.Fill,.Fill,quiet)
             }
         }
-        ask_result_mark(b,mut v,i,key)
-        if !ask_mark(b,mut v,i,false) { drafts_mark(b,mut v,i) }
-        if on && !b.drafts.ask.active && block.lang!="Image" && block.images.is_none() && !block.text.is_empty() {
-            let ask=v.style(ui.Style {font:ui.Font.sized(12.5,1),pad:ui.Insets.xy(7.0,0.0),color:.Some(b.t.accent),bg:.Some(ui.Color.clear()),hover_bg:.Some(b.t.border),radius:6.0})
+        let undo=ask_result_mark(b,mut v,i,key)
+        let busy=ask_mark(b,mut v,i,false) || drafts_mark(b,mut v,i)
+        let room=width-(if busy {100.0} else {0.0})-(if undo {66.0} else {0.0})
+        // Decide the layout controls first. Selecting a block must never
+        // displace a split button to make room for Ask.
+        let preview=bui_blocks_previews(block.lang) && !folded && room>=260.0
+        let space=room-(if preview {27.0} else {0.0})
+        let split_min:f32=if block.lang.len()<=5 {245.0} else {292.0}
+        let split=!folded && !floating && !full && b.s.doc.blocks.len()<TILE_MAX && space>=split_min
+        let askable=on && !b.drafts.ask.active && block.lang!="Image" && block.images.is_none() &&
+            !block.text.is_empty() && space>=(if split {split_min+40.0} else {260.0})
+        if askable {
+            let ask=v.style(ui.Style {font:ui.Font.sized(12.5,1),pad:ui.Insets.xy(7.0,0.0),color:.Some(b.t.accent),bg:.Some(ui.Color.clear()),hover_bg:.Some(b.t.text.scale_alpha(0.085)),pressed_bg:.Some(b.t.accent.scale_alpha(0.22)),radius:6.0})
             v.button_box("ask","Ask",.Hug,.Fixed(25.0),ask,ask_message(b,i))
         }
-        // Tools stay readable at rest and firm up with the header under the pointer.
-        let quiet=v.style(ui.Style {opacity:if on {0.72} else {0.48},hover_opacity:.Some(1.0),inherit_hover:true})
-        v.row("tools",ui.Box {w:.Hug,gap:2.0,style:quiet}) { mut v =>
-            if bui_blocks_previews(block.lang) && !folded {
+        // Keep Restore and More at the trailing edge. Never add or remove
+        // a target on hover, even when moving between inactive blocks.
+        let quiet=v.style(ui.Style {opacity:if full || floating || b.blocks.menu==key {1.0} else if on {0.68} else {0.36},hover_opacity:.Some(1.0),inherit_hover:true})
+        v.row("tools",ui.Box {w:.Hug,gap:1.0,style:quiet}) { mut v =>
+            if preview {
                 let shown=block.preview ?? false
                 bui_blocks_tool(mut v,"preview",if shown {"Edit source"} else {"Show preview"},
                     if shown {"pencil"} else {"eye"},b.t,on,BMsg {op:"preview",i})
             }
-            bui_blocks_tool(mut v,"add","New block below","plus",b.t,on,BMsg {op:"add",i:i+1})
+            let tiled=tile_enabled(b.s.doc)
+            if !tiled && !full && space>=220.0 {
+                bui_blocks_tool(mut v,"add","New block below","plus",b.t,on,BMsg {op:"add",i:i+1})
+            }
+            if !folded && !full {
+                if split {
+                    bui_blocks_tool(mut v,"right","Split right","rectangle.split.2x1",b.t,on,BMsg {op:"split",i,text:"right"})
+                    bui_blocks_tool(mut v,"below","Split below","rectangle.split.1x2",b.t,on,BMsg {op:"split",i,text:"below"})
+                }
+                if floating || (tiled && b.s.doc.blocks.len()>1 && space>=220.0) {
+                    bui_blocks_tool(mut v,"float",if floating {"Dock block"} else {"Float block"},
+                        "square.on.square",b.t,on,BMsg {op:"blocks-float",i},floating)
+                }
+            }
+            if full || (!folded && (!tiled || b.s.doc.blocks.len()>1)) {
+                bui_blocks_tool(mut v,"zoom",if full {"Restore layout"} else {"View block in full"},
+                    if full {"arrow.down.right.and.arrow.up.left"} else {"arrow.up.left.and.arrow.down.right"},
+                    b.t,on,BMsg {op:"blocks-zoom",i},full)
+            }
             v.stack("more",ui.Box {w:.Fixed {pt:26.0},h:.Fixed {pt:26.0}}) { mut v =>
                 let open=b.blocks.menu==key
                 let face=v.style(ui.Style {
                     font:ui.Font.sized(0.0,0),pad:ui.Insets.zero(),radius:6.0
-                    bg:.Some(if open {b.t.border} else {ui.Color.clear()}),hover_bg:.Some(b.t.border)
+                    bg:.Some(if open {b.t.border} else {ui.Color.clear()}),hover_bg:.Some(b.t.text.scale_alpha(0.085)),pressed_bg:.Some(b.t.accent.scale_alpha(0.22))
                     focus_for:v.scope_id().child("press")
                 })
                 v.button_box("press","Block actions",.Fill,.Fill,face,BMsg {op:"blocks-menu",i})
@@ -214,28 +279,34 @@ priv fn bui_blocks_pack(x:f32,y:f32)->u64 {
     std.num.clamp(x,1.0,99999.0).to_u64()*100000+std.num.clamp(y,0.0,99999.0).to_u64()
 }
 
-priv fn bui_blocks_card(b:Bui,mut v:ui.View<BMsg>,i:u64,key:str,tiled:bool) {
+priv fn bui_blocks_card(b:Bui,mut v:ui.View<BMsg>,i:u64,key:str,tiled:bool,slot:BBlockSlot) {
     let block=b.s.doc.blocks[i]
     let on=i==b.active
     let folded=block.folded ?? false
     let rest=1.0-std.num.clamp(b.prefs.inactive_contrast,40,100).to_f32()/100.0
     let fill=if on {b.t.surface} else {ui.Color.mix_srgb(b.t.surface,b.t.bg,rest)}
     let dark=bui_luminance(b.t.bg)<0.18
-    let edge=b.t.border.scale_alpha(if on {0.68} else {0.38})
-    let bare=b.prefs.minimal
-    let glides=bui_blocks_glides(b)
+    let edge=b.t.border.scale_alpha(if slot.floating {0.85} else if on {0.68} else {0.38})
+    let bare=b.prefs.minimal && !slot.floating
+    let glides=bui_blocks_glides(b) && !(slot.floating && b.blocks.float.dragging)
+    let restoring=!tiled && glides && key==b.blocks.front && b.blocks.list_height>0.0 && b.blocks.list_generation==b.generation
     let card=v.style(ui.Style {
-        bg:.Some(if bare {ui.Color.clear()} else {fill.scale_alpha(1.0-b.tint.editor.to_f32()/100.0)})
+        bg:.Some(if slot.floating {b.t.surface} else if bare {ui.Color.clear()} else {fill.scale_alpha(1.0-b.tint.editor.to_f32()/100.0)})
         opacity:if b.blocks.lift.live && b.blocks.lift.key==key {0.45} else {1.0}
-        transition:if glides && tiled {bui_blocks_curve(b)} else {ui.Transition.Inherit}
+        transition:if glides && (tiled || restoring) {bui_blocks_curve(b)} else {ui.Transition.Snap}
         border:.Some(if bare {ui.Color.clear()} else {edge})
-        shadow_blur:if on {9.0} else {5.0},shadow_dy:if on {2.5} else {1.0}
-        shadow_alpha:if bare {0.0} else if dark {if on {0.24} else {0.14}} else if on {0.083} else {0.044}
-        border_w:0.8,radius:std.num.min(b.prefs.radius,20).to_f32(),clip_children:true
+        shadow_blur:if slot.floating {26.0} else if on {9.0} else {5.0},shadow_dy:if slot.floating {7.0} else if on {2.5} else {1.0}
+        shadow_alpha:if slot.floating {if dark {0.44} else {0.2}} else if bare {0.0} else if dark {if on {0.24} else {0.14}} else if on {0.083} else {0.044}
+        border_w:if slot.floating {1.0} else {0.8},radius:std.num.min(b.prefs.radius,20).to_f32(),clip_children:true
     })
-    let high:ui.Sizing=if tiled {.Fill} else {.Hug}
-    v.col("card",ui.Box {h:high,style:card}) { mut v =>
-        bui_blocks_header(b,mut v,i,key)
+    let gap=bui_blocks_gap(b)
+    let width=if tiled {slot.w-gap} else {bui_blocks_width(b,b.width)-2.0*gap}
+    let wide:ui.Sizing=if tiled {.Fixed(width)} else {.Fill}
+    let high:ui.Sizing=if tiled {.Fixed(slot.h-gap)} else if restoring {.Fixed(b.blocks.list_height)} else {.Hug}
+    v.col("card",ui.Box {w:wide,h:high,style:card}) { mut v =>
+        if glides && (tiled || restoring) { v.spring_size() }
+        if slot.floating { v.on_click(BMsg {op:"block",i,value:"keep-view"}) }
+        bui_blocks_header(b,mut v,i,key,width,slot.floating)
         if folded { return }
         let gap:f32=if b.prefs.compact {6.0} else {10.0}
         let inset=ui.Insets {left:12.0,top:0.0,right:12.0,bottom:gap}
@@ -256,7 +327,7 @@ priv fn bui_blocks_card(b:Bui,mut v:ui.View<BMsg>,i:u64,key:str,tiled:bool) {
 /// saved tile tree, and the page scrolls once they no longer fit.
 priv fn bui_blocks(b:Bui,mut v:ui.View<BMsg>) {
     let keys=tile_ids(b.s.doc)
-    let tiled=tile_enabled(b.s.doc)
+    let tiled=tile_enabled(b.s.doc) || bui_blocks_full(b)
     let gap=bui_blocks_gap(b)
     // Reading the window size makes every resize a rebuild; only tiles need it.
     let width:f32=0.0
@@ -271,29 +342,36 @@ priv fn bui_blocks(b:Bui,mut v:ui.View<BMsg>) {
     v.stack("blocks",ui.Box {h:.Fill,style:canvas}) { mut v =>
         // New blocks don't fade in. A clear node takes no input, and typing can
         // follow a split at once.
-        let glide=v.style(ui.Style {transition:if glides {bui_blocks_curve(b)} else {ui.Transition.Inherit}})
+        // In a list the wrapper moves. Inside the tile stack the card moves
+        // within its wrapper. A scrolled list has a different origin in full view.
+        let wrap=if plan.tiled {b.blocks.saved_scroll==.Some(0.0)} else {b.blocks.front.is_empty() || b.blocks.scroll==0.0}
+        let glide=v.style(ui.Style {transition:if glides && wrap {bui_blocks_curve(b)} else {ui.Transition.Inherit}})
         if plan.tiled {
             v.scroll("scroll",ui.Box {h:.Fill,pad:ui.Insets.all(gap*0.5)}) { mut v =>
                 v.stack("blocks",ui.Box {h:.Fixed {pt:plan.height}}) { mut v =>
+                    let raised=false
                     for slot in plan.slots {
+                        if slot.floating { bui_blocks_grips(b,mut v,plan.cuts); raised=true }
                         let inset=ui.Insets {left:slot.x+gap*0.5,top:slot.y+gap*0.5,right:gap*0.5,bottom:gap*0.5}
-                        v.col(keys[slot.i],ui.Box {w:.Fixed {pt:slot.x+slot.w},h:.Fixed {pt:slot.y+slot.h},pad:inset,style:glide}) { mut v =>
-                            bui_blocks_card(b,mut v,slot.i,keys[slot.i],true)
+                        v.col(keys[slot.i],ui.Box {w:.Fill,h:.Fill,pad:inset,style:glide}) { mut v =>
+                            bui_blocks_card(b,mut v,slot.i,keys[slot.i],true,slot)
                         }
+                        if slot.floating && (!glides || b.blocks.float.dragging) { bui_float_edges(b,mut v,slot,gap) }
                     }
-                    bui_blocks_grips(mut v,plan.cuts)
+                    if !raised { bui_blocks_grips(b,mut v,plan.cuts) }
                 }
             }
         } else {
             v.scroll("scroll",ui.Box {h:.Fill,pad:ui.Insets {left:gap,top:gap,right:gap,bottom:48.0}}) { mut v =>
                 v.col("blocks",ui.Box {h:.Hug,gap}) { mut v =>
                     for slot in plan.slots {
-                        v.col(keys[slot.i],ui.Box {h:.Hug,style:glide}) { mut v => bui_blocks_card(b,mut v,slot.i,keys[slot.i],false) }
+                        v.col(keys[slot.i],ui.Box {h:.Hug,style:glide}) { mut v => bui_blocks_card(b,mut v,slot.i,keys[slot.i],false,slot) }
                     }
                 }
             }
         }
         bui_blocks_mark(b,mut v)
+        bui_blocks_hint_draw(b,mut v)
         if bui_blocks_find(keys,b.blocks.menu) is .Some(i) { bui_blocks_menu(b,mut v,i) }
     }
 }

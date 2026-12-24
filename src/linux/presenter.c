@@ -32,6 +32,9 @@ struct Presenter {
     uint64_t host;
     GtkWidget *window, *area;
     struct wl_surface *child;
+    struct wl_callback *frame;
+    GSourceFunc tick;
+    gpointer tick_data;
     struct wl_subsurface *sub;
     WGPUSurface surface;
     WGPURenderPipeline pipeline;
@@ -243,8 +246,30 @@ Presenter *presenter_open(uint64_t host, GtkWidget *window, GtkWidget *area) {
     return p;
 }
 
-gboolean presenter_submit(Presenter *p) {
+void presenter_stop(Presenter *p) {
+    if (p->frame) wl_callback_destroy(p->frame);
+    p->frame = NULL;
+}
+
+static void frame_done(void *data, struct wl_callback *callback, uint32_t time) {
+    Presenter *p = data;
+    presenter_stop(p);
+    p->tick(p->tick_data);
+}
+
+gboolean presenter_submit(Presenter *p, GSourceFunc tick, gpointer data) {
     if (!p->encoded) return FALSE;
+    // Vulkan commits the desynchronized child, so ask that surface for
+    // the next refresh before presenting. Keep at most one callback alive.
+    if (!tick) presenter_stop(p);
+    else if (!p->frame) {
+        static const struct wl_callback_listener listener = {frame_done};
+        p->tick = tick;
+        p->tick_data = data;
+        p->frame = wl_surface_frame(p->child);
+        if (p->frame && wl_callback_add_listener(p->frame, &listener, p) < 0)
+            presenter_stop(p);
+    }
     WGPUStatus status = wgpuSurfacePresent(p->surface);
     wgpuTextureRelease(p->acquired);
     p->acquired = NULL;
@@ -258,6 +283,7 @@ gboolean presenter_submit(Presenter *p) {
 }
 
 void presenter_close(Presenter *p) {
+    presenter_stop(p);
     blood_linux_post_next(p->host, NULL, NULL);
     if (p->acquired) wgpuTextureRelease(p->acquired);
     if (p->layout) wgpuBindGroupLayoutRelease(p->layout);

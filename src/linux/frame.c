@@ -11,7 +11,7 @@ extern void blood_ui_set_logical_size(uint64_t, uint32_t, uint32_t);
 extern uint64_t scratch_default_read(uint64_t, uint8_t *, uint64_t);
 extern uint64_t scratch_default_write(uint64_t, const uint8_t *, uint64_t);
 
-enum { RESIZE=2, MOTION, DOWN, UP, SCROLL, KEY, TEXT, QUIT=10, BLUR=12, FOCUS };
+enum { TICK=1, RESIZE=2, MOTION, DOWN, UP, SCROLL, KEY, TEXT, QUIT=10, BLUR=12, FOCUS };
 typedef struct {
     uint64_t host;
     GtkWidget *window, *area;
@@ -21,6 +21,8 @@ typedef struct {
     int width, height;
     float x, y, w, h;
     gboolean posted;
+    guint tick;
+    gint64 last_tick;
 } Frame;
 
 static Frame *active;
@@ -143,9 +145,16 @@ static gboolean draw(GtkWidget *widget, cairo_t *cr, Frame *f) {
     return TRUE;
 }
 
-static uint64_t present(Frame *f) {
+static gboolean post_tick(gpointer data) {
+    Frame *f = data;
+    f->last_tick = g_get_monotonic_time();
+    post(f, TICK, 0, 0, 0);
+    return G_SOURCE_CONTINUE;
+}
+
+static uint64_t present(Frame *f, gboolean animate) {
     if (f->presenter) {
-        if (presenter_submit(f->presenter)) return 1;
+        if (presenter_submit(f->presenter, animate ? post_tick : NULL, f)) return 1;
         presenter_close(f->presenter);
         f->presenter = NULL;
     }
@@ -228,9 +237,25 @@ static gboolean timeout(gpointer done) {
     return G_SOURCE_REMOVE;
 }
 
-void scratch_pump(uint64_t handle, uint64_t wait_ms) {
+// Cairo paints the GTK widget itself, so use GTK's own frame clock.
+static gboolean frame_tick(GtkWidget *area, GdkFrameClock *clock, gpointer data) {
+    return post_tick(data);
+}
+
+void scratch_pump(uint64_t handle, uint64_t wait_ms, uint64_t animate) {
     Frame *f = (Frame *)handle;
     if (!f) return;
+    if (!animate) {
+        if (f->presenter) presenter_stop(f->presenter);
+        f->last_tick = 0;
+    } else if (!f->last_tick) f->last_tick = g_get_monotonic_time();
+    if (animate && !f->presenter && !f->tick) {
+        f->tick = gtk_widget_add_tick_callback(f->area, frame_tick, f, NULL);
+    }
+    if (!animate && f->tick) {
+        gtk_widget_remove_tick_callback(f->area, f->tick);
+        f->tick = 0;
+    }
     if (wait_ms && !f->posted && !g_main_context_pending(NULL)) {
         gboolean done = FALSE;
         guint id = g_timeout_add(wait_ms, timeout, &done);
@@ -238,6 +263,10 @@ void scratch_pump(uint64_t handle, uint64_t wait_ms) {
         if (!done) g_source_remove(id);
     }
     for (int i=0; i<32 && !f->posted && g_main_context_iteration(NULL, FALSE); i++) {}
+    // Wayland can suspend callbacks for an occluded surface. Let pending
+    // springs finish instead of leaving the app in its fast poll forever.
+    if (animate && g_get_monotonic_time() - f->last_tick >= 50000)
+        post_tick(f);
     f->posted = FALSE;
 }
 
@@ -270,7 +299,7 @@ void scratch_control(uint64_t handle, uint64_t action) {
     if (action == 2) toggle(f);
 }
 
-uint64_t scratch_present(uint64_t handle, uint64_t elapsed_us) {
+uint64_t scratch_present(uint64_t handle, uint64_t elapsed_us, uint64_t animate) {
     Frame *f = (Frame *)handle;
     // Blood returns zero if the command buffer was not submitted. Discard
     // any acquired image and ask for a fresh draw without the post-pass.
@@ -279,7 +308,7 @@ uint64_t scratch_present(uint64_t handle, uint64_t elapsed_us) {
         f->presenter = NULL;
         return 2;
     }
-    return present(f);
+    return present(f, animate != 0);
 }
 
 void scratch_close(uint64_t handle) {
@@ -320,13 +349,13 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
 }
 #else
 void scratch_drag_region(uint64_t handle, float x, float y, float w, float h) {}
-void scratch_pump(uint64_t handle, uint64_t wait_ms) {}
+void scratch_pump(uint64_t handle, uint64_t wait_ms, uint64_t animate) {}
 uint64_t scratch_scale(void) { return 0; }
 uint64_t scratch_open(uint64_t host, uint64_t width, uint64_t height, uint64_t decorated) { return 0; }
 void scratch_decorate(uint64_t handle, uint64_t decorated) {}
 void scratch_close(uint64_t handle) {}
 void scratch_control(uint64_t handle, uint64_t action) {}
 void scratch_cursor(uint64_t handle, uint64_t kind) {}
-uint64_t scratch_present(uint64_t handle, uint64_t elapsed_us) { return 0; }
+uint64_t scratch_present(uint64_t handle, uint64_t elapsed_us, uint64_t animate) { return 0; }
 uint64_t scratch_recovery(const char *title, uint64_t tn, const char *detail, uint64_t dn, uint64_t restore) { return 0; }
 #endif

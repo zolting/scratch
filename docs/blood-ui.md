@@ -23,6 +23,16 @@ SCRATCH_FILE="$demo/Studio.json" ./scratch
 - **⌥ ⌘ A** on Mac or **Ctrl+Alt+A** on Linux toggles [Chat](agent-turns.md#chat-alongside-a-note). Choose **Suggest edit in Chat** from a text block’s menu to request a rewrite. Click the mark on that block to compare versions.
 - **⌘ O** imports text or a Heynote document. **⇧ ⌘ I** inserts an image. **⇧ ⌥ ⌘ E** exports Heynote text.
 
+## Arrange blocks
+
+Hover a block header to bring its controls into focus. Pause over an icon to see its name. In narrow blocks, open **…** for the actions that don’t fit.
+
+- **Split right** or **Split below** adds an empty block and puts the cursor there. Drag a divider to resize the two sides. Double-click it to balance them.
+- **View block in full** fills the workspace with one block. Click the inward arrows or press **Escape** to return to the same layout. This works in stacked notes too.
+- **Float block** lifts a tile above its neighbors. Drag its header to move it, or its right or bottom edge to resize it. Press **Escape** during a drag to cancel. Click the overlapping rectangles again to dock it. If you expand a floating block, the first **Escape** returns it to its floating position and the second docks it.
+
+You can float one tile at a time. Floating and full view are temporary. Both use the original block, so your edits stay in the note. Choose **Stack blocks** from **…** to return to a single column.
+
 ## Liquid Glass on Mac
 
 Offscreen previews of the Nightfall demo show the [light workspace](images/blood-ui-light.png), [dark workspace](images/blood-ui-dark.png) and [command palette](images/blood-ui-palette.png). The native desktop backdrop and window buttons appear only in a live Mac window.
