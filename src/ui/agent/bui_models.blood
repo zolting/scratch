@@ -1,0 +1,362 @@
+namespace scratch
+
+// IDs belong to the CLI on this socket. Preserve the full route even when
+// OpenCode offers the same display name through multiple accounts.
+@derive(std.Json)
+priv struct ChatModel { id:str, name:str, provider:str="" }
+@derive(std.Json)
+priv struct ChatCatalog {
+    active:str=""
+    level:str=""
+    models:Vec<ChatModel>=[]
+    levels:Vec<str>=[]
+}
+@derive(std.Json)
+priv struct ChatPick { op:str="pick", provider:str="", model:str, effort:str }
+
+priv struct DraftModels {
+    target:str=""
+    model:str=""
+    name:str=""
+    effort:str=""
+    list:ChatCatalog=ChatCatalog {}
+    search:Vec<str>=[]
+    busy:bool=false
+    error:str=""
+}
+
+priv struct ChatChoice { slot:u64, index:u64, id:str, title:str, detail:str="", active:bool=false, favorite:bool=false }
+priv struct DraftPicker {
+    choices:Vec<ChatChoice>=[]
+    starred:bool=false
+    loading:bool=false
+    notice:str=""
+    mode:str=""
+    query:ui.TextField=ui.TextField {}
+    cursor:u64=0
+    scroll:f32=0.0
+}
+
+priv fn drafts_options(mut d:Drafts,event:std.json.Value,raw:str)->bool {
+    d.options.busy=false
+    d.options.error=ag_str(event,"error")
+    if !d.options.error.is_empty() { return true }
+    let list=std.json.decode<ChatCatalog>(raw) ?? return drafts_fail(mut d)
+    if list.models.len()>1024 { return drafts_fail(mut d) }
+    d.options.search.clear()
+    for row in list.models {
+        if row.id.is_empty() || row.id.len()>256 || row.name.len()>256 || row.provider!=d.origin { return drafts_fail(mut d) }
+        d.options.search.push(std.text.lower("${row.provider} ${row.name} ${row.id}"))
+    }
+    d.options.list=move list
+    true
+}
+
+priv fn drafts_catalog(mut d:Drafts,event:std.json.Value,raw:str)->bool {
+    if !d.models.busy { return false }
+    d.models.busy=false
+    d.models.target=""
+    d.models.error=ag_str(event,"error")
+    if !d.models.error.is_empty() { return true }
+    let catalog=std.json.decode<ChatCatalog>(raw) ?? return drafts_fail(mut d)
+    if catalog.models.len()>1024 || catalog.levels.len()>16 { return drafts_fail(mut d) }
+    let provider=ag_str(event,"provider")
+    if !provider.is_empty() { d.name=move provider; d.resumable=true; d.recoverable=false }
+    d.models.model=ag_str(event,"model")
+    d.models.effort=ag_str(event,"effort")
+    d.models.name=ag_str(event,"name")
+    for row in catalog.models {
+        if row.id.is_empty() || row.id.len()>256 || row.name.len()>256 { return drafts_fail(mut d) }
+        if row.id==catalog.active { d.models.name=row.name.clone() }
+    }
+    d.models.list=move catalog
+    true
+}
+
+priv fn drafts_model_request(mut d:Drafts,wire:str) needs {std.sys.Clock} {
+    if d.loading || d.failed || d.pending || d.starting_fresh || d.fd<0 || d.models.busy { return }
+    d.models.busy=true
+    d.models.error=""
+    d.until=std.sys.Clock.now()+30000000000
+    d.wire.push(wire)
+    d.wire.push("\n")
+}
+
+priv fn drafts_level(value:str)->str {
+    match value {
+        "xhigh" => "Extra high"
+        "" | "default" => "Effort"
+        _ => if value.byte(0)>=97 && value.byte(0)<=122 {"${std.text.upper(value[0..1])}${value[1..]}"} else {value.clone()}
+    }
+}
+
+priv fn drafts_title(d:Drafts)->str {
+    if d.turns.is_empty() { return "New chat" }
+    drafts_excerpt(d.turns[0].message.prompt.trim(),false,80).replace("\n"," ").replace("\r"," ")
+}
+
+priv fn drafts_discover(mut pane:DraftPane,refresh:bool) needs {std.sys.Clock} {
+    for d in mut pane.clients {
+        if d.fd<0 || d.failed || d.options.busy || d.origin.is_empty() { continue }
+        if !refresh && !d.options.list.models.is_empty() { continue }
+        if !d.pending && d.wire.is_empty() { d.until=std.sys.Clock.now()+30000000000 }
+        d.options.busy=true
+        d.options.error=""
+        d.wire.push("{\"op\":\"options\"}\n")
+    }
+}
+
+// Persist a display name as well as the exact CLI route. Favorites can
+// be used immediately, even before the first catalog has loaded.
+priv fn drafts_favorites(path:str)->Option<Vec<ChatModel>> needs {std.sys.Fs} {
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some([]) }
+    let raw=std.sys.Fs.read_text(path) ?? return .None
+    let rows=std.json.decode<Vec<ChatModel>>(raw) ?? return .None
+    for m in rows {
+        if m.id.is_empty() || m.id.len()>256 || m.name.len()>256 || m.provider.len()>32 { return .None }
+    }
+    .Some(move rows)
+}
+
+priv fn drafts_favorite(mut b:Bui,at:u64) needs {std.sys.Fs} {
+    let p=b.drafts.picker
+    if p.mode!="models" || at>=p.choices.len() { return }
+    let row=p.choices[at]
+    let path="${b.base}.model-favorites"
+    let items=drafts_favorites(path) ?? { b.notice="Couldn’t read favorite models."; return }
+    let next:Vec<ChatModel>=[]
+    if !row.favorite { next.push(ChatModel {provider:row.detail.clone(),id:row.id.clone(),name:row.title.clone()}) }
+    for item in items {
+        if item.provider!=row.detail || item.id!=row.id { next.push(item.clone()) }
+    }
+    if !bui_store_put(path,std.json.encode(next)) { b.notice="Couldn’t save favorite models."; return }
+    b.drafts.favorites=move next
+    drafts_choices(mut b.drafts,true)
+    drafts_picker_reveal(mut b.drafts,b.height)
+    drafts_picker_focus(mut b)
+}
+
+priv fn drafts_matches(words:Vec<str>,text:str)->bool {
+    for word in words { if !word.is_empty() && !text.contains(word) { return false } }
+    true
+}
+
+// One immutable row identity per hit. A slow CLI must not change which
+// model Enter selects when its results arrive above the current highlight.
+priv fn drafts_choices(mut pane:DraftPane,keep:bool=false) {
+    let p=std.mem.replace(mut pane.picker,DraftPicker {})
+    let previous:Option<ChatChoice>=if keep && p.cursor<p.choices.len() {.Some(p.choices[p.cursor].clone())} else {.None}
+    p.choices.clear()
+    p.loading=false
+    p.notice=""
+    p.cursor=0
+    if !keep { p.scroll=0.0 }
+    let query=std.text.lower(p.query.value.trim())
+    let words=query.split(" ")
+    let selected=pane.clients[pane.selected]
+    if p.mode=="models" {
+        for item in pane.favorites {
+            for slot in 0..pane.clients.len() {
+                let owner=pane.clients[slot]
+                if owner.origin!=item.provider { continue }
+                let active=item.provider==selected.name && item.id==if selected.models.model.is_empty() {owner.options.list.active} else {selected.models.model}
+                if drafts_matches(words,std.text.lower("${item.provider} ${item.name} ${item.id}")) {
+                    p.choices.push(ChatChoice {slot,index:0,id:item.id.clone(),title:item.name.clone(),detail:item.provider.clone(),active,favorite:true})
+                }
+            }
+        }
+    }
+    let pinned=p.choices.len()
+    let order=[0u64,2,3,1] // Show OpenCode’s potentially large catalog last.
+    for at in 0..pane.clients.len() {
+        let slot=if p.mode=="models" && pane.clients.len()==4 {order[at]} else {at}
+        let d=pane.clients[slot]
+        if p.mode=="agents" {
+            if d.fd<0 { continue }
+            if slot==pane.selected || !d.turns.is_empty() || !d.field.value.is_empty() || !d.attachment.is_empty() {
+                let title=if d.turns.is_empty() && !d.field.value.is_empty() {drafts_excerpt(d.field.value,false,80).replace("\n"," ")} else {drafts_title(d)}
+                if drafts_matches(words,std.text.lower(title)) {
+                    if slot==pane.selected { p.cursor=p.choices.len() }
+                    p.choices.push(ChatChoice {slot,index:0,id:d.index.current.clone(),title:move title,active:slot==pane.selected,detail:drafts_activity(d)})
+                }
+            }
+            for row in d.index.others {
+                if drafts_matches(words,std.text.lower(row.title)) {
+                    p.choices.push(ChatChoice {slot,index:1,id:row.id.clone(),title:row.title.clone(),detail:if row.draft {"Draft"} else {""}})
+                }
+            }
+            continue
+        }
+        let options=d.options
+        let provider=d.origin
+        if options.busy { p.loading=true }
+        if !options.error.is_empty() {
+            if !p.notice.is_empty() { p.notice.push(", ") }
+            p.notice.push(provider)
+        }
+        if p.starred { continue }
+        let current=if !selected.models.model.is_empty() {selected.models.model} else if !selected.models.list.active.is_empty() {selected.models.list.active} else {options.list.active}
+        for i in 0..options.search.len() {
+            if !drafts_matches(words,options.search[i]) { continue }
+            let model=options.list.models[i]
+            let pinned_here=for n in 0..pinned {
+                if p.choices[n].slot==slot && p.choices[n].id==model.id { break true }
+            } else { false }
+            if pinned_here { continue }
+            let active=provider==selected.name && model.id==current
+            if active && pinned==0 && query.is_empty() { p.cursor=p.choices.len() }
+            p.choices.push(ChatChoice {slot,index:i,id:model.id.clone(),title:model.name.clone(),detail:provider.clone(),active})
+        }
+    }
+    if previous is .Some(old) {
+        for i in 0..p.choices.len() {
+            if p.choices[i].slot==old.slot && p.choices[i].id==old.id { p.cursor=i; break }
+        }
+    }
+    pane.picker=move p
+}
+
+priv fn drafts_picker_count(pane:DraftPane)->u64 {
+    if pane.picker.mode=="effort" { return pane.clients[pane.selected].models.list.levels.len() }
+    pane.picker.choices.len()
+}
+
+priv fn drafts_picker_pitch(mode:str)->f32 {
+    if mode=="agents" || mode=="add" {36.0} else if mode=="effort" {32.0} else {42.0}
+}
+
+priv fn drafts_picker_view(pane:DraftPane,height:f32)->f32 {
+    let pitch=drafts_picker_pitch(pane.picker.mode)
+    let count=drafts_picker_count(pane)
+    let room=std.num.clamp<f32>(height-218.0,84.0,336.0)
+    if count==0 {96.0} else {std.num.min<f32>(room,count.to_f32()*pitch)}
+}
+
+priv fn drafts_picker_reveal(mut pane:DraftPane,height:f32) {
+    let view=drafts_picker_view(pane,height)
+    pane.picker.scroll=bui_lib_reveal(pane.picker.scroll,pane.picker.cursor,drafts_picker_pitch(pane.picker.mode),view)
+}
+
+priv fn drafts_picker_focus(mut b:Bui) {
+    b.editor.want=false
+    b.drafts.focus_when_ready=false
+    let parent=if b.drafts.ask.active { ui.key("root") } else {ui.key("root").child("workspace").child("drafts")}
+    b.focus=parent.child("place").child("picker").child("search").child("query")
+}
+
+priv fn drafts_pick_on(mut b:Bui,m:BMsg) needs {std.sys.Clock,std.sys.Fs} {
+    let k=b.drafts.selected
+    if (!b.drafts.open && !b.drafts.ask.active) || b.bridge.reconnecting { return }
+    if m.op=="drafts-picker-open" {
+        let d=b.drafts.clients[k]
+        if m.text=="add" {
+            if !b.drafts.ask.active || b.drafts.ask.waiting { return }
+            b.drafts.ask.sheet=""
+            b.drafts.picker=DraftPicker {mode:"add"}
+            ask_choices(mut b)
+            drafts_picker_focus(mut b)
+            return
+        }
+        if m.text!="agents" && ((b.drafts.review.is_some() && !b.drafts.ask.active) || d.pending || d.failed || d.loading || d.fd<0 || d.models.busy) { return }
+        b.drafts.ask.sheet=""
+        b.drafts.picker=DraftPicker {mode:m.text.clone()}
+        if m.text=="effort" {
+            if b.drafts.clients[k].models.list.levels.is_empty() {
+                drafts_model_request(mut b.drafts.clients[k],"{\"op\":\"models\"}")
+            }
+            let list=b.drafts.clients[k].models.list
+            for n in 0..list.levels.len() { if list.levels[n]==list.level { b.drafts.picker.cursor=n } }
+        } else {
+            if m.text=="models" {
+                b.drafts.favorites=drafts_favorites("${b.base}.model-favorites") ?? []
+                drafts_discover(mut b.drafts,false)
+            }
+            drafts_choices(mut b.drafts)
+            drafts_picker_focus(mut b)
+        }
+        drafts_picker_reveal(mut b.drafts,b.height)
+        return
+    }
+    if b.drafts.picker.mode.is_empty() { return }
+    let count=drafts_picker_count(b.drafts)
+    if (b.drafts.picker.mode=="models" || b.drafts.picker.mode=="add") && (m.op=="drafts-picker-choose" || m.op=="drafts-picker-favorite") &&
+        (m.i>=count || b.drafts.picker.choices[m.i].id!=m.text || b.drafts.picker.choices[m.i].detail!=m.value) { return }
+    let pitch=drafts_picker_pitch(b.drafts.picker.mode)
+    let view=drafts_picker_view(b.drafts,b.height)
+    match m.op {
+        "drafts-picker-favorite" => drafts_favorite(mut b,m.i)
+        "drafts-picker-star" => {
+            let at=b.drafts.picker.cursor
+            drafts_favorite(mut b,at)
+        }
+        "drafts-picker-starred" => {
+            b.drafts.picker.starred=!b.drafts.picker.starred
+            drafts_choices(mut b.drafts)
+            drafts_picker_focus(mut b)
+        }
+        "drafts-picker-query" => {
+            if bsr_change(mut b.drafts.picker.query,m) {
+                if b.drafts.picker.mode=="add" { ask_choices(mut b); return }
+                drafts_choices(mut b.drafts)
+                drafts_picker_reveal(mut b.drafts,b.height)
+            }
+        }
+        "drafts-picker-refresh" => {
+            drafts_discover(mut b.drafts,true)
+            drafts_choices(mut b.drafts,true)
+            drafts_picker_focus(mut b)
+        }
+        "drafts-picker-step" => {
+            if count==0 { return }
+            let at=b.drafts.picker.cursor
+            let next=if m.i==1 {(at+1)%count} else {(at+count-1)%count}
+            b.drafts.picker.cursor=next
+            b.drafts.picker.scroll=bui_lib_reveal(b.drafts.picker.scroll,next,pitch,view)
+        }
+        "drafts-picker-wheel" => {
+            b.drafts.picker.scroll=bui_lib_clamp(b.drafts.picker.scroll+bui_lib_unpack(m.i),count,pitch,view)
+        }
+        "drafts-picker-choose" | "drafts-picker-accept" => {
+            let p=b.drafts.picker
+            let at=if m.op=="drafts-picker-accept" {p.cursor} else {m.i}
+            if at>=count { return }
+            if p.mode=="add" {
+                let row=p.choices[at]
+                let index=ag_index(b.s.doc,row.id) ?? { b.drafts.picker.notice="This block moved or was deleted."; return }
+                if !row.active && b.s.doc.blocks[index].text.len()>16384 { b.drafts.picker.notice="Choose a block under 16 KiB."; return }
+                let msg=BMsg {op:"drafts-ask-ref",i:index,value:row.id.clone()}
+                b.drafts.picker=DraftPicker {}
+                b.focus=ask_prompt(k)
+                b.pending.push(move msg)
+                return
+            }
+            if p.mode=="agents" {
+                let row=p.choices[at]
+                let target=b.drafts.clients[row.slot]
+                if row.index!=0 && (target.pending || target.loading || target.models.busy || target.starting_fresh) {
+                    b.notice="Wait for that conversation to finish."
+                    return
+                }
+                b.pending.push(BMsg {op:"drafts-select",i:row.slot})
+                if row.index!=0 { b.pending.push(BMsg {op:"drafts-switch",j:row.slot,text:row.id.clone()}) }
+            } else {
+                let d=b.drafts.clients[k]
+                let level=p.mode=="effort"
+                let id=if level {d.models.list.active.clone()} else {p.choices[at].id.clone()}
+                let provider=if level {d.name.clone()} else {p.choices[at].detail.clone()}
+                let effort=if level {d.models.list.levels[at].clone()} else if provider==d.name && id==d.models.model {d.models.effort.clone()} else {""}
+                let target=if level {d.name.clone()} else {"$provider · ${p.choices[at].title}"}
+                let wire=std.json.encode(ChatPick {provider:move provider,model:move id,effort:move effort})
+                drafts_model_request(mut b.drafts.clients[k],wire)
+                b.drafts.clients[k].models.target=move target
+                b.focus=draft_input_id(b,k)
+            }
+            b.drafts.picker=DraftPicker {}
+        }
+        "drafts-picker-close" => {
+            b.drafts.picker=DraftPicker {}
+            if b.drafts.ask.active || b.drafts.review.is_none() { b.focus=draft_input_id(b,k) }
+        }
+        _ => ()
+    }
+}

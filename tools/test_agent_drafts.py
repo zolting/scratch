@@ -57,6 +57,8 @@ class Turn:
     """Runs the scenario in one prompt through a provider's own vocabulary."""
     def run(self, prompt, texts):
         log("prompt", texts)
+        if prompt.startswith("Earlier messages in this Scratch"):
+            prompt = texts[texts.index(prompt) + 1]
         self.begin()
         word = prompt.split()[0]
         if word == "crash":
@@ -89,6 +91,15 @@ class Turn:
             for message in source:
                 if self.is_stop(message):
                     return self.end("", "stopped")
+        if word == "reply":
+            body = prompt.split("\n\n")[0][6:]
+            self.say(body[:12])
+            time.sleep(0.1)
+            self.say(body[12:])
+            return self.end("", "done")
+        if word == "bulk":
+            self.say(json.dumps(dict(kind="edit", answer="x" + "\n" * int(prompt.split()[1]))))
+            return self.end("", "done")
         if word == "limit":
             return self.end("You have hit your usage limit.", "error")
         if word == "signin":
@@ -133,6 +144,11 @@ def codex():
             continue
         if method == "config/read":
             result = dict(config=dict(mcp_servers=dict(theirs=dict(command="x"))))
+        elif method == "model/list":
+            result = dict(data=[dict(model="hidden", hidden=True)], nextCursor="more")
+            if params.get("cursor") == "more":
+                result = dict(data=[dict(model="studio/one", displayName="One", isDefault=True,
+                                         supportedReasoningEfforts=[dict(reasoningEffort="low"), dict(reasoningEffort="high")])])
         elif method == "thread/start":
             log("open", params)
             thread = "th-%d" % time.time_ns()
@@ -148,6 +164,7 @@ def codex():
         elif method == "mcpServerStatus/list":
             result = dict(data=[dict(name="theirs", tools=dict(run={}) if setup.get("tools") else {})])
         elif method == "turn/start":
+            log("turn", params)
             if setup.get("reject"):
                 out(dict(id=request["id"], error=dict(message="Unauthorized")))
                 continue
@@ -189,7 +206,8 @@ def claude():
                      subtype="success" if how == "done" else "error_during_execution"))
     for message in source:
         if message["type"] == "control_request":
-            out(dict(type="control_response", response=dict(subtype="success", request_id=message["request_id"])))
+            models=[dict(value="one", resolvedModel="studio-one", displayName="One", supportedEffortLevels=["high"])]
+            out(dict(type="control_response", response=dict(subtype="success", request_id=message["request_id"], response=dict(models=models))))
         elif message["type"] == "user":
             (sessions / session).touch()
             texts = [p["text"] for p in message["message"]["content"]]
@@ -197,10 +215,12 @@ def claude():
 
 def acp():
     session, model, mode = None, setup.get("model", "gemini-4"), setup.get("mode", "default")
+    effort = ""
     models = setup.get("models", ["claude-x", "gemini-orchestrator", "gemini-4"])
     def options():
         names = {"gemini-4": "Gemini 4", "claude-x": "Claude", "gemini-orchestrator": "Orchestrator"}
         return [dict(id="model", currentValue=model, options=[dict(value=m, name=names[m]) for m in models]),
+                dict(id="effort", currentValue=effort, options=[dict(value="high", name="High")]),
                 dict(id="mode", currentValue=mode)]
     class T(Turn):
         def update(self, kind, **rest):
@@ -241,7 +261,10 @@ def acp():
         elif method == "session/set_config_option":
             log("config", params)
             if params["configId"] == "model":
-                model = params["value"]
+                if not setup.get("ignore"):
+                    model = params["value"]
+            elif params["configId"] == "effort":
+                effort = params["value"]
             else:
                 mode = params["value"]
             result = dict(configOptions=options())
@@ -368,6 +391,176 @@ class BridgeTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("a provider outlived its conversation")
 
+    def test_one_thread_four_switches_and_incremental_history(self):
+        process, clients = self.start()
+        for client in clients.values():
+            self.assertEqual(client.event(), READY)
+            client.send(op="options")
+        for name, client in clients.items():
+            catalog = client.event()
+            self.assertEqual(catalog["kind"], "options")
+            self.assertTrue(catalog["models"])
+            self.assertEqual(self.log(name, "prompt"), [])
+        chat = clients["codex"]
+        routes = [("Codex", "studio/one"), ("Claude", "studio-one"), ("Gemini", "gemini-4"),
+                  ("OpenCode", "claude-x"), ("Codex", "studio/one")]
+        for i, (provider, model) in enumerate(routes, 1):
+            chat.send(op="pick", provider=provider, model=model, effort="high")
+            picked = chat.event()
+            self.assertEqual((picked["provider"], picked["model"]), (provider, model))
+            reply = chat.ask(i, f"prompt {i}", "attachment-only" if i == 1 else "",
+                             provider=provider, model=model, effort="high", context="private note uid")
+            self.assertEqual(reply["kind"], "done")
+            if i == 1:
+                session = self.saved("codex")["session"]
+            if i == 4:
+                self.leave(process, *clients.values())
+                process, chat = self.one()
+                events = chat.until("ready")
+                self.assertEqual(events[-1]["provider"], "OpenCode")
+                self.assertEqual([v.get("provider", "Codex") for v in events[:-1]],
+                                 [route[0] for route in routes[:4]])
+        self.assertEqual(self.saved("codex")["session"], session)
+        last = self.log("codex", "prompt")[-1]
+        self.assertEqual(last[-1], "prompt 5")
+        rows = json.loads(last[0].split("\n", 1)[1])
+        self.assertEqual([row["user"] for row in rows], ["prompt 2", "prompt 3", "prompt 4"])
+        self.assertEqual([row["provider"] for row in rows], ["Claude", "Gemini", "OpenCode"])
+        for name in ("claude", "gemini", "opencode"):
+            sent = json.dumps(self.log(name, "prompt"))
+            self.assertNotIn("attachment-only", sent)
+            self.assertNotIn("private note uid", sent)
+        chat.ask(6, "next", model="studio/one", effort="high")
+        self.assertEqual(self.log("codex", "prompt")[-1], ["next"])
+        self.leave(process, chat)
+
+    def test_conversations_keep_independent_drafts_and_sessions(self):
+        process, chat = self.one()
+        chat.event()
+        chat.ask(1, "Book title")
+        original = self.saved("codex")["session"]
+        draft = dict(prompt="Half a sentence", attachment="my snapshot", context="local")
+        chat.send(op="switch", id="new", draft=draft)
+        self.assertEqual(chat.event()["kind"], "switched")
+        ready = chat.event()
+        self.assertEqual(ready["prompt"], "")
+        self.assertEqual(ready["others"], [dict(id="initial", title="Book title", draft=True)])
+        chat.ask(1, "Separate")
+        self.assertEqual(self.log("codex", "prompt")[-1], ["Separate"])
+        self.leave(process, chat)
+        process, chat = self.one()
+        self.assertEqual(chat.event()["prompt"], "Separate")
+        self.assertEqual(chat.event()["current"], ready["current"])
+        chat.send(op="switch", id="../codex", draft=draft)
+        self.assertEqual(chat.event()["kind"], "switch-failed")
+        chat.send(op="switch", id="initial", draft=dict(draft, prompt="Another"))
+        self.assertEqual(chat.event()["kind"], "switched")
+        self.assertEqual(chat.event()["prompt"], "Book title")
+        back = chat.event()
+        self.assertEqual({k: back[k] for k in draft}, draft)
+        self.assertEqual(back["others"][0]["title"], "Separate")
+        chat.ask(2, "Continue")
+        self.assertEqual(self.saved("codex")["session"], original)
+        self.assertEqual(self.log("codex", "prompt")[-1], ["Continue"])
+        self.leave(process, chat)
+
+    def test_declined_provider_pick_preserves_route_and_does_not_send(self):
+        process, chat = self.one()
+        chat.event()
+        chat.ask(1, "Original")
+        chat.send(op="draft", prompt="Wait")
+        chat.send(op="pick", provider="Claude", model="unknown", effort="")
+        self.assertIn("available", chat.event()["error"])
+        self.assertEqual(self.saved("codex")["provider"], "codex")
+        self.assertEqual(self.log("claude", "prompt"), [])
+        self.assertEqual(len(self.log("codex", "prompt")), 1)
+        self.leave(process, chat)
+        process, chat = self.one()
+        self.assertEqual(chat.until("ready")[-1]["prompt"], "Wait")
+        self.leave(process, chat)
+
+    def test_legacy_thread_and_session_survive_a_switch(self):
+        process, chat = self.one()
+        chat.event()
+        chat.ask(1, "Legacy", "Not part of the transcript")
+        self.leave(process, chat)
+        data = self.saved("codex")
+        legacy = dict(version=1, session=data["session"], lost=False, turns=data["turns"])
+        del legacy["turns"][0]["provider"]
+        (self.folder("codex") / "conversation.json").write_text(json.dumps(legacy))
+        process, chat = self.one()
+        chat.until("ready")
+        chat.send(op="pick", provider="Claude", model="studio-one", effort="")
+        self.assertEqual(chat.event()["provider"], "Claude")
+        chat.ask(2, "Continue", provider="Claude", model="studio-one")
+        self.assertEqual(self.saved("codex")["others"]["codex"]["session"], legacy["session"])
+        transcript = self.log("claude", "prompt")[0][0]
+        self.assertIn("Legacy", transcript)
+        self.assertNotIn("Not part of the transcript", transcript)
+        self.leave(process, chat)
+
+    def test_history_budget_prioritizes_recent_replies_and_excludes_incomplete_work(self):
+        def turn(answer, status="done"):
+            return dict(provider="codex", prompt="Hello", answer=answer, status=status)
+        turns = [turn("old" * 8000), turn("stopped text", "stopped"), turn("broken", "failed"),
+                 turn("夜" * 500), turn("most recent")]
+        history = agent_drafts.missed_history(turns, 0, limit=4096)
+        self.assertLessEqual(len(history.encode()), 4096)
+        self.assertNotIn("stopped text", history)
+        self.assertNotIn("broken", history)
+        self.assertEqual([t["reply"] for t in json.loads(history)[-2:]], ["夜" * 500, "most recent"])
+        self.assertEqual(agent_drafts.missed_history(turns, len(turns)), "")
+
+    def test_live_catalog_pick_and_resume(self):
+        process, clients = self.start()
+        wanted = dict(codex="studio/one", claude="studio-one", gemini="gemini-4", opencode="claude-x")
+        for name, client in clients.items():
+            self.assertEqual(client.event(), READY)
+            client.send(op="models")
+            catalog = client.event()
+            ids = [row["id"] for row in catalog["models"]]
+            self.assertIn(wanted[name], ids)
+            self.assertNotIn("hidden", ids)
+            if name == "gemini":
+                self.assertEqual(ids, ["gemini-4"])
+            client.send(op="pick", model=wanted[name], effort="high")
+            choice = client.event()
+            self.assertEqual(choice["level"], "high")
+            self.assertEqual(self.log(name, "prompt"), [])
+            reply = client.ask(1, "Hello", model=wanted[name], effort="high")
+            self.assertEqual((reply["kind"], reply["used"], reply["level"]), ("done", wanted[name], "high"))
+            self.assertEqual(len(self.log(name, "prompt")), 1)
+        turn = self.log("codex", "turn")[0]
+        self.assertEqual((turn["model"], turn["effort"]), ("studio/one", "high"))
+        args = self.log("claude", "start")[-1]["args"]
+        self.assertEqual(args[args.index("--model")+1], "studio-one")
+        self.assertEqual(args[args.index("--effort")+1], "high")
+        self.assertEqual([x["value"] for x in self.log("opencode", "config")], ["claude-x", "high"])
+        self.leave(process, *clients.values())
+        process, clients = self.start()
+        for name, client in clients.items():
+            self.assertEqual(client.event()["used"], wanted[name])
+            ready = client.event()
+            self.assertEqual((ready["model"], ready["effort"]), (wanted[name], "high"))
+            session = self.saved(name)["session"]
+            self.assertEqual(client.ask(2, "Again", model=wanted[name], effort="high")["kind"], "done")
+            self.assertEqual(self.saved(name)["session"], session)
+        self.leave(process, *clients.values())
+
+    def test_refused_selection_never_changes_the_saved_model(self):
+        self.setup_fake("opencode", ignore=True)
+        process, client = self.one("opencode")
+        client.event()
+        client.send(op="pick", model="gemini-4", effort="high")
+        self.assertEqual(client.event()["active"], "gemini-4")
+        for model, effort in [("claude-x", ""), ("bad", ""), ("gemini-4", "bogus")]:
+            client.send(op="pick", model=model, effort=effort)
+            self.assertIn("available", client.event()["error"])
+        self.assertEqual(client.ask(1, "Oops", model="claude-x")["kind"], "failed")
+        self.assertEqual(self.log("opencode", "prompt"), [])
+        self.assertEqual(client.ask(2, "Hello", model="gemini-4", effort="high")["kind"], "done")
+        self.leave(process, client)
+
     def test_every_provider_streams_continues_and_resumes_exactly(self):
         process, clients = self.start()
         for name, client in clients.items():
@@ -378,6 +571,8 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(events[0], {"kind": "started", "number": 1, "answer": "", "error": ""})
                 self.assertEqual({e["kind"] for e in events[1:-1]}, {"partial"})
                 self.assertEqual(events[1]["answer"], "Echo ")
+                if name in ("gemini", "opencode"):
+                    self.assertEqual(events[-1].pop("used"), "gemini-4")
                 self.assertEqual(events[-1], {"kind": "done", "number": 1, "answer": "Echo First /draft", "error": "", "resumable": True})
                 self.assertEqual(client.ask(2, "Second")["answer"], "Echo Second")
                 self.assertEqual(len(self.log(name, "start")), 1)
@@ -386,7 +581,10 @@ class BridgeTests(unittest.TestCase):
         for name, client in clients.items():
             with self.subTest(name):
                 session = self.saved(name)["session"]
-                self.assertEqual(client.event(), {
+                first = client.event()
+                if name in ("gemini", "opencode"):
+                    self.assertEqual(first.pop("used"), "gemini-4")
+                self.assertEqual(first, {
                     "kind": "history", "number": 1, "prompt": "First /draft", "attachment": "Source · 夜",
                     "context": "block 7, private", "answer": "Echo First /draft", "error": ""})
                 self.assertEqual(client.event()["number"], 2)
@@ -472,7 +670,10 @@ class BridgeTests(unittest.TestCase):
             with self.subTest(name):
                 began = time.monotonic()
                 client.send(op="stop", number=1)
-                self.assertEqual(client.finish(), {"kind": "stopped", "number": 1, "answer": "So far", "error": "", "resumable": True})
+                stopped = client.finish()
+                if name in ("gemini", "opencode"):
+                    self.assertEqual(stopped.pop("used"), "gemini-4")
+                self.assertEqual(stopped, {"kind": "stopped", "number": 1, "answer": "So far", "error": "", "resumable": True})
                 self.assertLess(time.monotonic() - began, 2)
                 client.send(op="stop", number=1)  # late and harmless
                 self.assertEqual(client.ask(2, "Next")["answer"], "Echo Next")
@@ -530,6 +731,118 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(client.event()["decision"], "dismissed")
         self.assertEqual(client.event(), READY)
         self.assertEqual(len(self.log("gemini", "prompt")), 1)
+        self.leave(process, client)
+
+    def test_block_ask_shares_only_text_and_keeps_its_result(self):
+        local = json.dumps(dict(
+            ask=True, note="private-note", block="private-id", title="private-title", index=3, lang="JSON",
+            metadata="private-meta", start=4, end=9, prefix="private-before", suffix="private-after",
+            label="private-label", refs=[dict(block="private-ref", label="private-name", lang="Markdown",
+                                              text="Reference 夜", metadata="private-more")]))
+        replies = [dict(kind="new", language="csv", summary="Longest first", answer="a,b\n1,2\n"),
+                   dict(kind="edit", language="JSON", answer="  [1]\n"), dict(kind="answer", answer="Two.")]
+        want = [dict(result="new", language="CSV", summary="Longest first", answer="a,b\n1,2\n"),
+                dict(result="edit", language="", summary="", answer="  [1]\n"),
+                dict(result="answer", language="", summary="", answer="Two.")]
+        choices = ["applied", "dismissed", "applied"]
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.event()
+                for i, reply in enumerate(replies, 1):
+                    client.prompt(i, "reply " + json.dumps(reply), "Origin text", context=local)
+                    events = client.until("done", "failed")
+                    self.assertEqual([e["kind"] for e in events], ["started", "done"], "raw JSON is never shown")
+                    self.assertEqual({k: events[-1][k] for k in want[0]}, want[i - 1])
+                    client.send(op="decision", number=i, context=local, decision=choices[i - 1])
+                sent = self.log(name, "prompt")[0]
+                self.assertNotIn("private", json.dumps(sent))
+                self.assertIn("the selected passage", str(sent))
+                self.assertEqual(sent[-2:], ["Selected passage from the origin block (JSON). Text follows.\nOrigin text",
+                                             "Read-only reference 1 (Markdown). Text follows.\nReference 夜"])
+                # An ordinary message in the same chat keeps the old protocol.
+                self.assertNotIn("result", client.ask(4, "Plain"))
+        chat = clients["codex"]
+        chat.send(op="pick", provider="Claude", model="studio-one", effort="")
+        self.assertEqual(chat.event()["provider"], "Claude")
+        self.assertEqual(chat.ask(5, "Continue", provider="Claude", model="studio-one")["kind"], "done")
+        rows = json.loads(self.log("claude", "prompt")[-1][0].split("\n", 1)[1])
+        self.assertEqual([row.get("result") for row in rows], ["new", "edit", "answer", None])
+        self.assertEqual((rows[0]["language"], rows[0]["reply"]), ("CSV", "a,b\n1,2\n"))
+        self.assertNotIn("Reference", json.dumps(rows))
+        self.assertNotIn("Origin text", json.dumps(rows))
+        self.leave(process, *clients.values())
+        process, chat = self.one()
+        events = chat.until("ready")
+        self.assertEqual([{k: e[k] for k in want[0]} for e in events[:3]], want)
+        self.assertEqual([e.get("decision") for e in events[:4]], choices + [None])
+        self.assertEqual((events[-1]["provider"], events[-1]["model"]), ("Claude", "studio-one"))
+        self.leave(process, chat)
+
+    def test_new_conversation_keeps_the_model_and_shares_no_history(self):
+        process, chat = self.one()
+        chat.event()
+        chat.send(op="pick", provider="Claude", model="studio-one", effort="high")
+        chat.event()
+        chat.ask(1, "Earlier", provider="Claude", model="studio-one", effort="high")
+        chat.send(op="switch", id="new", draft=dict(prompt="", attachment="", context=""))
+        self.assertEqual(chat.event()["kind"], "switched")
+        ready = chat.event()
+        self.assertEqual((ready["provider"], ready["model"], ready["effort"]), ("Claude", "studio-one", "high"))
+        self.assertRegex(ready["current"], "^[0-9a-f]{32}$")
+        ask = json.dumps(dict(ask=True, lang="Text", end=0, refs=[]))
+        reply = chat.ask(1, 'reply {"kind":"answer","answer":"Yes"}', context=ask,
+                         provider="Claude", model="studio-one", effort="high")
+        self.assertEqual((reply["result"], reply["answer"]), ("answer", "Yes"))
+        sent = self.log("claude", "prompt")[-1]
+        self.assertNotIn("Earlier", json.dumps(sent))
+        self.assertEqual(sent[-1], "Origin block (Text). It is empty.")
+        self.leave(process, chat)
+
+    def test_incomplete_ask_never_shows_or_offers_partial_json(self):
+        ask = json.dumps(dict(ask=True, lang="Text", refs=[]))
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.event()
+                client.prompt(1, "wait", "Text", context=ask)
+                self.assertEqual(client.event()["kind"], "started")
+                time.sleep(0.2)
+                client.send(op="stop", number=1)
+                stopped = client.event()
+                self.assertEqual((stopped["kind"], stopped["answer"]), ("stopped", ""))
+                self.assertNotIn("result", stopped)
+                self.assertEqual(client.ask(2, "Continue", "Text", context=ask)["result"], "answer")
+        chat = clients["codex"]
+        for number, refs in enumerate(("x", [1], [dict(lang="Text")], [dict(lang=1, text="x")]), 3):
+            bad = chat.ask(number, "Hi", "Text", context=json.dumps(dict(ask=True, lang="Text", refs=refs)))
+            self.assertIn("Nothing was sent", bad["error"])
+        large = json.dumps(dict(ask=True, lang="Text", refs=[dict(lang="Text", text="x" * 16384)]))
+        self.assertIn("16 KiB", chat.ask(7, "Hi", "Text", context=large)["error"])
+        self.assertEqual(len(self.log("codex", "prompt")), 2)
+        self.leave(process, *clients.values())
+
+    def test_ask_size_limit_applies_to_the_decoded_answer(self):
+        ask = json.dumps(dict(ask=True, lang="Text", refs=[]))
+        process, clients = self.start()
+        for name, client in clients.items():
+            with self.subTest(name):
+                client.event()
+                fits = client.ask(1, "bulk 65535", "Text", context=ask)  # 128 KiB while escaped
+                self.assertEqual((fits["kind"], fits["result"], len(fits["answer"])), ("done", "edit", 65536))
+                client.prompt(1, "bulk 65535", "Text", context=ask)
+                self.assertEqual(client.finish(), fits, "a repeated message gets the same result")
+                cut = client.ask(2, "bulk 65536", "Text", context=ask)
+                self.assertEqual((cut["kind"], len(cut["answer"])), ("failed", 65536))
+                self.assertNotIn("result", cut, "a cut edit can never be applied")
+                self.assertEqual(client.ask(3, "bulk 200000", "Text", context=ask)["answer"], "")
+                self.assertNotIn("result", self.saved(name)["turns"][2])
+        self.leave(process, *clients.values())
+        data = self.saved("codex")
+        data["turns"][0]["result"] = "run"
+        (self.folder("codex") / "conversation.json").write_text(json.dumps(data))
+        process, client = self.one("codex")
+        self.assertIn("can’t be read", client.event()["error"])
         self.leave(process, client)
 
     def test_explicit_recovery_resumes_exact_id_without_replay(self):
@@ -866,6 +1179,24 @@ class BridgeTests(unittest.TestCase):
 
 
 class TextTests(unittest.TestCase):
+    def test_structured_replies_normalize_or_become_plain_answers(self):
+        def read(raw):
+            answer, fields = agent_drafts.ask_result(raw)
+            return fields["result"], fields["language"], fields["summary"], answer
+        edit = json.dumps(dict(kind="edit", answer="```\nx\n```\n"))
+        for raw in (edit, f"```json\n{edit}\n```", f" I’ll fix that.{edit}\n", f"Here:\n```json\n{edit}\n```"):
+            self.assertEqual(read(raw), ("edit", "", "", "```\nx\n```\n"), raw)
+        self.assertEqual(read('{"answer":"a\nb","language":"TSV","kind":"new","summary":7}'), ("new", "Text", "", "a\nb"))
+        self.assertEqual(read('{"kind":"new","language":"c++","answer":"\\ud83c\\u0000"}'), ("new", "C++", "", "\ufffd\ufffd"))
+        self.assertEqual(read('{"kind":["edit"],"answer":"x"}'), ("answer", "", "", "x"))
+        # An empty reply would close the chat in Scratch.
+        self.assertEqual(read('{"kind":"edit","summary":"Cut it","answer":""}'), ("answer", "", "", "Cut it"))
+        self.assertTrue(read('{"kind":"edit","answer":" "}')[3].strip())
+        for raw in ("Plain.", "[1]", "{}", '{"kind":"edit"}', '{"kind":"edit","answer":1}', edit[:-1],
+                    edit + " is what the block says", edit + edit, "[" * 100000, '{"kind":' + "[" * 100000):
+            self.assertEqual(read(raw), ("answer", "", "", raw), raw[:80])
+        self.assertEqual(len(read(json.dumps(dict(kind="answer", answer="x", summary="夜" * 2000)))[2].encode()), 2046)
+
     def test_clean_joins_split_surrogates_and_replaces_strays(self):
         self.assertEqual(agent_drafts.clean("\ud83c\udf19 \ud83c"), "🌙 \ufffd")
 

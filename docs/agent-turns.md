@@ -1,23 +1,43 @@
 # Conversations and turns in Scratch
 
+## Ask from a block
+
+Click **Ask** in the active block header, choose **Ask about this block** in the command palette, or press **⌘J** on Mac or **Ctrl+J** on Linux. Select text first to share just that passage. For a rendered passage that Scratch cannot match to a unique source range, switch to the source editor and select it there.
+
+- Click the target to inspect the text. Use **+** to find read-only references in the same note. In Ask, press Shift-⌘R to find a reference, Shift-⌘I to check what you’re sharing, Shift-⌘M to choose a model or Shift-⌘H to review earlier exchanges in a reply. Use Ctrl in place of ⌘ on Linux. The origin can contain up to 32 KiB of text. References and local context together have a 16 KiB limit. Image blocks and embedded images are excluded.
+- Choose the model below your question. Return sends, Shift-Return starts a line, and Escape closes the current menu or Ask. A standalone question starts a fresh conversation. Reopen Ask with the same selection to resume an unsent question. Chat also keeps the draft once the conversation opens.
+- Keep typing. The block header and its Outline entry show activity. Open the result when you want to review it. Closing review reveals the previously pinned reference. In a narrow window, use **Back to note**.
+- **Reply** continues the conversation. Check the included exchanges and the copies you’re about to send, particularly after a model change. A message can quote an earlier attachment.
+- Read an answer, compare a proposed edit, or preview a new block. **Add below** puts the new block immediately after its source. **Tile beside** also splits the view. Scratch never inserts a reply on arrival.
+
+If you changed the same passage while reviewing, compare again. If a read-only reference changed, check the earlier and current copies before deciding whether to ask again. Calculated results reflect the inputs in the note and cannot establish whether a supplier’s terms are still valid.
+
 ## Chat alongside a note
 
-Open **Chat** in the toolbar or command palette, or press ⌥⌘A on Mac or Ctrl+Alt+A on Linux. In a narrow window, use **Back to note** to switch between writing and reading. Closing the pane leaves the conversation running. A dot beside a name signals activity or a new reply. Press Escape in the composer to return to the note.
+Open **Chat** in the toolbar or command palette, or press ⌥⌘A on Mac or Ctrl+Alt+A on Linux. In a narrow window, use **Back to note** to switch between writing and reading. Closing the pane leaves the conversation running. A dot next to the conversation menu signals activity or a new reply. Press Escape in the composer to return to the note.
 
-1. Choose **Codex**, **OpenCode**, **Claude** or **Gemini**. Install and sign in to the corresponding command first. Scratch looks for `codex`, `opencode`, `claude` or Antigravity’s `agy`. OpenCode and Gemini use ACP. Codex uses its app server and Claude Code uses its streaming CLI.
-2. Press Enter to send or Shift-Enter for a new line. Scratch saves unfinished messages with the conversation. To share text, click **Attach block** and check the preview before sending. Choose **Back to chat** to read the reply with the attachment still selected. You can keep editing the note. The attachment stays as it was when you picked it.
-3. Choose **Copy** or **Insert after block** to bring an answer into your work. The inserted block is editable. Undo removes that insertion in one step.
-4. A follow-up stays in that provider’s conversation. Each new message starts with no attachment. **Previous** and **Next** revisit individual turns. Choose **Stop** to interrupt one provider. Other providers keep working.
-5. **Start fresh** puts the current transcript aside locally. It doesn’t erase the provider’s copy. If Scratch can’t confirm delivery or resume the same session, it won’t silently retry or send old messages into a new conversation.
+1. Choose a model beside the send button. Search all installed providers by name, model or full ID. Scratch looks for Codex (`codex`), Claude Code (`claude`), Gemini (Antigravity’s `agy`) and OpenCode (`opencode`). Sign in using the corresponding CLI. OpenCode and Gemini use ACP. Codex uses its app server and Claude Code uses its streaming CLI.
+2. Press Enter to send or Shift-Enter for a new line. **Attach block** pins a copy of the text. Choose **Back to chat** to keep writing with the attachment selected. Later edits stay in the note.
+3. Switch models at any point between replies. You can ask Claude to revise a sentence from Codex, get a second opinion from Gemini and return to Codex. Your draft, selected attachment and place in the conversation stay put. The effort menu shows the options for the chosen model when available.
+4. Scroll up while a reply arrives to pause automatic scrolling. Choose **Stop** to interrupt a reply. **Copy** and **Insert after block** work on earlier answers too. Undo removes an insertion in one step.
+5. Use **+** to start a separate conversation. Click the title to search history and reopen an earlier chat with its own unfinished message. The first message supplies the title. Older chats from before this change remain separate.
 
-**Privacy and storage.** Chat uses your own signed-in CLI and its usage allowance. Scratch passes the message and any attached copy as text. You don’t need to enable incoming agent connections. Use a trusted CLI and share only material you are comfortable sending to its provider. Account policy and provider retention still apply. The [helper](../tools/agent_drafts.py) keeps unencrypted chat history, including attachments, under the library’s `.agents/` directory. Each provider has its own conversation for the library, shared across notes. Quitting stops active work.
+### Favorite models
 
-**Limits.** Each conversation has up to 64 turns. A prompt can use 4 KiB, an attachment 32 KiB and an answer 64 KiB. Attachments support nonempty text blocks without images.
+Click the star beside a model or press ⌘D on macOS or Ctrl+D on Linux to star the highlighted model. Favorites appear first across chats in the same library. Choose **Favorites** to filter the picker, or click a filled star to remove it. Each star belongs to the exact provider and model ID. Starring a model leaves the next recipient unchanged.
+
+## What a provider receives
+
+Opening the model picker may start local CLIs and create empty sessions. Choosing a model sends no message. On Send, Scratch includes your message and any text explicitly attached to it. A provider joining an existing chat also receives recent completed exchanges, including what you wrote and what other agents replied. Returning to a provider resumes its exact session and supplies the exchanges it missed. Scratch budgets 96 KiB for this history, prioritizing recent exchanges. Earlier attachment bodies, hidden metadata, failed turns, unsent drafts and unshared edits are excluded. Replies can quote or reproduce attached text. Start a separate conversation before changing providers if that material should stay private.
+
+The provider and model on each answer reflect what the CLI requested or reported. OpenCode can route a model through several accounts, so its model ID includes the route. The service may route requests internally without reporting the change. If delivery is uncertain, Scratch won’t retry the message automatically.
+
+**Storage and limits.** Scratch uses your signed-in CLI and its usage allowance. You don’t need to enable incoming agent connections. Account policy and provider retention still apply. The [helper](../tools/agent_drafts.py) keeps unencrypted chat history, including attachments, under the library’s `.agents/` directory. Quitting stops active work. Each conversation can hold 64 turns. The limits are 8 KiB for a prompt, 32 KiB for a text attachment without images and 64 KiB for an answer.
 
 ## Review a rewrite while you work
 
 1. Click inside a text block. Choose **Suggest edit in Chat** from its menu or **Suggest edit** in Chat. Describe the change, then send. The preview shows exactly which copy you attached. You can keep writing in that block or anywhere else.
-2. A mark in the block header shows who is working. Click the mark to read the reply. If several agents have drafts, the count shows how many others are available. Each provider keeps its own conversation. A newer rewrite from the same provider takes the previous suggestion’s place.
+2. A mark in the block header shows who is working. Click the mark to read the reply. If several agents have drafts, the count shows how many others are available. A newer rewrite of that block in the same chat takes the previous suggestion’s place. The original author stays on each reply.
 3. Choose **Compare** in Chat or click the draft mark. **Draft** shows the complete replacement. **Yours** shows your text when you opened the comparison. **Changes** groups nearby changes into short excerpts. Open the full draft before applying it.
 4. If you edited the block after sharing it, **Shared** shows what the provider saw. **Ask … to keep my edits** prepares a follow-up with your current text. You can edit that message or cancel it. Nothing leaves Scratch until you send.
 5. **Keep mine** removes the mark. **Apply draft** or **Replace my text** changes just that block, in one undo step. If you type there during review, choose **Compare again**. You can revisit the latest suggestion in the conversation after dismissing or undoing it.
@@ -30,7 +50,7 @@ An agent with [permission to propose](control.md) can place a proposal on a bloc
 
 ## Verify the integration
 
-Build from the repository root with `blood build --release -o scratch`. A development build uses Python 3 and the adjacent `tools/agent_drafts.py`. Releases include the helper and its runtime. Normal app launches start the helper only when you open Chat.
+Build from the repository root with `blood build --release -o scratch`. A development build uses Python 3 and the adjacent `tools/agent_drafts.py`. Releases include the helper and its runtime. Normal app launches start the helper only when you use Ask or open Chat.
 
 The [offline editor tests](../src/ui/agent/bui_drafts_tests.blood) and [provider fixtures](../tools/test_agent_drafts.py) require no sign-in. Run `./scratch --ui-stress --drafts` to measure note edits through offscreen submission with chat open.
 
@@ -38,7 +58,7 @@ Run `python3 tools/agent_drafts.py --provider gemini --proof /tmp/scratch-gemini
 
 ## Design notes
 
-The rest of this document describes the [Paper walkthrough](agent-workspaces.md), including proposed capabilities beyond the features above.
+The following [early Paper walkthrough](agent-workspaces.md) explores separate participant workspaces. The shared transcript described above supersedes its provider-specific conversation and disclosure rules for Chat.
 
 ## What Reply means
 

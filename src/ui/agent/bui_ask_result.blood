@@ -1,0 +1,319 @@
+namespace scratch
+
+// Review for answers and new blocks. The origin and every shared source are
+// looked up by identity each time. Nothing here retargets by position, focus
+// or matching text, and nothing runs the proposed content.
+priv struct AskPlace { at:Option<u64> = .None, why:str="" }
+
+/// One shared passage as it was sent, and the block it came from as it is now.
+priv struct AskEvidence {
+    label:str
+    lang:str
+    sent:str
+    now:str=""
+    now_lang:str=""
+    here:bool=false
+    changed:bool=false
+}
+
+/// A slice of a long text, cut at line ends where possible.
+@derive(Copy)
+priv struct AskPage { start:u64, end:u64, line:u64, pages:u64 }
+
+// The review stays in mode "result" for the shell. What it shows, the result,
+// the shared text or a comparison, rides in the high part of its page number.
+const ASK_VIEW:u64 = 65536
+const ASK_PAGE_LINES:u64 = 160
+const ASK_PAGE_BYTES:u64 = 12288
+
+priv fn ask_result_view(r:DraftReview)->str {
+    match r.page/ASK_VIEW { 1 => "sent", 2 => "changes", _ => "result" }
+}
+
+priv fn ask_result_place(doc:Document,src:DraftSource,sent:str)->AskPlace {
+    let same=if doc.uid is .Some(id) {id==src.note} else {false}
+    if !same || src.note.is_empty() || src.block.is_empty() { return AskPlace {why:"note"} }
+    let at:Option<u64> = .None
+    for i in 0..doc.blocks.len() {
+        let hit=if doc.blocks[i].uid is .Some(id) {id==src.block} else {false}
+        if !hit { continue }
+        if at.is_some() { return AskPlace {why:"ambiguous"} }
+        at=.Some(i)
+    }
+    let i=at ?? return AskPlace {why:"gone"}
+    if ask_result_was_split(doc,i,src,sent) { return AskPlace {why:"split"} }
+    AskPlace {at:.Some(i)}
+}
+
+/// Splitting keeps the ID on the first half. Treat it as a lost destination
+/// when text that left the origin is in another block. A coincidence costs a
+/// manual paste, which is safer than guessing which half was meant.
+priv fn ask_result_was_split(doc:Document,i:u64,src:DraftSource,sent:str)->bool {
+    let text=doc.blocks[i].text
+    let whole=sent.trim()
+    if whole.is_empty() || text.contains(sent) { return false }
+    for j in 0..doc.blocks.len() {
+        if j==i || doc.blocks[j].lang=="Image" { continue }
+        let other=doc.blocks[j].text
+        if src.end==0 {
+            let tail=other.trim()
+            if !tail.is_empty() && whole.ends_with(tail) && !text.trim().ends_with(tail) { return true }
+            continue
+        }
+        if other.contains(sent) { return true }
+        if j!=i+1 { continue }
+        for cut in 1..sent.len() {
+            if sent.is_char_boundary(cut) && other.starts_with(sent[cut..]) && text.ends_with(sent[0..cut]) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the shared text still stands. Typing around a selection is fine as
+/// long as the passage is where it was, or occurs exactly once.
+priv fn ask_result_intact(text:str,src:DraftSource,sent:str)->bool {
+    if src.end==0 { return text==sent }
+    if src.start<src.end && src.end<=text.len() && text.is_char_boundary(src.start) && text.is_char_boundary(src.end) &&
+        text[src.start..src.end]==sent { return true }
+    let (count,_)=edit_count(text,sent)
+    count==1
+}
+
+/// The origin comes first, then references in the order they were added.
+priv fn ask_result_evidence(doc:Document,src:DraftSource,sent:str,place:AskPlace)->Vec<AskEvidence> {
+    let out:Vec<AskEvidence> = []
+    let first=AskEvidence {label:if src.label.is_empty() {src.lang.clone()} else {src.label.clone()},lang:src.lang.clone(),sent:sent.clone()}
+    if place.at is .Some(i) {
+        let block=doc.blocks[i]
+        first.here=true
+        first.now=block.text.clone()
+        first.now_lang=block.lang.clone()
+        first.changed=block.lang!=src.lang || !ask_result_intact(block.text,src,sent)
+    }
+    out.push(move first)
+    for ref in src.refs {
+        let item=AskEvidence {label:ref.label.clone(),lang:ref.lang.clone(),sent:ref.text.clone()}
+        if place.why!="note" {
+            if ag_index(doc,ref.block) is .Some(i) {
+                item.here=true
+                item.now=doc.blocks[i].text.clone()
+                item.now_lang=doc.blocks[i].lang.clone()
+                item.changed=item.now!=ref.text || item.now_lang!=ref.lang
+            } else { item.changed=true }
+        }
+        out.push(move item)
+    }
+    out
+}
+
+priv fn ask_result_changed(list:Vec<AskEvidence>)->u64 {
+    let count=0u64
+    for item in list { if item.changed { count+=1 } }
+    count
+}
+
+/// Names exactly what a button was drawn for. A click made against an earlier
+/// comparison no longer matches, even if the review never closed.
+priv fn ask_result_token(doc:Document,k:u64,n:u64,turn:DraftTurn,place:AskPlace,list:Vec<AskEvidence>)->str {
+    let out="$k/$n/${doc.uid ?? ""}/${place.at.is_some()}/${turn.language}/${revision_hash_text(turn.answer)}"
+    for item in list {
+        if item.changed { out.push("/${item.here}:${item.now_lang}:${item.now.len()}:${revision_hash_text(item.now)}") }
+        else { out.push("/=") }
+    }
+    out
+}
+
+/// Empty when Scratch has no block type for the answer.
+priv fn ask_result_lang(turn:DraftTurn)->str {
+    let lang=turn.language.trim()
+    if lang.is_empty() { return "Text" }
+    if known_lang(lang) {lang.clone()} else {""}
+}
+
+priv fn ask_result_page(text:str,page:u64)->AskPage {
+    let out=AskPage {start:0,end:0,line:1,pages:0}
+    let at=0u64
+    let line=1u64
+    loop {
+        let end=at
+        let brk=at
+        let lines=0u64
+        while end<text.len() && end-at<ASK_PAGE_BYTES && lines<ASK_PAGE_LINES {
+            end+=1
+            if text.byte(end-1)==10 { lines+=1; brk=end }
+        }
+        if end<text.len() { end=if brk>at {brk} else {text.floor_char_boundary(end)} }
+        if out.pages==page { out.start=at; out.end=end; out.line=line }
+        out.pages+=1
+        if end>=text.len() { break }
+        at=end
+        line+=lines
+    }
+    out
+}
+
+/// Pages in the current view, so every section turns together.
+priv fn ask_result_pages(mode:str,turn:DraftTurn,list:Vec<AskEvidence>)->u64 {
+    let most=1u64
+    if mode=="result" { return ask_result_page(turn.answer,0).pages }
+    for item in list {
+        if mode=="changes" && !item.changed { continue }
+        most=std.num.max(most,ask_result_page(item.sent,0).pages)
+        if mode=="changes" { most=std.num.max(most,ask_result_page(item.now,0).pages) }
+    }
+    most
+}
+
+/// Why the note can't take an insertion right now.
+priv fn ask_result_block(b:Bui)->str needs {std.sys.Fs} {
+    if !b.s.loaded || b.s.save_blocked || disk_changed(b.s) { return "Save or reload this note before adding the block." }
+    if bui_editor_busy(b) || b.blocks.lift.moving || b.blocks.cut.on || b.data.edit.on || bui_sketch_unsaved(b.sketch) {
+        return "Finish editing before adding this block."
+    }
+    ""
+}
+
+/// Add the result right after its origin. The block and any new split are one
+/// history entry, so one undo takes back both.
+priv fn ask_result_insert(mut b:Bui,k:u64,n:u64,beside:bool,token:str) needs {Mac,std.sys.Clock,std.sys.Fs} {
+    let turn=b.drafts.clients[k].turns[n].clone()
+    let .Some(src)=turn.source.clone() else { return }
+    let .Some(review)=b.drafts.review.clone() else { return }
+    let issue=ask_result_block(b)
+    if !issue.is_empty() { b.notice=move issue; return }
+    let place=ask_result_place(b.s.doc,src,turn.message.attachment)
+    let i=place.at ?? { b.notice="The original block isn’t available. Copy the result instead."; return }
+    let list=ask_result_evidence(b.s.doc,src,turn.message.attachment,place)
+    if ask_result_token(b.s.doc,k,n,turn,place,list)!=token {
+        b.notice="The note changed. Check the result again before adding it."
+        return
+    }
+    // An outdated source has to be compared before it can be used anyway.
+    if ask_result_changed(list)>0 && ask_result_view(review)!="changes" { return }
+    let lang=ask_result_lang(turn)
+    let count=b.s.doc.blocks.len()
+    if beside && count>=TILE_MAX { b.notice="Tiles hold up to 32 blocks"; return }
+    let next=b.s.doc.clone()
+    let uid="b_${ag_uuid()}"
+    let tiled=beside || (tile_enabled(next) && count<TILE_MAX)
+    if tiled {
+        // A list has no layout yet. Keep its order as rows, so the pair gets
+        // the full width instead of half of a grid column.
+        if next.tiles.is_none() { next.tiles=.Some(tile_preset(tile_ids(next),"rows")) }
+        let failed=bui_blocks_split(mut next,i,if beside {"right"} else {"below"},uid.clone(),creation_time())
+        if !failed.is_empty() { b.notice=move failed; return }
+    } else {
+        next.blocks.insert(i+1,Block {uid:.Some(uid.clone()),created:.Some(creation_time()),lang:"Text",text:""}) ?? return
+    }
+    next.blocks[i+1].lang=move lang
+    next.blocks[i+1].text=turn.answer.clone()
+    // An object placeholder without an image list would corrupt a later paste.
+    if image_slots(turn.answer)>0 || has_nul(turn.answer) || !ag_block_ok(next.blocks[i+1],uid) || !valid(next) || blocks_size(next.blocks)>33554432 {
+        b.notice="This note can’t hold the new block. Copy the result instead."
+        return
+    }
+    let before=ag_revision(b.s.doc)
+    let delta=ag_delta(b.s.doc,next)
+    let since=b.s.history.generation
+    let layout:Option<SplitHistory> = if tiled {
+        .Some(SplitHistory {before:b.s.doc.tiles.clone(),after:next.tiles.clone() ?? []})
+    } else {.None}
+    record_block_change(mut b.s.history,i+1,[],[next.blocks[i+1].clone()],move layout)
+    b.s.doc=move next
+    b.s.agent_generation=.Some(b.s.history.generation)
+    let owner=ag_own(mut b.agent.a,mut b.s.history,since)
+    ag_note_delta(mut b.agent.a,"block.new",turn.message.provider,b.name,src.note,delta,before,ag_revision(b.s.doc),ag_wall(),owner)
+    b.agent.rev+=1
+    ask_close_review(mut b)
+    drafts_finish(mut b,k,n,"applied")
+    b.blocks.zoom=""
+    b.blocks.ease=1
+    bui_changed(mut b,i+1)
+}
+
+/// The owner of the insertion that made this block, while that exact entry is
+/// on top of the undo stack. Any later edit, anywhere, takes the offer away.
+priv fn ask_result_owner(b:Bui,key:str)->u64 {
+    let n=b.s.history.undo.len()
+    if n==0 || key.is_empty() { return 0 }
+    let top=b.s.history.undo[n-1]
+    if top.owner==0 || top.kind!=1 || !top.before.is_empty() || top.after.len()!=1 { return 0 }
+    let made=if top.after[0].uid is .Some(id) {id==key} else {false}
+    if !made { return 0 }
+    let i=b.agent.a.acts.len()
+    while i>0 {
+        i-=1
+        if b.agent.a.acts[i].kind!="block.new" { continue }
+        for step in b.agent.a.acts[i].steps { if step.owner==top.owner { return top.owner } }
+    }
+    0
+}
+
+/// Inline Undo. `value` is the entry the button was drawn for.
+priv fn ask_result_undo(mut b:Bui,m:BMsg) needs {Mac,std.sys.Fs} {
+    let owner=ask_result_owner(b,m.text)
+    if owner==0 || "$owner"!=m.value || bui_editor_busy(b) { return }
+    let at=b.s.history.undo[b.s.history.undo.len()-1].index
+    let count=b.s.doc.blocks.len()
+    bui_undo(mut b,false)
+    if b.s.doc.blocks.len()+1!=count { return }
+    b.blocks.ease=1
+    // Return to the block the question came from.
+    let origin=std.num.min(at-std.num.min(at,1),b.s.doc.blocks.len()-1)
+    b.active=origin
+    if !b.pending.is_empty() { b.pending[b.pending.len()-1].i=origin }
+}
+
+priv fn ask_result_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Clock,std.sys.Fs} {
+    if m.op=="drafts-result-undo" { ask_result_undo(mut b,m); return }
+    let k=m.j
+    let n=m.i
+    let .Some(review)=b.drafts.review.clone() else { return }
+    if review.mode!="result" || review.client!=k || review.turn!=n || k>=b.drafts.clients.len() || n>=b.drafts.clients[k].turns.len() { return }
+    let d=b.drafts.clients[k]
+    if d.pending && n+1==d.turns.len() { return }
+    let failed=d.failed
+    match m.op {
+        "drafts-result-close" => ask_close_review(mut b)
+        "drafts-result-chat" => {
+            b.drafts.review=.None
+            b.drafts.clients[k].preview=false
+            b.drafts.clients[k].expanded=false
+            b.drafts.clients[k].shown=n
+        }
+        "drafts-result-copy" => {
+            let text=b.drafts.clients[k].turns[n].answer.clone()
+            if linux_host() { b.pending.push(BMsg {op:"clipboard-write",text:move text}) } else { bsd_clipboard(text) }
+        }
+        "drafts-result-reply" => {
+            if bui_editor_busy(b) { return }
+            ask_reply(mut b,k,n)
+        }
+        "drafts-result-view" => {
+            review.page=ASK_VIEW*(match m.text { "sent" => 1, "changes" => 2, _ => 0 })
+            b.drafts.review=.Some(move review)
+        }
+        "drafts-result-next" | "drafts-result-prev" => {
+            let turn=b.drafts.clients[k].turns[n]
+            let .Some(src)=turn.source else { return }
+            let sent=turn.message.attachment
+            let list=ask_result_evidence(b.s.doc,src,sent,ask_result_place(b.s.doc,src,sent))
+            let pages=ask_result_pages(ask_result_view(review),turn,list)
+            let at=std.num.min(review.page%ASK_VIEW,pages-1)
+            let to=if m.op=="drafts-result-next" {std.num.min(at+1,pages-1)} else {at-std.num.min(at,1)}
+            review.page=review.page-review.page%ASK_VIEW+to
+            b.drafts.review=.Some(move review)
+        }
+        "drafts-result-discard" => {
+            if failed || !b.drafts.clients[k].turns[n].decision.is_empty() { return }
+            ask_close_review(mut b)
+            drafts_finish(mut b,k,n,"dismissed")
+        }
+        "drafts-result-below" | "drafts-result-beside" => {
+            let turn=b.drafts.clients[k].turns[n]
+            if failed || !turn.decision.is_empty() || turn.kind!="new" || !turn.error.is_empty() || turn.answer.trim().is_empty() || ask_result_lang(turn).is_empty() { return }
+            ask_result_insert(mut b,k,n,m.op=="drafts-result-beside",m.value)
+        }
+        _ => ()
+    }
+}

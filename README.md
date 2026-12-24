@@ -103,7 +103,9 @@ Choose **Workspace → Save Workspace…** to remember open tabs, tile proportio
 
 ## Work with agents
 
-Open **Chat** to talk to Codex, OpenCode, Claude or Gemini while writing. Choose **Attach block** to preview and share a copy of the current text. **Suggest edit** lets you [compare a rewrite](docs/agent-turns.md#review-a-rewrite-while-you-work) without interrupting your own edits. [Chat setup and storage](docs/agent-turns.md#chat-alongside-a-note) covers sign-in, saved conversations and how to start fresh.
+Use **Ask** in a block header or press **⌘J** on Mac or **Ctrl+J** on Linux. Share a selection, add read-only references and keep writing. [Review the reply](docs/agent-turns.md#ask-from-a-block) from the block header or Outline before changing your note.
+
+Open **Chat** to write alongside Codex, OpenCode, Claude or Gemini. Use the model picker to star favorites or switch providers in the same conversation. On Send, the new provider receives recent [conversation history](docs/agent-turns.md#what-a-provider-receives). Choose **Attach block** to preview and share a copy of the current text. **Suggest edit** lets you [compare a rewrite](docs/agent-turns.md#review-a-rewrite-while-you-work) without interrupting your own edits. [Chat setup and storage](docs/agent-turns.md#chat-alongside-a-note) covers sign-in, saved conversations and how to start fresh.
 
 ### Connect an external agent on macOS
 

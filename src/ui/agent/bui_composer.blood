@@ -390,6 +390,7 @@ priv fn draft_event(c:DraftComposer,l:DraftComposerLayout,j:u64,send:BMsg,ready:
         .Focus => .Send(BMsg {op:"drafts-compose-focus",value:move plain})
         .Blur => .Send(BMsg {op:"drafts-compose-blur",value:move plain})
         .Key {key,repeat} => {
+            if key is .Tab && send.op=="drafts-ask-send" { return .Take }
             // The input method owns the keyboard until it is done. Above all,
             // Enter picks a candidate and must never send half a word.
             if !c.mark.is_empty() {
@@ -399,6 +400,7 @@ priv fn draft_event(c:DraftComposer,l:DraftComposerLayout,j:u64,send:BMsg,ready:
             if key is .Tab || key is .Escape { return .Pass }
             if key is .Enter {
                 if e.mods.ctrl { return .Pass }
+                if e.mods.cmd && send.op=="drafts-ask-send" { return .Take }
                 if !e.mods.cmd && (e.mods.shift || e.mods.opt) { return .Send(BMsg {op:"drafts-compose-newline",value:move plain}) }
                 if e.mods.shift || e.mods.opt { return .Pass }
                 return if ready && !repeat {.Send(send.clone())} else {.Take}
@@ -521,11 +523,14 @@ priv fn drafts_compose_on(mut b:Bui,move m:BMsg) needs {Mac} {
 /// caret and dead keys work. Call after each presented frame, once the note
 /// editor has done the same. True asks for another frame.
 priv fn drafts_compose_frame(mut b:Bui,w:ui.Scene<BMsg>,mut sh:ui.Window)->bool needs {ui.WindowHost} {
+    let early=b.drafts.ask.waiting
+    if early { ask_swap_field(mut b.drafts) }
+    defer { if early { ask_swap_field(mut b.drafts) } }
     let again=false
     let live=sh.host_handle()!=0
-    let shown=b.drafts.open && b.panel.is_empty()
+    let shown=(b.drafts.open || b.drafts.ask.active) && b.panel.is_empty()
     for i in 0..b.drafts.clients.len() {
-        let on=shown && i==b.drafts.selected && w.focused()==drafts_prompt(i)
+        let on=shown && i==b.drafts.selected && w.focused()==draft_input_id(b,i)
         if on!=b.drafts.clients[i].field.focused { b.drafts.clients[i].field.focused=on; again=true }
         if !on {
             b.drafts.clients[i].field.drag=0
@@ -544,10 +549,11 @@ priv fn drafts_compose_frame(mut b:Bui,w:ui.Scene<BMsg>,mut sh:ui.Window)->bool 
     }
     let k=b.drafts.selected
     if k>=b.drafts.clients.len() || !b.drafts.clients[k].field.focused || !live { return again }
-    let prompt=drafts_prompt(k)
+    let prompt=draft_input_id(b,k)
     let .Some(home)=w.rect_of(prompt) else { return again }
     // Scrolled out of sight, the caret still belongs to this field.
-    let at=w.rect_of(draft_caret_id(k)) ?? ui.Rect {x:home.x+DRAFT_PAD_X,y:home.y+DRAFT_PAD_Y,w:2.0,h:DRAFT_LINE}
+    let caret=if b.drafts.ask.active {ui.key("root").child("place-ask").child("ask").child("composer-$k").child("caret-at").child("caret")} else {draft_caret_id(k)}
+    let at=w.rect_of(caret) ?? ui.Rect {x:home.x+DRAFT_PAD_X,y:home.y+DRAFT_PAD_Y,w:2.0,h:DRAFT_LINE}
     let c=b.drafts.clients[k].field
     let (a,_)=draft_para(c.value,draft_low(c))
     let from=utf16_width(c.value[a..draft_low(c)])
@@ -558,7 +564,7 @@ priv fn drafts_compose_frame(mut b:Bui,w:ui.Scene<BMsg>,mut sh:ui.Window)->bool 
 }
 
 priv fn draft_caret_id(j:u64)->ui.Id {
-    ui.key("root").child("workspace").child("drafts").child("body").child("composer-$j").child("caret-at").child("caret")
+    ui.key("root").child("workspace").child("drafts").child("chat").child("body").child("composer-$j").child("caret-at").child("caret")
 }
 
 // ---- Drawing ---------------------------------------------------------------
@@ -605,12 +611,12 @@ priv fn drafts_composer(b:Bui,d:Drafts,mut v:ui.View<BMsg>,width:f32) {
     let t=b.t
     let j=b.drafts.selected
     let c=d.field
-    let ready=drafts_ready(d)
-    let send=BMsg {op:"drafts-send",i:d.turns.len(),j}
-    let most=std.num.clamp((b.height*0.28/DRAFT_LINE).to_u64(),3,8)
+    let ready=drafts_ready(d) && !b.drafts.ask.refresh
+    let send=BMsg {op:if b.drafts.ask.active {"drafts-ask-send"} else {"drafts-send"},i:d.turns.len(),j}
+    let most=if b.drafts.ask.active {if b.height<420.0 && !b.drafts.ask.sheet.is_empty() {1u64} else {3u64}} else {std.num.clamp((b.height*0.28/DRAFT_LINE).to_u64(),3,8)}
     let l=draft_layout(c,mut v,std.num.max<f32>(width-DRAFT_PAD_X*2.0,40.0),most)
     let high=l.rows.to_f32()*DRAFT_LINE+DRAFT_PAD_Y*2.0
-    let box=v.style(ui.Style {bg:.Some(t.surface),border:.Some(if c.focused {bsr_tint(t.accent,0.55,t.surface)} else {t.border}),border_w:1.0,radius:10.0,clip_children:true})
+    let box=v.style(ui.Style {bg:.Some(t.surface),border:.Some(if c.focused {bsr_tint(t.accent,0.55,t.surface)} else {t.border}),border_w:if b.drafts.ask.active {0.0} else {1.0},radius:14.0,clip_children:true})
     v.stack("composer-$j",ui.Box {style:box,w:.Fixed(width),h:.Fixed(high+DRAFT_FOOT)}) { mut v =>
         draft_paint(b,c,l,mut v,if d.turns.is_empty() {"Ask ${d.name}"} else {"Reply to ${d.name}"})
         // The field carries the text for routing and screen readers.
@@ -632,11 +638,24 @@ priv fn drafts_composer(b:Bui,d:Drafts,mut v:ui.View<BMsg>,width:f32) {
             }
         }
         v.col("foot",ui.Box {h:.Fill,justify:.End}) { mut v =>
-            v.row("act",ui.Box {h:.Fixed(DRAFT_FOOT),gap:8.0,align:.Center,pad:ui.Insets {left:DRAFT_PAD_X,top:0.0,right:7.0,bottom:0.0}}) { mut v =>
+            v.row("act",ui.Box {h:.Fixed(DRAFT_FOOT),gap:2.0,align:.Center,pad:ui.Insets {left:7.0,top:0.0,right:7.0,bottom:0.0}}) { mut v =>
                 let over=c.value.len()>DRAFT_SEND_MAX
-                let note=if over {"Too long. Shorten it or attach a block."} else {bui_menu_keys("⇧↩ New line")}
-                bsr_text(mut v,"note",note,if over {bui_alert(t)} else {t.subtle},12.0,0,.Fill)
-                bsr_action(mut v,"send",if d.turns.is_empty() {"Send"} else {"Reply"},ready,true,t,send.clone())
+                if over { bsr_text(mut v,"note","Shorten the message or attach a block.",bui_alert(t),12.0,0,.Fill) }
+                else if d.loading { bsr_text(mut v,"loading","Opening conversation…",t.muted,13.0,0,.Fill) }
+                else { drafts_controls(d,mut v,t,if b.drafts.ask.active {width-48.0} else {width}) }
+                if b.drafts.ask.active {
+                    bsr_action(mut v,"send","Send ↵",ready,true,t,send.clone())
+                    return
+                }
+                let pale=t.accent.r*0.2126+t.accent.g*0.7152+t.accent.b*0.0722>0.25
+                let ink=if !ready {t.subtle} else if pale {ui.Color.from_rgb(0x16171A,1.0)} else {ui.Color.from_rgb(0xFFFFFF,1.0)}
+                let fill=if ready {t.accent} else {bsr_tint(t.text,0.075,t.surface)}
+                let style=v.style(ui.Style {bg:.Some(fill),hover_bg:.Some(if ready {bsr_tint(t.text,0.12,fill)} else {fill}),radius:15.0})
+                v.row("send",ui.Box {w:.Fixed(30.0),h:.Fixed(30.0),align:.Center,justify:.Center,style}) { mut v =>
+                    if ready { v.on_click(send.clone()) }
+                    v.describe(if ready {0} else {ui.DISABLED},"Send to ${d.name}")
+                    bsr_icon(mut v,"arrow","arrow.up",ink,16.0)
+                }
             }
         }
     }

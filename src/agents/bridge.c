@@ -253,8 +253,14 @@ static int32_t start(const char *exe, char *library, int32_t *ui) {
     if (!path || !libs) goto done;
     search_path(path);
     if (script && !which(path, "python3", python)) { result = NO_PYTHON; goto done; }
+    // Each slot can also hold conversations using other providers. Keep
+    // its history reachable after the original CLI has been uninstalled.
     for (int i = 0; i < PROVIDERS; i++) {
-        if (!which(path, names[i], found)) continue;
+        if (!which(path, names[i], found)) {
+            const char *slot = i == 3 ? "gemini" : names[i];
+            int n = snprintf(found, sizeof found, "%s.agents/%s", library, slot);
+            if (n < 0 || (size_t)n >= sizeof found || access(found, F_OK)) continue;
+        }
         count++;
         if (!open_pair(&ui[i], &bridge[i])) goto done;
     }

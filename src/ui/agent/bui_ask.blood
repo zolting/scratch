@@ -1,0 +1,406 @@
+namespace scratch
+
+// A palette borrows the current conversation's composer only after the
+// bridge confirms which conversation is open. References are copied once.
+@derive(std.Json)
+priv struct AskRef { block:str,label:str,lang:str,text:str,metadata:str }
+
+priv struct AskPalette {
+    early:DraftComposer=DraftComposer {}
+    refresh:bool=false
+    active:bool=false
+    source:Option<DraftSource>=.None
+    attachment:str=""
+    reply:bool=false
+    waiting:bool=false
+    switching:bool=false
+    sheet:str=""
+    warning:str=""
+    height:f32=0.0
+    anchor:ui.Rect=ui.Rect.zero()
+}
+
+priv fn ask_index(mut d:Drafts,event:std.json.Value) {
+    let n=d.turns.len()-1
+    if d.turns[n].source is .Some(src) && src.ask {
+        let kind=ag_str(event,"result")
+        d.turns[n].kind=if kind=="new" || kind=="edit" {kind.clone()} else {"answer"}
+        d.turns[n].language=drafts_excerpt(ag_str(event,"language"),false,64)
+        d.turns[n].summary=drafts_excerpt(ag_str(event,"summary"),false,2048)
+        if d.turns[n].error.is_empty() && !d.turns[n].answer.is_empty() {
+            d.offers.insert(src.block.clone(),n)
+        }
+    }
+    drafts_index_suggestion(mut d)
+}
+
+priv fn ask_label(block:Block,i:u64)->str {
+    if block.alias is .Some(name) && !name.is_empty() { return drafts_excerpt(name,false,32) }
+    let excerpt=drafts_excerpt(bui_blocks_summary(block.text),false,18)
+    "${block.lang} ${i+1} · $excerpt"
+}
+
+priv fn ask_message(b:Bui,i:u64)->BMsg {
+    BMsg {op:"drafts-ask",i,text:b.name.clone(),value:workspace_uid(b.s.doc,i)}
+}
+
+priv fn ask_origin(b:Bui,i:u64,previous:Option<DraftSource>=.None)->Option<AskPalette> {
+    if i>=b.s.doc.blocks.len() { return .None }
+    let block=b.s.doc.blocks[i]
+    if block.images.is_some() || block.lang=="Image" || block.text.is_empty() { return .None }
+    let lo=0u64
+    let hi=0u64
+    if previous is .Some(old) {
+        lo=old.start
+        hi=old.end
+        if hi>0 && lo>=hi { return .None }
+    } else if (block.preview ?? false) {
+        if b.read.i==i && b.read.anchor!=b.read.caret {
+            let a=std.num.min(b.read.anchor,b.read.caret)
+            let z=std.num.max(b.read.anchor,b.read.caret)
+            if z>b.read.text.len() { return .None }
+            let picked=b.read.text[a..z]
+            // Rendered Markdown can omit markup. Never widen a selection.
+            lo=block.text.find(picked) ?? return .None
+            if (try block.text.find_from(picked,std.text.next_grapheme(block.text,lo))) is .Ok(_) { return .None }
+            hi=lo+picked.len()
+        }
+    } else if i==b.active && i<b.editor.rows.len() && b.editor.rows[i].key==workspace_uid(b.s.doc,i) {
+        let s=bed_sel(b.editor.rows[i])
+        if s.anchor!=s.caret { lo=bed_low(s); hi=bed_high(s) }
+    }
+    if lo>hi || hi>block.text.len() || !block.text.is_char_boundary(lo) || !block.text.is_char_boundary(hi) { return .None }
+    let end=if hi==0 {block.text.len()} else {hi}
+    if end-lo>32768 { return .None }
+    let start=block.text.floor_char_boundary(lo-std.num.min(lo,60))
+    let stop=block.text.floor_char_boundary(std.num.min(hi+64,block.text.len()))
+    let source=DraftSource {note:b.s.doc.uid.clone() ?? return .None,block:block.uid.clone() ?? return .None,title:b.name.clone(),index:i,
+        label:ask_label(block,i),lang:block.lang.clone(),metadata:drafts_metadata(block),ask:true,start:lo,end:hi,
+        prefix:block.text[start..lo].clone(),suffix:if hi==0 {""} else {block.text[hi..stop].clone()}}
+    .Some(AskPalette {active:true,source:.Some(move source),attachment:block.text[lo..end].clone(),waiting:true})
+}
+
+priv fn ask_close_review(mut b:Bui) {
+    drafts_hide(mut b.drafts)
+    b.focus=ui.Id.none()
+    b.editor.tries=0
+    b.editor.want=b.active<b.s.doc.blocks.len() && !(b.s.doc.blocks[b.active].preview ?? false) && !(b.s.doc.blocks[b.active].folded ?? false)
+}
+
+// Keep a local draft in the current conversation. Never save a new copy of
+// the source if it still needs the user's confirmation.
+priv fn ask_stage(mut b:Bui) {
+    let a=b.drafts.ask
+    if !a.active || a.waiting { return }
+    let k=b.drafts.selected
+    if a.source is .Some(src) && !a.refresh && !b.drafts.clients[k].field.value.is_empty() && ask_valid(b.s.doc,src,a.attachment) {
+        b.drafts.clients[k].attachment=a.attachment.clone()
+        b.drafts.clients[k].context=std.json.encode(src)
+    } else {
+        b.drafts.clients[k].attachment=""
+        b.drafts.clients[k].context=""
+    }
+    b.drafts.clients[k].save_at=1
+}
+
+priv fn ask_cancel(mut b:Bui) {
+    let k=b.drafts.selected
+    if b.drafts.ask.waiting {
+        draft_settle(mut b.drafts.ask.early)
+        if !b.drafts.ask.early.value.is_empty() && b.drafts.ask.source is .Some(src) {
+            b.drafts.unsent.insert("${src.note}/${src.block}",b.drafts.ask.early.value.clone())
+        }
+    } else {
+        draft_settle(mut b.drafts.clients[k].field)
+        ask_stage(mut b)
+        b.drafts.clients[k].preview=!b.drafts.clients[k].attachment.is_empty()
+    }
+    b.drafts.ask=AskPalette {}
+    b.drafts.picker=DraftPicker {}
+    b.drafts.composing=false
+    b.focus=ui.Id.none()
+    b.editor.tries=0
+    b.editor.want=b.active<b.s.doc.blocks.len() && !(b.s.doc.blocks[b.active].preview ?? false) && !(b.s.doc.blocks[b.active].folded ?? false)
+}
+
+// Never let a failed switch turn a standalone question into a reply.
+priv fn ask_ready(mut b:Bui) needs {std.sys.Clock} {
+    if !b.drafts.ask.active || !b.drafts.ask.waiting { return }
+    let k=b.drafts.selected
+    let d=b.drafts.clients[k]
+    if d.loading || d.starting_fresh || d.models.busy { return }
+    if d.failed || d.pending || d.fd<0 || !d.field.mark.is_empty() {
+        b.notice=if d.pending {"Wait for the current reply before asking again."} else {"Open Chat to reconnect."}
+        ask_cancel(mut b)
+        return
+    }
+    let occupied=!d.attachment.is_empty() || !d.field.value.is_empty()
+    // Escape parks the question. Reopening the exact scope resumes it.
+    if occupied && b.drafts.ask.early.value.is_empty() && b.drafts.ask.source is .Some(now) &&
+        drafts_source(d.context) is .Some(old) && old.ask && old.note==now.note && old.block==now.block &&
+        old.start==now.start && old.end==now.end && (b.drafts.ask.reply || d.turns.is_empty()) &&
+        d.resumable && ask_valid(b.s.doc,old,d.attachment) {
+        b.drafts.ask.source=.Some(old.clone())
+        b.drafts.clients[k].preview=false
+        b.drafts.ask.waiting=false
+        b.editor.want=false
+        b.focus=ask_prompt(k)
+        return
+    }
+    if !b.drafts.ask.reply && (!d.turns.is_empty() || occupied || !d.resumable) {
+        if b.drafts.ask.switching || !drafts_switch(mut b.drafts.clients[k],"new") {
+            b.notice="Couldn’t start a new conversation. Your draft is safe in Chat."
+            ask_cancel(mut b)
+            return
+        }
+        b.drafts.ask.switching=true
+        return
+    }
+    if occupied || !d.resumable {
+        b.notice="Finish the current draft in Chat before replying."
+        ask_cancel(mut b)
+        return
+    }
+    b.drafts.clients[k].field=std.mem.replace(mut b.drafts.ask.early,DraftComposer {})
+    b.drafts.ask.waiting=false
+    if !b.drafts.clients[k].field.value.is_empty() { ask_stage(mut b) }
+    b.editor.want=false
+    b.focus=ask_prompt(k)
+}
+
+priv fn ask_reply(mut b:Bui,k:u64,n:u64) needs {Mac,std.sys.Clock} {
+    if k>=b.drafts.clients.len() || n>=b.drafts.clients[k].turns.len() { return }
+    let .Some(src)=b.drafts.clients[k].turns[n].source.clone() else { return }
+    let i=drafts_target(b.s.doc,src) ?? { b.notice="Open the original block to reply."; return }
+    let sent=b.drafts.clients[k].turns[n].message.attachment
+    let place=ask_result_place(b.s.doc,src,sent)
+    if place.at.is_none() { b.notice=ask_result_missing(src,place.why); return }
+    if src.end>0 {
+        let live=b.s.doc.blocks[i].text
+        let at=edit_locate(live,sent,src.prefix,src.suffix) ?? { b.notice="Select the changed passage and ask again."; return }
+        if at.before!=0 || at.after!=0 || live[at.from..at.to]!=sent {
+            b.notice="Select the changed passage and ask again."
+            return
+        }
+        src.start=at.from
+        src.end=at.to
+    }
+    let .Some(next)=ask_origin(b,i,.Some(src.clone())) else { b.notice="Choose up to 32 KiB of text to share."; return }
+    let .Some(target)=next.source else { return }
+    next.refresh=next.attachment!=sent || src.metadata!=target.metadata
+    for ref in src.refs {
+        let at=ag_index(b.s.doc,ref.block) ?? { next.refresh=true; continue }
+        let copy=ask_reference(b.s.doc,at) ?? { next.refresh=true; continue }
+        if ref.text!=copy.text || ref.metadata!=copy.metadata { next.refresh=true }
+        target.refs.push(move copy)
+    }
+    if next.refresh {
+        next.sheet="scope"
+        next.warning="Review the updated text before sending."
+    }
+    if std.json.encode(target).len()>16384 { b.notice="The updated references are too large to share."; return }
+    next.source=.Some(move target)
+    next.reply=true
+    b.drafts.selected=k
+    b.drafts.ask=move next
+    ask_ready(mut b)
+}
+
+// Share the model picker's search, keyboard handling and virtualized list.
+// Keep block IDs in each hit, so moving a block never selects its neighbor.
+priv fn ask_choices(mut b:Bui) {
+    let .Some(src)=b.drafts.ask.source else { return }
+    let p=std.mem.replace(mut b.drafts.picker,DraftPicker {})
+    p.choices.clear()
+    p.cursor=0
+    p.scroll=0.0
+    let words=std.text.lower(p.query.value.trim()).split(" ")
+    for i in 0..b.s.doc.blocks.len() {
+        let block=b.s.doc.blocks[i]
+        let id=block.uid ?? continue
+        if id==src.block || block.lang=="Image" || block.images.is_some() || block.text.is_empty() { continue }
+        let on=src.refs.find_index({ item => item.block==id }).is_some()
+        let title=ask_label(block,i)
+        let preview=bui_blocks_summary(block.text)
+        if !drafts_matches(words,std.text.lower("$title ${block.lang} ${i+1} $preview")) { continue }
+        let detail=if on {"Remove"} else if block.text.len()>16384 {"Too large"} else {"Read only"}
+        p.choices.push(ChatChoice {slot:0,index:i,id:id.clone(),title:move title,detail:move detail,active:on})
+    }
+    b.drafts.picker=move p
+}
+
+priv fn ask_reference(doc:Document,i:u64)->Option<AskRef> {
+    if i>=doc.blocks.len() { return .None }
+    let block=doc.blocks[i]
+    if block.lang=="Image" || block.images.is_some() || block.text.is_empty() || block.text.len()>16384 { return .None }
+    .Some(AskRef {block:block.uid.clone() ?? return .None,label:ask_label(block,i),lang:block.lang.clone(),text:block.text.clone(),metadata:drafts_metadata(block)})
+}
+
+priv fn ask_valid(doc:Document,src:DraftSource,sent:str)->bool {
+    let i=drafts_target(doc,src) ?? return false
+    if ask_result_place(doc,src,sent).at.is_none() { return false }
+    let block=doc.blocks[i]
+    if src.metadata!=drafts_metadata(block) { return false }
+    if src.end==0 {
+        if block.text!=sent { return false }
+    } else if src.start>=src.end || src.end>block.text.len() || !block.text.is_char_boundary(src.start) ||
+        !block.text.is_char_boundary(src.end) || block.text[src.start..src.end]!=sent ||
+        !block.text[..src.start].ends_with(src.prefix) || !block.text[src.end..].starts_with(src.suffix) { return false }
+    for ref in src.refs {
+        let j=ag_index(doc,ref.block) ?? return false
+        if doc.blocks[j].text!=ref.text || drafts_metadata(doc.blocks[j])!=ref.metadata { return false }
+    }
+    true
+}
+
+priv fn ask_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Clock} {
+    let k=b.drafts.selected
+    if m.op=="drafts-ask" {
+        if b.drafts.ask.active || bui_editor_busy(b) || m.i>=b.s.doc.blocks.len() || b.name!=m.text || workspace_uid(b.s.doc,m.i)!=m.value { return }
+        let .Some(a)=ask_origin(b,m.i) else {
+            b.notice="Select up to 32 KiB in the source editor to ask about this text."
+            return
+        }
+        b.drafts.picker=DraftPicker {}
+        b.active=m.i
+        if a.source is .Some(src) && b.drafts.unsent.remove("${src.note}/${src.block}") is .Some(prompt) {
+            a.early.set(prompt)
+        }
+        b.drafts.ask=move a
+        b.drafts.focus_when_ready=false
+        b.drafts.review=.None
+        b.focus=ask_prompt(k)
+        b.editor.want=false
+        ask_ready(mut b)
+        return
+    }
+    if !b.drafts.ask.active { return }
+    if m.op=="drafts-ask-close" { ask_cancel(mut b); return }
+    if b.drafts.ask.waiting { return }
+    let .Some(src)=b.drafts.ask.source.clone() else { return }
+    match m.op {
+        "drafts-ask-sheet" => {
+            b.drafts.ask.sheet=if b.drafts.ask.sheet==m.text {""} else {m.text.clone()}
+            b.focus=ask_prompt(k)
+        }
+        "drafts-ask-ref" => {
+            if src.note!=(b.s.doc.uid ?? "") || src.block==m.value { return }
+            if src.refs.find_index({ item => item.block==m.value }) is .Some(at) {
+                let _=src.refs.remove(at) ?? return
+            } else {
+                let .Some(copy)=ask_reference(b.s.doc,m.i) else { return }
+                if copy.block!=m.value { return }
+                src.refs.push(move copy)
+                if std.json.encode(src).len()>16384 {
+                    b.drafts.ask.warning="These references exceed the 16 KiB context limit."
+                    return
+                }
+            }
+            b.drafts.ask.source=.Some(move src)
+            ask_stage(mut b)
+            if !b.drafts.ask.refresh { b.drafts.ask.warning="" }
+            b.drafts.ask.sheet=if b.drafts.ask.refresh {"scope"} else {""}
+            b.focus=ask_prompt(k)
+        }
+        "drafts-ask-confirm" => {
+            if b.drafts.ask.sheet!="scope" { return }
+            b.drafts.ask.refresh=false
+            ask_stage(mut b)
+            b.drafts.ask.warning=""
+            b.drafts.ask.sheet=""
+            b.focus=ask_prompt(k)
+        }
+        "drafts-ask-send" => {
+            if b.drafts.ask.refresh { b.drafts.ask.sheet="scope"; return }
+            let d=b.drafts.clients[k]
+            if m.j!=k || m.i!=d.turns.len() || !drafts_ready(d) || (!b.drafts.ask.reply && !d.turns.is_empty()) { return }
+            if !ask_valid(b.s.doc,src,b.drafts.ask.attachment) {
+                b.drafts.ask.warning="The shared text changed. Close and reopen Ask."
+                return
+            }
+            let context=std.json.encode(src)
+            if context.len()>16384 { b.drafts.ask.warning="Remove a reference to send."; return }
+            b.drafts.clients[k].attachment=std.mem.replace(mut b.drafts.ask.attachment,"")
+            b.drafts.clients[k].context=move context
+            drafts_send(mut b.drafts.clients[k],std.sys.Clock.now())
+            b.drafts.ask=AskPalette {}
+            ask_close_review(mut b)
+        }
+        _ => ()
+    }
+}
+
+priv fn ask_review_action(mut b:Bui,m:BMsg)->bool needs {Mac} {
+    let k=m.j
+    let n=m.i
+    if k>=b.drafts.clients.len() || n>=b.drafts.clients[k].turns.len() { return false }
+    let turn=b.drafts.clients[k].turns[n]
+    let .Some(src)=turn.source else { return false }
+    if !src.ask { return false }
+    if m.op=="drafts-review-back" { ask_close_review(mut b); return true }
+    if m.op!="drafts-mark" && m.op!="drafts-review-open" { return false }
+    if bui_editor_busy(b) || b.drafts.clients[k].starting_fresh || b.drafts.clients[k].loading { return true }
+    let at=drafts_target(b.s.doc,src)
+    b.drafts.open=true
+    b.drafts.selected=k
+    b.drafts.clients[k].shown=n
+    b.drafts.clients[k].unread=false
+    b.drafts.review=.None
+    b.drafts.composing=false
+    b.drafts.focus_when_ready=false
+    b.focus=ui.Id.none()
+    if b.drafts.clients[k].pending && n+1==b.drafts.clients[k].turns.len() || !turn.error.is_empty() { return true }
+    if turn.kind=="edit" && drafts_proposal(b.drafts.clients[k],n) {
+        drafts_compare(mut b,k,n)
+    } else {
+        let live=if at is .Some(i) {b.s.doc.blocks[i].clone()} else {Block {lang:"Text",text:""}}
+        b.drafts.serial+=1
+        b.drafts.review=.Some(DraftReview {client:k,turn:n,note:src.note.clone(),block:src.block.clone(),
+            live:move live,conflict:false,mode:"result"})
+    }
+    true
+}
+
+// Keep only locators when a thread is put away. An old result can thus be
+// opened from its own block without retaining transcripts or provider state.
+priv struct AskLocator { thread:str, note:str, turn:u64 }
+
+priv fn ask_remember(mut d:Drafts) {
+    for n in 0..d.turns.len() {
+        let turn=d.turns[n]
+        let .Some(src)=turn.source else { continue }
+        if !src.ask || !turn.error.is_empty() || turn.answer.is_empty() { continue }
+        if turn.decision.is_empty() {
+            d.archived.insert(src.block.clone(),AskLocator {thread:d.index.current.clone(),note:src.note.clone(),turn:n})
+        } else { let _=d.archived.remove(src.block) }
+    }
+}
+
+priv fn ask_reopen(mut b:Bui,m:BMsg) needs {std.sys.Clock} {
+    if m.j>=b.drafts.clients.len() || b.drafts.ask.active || bui_editor_busy(b) { return }
+    let d=b.drafts.clients[m.j]
+    let .Some(loc)=d.archived.get_view(m.value) else { return }
+    if loc.thread!=m.text || loc.note!=(b.s.doc.uid ?? "") || loc.turn!=m.i || ag_index(b.s.doc,m.value).is_none() { return }
+    if !drafts_switch(mut b.drafts.clients[m.j],m.text) { b.notice="Wait for the current conversation to finish."; return }
+    b.drafts.review=.None
+    b.drafts.return_to=.Some(m.clone())
+}
+
+priv fn ask_reopened(mut b:Bui) needs {Mac} {
+    let .Some(m)=b.drafts.return_to.clone() else { return }
+    let d=b.drafts.clients[m.j]
+    if d.loading || d.starting_fresh { return }
+    b.drafts.return_to=.None
+    if d.failed || m.text!=d.index.current || m.i>=d.turns.len() || !b.panel.is_empty() { return }
+    let .Some(src)=d.turns[m.i].source else { return }
+    if src.block!=m.value || src.note!=(b.s.doc.uid ?? "") || ag_index(b.s.doc,m.value).is_none() { return }
+    let _=ask_review_action(mut b,BMsg {op:"drafts-mark",i:m.i,j:m.j})
+}
+
+// Keep text entered during bridge startup out of the previous thread. Route
+// existing input and IME handling to this temporary composer until ready.
+priv fn ask_swap_field(mut pane:DraftPane) {
+    let k=pane.selected
+    let early=std.mem.replace(mut pane.ask.early,DraftComposer {})
+    pane.ask.early=std.mem.replace(mut pane.clients[k].field,move early)
+}

@@ -1,0 +1,429 @@
+namespace scratch
+
+// Rebase an Ask edit onto the block as it is now. Lines only the writer changed
+// survive. Lines both changed are shown as an overlap, never merged silently.
+priv struct DraftEditHunk { line:u64, sent:str, yours:str, proposed:str, overlap:bool }
+priv struct DraftEditMath { label:str, before:str, after:str, bad:bool }
+priv struct DraftEditRef { block:str, label:str, sent:str, now:Option<Block>, changed:bool }
+priv struct DraftEdit {
+    // Why the answer can only be copied. Empty when it has a destination.
+    problem:str=""
+    result:str=""
+    hunks:Vec<DraftEditHunk>=[]
+    overlaps:u64=0
+    math:Vec<DraftEditMath>=[]
+    refs:Vec<DraftEditRef>=[]
+}
+
+// live[from..to] now holds what was shared, plus this much of its context.
+@derive(Copy)
+priv struct DraftEditPlace { from:u64, to:u64, before:u64, after:u64 }
+
+priv const DRAFT_EDIT_MAX:u64=65536
+priv const DRAFT_EDIT_PAGE:u64=8
+priv const DRAFT_EDIT_NEAR:u64=8
+
+// ---- Three-way merge -------------------------------------------------------
+
+priv fn edit_ids(lines:Vec<str>,mut ids:std.SecureMap<str,()>)->Vec<u32> {
+    let out:Vec<u32>=[]
+    for line in lines { out.push(ids.ensure_str(line,()).to_u32()) }
+    out
+}
+
+priv fn edit_hunks(a:Vec<u32>,b:Vec<u32>)->Vec<DraftHunk> {
+    let to=diff_match(a,b)
+    let out:Vec<DraftHunk>=[]
+    let i=0u64
+    let j=0u64
+    while i<a.len() || j<b.len() {
+        if i<a.len() && to[i].to_u64()==j { i+=1; j+=1; continue }
+        let h=DraftHunk {a0:i,a1:i,b0:j,b1:j}
+        while h.a1<a.len() && to[h.a1]==DRAFT_DIFF_NONE { h.a1+=1 }
+        h.b1=if h.a1<a.len() {to[h.a1].to_u64()} else {b.len()}
+        i=h.a1
+        j=h.b1
+        out.push(h)
+    }
+    out
+}
+
+// One repeated line added or removed could be any of its neighbors. Cover every
+// position that explains the same text.
+priv fn edit_span(a:Vec<u32>,b:Vec<u32>,h:DraftHunk)->(u64,u64) {
+    if h.a0<h.a1 && h.b0<h.b1 { return (h.a0,h.a1) }
+    let cut=h.a0<h.a1
+    let from=if cut {h.a0} else {h.b0}
+    let to=if cut {h.a1} else {h.b1}
+    let size=if cut {a.len()} else {b.len()}
+    let up=0u64
+    while up<from && up<h.a0 {
+        let same=if cut {a[from-1-up]==a[to-1-up]} else {b[from-1-up]==b[to-1-up]}
+        if !same { break }
+        up+=1
+    }
+    let down=0u64
+    while to+down<size && h.a1+down<a.len() {
+        let same=if cut {a[from+down]==a[to+down]} else {b[from+down]==b[to+down]}
+        if !same { break }
+        down+=1
+    }
+    (h.a0-up,h.a1+down)
+}
+
+// Two replaced lines may touch. An insertion beside a change has no certain order.
+priv fn edit_clash(h:DraftHunk,at:(u64,u64),g:DraftHunk,to:(u64,u64))->bool {
+    if h.a0==h.a1 || g.a0==g.a1 { return at.0<=to.1 && to.0<=at.1 }
+    at.0<to.1 && to.0<at.1
+}
+
+priv fn edit_join(lines:Vec<str>,from:u64,to:u64)->str { std.text.join(lines.slice(from,to),"\n") }
+
+// Rewrites `mine` with the lines `theirs` changed since `base`.
+priv fn edit_merge(base:str,mine:str,theirs:str)->DraftEdit {
+    let a=base.split("\n")
+    let m=mine.split("\n")
+    let t=theirs.split("\n")
+    let ids:std.SecureMap<str,()>=std.SecureMap.with_key(diff_key())
+    let ia=edit_ids(a,mut ids)
+    let im=edit_ids(m,mut ids)
+    let it=edit_ids(t,mut ids)
+    let ours=edit_hunks(ia,im)
+    let news=edit_hunks(ia,it)
+    let our_at=[edit_span(ia,im,h) for h in ours]
+    let new_at=[edit_span(ia,it,h) for h in news]
+    let out=DraftEdit {}
+    let lines:Vec<str>=[]
+    let i=0u64
+    let j=0u64
+    let ap=0u64
+    let mp=0u64
+    let tp=0u64
+    while i<news.len() || j<ours.len() {
+        let i1=i
+        let j1=j
+        let first=if j==ours.len() || (i<news.len() && news[i].a0<=ours[j].a0) { i1+=1; news[i] } else { j1+=1; ours[j] }
+        let end=first.a1
+        // Collect every change on either side that meets this one.
+        loop {
+            let grew=false
+            if i1<news.len() {
+                let hit=news[i1].a0<end
+                for q in j..j1 { if edit_clash(news[i1],new_at[i1],ours[q],our_at[q]) { hit=true } }
+                if hit { end=std.num.max(end,news[i1].a1); i1+=1; grew=true }
+            }
+            if j1<ours.len() {
+                let hit=ours[j1].a0<end
+                for q in i..i1 { if edit_clash(news[q],new_at[q],ours[j1],our_at[j1]) { hit=true } }
+                if hit { end=std.num.max(end,ours[j1].a1); j1+=1; grew=true }
+            }
+            if !grew { break }
+        }
+        for q in ap..first.a0 { lines.push(a[q].clone()) }
+        mp+=first.a0-ap
+        tp+=first.a0-ap
+        let me=if j1>j {ours[j1-1].b1+end-ours[j1-1].a1} else {mp+end-first.a0}
+        let te=if i1>i {news[i1-1].b1+end-news[i1-1].a1} else {tp+end-first.a0}
+        if i1==i { for q in mp..me { lines.push(m[q].clone()) } }
+        else {
+            for q in tp..te { lines.push(t[q].clone()) }
+            let yours=edit_join(m,mp,me)
+            let proposed=edit_join(t,tp,te)
+            if me-mp!=te-tp || yours!=proposed {
+                if j1>j { out.overlaps+=1 }
+                out.hunks.push(DraftEditHunk {line:mp+1,sent:edit_join(a,first.a0,end),yours:move yours,proposed:move proposed,overlap:j1>j})
+            }
+        }
+        ap=end
+        mp=me
+        tp=te
+        i=i1
+        j=j1
+    }
+    for q in ap..a.len() { lines.push(a[q].clone()) }
+    out.result=std.text.join(lines,"\n")
+    out
+}
+
+// ---- Finding a shared selection --------------------------------------------
+
+// Counts matches, stopping at two. The position is the first one.
+priv fn edit_count(text:str,needle:str)->(u64,u64) {
+    if needle.is_empty() { return (0,0) }
+    let at=text.find(needle) ?? return (0,0)
+    let next=at+1
+    while next<text.len() && !text.is_char_boundary(next) { next+=1 }
+    if next<text.len() && (try text.find_from(needle,next)) is .Ok(_) { return (2,at) }
+    (1,at)
+}
+
+priv fn edit_last(text:str,n:u64)->str {
+    if text.len()<=n { return text.clone() }
+    text[text.floor_char_boundary(text.len()-n)..].clone()
+}
+priv fn edit_first(text:str,n:u64)->str {
+    if text.len()<=n { return text.clone() }
+    text[..text.floor_char_boundary(n)].clone()
+}
+
+// The writer may have edited the text right beside the selection. Give up the
+// nearest bytes until one distinct passage remains. Returns its position and how
+// much of the context lies between it and the selection.
+priv fn edit_anchor(live:str,context:str,before:bool)->Option<(u64,u64)> {
+    if context.is_empty() { return .Some((if before {0} else {live.len()},0)) }
+    if context.len()<DRAFT_EDIT_NEAR {
+        // This little context means the selection started or ended the block.
+        if before && live.starts_with(context) { return .Some((context.len(),0)) }
+        if !before && live.ends_with(context) { return .Some((live.len()-context.len(),0)) }
+        return .None
+    }
+    let drop=0u64
+    while drop+DRAFT_EDIT_NEAR<=context.len() {
+        let keep=if before {edit_first(context,context.len()-drop)} else {edit_last(context,context.len()-drop)}
+        let gap=context.len()-keep.len()
+        if keep.trim().len()>=4 && keep.len()>=DRAFT_EDIT_NEAR {
+            let (count,at)=edit_count(live,keep)
+            if count==1 { return .Some((if before {at+keep.len()} else {at},gap)) }
+            if keep.len()>16 {
+                let short=if before {edit_last(keep,16)} else {edit_first(keep,16)}
+                let (hits,pos)=edit_count(live,short)
+                if hits==1 && short.trim().len()>=4 { return .Some((if before {pos+short.len()} else {pos},gap)) }
+            }
+        }
+        drop+=DRAFT_EDIT_NEAR
+    }
+    .None
+}
+
+// Never settle for identical text somewhere else, or for one of several copies.
+priv fn edit_locate(live:str,sent:str,prefix:str,suffix:str)->Option<DraftEditPlace> {
+    let (count,at)=edit_count(live,"$prefix$sent$suffix")
+    if count==1 { return .Some(DraftEditPlace {from:at+prefix.len(),to:at+prefix.len()+sent.len(),before:0,after:0}) }
+    if count>1 { return .None }
+    // The selection is intact, but its wider surroundings changed.
+    let near=if suffix.is_empty() {edit_last(prefix,16)} else {edit_last(prefix,DRAFT_EDIT_NEAR)}
+    let next=if prefix.is_empty() {edit_first(suffix,16)} else {edit_first(suffix,DRAFT_EDIT_NEAR)}
+    let (some,pos)=edit_count(live,"$near$sent$next")
+    if some>1 { return .None }
+    if some==1 && !"$near$next".trim().is_empty() {
+        return .Some(DraftEditPlace {from:pos+near.len(),to:pos+near.len()+sent.len(),before:0,after:0})
+    }
+    let (from,before)=edit_anchor(live,prefix,true)?
+    let (to,after)=edit_anchor(live,suffix,false)?
+    if from>to { return .None }
+    .Some(DraftEditPlace {from,to,before,after})
+}
+
+// The rest of a partly selected line, so a changed number still has its name.
+priv fn edit_line_head(text:str)->str {
+    let at=text.len()
+    while at>0 && text.byte(at-1)!=10 { at-=1 }
+    drafts_excerpt(text[at..].clone(),true,48)
+}
+priv fn edit_line_tail(text:str)->str {
+    let at=0u64
+    while at<text.len() && text.byte(at)!=10 { at+=1 }
+    drafts_excerpt(text[..at].clone(),false,48)
+}
+
+priv fn edit_selection(src:DraftSource,live:str,sent:str,answer:str)->DraftEdit {
+    let at=edit_locate(live,sent,src.prefix,src.suffix) ?? return DraftEdit {problem:"The passage you shared is no longer in this block."}
+    let cut=src.prefix.len()-at.before
+    let left=src.prefix[cut..]
+    let right=src.suffix[..at.after]
+    let passage=live[at.from..at.to].clone()
+    let edit=edit_merge("$left$sent$right",passage,"$left$answer$right")
+    let above=0u64
+    for i in 0..at.from { if live.byte(i)==10 { above+=1 } }
+    let rows=passage.split("\n").len()
+    let count=edit.hunks.len()
+    let head=edit_line_head(live[..at.from])
+    let tail=edit_line_tail(live[at.to..])
+    for i in 0..count {
+        let last=edit.hunks[i].line+edit.hunks[i].yours.split("\n").len()>rows
+        if edit.hunks[i].line==1 {
+            edit.hunks[i].sent="${edit_line_head(src.prefix[..cut])}${edit.hunks[i].sent}"
+            edit.hunks[i].yours="$head${edit.hunks[i].yours}"
+            edit.hunks[i].proposed="$head${edit.hunks[i].proposed}"
+        }
+        if last {
+            edit.hunks[i].sent.push(edit_line_tail(src.suffix[at.after..]))
+            edit.hunks[i].yours.push(tail)
+            edit.hunks[i].proposed.push(tail)
+        }
+        edit.hunks[i].line+=above
+    }
+    edit.result="${live[..at.from]}${edit.result}${live[at.to..]}"
+    edit
+}
+
+// ---- The preview -----------------------------------------------------------
+
+priv fn edit_problem(doc:Document,src:DraftSource)->str {
+    if drafts_target(doc,src).is_some() { return "" }
+    if src.note.is_empty() || doc.uid!=.Some(src.note.clone()) { return "Open ${src.title} to apply this change." }
+    let i=ag_index(doc,src.block) ?? return "The original block was deleted."
+    if doc.blocks[i].lang!=src.lang { return "The original block is now ${doc.blocks[i].lang}." }
+    "The original block can’t hold this change."
+}
+
+priv fn edit_reference(doc:Document,ref:AskRef)->Option<u64> {
+    let i=ag_index(doc,ref.block)?
+    if doc.blocks[i].lang=="Image" || doc.blocks[i].images.is_some() { return .None }
+    .Some(i)
+}
+
+priv fn edit_refs(doc:Document,src:DraftSource)->Vec<DraftEditRef> {
+    let out:Vec<DraftEditRef>=[]
+    for ref in src.refs {
+        let now:Option<Block>=.None
+        let changed=true
+        if edit_reference(doc,ref) is .Some(i) {
+            now=.Some(doc.blocks[i].clone())
+            changed=doc.blocks[i].text!=ref.text || doc.blocks[i].lang!=ref.lang
+        }
+        out.push(DraftEditRef {block:ref.block.clone(),label:ref.label.clone(),sent:ref.text.clone(),now:move now,changed})
+    }
+    out
+}
+
+priv fn edit_math_name(line:str)->str {
+    let text=line.trim()
+    let at=text.find("=") ?? return drafts_excerpt(text,false,40)
+    let name=text[..at].trim()
+    if name.is_empty() || at+1<text.len() && text.byte(at+1)==61 { drafts_excerpt(text,false,40) } else { drafts_excerpt(name,false,40) }
+}
+
+// Results that move because of this edit, worked out on this Mac. A line the
+// edit rewrites is already in the comparison unless it no longer calculates.
+priv fn edit_math(doc:Document,i:u64,result:str,rates:str)->Vec<DraftEditMath> {
+    let out:Vec<DraftEditMath>=[]
+    let before=linked_math_lines(doc,i,rates)
+    let next=doc.clone()
+    next.blocks[i].text=result.clone()
+    let after=linked_math_lines(next,i,rates)
+    let ids:std.SecureMap<str,()>=std.SecureMap.with_key(diff_key())
+    let old=std.text.lines(doc.blocks[i].text)
+    let new=std.text.lines(result)
+    if before.len()!=old.len() || after.len()!=new.len() {
+        if after.len()==1 && bt_math_bad(after[0]) { out.push(DraftEditMath {label:"Calculation",before:"",after:bt_math_reason(after[0]),bad:true}) }
+        return out
+    }
+    let to=diff_match(edit_ids(old,mut ids),edit_ids(new,mut ids))
+    let from:Vec<Option<u64>>=Vec.filled(new.len(),.None)
+    for q in 0..to.len() { if to[q]!=DRAFT_DIFF_NONE { from[to[q].to_u64()]=.Some(q) } }
+    for q in 0..new.len() {
+        let bad=bt_math_bad(after[q])
+        let prior=""
+        if from[q] is .Some(p) {
+            // The line number in an error can move without the error changing.
+            if bt_math_reason(before[p])==bt_math_reason(after[q]) { continue }
+            prior=bt_math_plain(bt_math_reason(before[p]))
+        } else if !bad { continue }
+        out.push(DraftEditMath {label:edit_math_name(new[q]),before:move prior,after:bt_math_plain(bt_math_reason(after[q])),bad})
+    }
+    out
+}
+
+priv fn drafts_edit_plan(doc:Document,src:DraftSource,sent:str,answer:str,rates:str)->DraftEdit {
+    let problem=edit_problem(doc,src)
+    if !problem.is_empty() { return DraftEdit {problem:move problem,refs:edit_refs(doc,src)} }
+    let i=drafts_target(doc,src) ?? return DraftEdit {problem:"The original block was deleted."}
+    let place=ask_result_place(doc,src,sent)
+    if place.at.is_none() {
+        return DraftEdit {problem:ask_result_missing(src,place.why),refs:edit_refs(doc,src)}
+    }
+    let live=doc.blocks[i].text
+    if live.len()>DRAFT_EDIT_MAX { return DraftEdit {problem:"This block is too large to compare.",refs:edit_refs(doc,src)} }
+    let edit=if src.end==0 {edit_merge(sent,live,answer)} else {edit_selection(src,live,sent,answer)}
+    edit.refs=edit_refs(doc,src)
+    if edit.problem.is_empty() && doc.blocks[i].lang=="Math" && edit.result!=live { edit.math=edit_math(doc,i,edit.result,rates) }
+    edit
+}
+
+priv fn drafts_edit_stale(e:DraftEdit)->bool {
+    for ref in e.refs { if ref.changed { return true } }
+    false
+}
+
+// Whether the note still holds what this review shows. Runs on every frame, so
+// compare in place.
+priv fn drafts_edit_fresh(doc:Document,r:DraftReview,e:DraftEdit,src:DraftSource)->bool {
+    let i=drafts_target(doc,src) ?? return false
+    if !same_block(doc.blocks[i],r.live) || e.refs.len()!=src.refs.len() { return false }
+    for q in 0..src.refs.len() {
+        let at=edit_reference(doc,src.refs[q])
+        if e.refs[q].now is .Some(seen) {
+            if at is .Some(j) { if doc.blocks[j].text!=seen.text || doc.blocks[j].lang!=seen.lang { return false } }
+            else { return false }
+        } else if at.is_some() { return false }
+    }
+    true
+}
+
+// A linked calculation can move while both the block and its sources hold still.
+priv fn edit_same(a:DraftEdit,b:DraftEdit)->bool {
+    if a.problem!=b.problem || a.result!=b.result || a.math.len()!=b.math.len() { return false }
+    for i in 0..a.math.len() { if a.math[i].after!=b.math[i].after || a.math[i].before!=b.math[i].before { return false } }
+    true
+}
+
+// ---- Decisions -------------------------------------------------------------
+
+// Every new comparison retires clicks aimed at the one before it.
+priv fn drafts_edit_show(mut b:Bui,k:u64,n:u64) {
+    let turn=b.drafts.clients[k].turns[n].clone()
+    let .Some(src)=turn.source else { return }
+    let edit=drafts_edit_plan(b.s.doc,src,turn.message.attachment,turn.answer,b.prefs.rates)
+    let live=if drafts_target(b.s.doc,src) is .Some(i) {b.s.doc.blocks[i].clone()}
+        else if b.drafts.review is .Some(r) && r.client==k && r.turn==n {r.live.clone()}
+        else {Block {lang:src.lang.clone(),text:""}}
+    b.drafts.serial+=1
+    b.drafts.review=.Some(DraftReview {client:k,turn:n,note:src.note.clone(),block:src.block.clone(),
+        live:move live,conflict:edit.overlaps>0,mode:"edit",edit:.Some(move edit)})
+}
+
+priv fn drafts_edit_on(mut b:Bui,r:DraftReview,e:DraftEdit,src:DraftSource,m:BMsg) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    let k=r.client
+    let n=r.turn
+    match m.op {
+        "drafts-review-view" => {
+            let next=r.clone()
+            next.mode=m.text.clone()
+            next.page=0
+            b.drafts.review=.Some(move next)
+        }
+        "drafts-review-next" | "drafts-review-prev" => {
+            let next=r.clone()
+            if m.op=="drafts-review-prev" { if next.page>0 { next.page-=1 } }
+            else if (next.page+1)*DRAFT_EDIT_PAGE<e.hunks.len() { next.page+=1 }
+            b.drafts.review=.Some(move next)
+        }
+        "drafts-review-copy" => {
+            let text=b.drafts.clients[k].turns[n].answer.clone()
+            if linux_host() { b.pending.push(BMsg {op:"clipboard-write",text:move text}) } else { bsd_clipboard(text) }
+        }
+        "drafts-review-ask" => {
+            let d=b.drafts.clients[k]
+            if d.failed || d.pending || !d.resumable { b.notice="Open Chat to continue this conversation."; return }
+            // The review stays put, so canceling the reply returns to it.
+            ask_reply(mut b,k,n)
+        }
+        "drafts-review-apply" | "drafts-review-anyway" => {
+            if m.value!="${b.drafts.serial}" || r.mode.starts_with("ref-") || !e.problem.is_empty() { return }
+            let turn=b.drafts.clients[k].turns[n].clone()
+            let now=drafts_edit_plan(b.s.doc,src,turn.message.attachment,turn.answer,b.prefs.rates)
+            if !drafts_edit_fresh(b.s.doc,r,e,src) || !edit_same(now,e) {
+                drafts_edit_show(mut b,k,n)
+                b.notice=if !now.problem.is_empty() {now.problem.clone()} else {"The note changed. Check the new comparison before applying."}
+                return
+            }
+            // Only the button beside both versions may accept a changed source.
+            if drafts_edit_stale(e)!=(m.op=="drafts-review-anyway") { return }
+            let i=drafts_target(b.s.doc,src) ?? return
+            drafts_use(mut b,r,src,i,e.result)
+            if b.drafts.review.is_none() { ask_close_review(mut b) }
+        }
+        _ => ()
+    }
+}
