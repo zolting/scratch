@@ -1,0 +1,208 @@
+namespace scratch
+
+/// One leaf per U+FFFC in document order. Empty leaves represent literal
+/// replacement characters. AppKit and storage then share the same UTF-16
+/// coordinates for selection, history and search.
+priv fn image_slots(text: str) -> u64 {
+    let count: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from("\u{FFFC}", from) ?? break
+        count += 1
+        from = at + 3
+    }
+    count
+}
+
+priv fn inline_leaves(b: Block) -> Vec<str> {
+    if b.images is .Some(files) { return files.clone() }
+    Vec.filled(image_slots(b.text), "")
+}
+
+priv fn pack_leaves(move leaves: Vec<str>) -> Option<Vec<str>> {
+    for file in leaves { if !file.is_empty() { return .Some(move leaves) } }
+    .None
+}
+
+/// The optional tab-delimited display width belongs to this occurrence.
+/// Tabs are forbidden in attachment filenames. Never pass an encoded
+/// reference to filesystem or pasteboard functions.
+priv fn inline_ref(leaf: str, width: Option<u64>) -> str {
+    if width is .Some(w) { return "$leaf\t$w" }
+    leaf.clone()
+}
+
+priv fn inline_file(reference: str) -> str {
+    let sep = reference.find("\t") ?? return reference.clone()
+    reference[0..sep].clone()
+}
+
+priv fn inline_width(reference: str) -> Option<u64> {
+    let sep = reference.find("\t") ?? return .None
+    let value = std.num.parse_u64(reference[sep + 1..]) ?? return .None
+    if value < 40 || value > 16384 { return .None }
+    .Some(value)
+}
+
+priv fn inline_valid(b: Block) -> bool {
+    let .Some(files) = b.images else { return true }
+    if b.lang == "Image" || files.len() != image_slots(b.text) { return false }
+    for file in files {
+        if file.is_empty() { continue }
+        if !attach_safe_leaf(inline_file(file)) || (file.contains("\t") && inline_width(file).is_none()) { return false }
+    }
+    true
+}
+
+priv fn inline_ref_at(e: u64, i: u64) -> str needs { Mac } {
+    let text = get(e, c"string")
+    if i >= get(text, c"length") || code_unit(text, i) != 65532 { return "" }
+    let storage = get(e, c"textStorage")
+    let file = Mac.three(storage, Mac.sel(c"attribute:atIndex:effectiveRange:"), ns("ScratchLeaf"), i, 0)
+    if file == 0 { return "" }
+    let leaf = read_string(file)
+    if attach_safe_leaf(inline_file(leaf)) { leaf } else { "" }
+}
+
+priv fn inline_at(e: u64, i: u64) -> str needs { Mac } {
+    inline_file(inline_ref_at(e, i))
+}
+
+priv fn read_inline(e: u64, text: str) -> Option<Vec<str>> needs { Mac } {
+    if !text.contains("\u{FFFC}") { return .None }
+    let files: Vec<str> = []
+    let n: u64 = 0
+    for c in text.chars() {
+        if c == 65532 { files.push(inline_ref_at(e, n)) }
+        n += if c > 65535 { 2 } else { 1 }
+    }
+    pack_leaves(move files)
+}
+
+priv fn set_inline_at(e: u64, i: u64, base: str, reference: str) needs { Mac } {
+    let leaf = inline_file(reference)
+    if !attach_safe_leaf(leaf) { return }
+    let storage = get(e, c"textStorage")
+    let add = Mac.sel(c"addAttribute:value:range:")
+    Mac.attribute(storage, add, ns("ScratchLeaf"), ns(reference), i, 1)
+    let image = attachment_image(base, leaf)
+    if image == 0 { return }
+    let size = Mac.measure(image, Mac.sel(c"size"))
+    if size.w <= 0.0 || size.h <= 0.0 { return }
+    let scale = if inline_width(reference) is .Some(w) { w.to_f64() / size.w }
+        else { std.num.min(1.0, std.num.min(360.0 / size.w, 320.0 / size.h)) }
+    Mac.size(image, Mac.sel(c"setSize:"), size.w * scale, size.h * scale)
+    attach_bitmap(storage,i,image)
+}
+
+priv fn attach_bitmap(storage:u64,i:u64,image:u64) needs { Mac } {
+    let attachment = make(c"NSTextAttachment")
+    let cell = make(c"NSTextAttachmentCell")
+    set(cell, c"setImage:", image)
+    set(attachment, c"setAttachmentCell:", cell)
+    Mac.attribute(storage, Mac.sel(c"addAttribute:value:range:"), ns("NSAttachment"), attachment, i, 1)
+}
+
+priv fn restore_inline(e: u64, base: str, block: Block) needs { Mac } {
+    let .Some(files) = block.images else { return }
+    let storage = get(e, c"textStorage")
+    call(storage, c"beginEditing")
+    defer call(storage, c"endEditing")
+    let n: u64 = 0
+    let file: u64 = 0
+    for c in block.text.chars() {
+        if c == 65532 && file < files.len() {
+            set_inline_at(e, n, base, files[file])
+            file += 1
+        }
+        n += if c > 65535 { 2 } else { 1 }
+    }
+}
+
+priv fn insert_inline(mut d: Desk, mut s: Session, leaf: str) needs { Mac } {
+    let e = d.panes[d.active].editor
+    if !flag(e, c"isEditable") || !attach_safe_leaf(leaf) { return }
+    sync_edit(mut d, mut s)
+    let r = selected(e)
+    let storage = get(e, c"textStorage")
+    call(storage, c"beginEditing")
+    Mac.replace_chars(storage, Mac.sel(c"replaceCharactersInRange:withString:"), r.start, r.length, ns("\u{FFFC}"))
+    set_inline_at(e, r.start, d.base, leaf)
+    call(storage, c"endEditing")
+    select_range(e, r.start + 1, 0)
+    call(e, c"didChangeText")
+    changed(mut d, mut s)
+    sync_edit(mut d, mut s)
+}
+
+/// Expand only verified local Heynote tags. Missing files and remote URLs
+/// stay as editable text. A standalone image retains its resize controls.
+priv fn import_inline(mut doc: Document, base: str, path: str) needs { Mac, std.sys.Fs } {
+    let marker = "<∞img;"
+    let close = "∞>"
+    for b in mut doc.blocks {
+        if !b.text.contains(marker) { continue }
+        let scan: u64 = 0
+        let start: u64 = 0
+        let body = ""
+        let files: Vec<str> = []
+        while scan < b.text.len() {
+            let at = b.text.find_from(marker, scan) ?? break
+            let end = b.text.find_from(close, at + marker.len()) ?? break
+            scan = end + close.len()
+            if end - at > 1024 { continue }
+            let single = raw_document(b.text[at..scan].clone())
+            import_pictures(mut single, base, path)
+            if single.blocks.len() != 1 || single.blocks[0].lang != "Image" { continue }
+            if at == 0 && scan == b.text.len() {
+                b.lang = "Image"
+                b.width = single.blocks[0].width
+                b.text = single.blocks[0].text.clone()
+                break
+            }
+            let prefix = b.text[start..at]
+            for _ in 0..image_slots(prefix) { files.push("") }
+            body.push(prefix)
+            body.push("\u{FFFC}")
+            files.push(inline_ref(single.blocks[0].text, single.blocks[0].width))
+            start = scan
+        }
+        if !files.is_empty() {
+            for _ in 0..image_slots(b.text[start..]) { files.push("") }
+            body.push(b.text[start..])
+            b.text = move body
+            b.images = .Some(move files)
+        }
+    }
+}
+
+priv fn export_inline(doc: Document, base: str, path: str) -> Option<str> needs { Mac, std.sys.Fs } {
+    let .Some(expanded) = expand_inline(doc, base, path) else { return .None }
+    export_heynote(expanded)
+}
+
+priv fn expand_inline(doc: Document, base: str, path: str) -> Option<Document> needs { Mac, std.sys.Fs } {
+    if !valid(doc) { return .None }
+    let out = doc.clone()
+    for b in mut out.blocks {
+        let .Some(files) = b.images.clone() else { continue }
+        let body = ""
+        let pos: u64 = 0
+        for file in files {
+            let at = b.text.find_from("\u{FFFC}", pos) ?? return .None
+            body.push(b.text[pos..at])
+            if file.is_empty() { body.push("\u{FFFC}") }
+            else {
+                let single = Document { blocks: [Block { lang: "Image", text: inline_file(file), width: inline_width(file) }] }
+                let .Some(encoded) = export_with_pictures(single, base, path) else { return .None }
+                let tag = encoded.find("<∞img;") ?? return .None
+                body.push(encoded[tag..])
+            }
+            pos = at + 3
+        }
+        body.push(b.text[pos..])
+        b.text = move body
+        b.images = .None
+    }
+    expand_picture_blocks(out, base, path)
+}

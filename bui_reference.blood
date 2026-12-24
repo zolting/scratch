@@ -1,0 +1,464 @@
+namespace scratch
+
+// The reference column: one read-only note or block beside the editor. This
+// file holds its state and drawing. Lookups are in bui_reference_find.blood,
+// actions and history in bui_reference_on.blood.
+//
+// A reference is bound to the note's ID, not to its name. If another note takes
+// the name, the column says so and never shows it instead.
+
+const BREF_LEAST:f32 = 900.0
+const BREF_HEAD:f32 = 44.0
+const BREF_BAR:f32 = 34.0
+/// Whole notes past these limits are read one block at a time.
+const BREF_BLOCKS:u64 = 128
+const BREF_BYTES:u64 = 65536
+const BREF_PARTS:u64 = 400
+const BREF_WORDS:u64 = 600
+
+/// A note as it was last seen. `disk` recognizes a file that has no ID yet.
+priv struct BRefMark {
+    name:str = ""
+    uid:str = ""
+    block:str = ""
+    disk:Option<std.sys.Stat> = .None
+}
+
+/// A row in the References panel: a source pinned to the project, or a note.
+priv struct BRefRow {
+    source:Option<u64> = .None
+    mark:BRefMark
+    title:str
+    detail:str = ""
+    icon:str = "doc.text"
+    missing:bool = false
+}
+
+priv struct BRefTrip { mark:BRefMark, forward:bool = false }
+
+priv struct BReference {
+    open:bool = false
+    mark:BRefMark = BRefMark {}
+    /// Show every block, not only the one in `mark.block`.
+    whole:bool = true
+    /// Where that block was, for when it has no ID or is removed.
+    at:u64 = 0
+    /// The source as last read. The open note is drawn from the editor instead.
+    doc:Document = Document {blocks:[]}
+    problem:str = ""
+    /// The file is large and has changed. It is read again on request.
+    stale:bool = false
+    /// The file last looked at, so one that doesn't match is read only once.
+    seen:Option<std.sys.Stat> = .None
+    rev:u64 = 0
+    /// The project this column belongs to, once known.
+    home:Option<str> = .None
+    back:Vec<BRefMark> = []
+    ahead:Vec<BRefMark> = []
+    trip:Option<BRefTrip> = .None
+    /// The note a swap is opening.
+    swap:str = ""
+    /// The project whose sources are listed, or "".
+    owner:str = ""
+    rows:Vec<BRefRow> = []
+    shown:Vec<u64> = []
+    list:BLibScroll = BLibScroll {chrome:214.0}
+    status:str = ""
+}
+
+/// Points the column takes from the window, 0 while it is hidden.
+priv fn bui_reference_width(b:Bui)->f32 {
+    if !b.reference.open || !(b.width>=BREF_LEAST) { return 0.0 }
+    // Keep the edge moving with the window. A stepped width used to take
+    // 40 or 60 points back from the editor as the window grew by one.
+    std.num.clamp(340.0+(b.width-1200.0)*0.25,300.0,400.0).round()
+}
+
+/// Whether the source is the open note, so unsaved edits show at once.
+priv fn bref_live(b:Bui)->bool {
+    let m=b.reference.mark
+    if !b.reference.open || !b.s.loaded || b.name!=m.name { return false }
+    (!m.uid.is_empty() && (b.s.doc.uid ?? "")==m.uid) || (m.disk.is_some() && b.s.disk==m.disk)
+}
+
+priv fn bref_small(doc:Document)->bool {
+    if doc.blocks.len()>BREF_BLOCKS { return false }
+    let bytes=0u64
+    for block in doc.blocks { bytes+=block.text.len(); if bytes>BREF_BYTES { return false } }
+    true
+}
+
+/// The block on show. One that was removed leaves its place to the next.
+priv fn bref_at(r:BReference,doc:Document)->u64 {
+    if doc.blocks.is_empty() { return 0 }
+    ag_index(doc,r.mark.block) ?? std.num.min(r.at,doc.blocks.len()-1)
+}
+
+priv fn bref_whole(r:BReference,doc:Document)->bool { r.whole && bref_small(doc) }
+
+/// Everything the page depends on, so typing elsewhere costs it nothing.
+priv fn bref_stamp(b:Bui,doc:Document,live:bool,width:f32)->u64 {
+    let r=b.reference
+    let h=ui.key(r.mark.name).child(r.mark.uid).index(r.rev).index(bref_at(r,doc)).index(if bref_whole(r,doc) {1} else {0})
+    for c in [b.t.bg,b.t.text,b.t.muted,b.t.subtle,b.t.surface,b.t.border,b.t.accent] {
+        h=h.index((c.r*4095.0).to_u64()*16777216+(c.g*4095.0).to_u64()*4096+(c.b*4095.0).to_u64())
+    }
+    h=h.index(width.to_u64()).child(b.prefs.rates)
+    if live {
+        h=h.index(b.generation)
+        for block in doc.blocks { h=h.index(block.text.len()) }
+    }
+    h.bits
+}
+
+// ---- Text ------------------------------------------------------------------
+
+/// A stretch of one style on a line. `gap` leaves a space before it.
+priv struct BRefBit { text:str, kind:u8, href:str, gap:bool }
+
+priv fn bref_face(kind:u8,base:u8)->u8 {
+    if kind==1 { 4 } else if (kind==2 || kind==4) && base<2 { 2 } else { base }
+}
+
+/// Break mixed styles into lines. None when a word is wider than the column or
+/// the text is very long. It is then shown in one style.
+priv fn bref_lines(mut v:ui.View<BMsg>,runs:Vec<PgMdRun>,width:f32,size:f32,base:u8)->Option<Vec<Vec<BRefBit>>> {
+    let space=size*0.28
+    let lines:Vec<Vec<BRefBit>> = []
+    let line:Vec<BRefBit> = []
+    let x:f32=0.0
+    let gap=false
+    let words=0u64
+    for run in runs {
+        let font=ui.Font.sized(if run.kind==1 {size-0.5} else {size},bref_face(run.kind,base))
+        let i=0u64
+        while i<run.text.len() {
+            let c=run.text.byte(i)
+            if c==10 {
+                lines.push(std.mem.replace(mut line,[]))
+                x=0.0; gap=false; i+=1
+                continue
+            }
+            if c==32 || c==9 || c==13 { gap=!line.is_empty(); i+=1; continue }
+            let from=i
+            while i<run.text.len() && run.text.byte(i)!=32 && run.text.byte(i)!=9 && run.text.byte(i)!=10 && run.text.byte(i)!=13 { i+=1 }
+            let word:str=run.text[from..i].clone()
+            words+=1
+            if words>BREF_WORDS { return .None }
+            let w=v.measure_text(word,font)
+            if w>width { return .None }
+            // Punctuation after a link or code stays on its line.
+            let need=w+if gap {space} else {0.0}
+            if !line.is_empty() && x+need>width && (gap || w>10.0) {
+                lines.push(std.mem.replace(mut line,[]))
+                x=0.0; gap=false; need=w
+            }
+            let n=line.len()
+            if n>0 && line[n-1].kind==run.kind && line[n-1].href==run.href {
+                if gap { line[n-1].text.push(" ") }
+                line[n-1].text.push(word)
+            } else { line.push(BRefBit {text:move word,kind:run.kind,href:run.href.clone(),gap}) }
+            x+=need
+            gap=false
+        }
+    }
+    if !line.is_empty() { lines.push(move line) }
+    .Some(move lines)
+}
+
+priv fn bref_linked(kind:u8)->bool { kind==6 || kind==8 }
+
+/// Return and click follow a link. Option-click opens a note link here.
+priv fn bref_link(mut v:ui.View<BMsg>,kind:u8,href:str,label:str) {
+    let op=if kind==8 {"reference-link"} else {"reference-url"}
+    v.on_click(BMsg {op:op.clone(),i:1,text:href.clone()})
+    v.describe(0,if kind==8 {"Open $label"} else {"Open link $label"})
+    if kind!=8 { return }
+    v.on_input(|move e| match e.kind {
+        .Down {button:.Left,..} => if e.mods.opt { .Send(BMsg {op:"reference-link",i:1,text:href.clone(),value:"beside"}) } else { .Pass }
+        _ => .Pass
+    })
+}
+
+priv fn bref_text(mut v:ui.View<BMsg>,key:str,text:str,color:ui.Color,size:f32,face:u8) {
+    let st=v.style(ui.Style {color:.Some(color),font:ui.Font.sized(size,face)})
+    v.text_box(key,text,.Fill,.Hug,st)
+}
+
+priv fn bref_runs(mut v:ui.View<BMsg>,key:str,runs:Vec<PgMdRun>,t:ui.Theme,color:ui.Color,width:f32,size:f32,base:u8) {
+    let mixed=false
+    for run in runs { if run.kind==1 || run.kind==2 || run.kind==4 || bref_linked(run.kind) { mixed=true } }
+    let broken:Option<Vec<Vec<BRefBit>>> = if mixed { bref_lines(mut v,runs,width-10.0,size,base) } else { .None }
+    v.col(key,ui.Box {gap:4.0}) { mut v =>
+        if broken is .Some(lines) {
+            v.col("lines",ui.Box {}) { mut v =>
+                for n in 0..lines.len() {
+                    v.row_ix(n,ui.Box {h:.Fixed {pt:(size*1.45).round()},align:.Center}) { mut v =>
+                        for k in 0..lines[n].len() {
+                            let bit=lines[n][k]
+                            if bit.gap && k>0 { v.spacer("s$k",.Fixed {pt:size*0.28},.Fixed {pt:1.0}) }
+                            let link=bref_linked(bit.kind)
+                            let st=v.style(ui.Style {
+                                color:.Some(if link {t.accent} else {color})
+                                hover_color:if link {.Some(t.text)} else {.None}
+                                font:ui.Font.sized(if bit.kind==1 {size-0.5} else {size},bref_face(bit.kind,base))
+                            })
+                            v.text("b$k",bit.text,st)
+                            if link { bref_link(mut v,bit.kind,bit.href,bit.text) }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        let text=""
+        for run in runs { text.push(if run.kind==7 && run.text.is_empty() {"Image"} else {run.text}) }
+        bref_text(mut v,"text",text,color,size,base)
+        // Links still need somewhere to click.
+        for k in 0..runs.len() {
+            if !bref_linked(runs[k].kind) { continue }
+            let st=v.style(ui.Style {color:.Some(t.accent),hover_color:.Some(t.text),font:ui.Font.sized(12.0,0)})
+            v.text_box("link$k",runs[k].text,.Fill,.Hug,st)
+            bref_link(mut v,runs[k].kind,runs[k].href,runs[k].text)
+        }
+    }
+}
+
+priv fn bref_code(mut v:ui.View<BMsg>,key:str,text:str,t:ui.Theme) {
+    let st=v.style(ui.Style {bg:.Some(bui_lib_tone(t,false,0.045)),radius:8.0,pad:ui.Insets.xy(10.0,8.0)})
+    v.col(key,ui.Box {style:st}) { mut v => bref_text(mut v,"text",text,t.text,12.0,4) }
+}
+
+/// The cells of a table line, without the pipes at its ends.
+priv fn bref_cells(line:str)->Vec<str> {
+    let text=line.trim().clone()
+    if text.starts_with("|") { text=text[1..].clone() }
+    if text.ends_with("|") && !text.ends_with("\\|") { text=text[0..text.len()-1].clone() }
+    let out:Vec<str> = []
+    for cell in text.replace("\\|","\u{1}").split("|") {
+        let plain=""
+        for run in pg_md_inline(cell.trim().replace("\u{1}","|")) { plain.push(run.text) }
+        out.push(move plain)
+    }
+    out
+}
+
+/// Whether a line only separates a table's heading from its rows.
+priv fn bref_divider(line:str)->bool {
+    for i in 0..line.len() { let c=line.byte(i); if c!=124 && c!=45 && c!=58 && c!=32 && c!=13 { return false } }
+    line.contains("-")
+}
+
+priv fn bref_table(mut v:ui.View<BMsg>,key:str,lines:Vec<str>,t:ui.Theme) {
+    let headed=lines.len()>1 && bref_divider(lines[1])
+    let columns=bref_cells(lines[0]).len()
+    v.col(key,ui.Box {}) { mut v =>
+        for n in 0..lines.len() {
+            if headed && n==1 { bui_lib_rule(mut v,"rule",t); continue }
+            let cells=bref_cells(lines[n])
+            v.row_ix(n,ui.Box {gap:10.0,pad:ui.Insets.xy(0.0,5.0)}) { mut v =>
+                for k in 0..columns {
+                    bref_text(mut v,"c$k",if k<cells.len() {cells[k]} else {""},t.text,12.5,if headed && n==0 {2} else {0})
+                }
+            }
+        }
+    }
+}
+
+priv fn bref_markdown(mut v:ui.View<BMsg>,source:str,t:ui.Theme,width:f32) {
+    let doc=md_image_parse(source)
+    let raw=source.split("\n")
+    v.col("page",ui.Box {gap:8.0}) { mut v =>
+        for i in 0..std.num.min(doc.blocks.len(),BREF_PARTS) {
+            let part=doc.blocks[i]
+            let key="p$i"
+            match part.kind {
+                0 => {
+                    let size:f32=if part.level==1 {18.0} else if part.level==2 {15.5} else {13.5}
+                    v.col(key,ui.Box {pad:ui.Insets {top:if i==0 {0.0} else {6.0}}}) { mut v => bref_runs(mut v,"h",part.runs,t,t.text,width,size,2) }
+                }
+                2 => {
+                    let code=""
+                    for run in part.runs { code.push(run.text) }
+                    bref_code(mut v,key,code,t)
+                }
+                3 => {
+                    v.row(key,ui.Box {gap:10.0}) { mut v =>
+                        let bar=v.style(ui.Style {bg:.Some(t.border),radius:1.0})
+                        v.rect("bar",ui.Box {style:bar,w:.Fixed {pt:2.0},h:.Fill})
+                        v.decorative()
+                        bref_runs(mut v,"quote",part.runs,t,t.muted,width-12.0,13.0,0)
+                    }
+                }
+                4 | 5 | 6 => {
+                    let left=std.num.min(part.level,6).to_f32()*14.0
+                    v.row(key,ui.Box {gap:6.0,pad:ui.Insets {left}}) { mut v =>
+                        let mark=if part.kind==6 { if part.checked {"☑"} else {"☐"} } else if part.kind==4 {"•"} else {part.marker.clone()}
+                        let st=v.style(ui.Style {color:.Some(t.subtle),font:ui.Font.sized(13.0,0)})
+                        v.text_box("mark",mark,.Fixed {pt:if part.kind==5 {22.0} else {14.0}},.Hug,st)
+                        if part.kind==6 { v.describe(0,if part.checked {"Done"} else {"To do"}) }
+                        let ink=if part.kind==6 && part.checked {t.muted} else {t.text}
+                        bref_runs(mut v,"item",part.runs,t,ink,width-left-28.0,13.0,0)
+                    }
+                }
+                7 => bui_lib_rule(mut v,key,t)
+                _ => {
+                    // The parser joins the lines of a table, so read them again.
+                    if part.row>0 && part.last_row>part.row && part.last_row<=raw.len() && raw[part.row-1].trim().starts_with("|") {
+                        bref_table(mut v,key,raw.slice(part.row-1,part.last_row),t)
+                    } else { bref_runs(mut v,key,part.runs,t,t.text,width,13.0,0) }
+                }
+            }
+        }
+        if doc.truncated || doc.blocks.len()>BREF_PARTS { bref_text(mut v,"more","Open the note to read the rest.",t.subtle,12.0,0) }
+    }
+}
+
+// ---- Blocks ----------------------------------------------------------------
+
+priv fn bref_block(b:Bui,mut v:ui.View<BMsg>,doc:Document,i:u64,width:f32) {
+    let block=doc.blocks[i]
+    let t=b.t
+    if block.lang=="Image" {
+        v.row("image",ui.Box {gap:8.0,align:.Center}) { mut v =>
+            v.system_symbol("icon","photo",16.0,13.0,0,.Color {color:t.subtle})
+            v.decorative()
+            bui_lib_text(mut v,"text","Open the note to see this image",t.muted,13.0,0)
+        }
+        return
+    }
+    if block.text.trim().is_empty() { bref_text(mut v,"empty","Empty",t.subtle,13.0,0); return }
+    if block.lang=="Markdown" {
+        bref_markdown(mut v,if linked_markdown_needs(block.text) { linked_markdown_render_with_rates(doc,i,b.prefs.rates) } else { block.text.clone() },t,width)
+        return
+    }
+    if block.lang=="Folio" { bref_markdown(mut v,folio_reading_text(folio_page(doc,i).text),t,width); return }
+    let end=block.text.floor_char_boundary(std.num.min(block.text.len(),BREF_BYTES))
+    let text:str=block.text[0..end].clone()
+    if block.lang=="Math" && end==block.text.len() {
+        let results=linked_math_lines(doc,i,b.prefs.rates)
+        let lines=text.split("\n")
+        v.col("math",ui.Box {gap:3.0}) { mut v =>
+            for n in 0..std.num.min(lines.len(),BREF_PARTS) {
+                v.row_ix(n,ui.Box {gap:10.0}) { mut v =>
+                    bref_text(mut v,"line",if lines[n].is_empty() {" "} else {lines[n]},t.text,12.5,4)
+                    if n<results.len() && !results[n].is_empty() {
+                        let st=v.style(ui.Style {color:.Some(t.accent),font:ui.Font.sized(12.5,ui.FACE_TABULAR_MONO)})
+                        v.text("result",results[n],st)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if block.lang=="Text" { bref_text(mut v,"text",text,t.text,13.0,0) } else { bref_code(mut v,"text",text,t) }
+    if end<block.text.len() { bref_text(mut v,"more","Open the note to read the rest.",t.subtle,12.0,0) }
+}
+
+/// Each block names itself and opens in the editor.
+priv fn bref_section(b:Bui,mut v:ui.View<BMsg>,doc:Document,i:u64,width:f32,named:bool) {
+    v.col_ix(i,ui.Box {gap:4.0}) { mut v =>
+        let block=doc.blocks[i]
+        if named {
+            let label=if block.alias is .Some(name) && !name.is_empty() { "${block.lang}  @$name" } else { block.lang.clone() }
+            let st=bui_lib_surface(mut v,b.t,false,ui.Insets.xy(6.0,0.0),6.0)
+            v.row("name",ui.Box {style:st,w:.Hug,h:.Fixed {pt:22.0},align:.Center,gap:6.0}) { mut v =>
+                v.on_click(BMsg {op:"reference-open",text:b.reference.mark.name.clone(),value:block.uid.clone() ?? ""})
+                v.describe(0,"Open block ${i+1}, $label")
+                v.system_symbol("icon",lang_icon(block.lang),13.0,10.5,0,.Color {color:b.t.subtle})
+                v.decorative()
+                bui_lib_hug(mut v,"text",label,b.t.muted,12.0,1)
+            }
+        }
+        v.col("body",ui.Box {pad:ui.Insets.xy(6.0,0.0)}) { mut v => bref_block(b,mut v,doc,i,width-12.0) }
+    }
+}
+
+priv fn bref_page(b:Bui,mut v:ui.View<BMsg>,doc:Document,live:bool,width:f32) {
+    let r=b.reference
+    let whole=bref_whole(r,doc)
+    let at=bref_at(r,doc)
+    let count=doc.blocks.len()
+    if count>1 {
+        v.row("place",ui.Box {h:.Fixed {pt:BREF_BAR},gap:2.0,align:.Center,pad:ui.Insets.xy(8.0,0.0)}) { mut v =>
+            if whole {
+                v.spacer("inset",.Fixed {pt:6.0},.Fixed {pt:1.0})
+                bui_lib_hug(mut v,"count","$count blocks",b.t.subtle,12.0,0)
+            } else {
+                if at>0 { bui_lib_icon(mut v,"previous","chevron.left","Previous block",b.t,BMsg {op:"reference-step",i:at-1}) }
+                else { v.spacer("previous",.Fixed {pt:28.0},.Fixed {pt:28.0}) }
+                bui_lib_hug(mut v,"count","${at+1} of $count",b.t.muted,12.0,0)
+                if at+1<count { bui_lib_icon(mut v,"next","chevron.right","Next block",b.t,BMsg {op:"reference-step",i:at+1}) }
+            }
+            v.space()
+            if !whole && bref_small(doc) { bui_lib_foot_button(mut v,"whole","Whole note","Show the whole note",b.t,BMsg {op:"reference-whole"}) }
+        }
+    }
+    // A new source or block starts at the top.
+    let key=ui.key(r.mark.name).child(r.mark.uid).index(if whole {std.u32.MAX.to_u64()} else {at}).bits
+    let page=v.style(ui.Style {bg:.Some(b.t.surface),border:.Some(b.t.border.scale_alpha(0.45)),border_w:0.8,
+        radius:std.num.min(b.prefs.radius,20).to_f32(),clip_children:true,shadow_blur:6.0,shadow_dy:1.5,shadow_alpha:0.07})
+    v.scroll("page$key",ui.Box {style:page,h:.Fill}) { mut v =>
+        v.col_rev("blocks",bref_stamp(b,doc,live,width),ui.Box {gap:18.0,pad:ui.Insets {left:12.0,top:12.0,right:12.0,bottom:40.0}}) { mut v =>
+            let room=width-24.0
+            if count==0 { bref_text(mut v,"empty","This note is empty.",b.t.subtle,13.0,0) }
+            else if whole { for i in 0..count { bref_section(b,mut v,doc,i,room,count>1 || doc.blocks[i].alias.is_some()) } }
+            else { bref_section(b,mut v,doc,at,room,true) }
+        }
+    }
+}
+
+priv fn bref_trouble(b:Bui,mut v:ui.View<BMsg>) {
+    v.col("trouble",ui.Box {h:.Fill,gap:12.0,pad:ui.Insets.xy(16.0,18.0)}) { mut v =>
+        v.row("why",ui.Box {gap:8.0}) { mut v =>
+            v.system_symbol("icon","exclamationmark.triangle",18.0,13.0,0,.Color {color:b.t.muted})
+            v.decorative()
+            bref_text(mut v,"text",b.reference.problem,b.t.text,13.0,0)
+        }
+        bref_text(mut v,"next","Look for the original, or choose another reference.",b.t.muted,13.0,0)
+        v.row("acts",ui.Box {gap:8.0}) { mut v =>
+            bui_button(mut v,"find","Find in Library",BMsg {op:"reference-refresh"},b.t,false)
+            bui_button(mut v,"choose","Choose…",BMsg {op:"panel",text:"references"},b.t,false)
+        }
+    }
+}
+
+/// A fixed-width child that fills the height beside the editor.
+priv fn bui_reference(b:Bui,mut v:ui.View<BMsg>) {
+    let wide=bui_reference_width(b)
+    if !(wide>0.0) { return }
+    let t=b.t
+    let r=b.reference
+    let gap=bui_blocks_gap(b)
+    v.stack("bui-reference",ui.Box {w:.Fixed {pt:wide},h:.Fill}) { mut v =>
+        v.col("base",ui.Box {h:.Fill}) { mut v =>
+            let top=v.style(ui.Style {bg:.Some(bui_chrome(b))})
+            let back=v.style(ui.Style {bg:.Some(bui_lib_tint(bui_desk(b),b.tint.editor))})
+            v.rect("bar",ui.Box {h:.Fixed(BREF_HEAD),style:top})
+            v.decorative()
+            v.rect("desk",ui.Box {h:.Fill,style:back})
+            v.decorative()
+        }
+        v.col("body",ui.Box {h:.Fill,pad:ui.Insets {right:gap,bottom:gap}}) { mut v =>
+            v.row("head",ui.Box {h:.Fixed {pt:BREF_HEAD},gap:0.0,align:.Center}) { mut v =>
+                let st=bui_lib_surface(mut v,t,false,ui.Insets.xy(8.0,0.0),8.0)
+                v.row("title",ui.Box {style:st,h:.Fixed {pt:28.0},align:.Center}) { mut v =>
+                    v.on_click(BMsg {op:"panel",text:"references"})
+                    v.describe(0,"Reference, ${r.mark.name}, read-only. Choose another")
+                    bui_lib_text(mut v,"name",leaf_name(r.mark.name),if r.problem.is_empty() {t.text} else {t.muted},13.0,1)
+                }
+                if r.problem.is_empty() {
+                    if r.stale { bui_lib_icon(mut v,"refresh","arrow.clockwise","Source changed, refresh",t,BMsg {op:"reference-refresh"}) }
+                    bui_lib_icon(mut v,"copy","doc.on.doc","Copy reference text",t,BMsg {op:"reference-copy"})
+                    bui_lib_icon(mut v,"swap","arrow.left.arrow.right","Swap reference and editor",t,BMsg {op:"reference-swap"})
+                    bui_lib_icon(mut v,"edit","square.and.pencil","Edit source",t,BMsg {op:"reference-open"})
+                }
+                bui_lib_icon(mut v,"close","xmark","Close reference",t,BMsg {op:"reference-close"})
+            }
+            v.spacer("gap",.Fill,.Fixed {pt:gap})
+            if bref_live(b) { bref_page(b,mut v,b.s.doc,true,wide-gap) }
+            else if !r.problem.is_empty() { bref_trouble(b,mut v) }
+            else { bref_page(b,mut v,r.doc,false,wide-gap) }
+        }
+    }
+}

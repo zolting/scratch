@@ -1,0 +1,291 @@
+namespace scratch
+
+// The session's activity, in terms a person can act on. Entries hold counts,
+// block IDs, positions and language names. They never hold note text, block
+// names or proposal titles.
+
+const AG_ACTS:u64 = 200
+const AG_TOUCHES:u64 = 24
+
+// verb: 0 added, 1 edited, 2 removed, 3 moved
+priv struct AgTouch {
+    id:str
+    verb:u8
+    index:u64
+    lang:str
+}
+// One undo entry this agent made. Matching text is not enough: someone else
+// can type the same thing later.
+priv struct AgOwned { owner:u64, before:str, after:str }
+priv struct AgAct {
+    at:f64
+    agent:str
+    buffer:str
+    uid:str
+    kind:str               // edit, propose, accept, reject, undo, expire or a method
+    counts:AgCounts = AgCounts {}
+    touches:Vec<AgTouch> = []
+    repeats:u64 = 1
+    before:str = ""        // Revisions on either side of the undo step.
+    after:str = ""
+    steps:Vec<AgOwned> = []
+}
+priv struct AgChip {
+    id:str
+    title:str
+    gone:bool = false
+}
+priv struct AgRow {
+    text:str
+    time:str
+    chips:Vec<AgChip> = []
+    more:u64 = 0
+    undo:bool = false
+}
+priv struct AgGroup {
+    agent:str
+    buffer:str
+    uid:str
+    available:bool = true
+    rows:Vec<AgRow> = []
+}
+
+priv fn ag_wall()->f64 needs { Mac } { capture_now_seconds() }
+
+priv fn ag_touches(d:AgDelta)->Vec<AgTouch> {
+    let out:Vec<AgTouch> = []
+    for e in d.edits {
+        if out.len()==AG_TOUCHES { break }
+        let verb=if e.before.is_none() && e.after.is_some() { 0u8 } else if e.after.is_none() && !e.moved { 2 } else if e.before.is_none() { 3 } else { 1 }
+        let lang=if e.after is .Some(b) { b.lang.clone() } else if e.before is .Some(b) { b.lang.clone() } else { "" }
+        out.push(AgTouch {id:e.id.clone(),verb,index:e.index,lang})
+    }
+    move out
+}
+
+priv fn ag_note(mut a:Agents,move e:AgAct) {
+    // A stream of updates to one block reads as one entry. Undo still takes
+    // back one update at a time.
+    if e.kind=="edit" && e.touches.len()==1 && e.counts.edited==1 && ag_counts_total(e.counts)==1 && !a.acts.is_empty() {
+        let k=a.acts.len()-1
+        let last=a.acts[k]
+        if last.kind=="edit" && last.agent==e.agent && last.uid==e.uid && last.after==e.before && e.at-last.at<120.0 &&
+            last.touches.len()==1 && last.touches[0].id==e.touches[0].id && ag_counts_total(last.counts)==1 && last.counts.edited==1 {
+            e.repeats=last.repeats+1
+            let steps=last.steps.clone()
+            for step in e.steps { steps.push(step.clone()) }
+            while steps.len()>HISTORY_MAX_CHANGES { let _=steps.try_remove(0) }
+            e.steps=move steps
+            a.acts[k]=move e
+            return
+        }
+    }
+    if a.acts.len()>=AG_ACTS { let _=a.acts.try_remove(0) }
+    a.acts.push(move e)
+}
+priv fn ag_note_delta(mut a:Agents,kind:str,agent:str,buffer:str,uid:str,delta:AgDelta,before:str,after:str,at:f64,owner:u64) {
+    let steps:Vec<AgOwned> = []
+    if owner!=0 { steps.push(AgOwned {owner,before:before.clone(),after:after.clone()}) }
+    ag_note(mut a,AgAct {at,agent:agent.clone(),buffer:buffer.clone(),uid:uid.clone(),kind:kind.clone(),
+        counts:ag_counts(delta),touches:ag_touches(delta),before:before.clone(),after:after.clone(),steps:move steps})
+}
+/// Tie the undo entry an operation just made to it. Zero when it made none.
+priv fn ag_own(mut a:Agents,mut h:History,since:u64)->u64 {
+    a.ops+=1
+    if claim_change(mut h,since,a.ops) { a.ops } else { 0 }
+}
+
+/// Library, layout and tool methods. Tools that changed the note say how.
+priv fn ag_note_other(mut a:Agents,agent:str,method:str,buffer:str,doc:Document,prior:Option<Document>,owner:u64) needs { Mac } {
+    let uid=doc.uid.clone() ?? ""
+    if prior is .Some(old) {
+        let before=ag_revision(old)
+        let after=ag_revision(doc)
+        // History steps are their own undo. Tools may only have read the note.
+        if !method.starts_with("history.") || method=="history.restore" {
+            if before==after { return }
+            ag_note_delta(mut a,"edit",agent,buffer,uid,ag_delta(old,doc),before,after,ag_wall(),owner)
+            return
+        }
+    }
+    ag_note(mut a,AgAct {at:ag_wall(),agent:agent.clone(),buffer:buffer.clone(),uid:move uid,kind:method.clone()})
+}
+
+/// Navigation and selection are not worth returning to. Unknown methods get a
+/// plain description instead of an internal name.
+priv fn ag_method_text(method:str)->str {
+    if method=="block.new" { return "Added a block" }
+    if method.starts_with("block.") && !method.starts_with("block.float") { return "Edited a block" }
+    match method {
+        "transaction" => "Edited several blocks"
+        "proposal.new" => "Suggested changes"
+        "project.open" => "Opened a project"
+        "project.expand" => "Got more project access"
+        "buffer.new" => "Created a buffer"
+        "buffer.open" => "Opened a buffer"
+        "buffer.rename" | "buffer.move" => "Moved or renamed a buffer"
+        "buffer.archive" => "Archived the Scratchpad"
+        "buffer.delete" => "Moved a buffer to recovery"
+        "buffer.restore" => "Restored a deleted buffer"
+        "folder.new" => "Created a folder"
+        "history.undo" => "Undid a change"
+        "history.redo" => "Redid a change"
+        "history.snapshot" => "Saved a version"
+        "history.restore" => "Restored a version"
+        _ => {
+            if method.starts_with("tile.") { "Arranged the layout" }
+            else if method.starts_with("image.") { "Worked on an image" }
+            else if method.starts_with("data.") { "Worked on data" }
+            else { "Changed the workspace" }
+        }
+    }
+}
+priv fn ag_method_noted(method:str)->bool {
+    method!="buffer.open" && (method=="project.open" || method.starts_with("tile.") || method.starts_with("image.") || method.starts_with("data.") ||
+        method.starts_with("buffer.") || method.starts_with("folder.") || method.starts_with("history.") || method.starts_with("theme") || method.starts_with("typography"))
+}
+
+priv fn ag_sentence(text:str)->str {
+    if text.is_empty() { return "" }
+    let first=text.byte(0)
+    if first<97 || first>122 { return text.clone() }
+    let out:str=std.text.ascii_upper_str(text[0..1].clone())
+    out.push(text[1..])
+    move out
+}
+priv fn ag_act_text(e:AgAct)->str {
+    match e.kind {
+        "edit" => {
+            let text=ag_sentence(ag_counts_text(e.counts,true))
+            if e.repeats>1 { "$text in ${e.repeats} updates" } else { text }
+        }
+        "propose" => "Suggested to ${ag_counts_text(e.counts,false)}"
+        "accept" => "You accepted a proposal that ${ag_counts_text(e.counts,true)}"
+        "reject" => "You discarded a proposal"
+        "undo" => "You undid the last change"
+        "expire" => "Access ended after an hour without use"
+        "revoke" => "Project access ended"
+        "telemetry.report" => "Reported ${e.repeats} live ${agr_plural(e.repeats,"update","updates")}"
+        _ => ag_method_text(e.kind)
+    }
+}
+priv fn ag_ago(seconds:f64)->str {
+    if seconds<60.0 { return "Just now" }
+    let minutes=(seconds/60.0).to_u64()
+    if minutes<60 { return "$minutes min ago" }
+    let hours=minutes/60
+    if hours<24 { return "$hours hr ago" }
+    let days=hours/24
+    "$days ${agr_plural(days,"day","days")} ago"
+}
+
+/// Name each touched block by where it is now, not where it was.
+priv fn ag_chips(e:AgAct,live:Document)->Vec<AgChip> {
+    let out:Vec<AgChip> = []
+    for t in e.touches {
+        // A pending addition has no place in the buffer yet.
+        if t.verb==0 && (e.kind=="propose" || e.kind=="reject") { continue }
+        if ag_index(live,t.id) is .Some(i) {
+            out.push(AgChip {id:t.id.clone(),title:"Block ${i+1} · ${live.blocks[i].lang}"})
+        } else { out.push(AgChip {id:t.id.clone(),title:"Block ${t.index+1} · Removed",gone:true}) }
+    }
+    move out
+}
+
+/// The entry on top of the undo stack is an agent's only if that agent's
+/// operation made it. Undoing a copy must also go from exactly the recorded
+/// result to exactly its starting point.
+priv fn ag_undo_step(a:Agents,s:Session)->Option<(u64,AgOwned)> {
+    if s.history.undo.is_empty() { return .None }
+    let top=s.history.undo[s.history.undo.len()-1]
+    if top.owner==0 { return .None }
+    let uid=s.doc.uid.clone() ?? return .None
+    let i=a.acts.len()
+    while i>0 {
+        i-=1
+        if a.acts[i].uid!=uid { continue }
+        for step in a.acts[i].steps {
+            if step.owner!=top.owner { continue }
+            if ag_revision(s.doc)!=step.after { return .None }
+            let probe=s.doc.clone()
+            if apply_change(mut probe,top,false) is .None || ag_revision(probe)!=step.before { return .None }
+            return .Some((i,step.clone()))
+        }
+    }
+    .None
+}
+priv fn ag_undo_act(a:Agents,s:Session)->Option<u64> {
+    let .Some(hit)=ag_undo_step(a,s) else { return .None }
+    .Some(hit.0)
+}
+priv fn ag_undo_latest(mut d:Desk,mut s:Session)->bool needs { Mac } {
+    sync_edit(mut d,mut s)
+    let .Some(hit)=ag_undo_step(d.agents,s) else {
+        status(d,"No agent change to undo · newer edits come first")
+        return false
+    }
+    let agent=d.agents.acts[hit.0].agent.clone()
+    // The shared undo command follows a focused search field.
+    if get(d.search,c"currentEditor")!=0 { let _=Mac.one(d.window,Mac.sel(c"makeFirstResponder:"),0) }
+    undo(mut d,mut s,false)
+    if ag_revision(s.doc)!=hit.1.before { status(d,"Could not undo the agent change"); return false }
+    ag_note(mut d.agents,AgAct {at:ag_wall(),agent:agent.clone(),buffer:d.name.clone(),uid:s.doc.uid.clone() ?? "",kind:"undo"})
+    ag_emit(mut d.agents,"history.undo","You",d.name,s.doc,"")
+    d.agents.generation=s.history.generation
+    status(d,"Undid the last change by $agent · ⇧⌘Z to redo")
+    true
+}
+
+// Another buffer as its file has it now, or nothing if it is gone.
+priv struct AgPeek { buffer:str, uid:str, doc:Option<Document> }
+
+/// Newest first, grouped by who did it and where. The open buffer is read in
+/// place, and every other one is read from its file once however many agents
+/// worked in it.
+priv fn ag_timeline(d:Desk,s:Session,wall:f64)->Vec<AgGroup> needs { std.sys.Fs } {
+    let out:Vec<AgGroup> = []
+    let peeks:Vec<AgPeek> = []
+    let from:Vec<u64> = [] // The peek behind each group.
+    let here=s.doc.uid.clone() ?? ""
+    let undoable=ag_undo_act(d.agents,s) ?? AG_REVIEW_NONE
+    let i=d.agents.acts.len()
+    while i>0 {
+        i-=1
+        let e=d.agents.acts[i]
+        let at=for k in 0..out.len() { if out[k].agent==e.agent && out[k].uid==e.uid { break k } } else { out.len() }
+        let open=e.uid==here
+        if at==out.len() {
+            let k=for j in 0..peeks.len() { if peeks[j].buffer==e.buffer && peeks[j].uid==e.uid { break j } } else { peeks.len() }
+            if !open && k==peeks.len() { peeks.push(AgPeek {buffer:e.buffer.clone(),uid:e.uid.clone(),doc:ag_peek(d,e.buffer,e.uid)}) }
+            out.push(AgGroup {agent:e.agent.clone(),buffer:e.buffer.clone(),uid:e.uid.clone(),available:open || peeks[k].doc.is_some() || (e.uid.is_empty() && prg_find(d,e.buffer,true).is_some())})
+            from.push(k)
+        }
+        let chips=if open { ag_chips(e,s.doc) } else if peeks[from[at]].doc is .Some(live) { ag_chips(e,live) } else { [] }
+        let total=ag_counts_total(e.counts)
+        out[at].rows.push(AgRow {text:ag_act_text(e),time:ag_ago(wall-e.at),
+            more:if total>AG_TOUCHES { total-AG_TOUCHES } else { 0 },undo:i==undoable,chips:move chips})
+    }
+    move out
+}
+priv fn ag_peek(d:Desk,name:str,uid:str)->Option<Document> needs { std.sys.Fs } {
+    // The open buffer is judged by what is open, not by an older file.
+    if name==d.name || !d.names.contains(name) { return .None }
+    let other=Session {path:buffer_path(d.base,name),doc:blank()}
+    if !read_snapshot(mut other).ok || other.doc.uid!=.Some(uid.clone()) { return .None }
+    .Some(other.doc.clone())
+}
+
+/// Follow a rename so history, pending reviews and remembered access still
+/// name the right buffer. A project grant follows its notes by ID. Other live
+/// grants stay with the original name.
+priv fn ag_buffer_moved(mut d:Desk,from:str,to:str) needs { Mac,std.sys.Fs } {
+    prg_moved(mut d.agents,from,to)
+    let reviews=false
+    let known=false
+    for e in mut d.agents.acts { if e.buffer==from { e.buffer=to.clone() } }
+    for p in mut d.agents.pending { if p.buffer==from { p.buffer=to.clone(); reviews=true } }
+    for c in mut d.agents.clients { if c.buffer==from { c.buffer=to.clone(); known=true } }
+    let saved=!reviews || ag_store_reviews(mut d.agents,d.base)
+    if known && !ag_store_setup(mut d.agents,d.base) { saved=false }
+    if !saved { status(d,"Saved agent data still uses the old name · ${ag_store_why(d.agents)}") }
+}

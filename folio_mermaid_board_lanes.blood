@@ -1,0 +1,570 @@
+namespace scratch
+
+// Lanes shared by swimlanes and event models. Steps sit on a grid: a rank along
+// the flow (u) and a slot across it (v). Every lane owns one or more slots.
+//
+// Links run level or upright only. They turn in the channel before a rank and
+// cross ranks along an empty row, or in the gutter before a slot, so a link
+// never passes behind a step. Channel c lies before rank c.
+
+const FMK_FONT:f64 = 13.0
+const FMK_LANE_GAP:f64 = 8.0
+
+priv struct FmkStep {
+    title:str = ""
+    kicker:str = ""
+    body:str = ""
+    // The body as wrapped for this layout.
+    note:str = ""
+    hue:str = ""
+    shape:CanvasShape = .Rect
+    store:bool = false
+    lane:u64 = 0
+    rank:u64 = 0
+    words:FmbText = FmbText {}
+    slot:u64 = 0
+    w:f64 = 0.0
+    h:f64 = 0.0
+    // The middle, on the page.
+    x:f64 = 0.0
+    y:f64 = 0.0
+}
+priv struct FmkLink {
+    from:u64 = 0
+    to:u64 = 0
+    label:str = ""
+    style:CanvasLine = .Solid
+    arrow:bool = true
+    both:bool = false
+    words:FmbText = FmbText {}
+    // Turning channels, the row or gutter crossed between them, and the points.
+    way:FmkWay = .Straight
+    c1:u64 = 0
+    c2:u64 = 0
+    gutter:u64 = 0
+    level:u64 = 0
+    pts:Vec<MerPoint> = []
+}
+@derive(Copy)
+priv enum FmkWay { Straight, Early, Late, Gutter }
+priv struct FmkLane {
+    title:str = ""
+    words:FmbText = FmbText {}
+    first:u64 = 0
+    slots:u64 = 1
+    at:f64 = 0.0
+    size:f64 = 0.0
+}
+priv struct FmkFoot { head:str = "", text:str = "" }
+priv struct FmkBoard {
+    title:str = ""
+    down:bool = true
+    back:bool = false
+    lanes:Vec<FmkLane> = []
+    steps:Vec<FmkStep> = []
+    links:Vec<FmkLink> = []
+    feet:Vec<FmkFoot> = []
+    w:f64 = 0.0
+    h:f64 = 0.0
+    head:f64 = 0.0
+}
+/// The upright part of a link inside a channel. Rows are slot*1000+500 and
+/// gutter tracks slot*1000+track. `left` and `right` name the slot rows that
+/// touch it from either side.
+@derive(Copy)
+priv struct FmkTurn { link:u64, channel:u64, a:u64, b:u64, left:u64 = FMB_NONE, right:u64 = FMB_NONE, track:u64 = FMB_NONE }
+@derive(Copy)
+priv struct FmkSpan { row:u64, a:u64, b:u64, from:u64, to:u64, level:u64 = 0 }
+
+// ---- Sizes ----
+
+priv fn fmk_measure(mut s:FmkStep,wrap:f64) {
+    let limit=if s.shape is .Diamond { wrap*0.72 } else if s.shape is .Circle { wrap*0.7 } else { wrap }
+    s.words=fmk_wrap(s.title,FMK_FONT,limit)
+    let w=s.words.w
+    let h=s.words.h
+    match s.shape {
+        .Diamond => { s.w=std.num.max(88.0,w*1.5+10.0); s.h=std.num.max(56.0,h*1.9+18.0) }
+        .Circle => { s.w=std.num.max(46.0,std.f64.hypot(w,h)+14.0); s.h=s.w }
+        .Stadium => { s.w=std.num.max(70.0,w+34.0); s.h=std.num.max(38.0,h+18.0) }
+        .Hexagon => { s.w=std.num.max(76.0,w+42.0); s.h=std.num.max(40.0,h+18.0) }
+        _ => { s.w=std.num.max(70.0,w+24.0); s.h=std.num.max(38.0,h+18.0) }
+    }
+    if s.store { s.h+=14.0 }
+    if !s.kicker.is_empty() { s.w=std.num.max(s.w,fmb_width(s.kicker,10.0)+24.0); s.h+=14.0 }
+    if !s.body.is_empty() {
+        s.note=fmk_body_lines(s.body,std.num.max(150.0f64,s.w-24.0))
+        let wide=0.0f64
+        for line in s.note.split("\n") { wide=std.num.max(wide,fmb_width(line,11.0)) }
+        s.w=std.num.max(s.w,wide+24.0)
+        s.h+=fmk_body_height(s.note)+9.0
+    }
+    s.w=s.w.ceil()
+    s.h=s.h.ceil()
+}
+priv fn fmk_body_height(text:str)->f64 { fmb_line_height(11.0)*text.split("\n").len().to_f64() }
+
+/// Example data keeps its indentation, in at most twelve lines.
+priv fn fmk_body_lines(text:str,limit:f64)->str {
+    let out:Vec<str>=[]
+    for raw in text.split("\n") {
+        let n=0u64
+        while n<raw.len() && (raw.byte(n)==32 || raw.byte(n)==9) { n+=1 }
+        let lead=std.text.repeat("\u{a0}",std.num.min(n,6))
+        let words=fmk_wrap(raw[n..],11.0,std.num.max(40.0,limit-fmb_width(lead,11.0)))
+        for line in words.text.split("\n") { out.push("$lead$line") }
+    }
+    if out.len()>12 {
+        let more=out.len()-11
+        out.truncate(11)
+        out.push("… $more more lines")
+    }
+    std.text.join(out,"\n")
+}
+
+// ---- Routes ----
+
+/// The step in a cell of the grid, or FMB_NONE.
+priv fn fmk_cell(cells:Vec<u64>,ranks:u64,rank:u64,slot:u64)->u64 { cells[slot*ranks+rank] }
+priv fn fmk_clear(cells:Vec<u64>,ranks:u64,slot:u64,a:u64,b:u64)->bool {
+    for r in a..b { if fmk_cell(cells,ranks,r,slot)!=FMB_NONE { return false } }
+    true
+}
+priv fn fmk_open_row(spans:Vec<FmkSpan>,s:FmkSpan)->bool {
+    for o in spans { if o.row==s.row && o.a<=s.b && s.a<=o.b && o.from!=s.from && o.to!=s.to { return false } }
+    true
+}
+/// Give steps of one lane and rank separate slots, following their sources.
+priv fn fmk_slots(mut b:FmkBoard,ranks:u64)->u64 {
+    let used:Vec<Vec<u64>>=[]
+    for lane in b.lanes { used.push([]) }
+    let taken=Set.new<u64>()
+    for r in 0..ranks {
+        for i in 0..b.steps.len() {
+            if b.steps[i].rank!=r { continue }
+            let lane=b.steps[i].lane
+            let slot=FMB_NONE
+            for e in b.links {
+                if e.to==i && b.steps[e.from].lane==lane && b.steps[e.from].rank<r { slot=b.steps[e.from].slot; break }
+            }
+            if slot==FMB_NONE || taken.contains((lane*1000+slot)*1000+r) {
+                slot=0
+                while taken.contains((lane*1000+slot)*1000+r) { slot+=1 }
+            }
+            taken.insert((lane*1000+slot)*1000+r)
+            b.steps[i].slot=slot
+            b.lanes[lane].slots=std.num.max(b.lanes[lane].slots,slot+1)
+        }
+    }
+    let total=0u64
+    for lane in mut b.lanes { lane.first=total; total+=lane.slots }
+    for i in 0..b.steps.len() { b.steps[i].slot+=b.lanes[b.steps[i].lane].first }
+    total
+}
+
+/// Choose each link's way and return its turns, and tracks used in each gutter.
+priv fn fmk_routes(mut b:FmkBoard,ranks:u64,slots:u64)->(Vec<FmkTurn>,Vec<u64>) {
+    let cells:Vec<u64>=Vec.filled(ranks*slots,FMB_NONE)
+    for i in 0..b.steps.len() { cells[b.steps[i].slot*ranks+b.steps[i].rank]=i }
+    let rows:Vec<FmkSpan>=[]
+    let ditches:Vec<FmkSpan>=[]
+    let turns:Vec<FmkTurn>=[]
+    let deep:Vec<u64>=Vec.filled(slots,0)
+    for i in 0..b.links.len() {
+        let e=b.links[i].clone()
+        let r1=b.steps[e.from].rank
+        let r2=b.steps[e.to].rank
+        let v1=b.steps[e.from].slot
+        let v2=b.steps[e.to].slot
+        let c1=r1+1
+        let c2=r2
+        let early=FmkSpan {row:v1,a:c1,b:c2,from:e.from,to:e.to}
+        let late=FmkSpan {row:v2,a:c1,b:c2,from:e.from,to:e.to}
+        b.links[i].c1=c1
+        b.links[i].c2=c2
+        if c1<=c2 && v1==v2 && fmk_clear(cells,ranks,v1,c1,c2) && fmk_open_row(rows,early) {
+            b.links[i].way=.Straight
+            if c1<c2 { rows.push(early) }
+        } else if c1==c2 || c1<c2 && fmk_clear(cells,ranks,v1,c1,c2+1) && fmk_open_row(rows,early) {
+            b.links[i].way=.Early
+            if c1<c2 { rows.push(early) }
+            turns.push(FmkTurn {link:i,channel:c2,a:v1*1000+500,b:v2*1000+500,left:v1,right:v2})
+        } else if c1<c2 && fmk_clear(cells,ranks,v2,r1,c2) && fmk_open_row(rows,late) {
+            b.links[i].way=.Late
+            rows.push(late)
+            turns.push(FmkTurn {link:i,channel:c1,a:v1*1000+500,b:v2*1000+500,left:v1,right:v2})
+        } else {
+            let best=0u64
+            let cost=FMB_NONE
+            for g in [v1,v1+1,v2,v2+1] {
+                if g>=slots { continue }
+                let from=if g>v1 { (g-v1)*2-1 } else { (v1-g)*2+1 }
+                let to=if g>v2 { (g-v2)*2-1 } else { (v2-g)*2+1 }
+                let c=(from+to)*8+deep[g]
+                if c<cost { cost=c; best=g }
+            }
+            let span=FmkSpan {row:best,a:std.num.min(c1,c2),b:std.num.max(c1,c2),from:e.from,to:e.to}
+            loop {
+                let clash=false
+                for o in ditches { if o.row==best && o.level==span.level && o.a<=span.b && span.a<=o.b && o.from!=span.from { clash=true; break } }
+                if !clash { break }
+                span.level+=1
+            }
+            ditches.push(span)
+            deep[best]=std.num.max(deep[best],span.level+1)
+            b.links[i].way=.Gutter
+            b.links[i].gutter=best
+            b.links[i].level=span.level
+            turns.push(FmkTurn {link:i,channel:c1,a:v1*1000+500,b:best*1000+span.level,left:v1})
+            turns.push(FmkTurn {link:i,channel:c2,a:best*1000+span.level,b:v2*1000+500,right:v2})
+        }
+    }
+    (move turns,move deep)
+}
+
+/// Turns that share a channel take tracks so that level parts never overlap:
+/// a line leaving a row on the left turns before one arriving in it on the right.
+priv fn fmk_tracks(b:FmkBoard,mut turns:Vec<FmkTurn>,channels:u64)->Vec<u64> {
+    let count:Vec<u64>=[]
+    for c in 0..channels {
+        let list:Vec<u64>=[]
+        for i in 0..turns.len() { if turns[i].channel==c { list.push(i) } }
+        let most=0u64
+        for _ in list {
+            let pick=FMB_NONE
+            let fallback=FMB_NONE
+            let least=0u64
+            for i in list {
+                if turns[i].track!=FMB_NONE { continue }
+                let ready=true
+                let low=0u64
+                for j in list {
+                    if turns[j].left==FMB_NONE || turns[j].left!=turns[i].right || b.links[turns[j].link].from==b.links[turns[i].link].from { continue }
+                    if turns[j].track==FMB_NONE { ready=false } else { low=std.num.max(low,turns[j].track+1) }
+                }
+                if fallback==FMB_NONE { fallback=i }
+                if ready { pick=i; least=low; break }
+            }
+            if pick==FMB_NONE { pick=fallback }
+            let t=turns[pick]
+            let e=b.links[t.link].clone()
+            let lo=std.num.min(t.a,t.b)
+            let hi=std.num.max(t.a,t.b)
+            loop {
+                let clash=false
+                for j in list {
+                    let o=turns[j]
+                    if o.track!=least { continue }
+                    let x=b.links[o.link].from
+                    let y=b.links[o.link].to
+                    if x==e.from || y==e.to && o.right!=FMB_NONE && t.right!=FMB_NONE { continue }
+                    if std.num.min(o.a,o.b)<=hi && lo<=std.num.max(o.a,o.b) { clash=true; break }
+                }
+                if !clash { break }
+                least+=1
+            }
+            turns[pick].track=least
+            most=std.num.max(most,least+1)
+        }
+        count.push(most)
+    }
+    count
+}
+
+// ---- Positions ----
+
+priv fn fmk_layout(mut b:FmkBoard,down:bool,wrap:f64) {
+    b.down=down
+    let ranks=1u64
+    for i in 0..b.steps.len() { fmk_measure(mut b.steps[i],wrap); ranks=std.num.max(ranks,b.steps[i].rank+1) }
+    for lane in mut b.lanes { lane.slots=1 }
+    let slots=fmk_slots(mut b,ranks)
+    let (turns,deep)=fmk_routes(mut b,ranks,slots)
+    let count=fmk_tracks(b,mut turns,ranks+1)
+
+    let long:Vec<f64>=Vec.filled(ranks,0.0)
+    let wide:Vec<f64>=Vec.filled(slots,if down { 70.0f64 } else { 38.0 })
+    for s in b.steps {
+        long[s.rank]=std.num.max(long[s.rank],if down { s.h } else { s.w })
+        wide[s.slot]=std.num.max(wide[s.slot],if down { s.w } else { s.h })
+    }
+    let space:Vec<f64>=[]
+    for c in 0..ranks+1 {
+        let t=count[c].to_f64()
+        space.push(if c==0 || c==ranks { if t==0.0 { 14.0 } else { 26.0+11.0*(t-1.0) } } else if t==0.0 { 28.0 } else { 33.0+11.0*(t-1.0) })
+    }
+    let ditch:Vec<f64>=[]
+    for g in 0..slots { ditch.push(if deep[g]==0 { 10.0 } else { 16.0+10.0*(deep[g]-1).to_f64() }) }
+    for i in 0..b.links.len() {
+        if b.links[i].label.is_empty() { continue }
+        b.links[i].words=fmk_wrap(b.links[i].label,11.0,if down { 120.0 } else { 88.0 })
+        let e=b.links[i].clone()
+        let along=if down { e.words.h+22.0 } else { e.words.w+30.0 }
+        if e.way is .Gutter && !down { ditch[e.gutter]=std.num.max(ditch[e.gutter],e.words.h+8.0+10.0*(deep[e.gutter]-1).to_f64()) }
+        else if e.way is .Gutter || e.c1==e.c2 { space[e.c2]=std.num.max(space[e.c2],along+11.0*(if count[e.c2]>1 { count[e.c2]-1 } else { 0 }).to_f64()) }
+    }
+
+    // Lane titles come first along the flow: beside level lanes, above upright ones.
+    let head=0.0f64
+    let v=2.0f64
+    let rows:Vec<f64>=Vec.filled(slots,0.0)
+    let size=FMK_LANE_GAP*(b.lanes.len()-1).to_f64()+4.0
+    for k in 0..b.lanes.len() {
+        let l=b.lanes[k].clone()
+        let need=12.0f64
+        for s in l.first..l.first+l.slots { need+=ditch[s]+wide[s] }
+        if down { need=std.num.max(need,112.0) } else { need=std.num.max(need,54.0) }
+        b.lanes[k].size=need
+        size+=need
+    }
+    let grow=if down { std.num.max(0.0f64,FMK_LEAST-size)/b.lanes.len().to_f64() } else { 0.0 }
+    for k in 0..b.lanes.len() {
+        b.lanes[k].size+=grow
+        let l=b.lanes[k].clone()
+        b.lanes[k].at=v
+        let used=12.0f64
+        for s in l.first..l.first+l.slots { used+=ditch[s]+wide[s] }
+        // The first gutter counts as room, so a lone row still looks centred.
+        let first=if deep[l.first]==0 { ditch[l.first] } else { 12.0 }
+        let p=v+(l.size-(used-first+12.0))*0.5+12.0-first
+        for s in l.first..l.first+l.slots { p+=ditch[s]; rows[s]=p+wide[s]*0.5; p+=wide[s] }
+        b.lanes[k].words=fmk_wrap(l.title,12.0,if down { l.size-16.0 } else { 86.0 })
+        let t=b.lanes[k].words
+        if !l.title.is_empty() { head=std.num.max(head,if down { t.h+14.0 } else { t.w+24.0 }) }
+        v+=l.size+FMK_LANE_GAP
+    }
+    let across=v-FMK_LANE_GAP+2.0
+    b.head=head
+
+    let total=4.0+head
+    for x in space { total+=x }
+    for x in long { total+=x }
+    if !down && total<FMK_LEAST && ranks>1 {
+        let more=(FMK_LEAST-total)/(ranks-1).to_f64()
+        for c in 1..ranks { space[c]+=more }
+        total=FMK_LEAST
+    } else if !down && total<FMK_LEAST {
+        space[0]+=(FMK_LEAST-total)*0.5
+        space[1]+=(FMK_LEAST-total)*0.5
+        total=FMK_LEAST
+    }
+    let doors:Vec<f64>=[]
+    let mids:Vec<f64>=[]
+    let u=2.0+head
+    for c in 0..ranks+1 {
+        doors.push(u)
+        u+=space[c]
+        if c<ranks { mids.push(u+long[c]*0.5); u+=long[c] }
+    }
+    let place=[2.0+head,total-2.0]
+    for i in 0..b.steps.len() {
+        let p=fmk_place(b,place,mids[b.steps[i].rank],rows[b.steps[i].slot])
+        b.steps[i].x=p.x
+        b.steps[i].y=p.y
+    }
+
+    // Turns become points. The last stretch leaves room for an arrowhead.
+    let at1:Vec<f64>=Vec.filled(b.links.len(),0.0)
+    let at2:Vec<f64>=Vec.filled(b.links.len(),0.0)
+    for t in turns {
+        let where=doors[t.channel]+9.0+(space[t.channel]-23.0)*(t.track+1).to_f64()/(count[t.channel]+1).to_f64()
+        let e=b.links[t.link].clone()
+        if !(e.way is .Gutter) || t.right==FMB_NONE { at1[t.link]=where }
+        if !(e.way is .Gutter) || t.right!=FMB_NONE { at2[t.link]=where }
+    }
+    for i in 0..b.links.len() {
+        let e=b.links[i].clone()
+        let s=b.steps[e.from].clone()
+        let d=b.steps[e.to].clone()
+        let a=mids[s.rank]+(if down { s.h } else { s.w })*0.5
+        let z=mids[d.rank]-(if down { d.h } else { d.w })*0.5
+        let v1=rows[s.slot]
+        let v2=rows[d.slot]
+        let raw:Vec<MerPoint>=[MerPoint {x:a,y:v1}]
+        if e.way is .Early | .Late { raw.push(MerPoint {x:at1[i],y:v1}); raw.push(MerPoint {x:at1[i],y:v2}) }
+        if e.way is .Gutter {
+            let g=e.gutter
+            let gap=ditch[g]/(deep[g]+1).to_f64()
+            let level=rows[g]-wide[g]*0.5-ditch[g]+gap*(e.level+1).to_f64()
+            raw.push(MerPoint {x:at1[i],y:v1})
+            raw.push(MerPoint {x:at1[i],y:level})
+            raw.push(MerPoint {x:at2[i],y:level})
+            raw.push(MerPoint {x:at2[i],y:v2})
+        }
+        raw.push(MerPoint {x:z,y:v2})
+        let pts:Vec<MerPoint>=[]
+        for p in raw { pts.push(fmk_place(b,place,p.x,p.y)) }
+        b.links[i].pts=move pts
+    }
+    b.w=(if down { across } else { total }).ceil()
+    b.h=(if down { total } else { across }).ceil()
+}
+priv fn fmk_place(b:FmkBoard,span:[f64;2],u:f64,v:f64)->MerPoint {
+    let along=if b.back { span[0]+span[1]-u } else { u }
+    if b.down { MerPoint {x:v,y:along} } else { MerPoint {x:along,y:v} }
+}
+
+/// Keep the asked direction when it fits the page, and turn the board when only
+/// the other one does.
+priv fn fmk_fit(mut b:FmkBoard)->str {
+    let asked=b.down
+    for down in [asked,!asked] {
+        for wrap in [128.0f64,108.0,92.0,78.0] {
+            fmk_layout(mut b,down,wrap)
+            if b.w<=FMK_WIDE && b.h<=FMK_TALL { return "" }
+        }
+    }
+    fmk_layout(mut b,asked,92.0)
+    if b.w>1500.0 || b.h>FMK_TALL { fmk_layout(mut b,!asked,92.0) }
+    if b.w>1500.0 || b.h>FMK_TALL { return "Diagram is too large. Split it into smaller diagrams." }
+    ""
+}
+
+// ---- Drawing ----
+
+priv fn fmk_route(pts:Vec<MerPoint>)->str {
+    let keep:Vec<MerPoint>=[]
+    for p in pts {
+        let n=keep.len()
+        if n>0 && std.f64.hypot(p.x-keep[n-1].x,p.y-keep[n-1].y)<0.5 { continue }
+        if n>1 {
+            let a=keep[n-2]
+            let m=keep[n-1]
+            if std.f64.abs((m.x-a.x)*(p.y-m.y)-(m.y-a.y)*(p.x-m.x))<0.01 { keep[n-1]=p; continue }
+        }
+        keep.push(p)
+    }
+    if keep.len()<2 { return "" }
+    let d="M${fmb_xy(keep[0].x,keep[0].y)}"
+    for i in 1..keep.len()-1 {
+        let a=keep[i-1]
+        let m=keep[i]
+        let z=keep[i+1]
+        let before=std.f64.hypot(m.x-a.x,m.y-a.y)
+        let after=std.f64.hypot(z.x-m.x,z.y-m.y)
+        let r=std.num.min(7.0f64,std.num.min(before,after)*0.5)
+        d.push("L${fmb_xy(m.x+(a.x-m.x)*r/before,m.y+(a.y-m.y)*r/before)}Q${fmb_xy(m.x,m.y)},${fmb_xy(m.x+(z.x-m.x)*r/after,m.y+(z.y-m.y)*r/after)}")
+    }
+    let last=keep[keep.len()-1]
+    d.push("L${fmb_xy(last.x,last.y)}")
+    d
+}
+
+/// Middle, width and height.
+@derive(Copy)
+priv struct FmkArea { x:f64, y:f64, w:f64, h:f64 }
+priv fn fmk_meet(a:FmkArea,b:FmkArea)->bool { std.f64.abs(a.x-b.x)*2.0<a.w+b.w && std.f64.abs(a.y-b.y)*2.0<a.h+b.h }
+
+/// Try places along every stretch of the link and keep the clearest one.
+priv fn fmk_label_at(b:FmkBoard,index:u64,placed:Vec<FmkArea>)->FmkArea {
+    let e=b.links[index]
+    let w=e.words.w+10.0
+    let h=e.words.h+2.0
+    let best=FmkArea {x:e.pts[0].x,y:e.pts[0].y,w,h}
+    let least=1.0e12f64
+    for i in 1..e.pts.len() {
+        let p=e.pts[i-1]
+        let q=e.pts[i]
+        let size=std.f64.hypot(q.x-p.x,q.y-p.y)
+        if size<8.0 { continue }
+        for t in [0.5f64,0.35,0.65,0.2,0.8] {
+            let a=FmkArea {x:std.num.clamp(p.x+(q.x-p.x)*t,w*0.5+3.0,b.w-w*0.5-3.0),y:std.num.clamp(p.y+(q.y-p.y)*t,h*0.5+3.0,b.h-h*0.5-3.0),w,h}
+            let cost=std.f64.abs(t-0.5)*4.0+(if std.f64.abs(q.x-p.x)>std.f64.abs(q.y-p.y) && size<w+14.0 { 9.0 } else { 0.0 })
+            for s in b.steps { if fmk_meet(a,FmkArea {x:s.x,y:s.y,w:s.w+4.0,h:s.h+4.0}) { cost+=1000.0 } }
+            for o in placed { if fmk_meet(a,o) { cost+=1500.0 } }
+            for j in 0..b.links.len() {
+                if j==index || cost>=least { continue }
+                let o=b.links[j].pts
+                for k in 1..o.len() {
+                    let part=FmkArea {x:(o[k-1].x+o[k].x)*0.5,y:(o[k-1].y+o[k].y)*0.5,w:std.f64.abs(o[k].x-o[k-1].x)+1.0,h:std.f64.abs(o[k].y-o[k-1].y)+1.0}
+                    if fmk_meet(a,part) { cost+=20.0 }
+                }
+            }
+            if cost<least { least=cost; best=a }
+        }
+    }
+    best
+}
+
+priv fn fmk_step_draw(mut ui:FolioComponent,s:FmkStep,start:bool,stop:bool) {
+    let x=s.x-s.w*0.5
+    let y=s.y-s.h*0.5
+    let r=s.x+s.w*0.5
+    let b=s.y+s.h*0.5
+    let paint=if !s.hue.is_empty() { "fill=${s.hue}/12 stroke=${s.hue}/60 thick=1.2" }
+        else if start || s.shape is .Diamond { "fill=accent/10 stroke=accent/65 thick=1.25" }
+        else if stop { "fill=positive/9 stroke=positive/54 thick=1.2" }
+        else { "fill=surface stroke=muted/38 thick=1.15" }
+    let middle=s.y
+    if s.store {
+        let k=s.w*0.5
+        fmb_path(mut ui,"M${fmb_xy(x,y+7.0)}A${fmb_at(k)},7,0,0,1,${fmb_xy(r,y+7.0)}L${fmb_xy(r,b-7.0)}A${fmb_at(k)},7,0,0,1,${fmb_xy(x,b-7.0)}Z",paint)
+        fmb_path(mut ui,"M${fmb_xy(x,y+7.0)}A${fmb_at(k)},7,0,0,0,${fmb_xy(r,y+7.0)}","stroke=muted/50 thick=1")
+        middle+=5.0
+    } else {
+        match s.shape {
+            .Diamond => { fmb_path(mut ui,"M${fmb_xy(s.x,y)}L${fmb_xy(r,s.y)}L${fmb_xy(s.x,b)}L${fmb_xy(x,s.y)}Z",paint) }
+            .Hexagon => { fmb_path(mut ui,"M${fmb_xy(x+12.0,y)}L${fmb_xy(r-12.0,y)}L${fmb_xy(r,s.y)}L${fmb_xy(r-12.0,b)}L${fmb_xy(x+12.0,b)}L${fmb_xy(x,s.y)}Z",paint) }
+            .Circle => { fmb_circle(mut ui,s.x,s.y,s.w*0.5,paint) }
+            _ => {
+                let radius=if s.shape is .Stadium { s.h*0.5 } else if s.shape is .Rounded { 13.0 } else { 7.0 }
+                fmb_box(mut ui,x,y,s.w,s.h,"radius=${fmb_at(radius)} $paint")
+            }
+        }
+    }
+    if s.kicker.is_empty() { fmb_words_at(mut ui,s.x,middle,s.words.text,"size=13 weight=semibold color=text"); return }
+    fmb_words_at(mut ui,x+12.0,y+14.0,s.kicker,"anchor=left size=10 weight=medium color=muted")
+    let top=y+23.0
+    fmb_words_at(mut ui,x+12.0,top+s.words.h*0.5,s.words.text,"anchor=left size=13 weight=semibold color=text")
+    if s.body.is_empty() { return }
+    let line=top+s.words.h+4.0
+    fm_line(mut ui,fmb_at(x+12.0),fmb_at(line),fmb_at(r-12.0),fmb_at(line),"stroke=muted/30 thick=1")
+    fmb_words_at(mut ui,x+12.0,line+5.0+fmk_body_height(s.note)*0.5,s.note,"anchor=left size=11 color=text")
+}
+
+priv fn fmk_board_draw(b:FmkBoard)->FmResult {
+    let notes:Vec<FmbText>=[]
+    let h=b.h
+    for f in b.feet {
+        let words=fmk_wrap(f.text,12.0,b.w-32.0)
+        h+=words.h+44.0
+        notes.push(words)
+    }
+    if h>FMK_TALL { return fm_fail("Diagram is too tall. Split it into smaller diagrams.") }
+    let ui=fm_canvas(b.w,h)
+    for l in b.lanes {
+        if b.down { fmb_box(mut ui,l.at,2.0,l.size,b.h-4.0,"radius=10 fill=muted/6 stroke=muted/20 thick=1") }
+        else { fmb_box(mut ui,2.0,l.at,b.w-4.0,l.size,"radius=10 fill=muted/6 stroke=muted/20 thick=1") }
+        if l.title.is_empty() { continue }
+        if b.down { fmb_words_at(mut ui,l.at+l.size*0.5,4.0+b.head*0.5,l.words.text,"size=12 weight=semibold color=muted") }
+        else { fmb_words_at(mut ui,2.0+b.head*0.5,l.at+l.size*0.5,l.words.text,"size=12 weight=semibold color=muted") }
+    }
+    let goes=Set.new<u64>()
+    let comes=Set.new<u64>()
+    for e in b.links {
+        goes.insert(e.from)
+        comes.insert(e.to)
+        let paint=match e.style {
+            .Dotted => "stroke=muted thick=1.5 dash=4,4", .Thick => "stroke=accent thick=2.5", .Solid => "stroke=muted thick=1.5",
+        }
+        fmb_path(mut ui,fmk_route(e.pts),"$paint${if e.both { " arrow=both" } else if e.arrow { " arrow=end" } else { "" }}")
+    }
+    for i in 0..b.steps.len() { fmk_step_draw(mut ui,b.steps[i],!comes.contains(i) && goes.contains(i),comes.contains(i) && !goes.contains(i)) }
+    let placed:Vec<FmkArea>=[]
+    for i in 0..b.links.len() {
+        if b.links[i].label.is_empty() { continue }
+        let a=fmk_label_at(b,i,placed)
+        placed.push(a)
+        fmb_box(mut ui,a.x-a.w*0.5,a.y-a.h*0.5,a.w,a.h,"fill=paper radius=5")
+        fmb_words_at(mut ui,a.x,a.y,b.links[i].words.text,"size=11 weight=medium color=muted")
+    }
+    let y=b.h+6.0
+    for i in 0..notes.len() {
+        let tall=notes[i].h+38.0
+        fmb_box(mut ui,2.0,y,b.w-4.0,tall-2.0,"radius=10 fill=surface stroke=muted/24 thick=1")
+        fmb_words_at(mut ui,16.0,y+15.0,b.feet[i].head,"anchor=left size=11 weight=semibold color=muted")
+        fmb_words_at(mut ui,16.0,y+26.0+notes[i].h*0.5,notes[i].text,"anchor=left size=12 color=text")
+        y+=tall+6.0
+    }
+    FmResult {ui:move ui,title:b.title.clone()}
+}

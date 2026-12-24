@@ -1,0 +1,147 @@
+namespace scratch
+
+priv fn agd_doc(rows:Vec<str>)->Document {
+    let doc=Document {uid:.Some("d_test"),blocks:[]}
+    for r in rows { doc.blocks.push(Block {uid:.Some("b_$r"),lang:"Text",text:"text $r"}) }
+    doc
+}
+priv fn agd_order(doc:Document)->str {
+    let out=""
+    for b in doc.blocks { out.push((b.uid ?? "b_?")[2..]) }
+    out
+}
+priv fn agd_text(mut doc:Document,id:str,text:str) {
+    for b in mut doc.blocks { if b.uid==.Some("b_$id") { b.text=text.clone() } }
+}
+priv fn agd_reasons(m:AgMerge)->str {
+    let out:Vec<str> = []
+    for c in m.conflicts { out.push(c.reason.clone()) }
+    std.text.join(out,",")
+}
+
+test "agent delta rebuilds every combination of edit, add, move and removal" {
+    let base=agd_doc(["a","b","c","d","e"])
+    for order in ["a b c d e","e a b c d","b a c e d","a x c y z e","x","c x a","e d c b a","x y a b c d e z"] {
+        for touched in ["","a","c","x"] {
+            let after=agd_doc(order.split(" "))
+            if !touched.is_empty() { agd_text(mut after,touched,"rewritten") }
+            let delta=ag_delta(base,after)
+            if ag_revision(base)==ag_revision(after) { assert delta.edits.is_empty(); continue }
+            assert ag_delta_valid(delta)
+            let merged=ag_merge(delta,base)
+            assert merged.ok && ag_revision(merged.doc)==ag_revision(after)
+        }
+    }
+}
+
+test "agent merge keeps unrelated live edits, additions, removals and folds" {
+    let base=agd_doc(["a","b","c","d","e"])
+    let after=agd_doc(["a","b","c","d","e"])
+    agd_text(mut after,"c","proposed")
+    let live=agd_doc(["z","e","c","a","n"])
+    agd_text(mut live,"a","mine")
+    live.blocks[2].folded=.Some(true)
+    let merged=ag_merge(ag_delta(base,after),live)
+    assert merged.ok && agd_order(merged.doc)=="zecan"
+    assert merged.doc.blocks[2].text=="proposed" && merged.doc.blocks[2].folded==.Some(true)
+    assert merged.doc.blocks[3].text=="mine"
+}
+
+test "agent merge reports each block that went stale and applies none of it" {
+    let base=agd_doc(["a","b","c","d"])
+    let after=agd_doc(["a","b","c"])
+    for id in ["a","b","c"] { agd_text(mut after,id,"proposed $id") }
+    let live=agd_doc(["b","c","d"])
+    agd_text(mut live,"b","typed since")
+    agd_text(mut live,"d","typed since")
+    let merged=ag_merge(ag_delta(base,after),live)
+    assert !merged.ok && merged.conflicts.len()==3 && agd_reasons(merged)=="removed,edited,edited"
+    assert merged.conflicts[1].live==.Some(0) && merged.conflicts[0].live.is_none()
+    // A language or detail change on a touched block is also a newer edit.
+    let relabeled=base.clone()
+    relabeled.blocks[1].lang="JSON"
+    assert agd_reasons(ag_merge(ag_delta(base,after),relabeled))=="edited"
+    // The same edit arriving from both sides is not a disagreement.
+    let same=base.clone()
+    agd_text(mut same,"b","proposed b")
+    assert ag_merge(ag_delta(base,after),same).ok
+}
+
+test "agent placement needs both neighbours to be adjacent still" {
+    let base=agd_doc(["a","b","c"])
+    let add=ag_delta(base,agd_doc(["a","x","b","c"]))
+    assert agd_order(ag_merge(add,agd_doc(["a","b","n","c"])).doc)=="axbnc"
+    assert agd_reasons(ag_merge(add,agd_doc(["a","n","b","c"])))=="position"
+    assert agd_reasons(ag_merge(add,agd_doc(["b","c"])))=="position"
+    assert agd_reasons(ag_merge(add,agd_doc(["b","a","c"])))=="position"
+    assert agd_reasons(ag_merge(add,agd_doc(["a","c"])))=="position"
+    let end=ag_delta(base,agd_doc(["a","b","c","x"]))
+    assert ag_merge(end,agd_doc(["n","a","b","c"])).ok
+    assert agd_reasons(ag_merge(end,agd_doc(["a","b","c","n"])))=="position"
+    // A block typed since the last ID pass has no name yet.
+    let fresh=agd_doc(["a","b","c"])
+    fresh.blocks.push(Block {lang:"Text",text:"typing"})
+    assert agd_reasons(ag_merge(end,fresh))=="position"
+    fresh=agd_doc(["a","b","c"])
+    fresh.blocks.insert(0,Block {lang:"Text",text:"typing"})?
+    assert agd_reasons(ag_merge(ag_delta(base,agd_doc(["x","a","b","c"])),fresh))=="position"
+}
+
+test "agent moves and merges stop when their surroundings changed" {
+    let base=agd_doc(["a","b","c","d"])
+    let shift=ag_delta(base,agd_doc(["b","c","d","a"]))
+    assert ag_counts(shift).moved==1 && ag_counts(shift).edited==0
+    let live=agd_doc(["a","b","c","d"])
+    agd_text(mut live,"a","typed since")
+    let merged=ag_merge(shift,live)
+    assert merged.ok && agd_order(merged.doc)=="bcda" && merged.doc.blocks[3].text=="typed since"
+    assert agd_reasons(ag_merge(shift,agd_doc(["b","a","c","d"])))=="moved"
+    assert agd_reasons(ag_merge(shift,agd_doc(["n","a","b","c","d"])))=="moved"
+    let joined=base.clone()
+    assert apply(mut joined,req("merge",2,"","","")).ok
+    let delta=ag_delta(base,joined)
+    assert ag_merge(delta,base).ok
+    assert agd_reasons(ag_merge(delta,agd_doc(["a","b","n","c","d"])))=="moved"
+    let dropped=ag_delta(base,agd_doc(["a","b","d"]))
+    assert agd_order(ag_merge(dropped,agd_doc(["a","b","n","c","d"])).doc)=="abnd"
+    assert agd_order(ag_merge(dropped,agd_doc(["a","b","d"])).doc)=="abd"
+}
+
+test "agent merge refuses duplicate names, ambiguous IDs and an empty buffer" {
+    let base=agd_doc(["a","b"])
+    let named=base.clone()
+    named.blocks[0].alias=.Some("total")
+    let live=base.clone()
+    live.blocks[1].alias=.Some("total")
+    assert agd_reasons(ag_merge(ag_delta(base,named),live))=="name"
+    let twice=base.clone()
+    twice.blocks[1].uid=.Some("b_a")
+    assert agd_reasons(ag_merge(ag_delta(base,named),twice))=="identity"
+    assert agd_reasons(ag_merge(ag_delta(base,agd_doc(["a"])),agd_doc(["b"])))=="empty"
+}
+
+test "agent delta validation rejects every shape a merge cannot trust" {
+    let base=agd_doc(["a","b","c"])
+    let good=ag_delta(base,agd_doc(["b","a","x"]))
+    assert ag_delta_valid(good)
+    assert !ag_delta_valid(AgDelta {})
+    for i in 0..12 {
+        let bad=good.clone()
+        if i==0 { bad.runs=[] }
+        if i==1 { bad.runs.push(bad.runs[0].clone()) }
+        if i==2 { bad.edits.push(bad.edits[0].clone()) }
+        if i==3 { bad.runs[0].ids.push("b_missing") }
+        if i==4 { bad.edits[0].id="../../x" }
+        if i==5 { bad.runs[0].next="b_c" }
+        if i==6 { for e in mut bad.edits { if e.after is .Some(b) { let z=b.clone(); z.lang="Exploit"; e.after=.Some(move z) } } }
+        if i==7 { for e in mut bad.edits { if e.after is .Some(b) { let z=b.clone(); z.uid=.Some("b_other"); e.after=.Some(move z) } } }
+        if i==8 { for e in mut bad.edits { if e.after is .Some(b) { let z=b.clone(); z.lang="Image"; z.text="../secret.png"; e.after=.Some(move z) } } }
+        if i==9 { bad.edits.push(AgEdit {id:"b_q"}) }
+        if i==10 { bad.edits.push(AgEdit {id:"b_q",joined:true,after:.Some(Block {uid:.Some("b_q"),lang:"Text",text:""})}) }
+        if i==11 { for e in mut bad.edits { e.prev="has space" } }
+        assert !ag_delta_valid(bad)
+    }
+    let encoded=std.json.encode(good)
+    let back:AgDelta=std.json.decode(encoded)?
+    assert ag_delta_valid(back) && ag_revision(ag_merge(back,base).doc)==ag_revision(ag_merge(good,base).doc)
+}

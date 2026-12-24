@@ -1,0 +1,304 @@
+namespace scratch
+
+// What the find bar does: keys, buttons, replacing, undo and the affected
+// block preview. The main loop calls find_tick once per pass.
+
+priv fn find_tag(tag: u64) -> bool { tag >= FIND_CLOSE && tag <= FIND_LAST }
+
+/// Keys typed while the bar has focus. .None hands the event to the editor
+/// shortcuts, .Some(false) to AppKit's text field, .Some(true) consumes it.
+priv fn find_key(mut d: Desk, mut s: Session, event: u64) -> Option<bool> needs { Mac, std.sys.Fs } {
+    if !d.finding || d.palette.root != 0 { return .None }
+    let focus = find_focus(d)
+    if focus.view == 0 { return .None }
+    // Return and Escape belong to the input method until it commits.
+    if find_composing(d) { return .Some(false) }
+    let mods = get(event, c"modifierFlags")
+    let cmd = (mods & MOD_CMD) != 0
+    let opt = (mods & MOD_OPT) != 0
+    let shift = (mods & MOD_SHIFT) != 0
+    let ctrl = (mods & 0x40000) != 0
+    let code = get(event, c"keyCode") & 65535
+    if code == 53 && !cmd && !opt && !ctrl { find_close(mut d); return .Some(true) }
+    if code == 36 || code == 76 {
+        if !focus.text {
+            if Mac.one(focus.view, Mac.sel(c"isKindOfClass:"), Mac.cls(c"NSButton")) & 1 == 1 { set(focus.view, c"performClick:", 0) }
+            return .Some(true)
+        }
+        if cmd {
+            if d.find.replacing && !opt && !ctrl && !shift { find_replace_all(mut d, mut s) }
+        } else if focus.view == d.find.field && !shift { find_replace_one(mut d, mut s) }
+        else { find_next(mut d, mut s, shift) }
+        return .Some(true)
+    }
+    if cmd && opt && !ctrl && !shift {
+        let key = read_string(get(get(event, c"charactersIgnoringModifiers"), c"lowercaseString"))
+        let tag: u64 = if key == "b" { 173 } else if key == "c" { 174 } else if key == "w" { 175 } else if key == "r" { 176 } else { 0 }
+        if tag != 0 { find_option(mut d, mut s, tag); return .Some(true) }
+    }
+    .None
+}
+
+/// Shared by the menu, search field menu, bar buttons and bar shortcuts.
+priv fn find_option(mut d: Desk, mut s: Session, tag: u64) needs { Mac } {
+    if tag == 173 { d.find_options.in_block = !d.find_options.in_block }
+    if tag == 174 { d.find_options.match_case = !d.find_options.match_case }
+    if tag == 175 { d.find_options.words = !d.find_options.words }
+    if tag == 176 { d.find_options.regex = !d.find_options.regex }
+    update_find_options(d)
+    find_sync(d)
+    if d.finding { find_begin(mut d, mut s) }
+}
+
+priv fn find_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    if tag == FIND_CLOSE { find_close(mut d); return }
+    if tag == FIND_SCOPE {
+        if (get(d.find.scope, c"selectedSegment") == 0) != d.find_options.in_block { find_option(mut d, mut s, 173) }
+        return
+    }
+    if tag == FIND_EXPAND {
+        if !d.finding || !d.find.replacing { find_open(mut d, true) }
+        else {
+            // Hiding the field must not leave focus in it.
+            if find_typing(d) == d.find.field { let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.search) }
+            d.find.replacing = false
+            d.find.dirty = true
+            find_relayout(mut d)
+        }
+        find_paint(mut d, s.doc)
+        return
+    }
+    if !d.finding { return }
+    if tag == FIND_ONE { find_replace_one(mut d, mut s); return }
+    if tag == FIND_ALL { find_replace_all(mut d, mut s); return }
+    if tag == FIND_SPOTS {
+        let menu = find_spots_menu(mut d, mut s)
+        let _ = Mac.tile_popup(menu, Mac.sel(c"popUpMenuPositioningItem:atLocation:inView:"), 0, 0.0, -4.0, d.find.spots)
+        return
+    }
+    if tag >= FIND_JUMP && tag - FIND_JUMP < d.find.targets.len() {
+        let block = d.find.targets[tag - FIND_JUMP]
+        let _ = find_prepare(mut d, s)
+        d.find.jump = false
+        if d.find.pattern == 0 || block >= s.doc.blocks.len() { return }
+        let hit = block_match(d.find.pattern, block, s.doc.blocks[block], "", false, 0, std.u64.MAX)
+        if !hit.found { return }
+        find_land(mut d, mut s, block, hit.start, hit.length, 1)
+        d.find.anchor = FindHit { block, start: hit.start, length: 0, ordinal: 0 }
+        find_paint(mut d, s.doc)
+    }
+}
+
+/// Start over with the current text in the field, showing the first match at
+/// or after the place the search began.
+priv fn find_begin(mut d: Desk, mut s: Session) needs { Mac } {
+    if find_prepare(mut d, s) { d.find.jump = d.find.pattern != 0 }
+    find_scan(mut d, mut s, FIND_SLICE)
+    find_paint(mut d, s.doc)
+}
+
+/// One pass of the main loop. Everything here is a comparison unless the
+/// query, the options, the selection or the document actually changed.
+priv fn find_tick(mut d: Desk, mut s: Session, now: u64) needs { Mac } {
+    if !d.finding || d.panes.is_empty() || find_composing(d) { return }
+    let query = read_string(get(d.search, c"stringValue"))
+    if query != d.find.query {
+        if query.is_empty() { find_begin(mut d, mut s) }
+        else if d.find.typed != query {
+            d.find.due = now + if d.find_options.regex { FIND_PAUSE_REGEX } else { FIND_PAUSE }
+            d.find.typed = move query
+        }
+    } else { d.find.due = 0 }
+    if d.find.due != 0 && now >= d.find.due { find_begin(mut d, mut s) }
+    if d.find.due == 0 {
+        if d.pending.is_none() { let _ = find_follow(mut d, s) }
+        else if d.find.hit.is_some() { d.find.hit = .None; d.find.dirty = true }
+        if d.find_options.in_block && !d.find.scanning && d.find.pattern != 0 &&
+            d.active < d.find.tallies.len() && !d.find.tallies[d.active].known { find_rescan(mut d.find) }
+        find_scan(mut d, mut s, FIND_SLICE)
+        if d.find.back && !d.find.scanning { d.find.back = false; find_step(mut d, mut s, true, true) }
+        if d.find.block != d.active { d.find.block = d.active; d.find.dirty = true }
+        find_adopt(mut d)
+    }
+    if d.find.replacing {
+        let next = read_string(get(d.find.field, c"stringValue"))
+        if next != d.find.replacement {
+            d.find.replacement = move next
+            d.find.message = ""
+            d.find.dirty = true
+        }
+    }
+    find_paint(mut d, s.doc)
+    find_mark(d)
+}
+
+/// How soon the main loop should come back.
+priv fn find_delay(d: Desk, delay: f64) -> f64 {
+    if !d.finding { return delay }
+    if d.find.scanning { return std.num.min(delay, 0.002) }
+    if d.find.due != 0 { return std.num.min(delay, 0.02) }
+    delay
+}
+
+// ---- Replacing ----------------------------------------------------------------
+
+priv fn find_say(mut d: Desk, doc: Document, text: str, problem: bool) needs { Mac } {
+    status(d, text)
+    d.find.message = text.clone()
+    d.find.problem = problem
+    d.find.dirty = true
+    find_paint(mut d, doc)
+}
+
+/// True when the bar is ready to replace. Reads both fields and settles any
+/// search that typing has not reached yet.
+priv fn find_ready(mut d: Desk, mut s: Session) -> bool needs { Mac } {
+    sync_edit(mut d, mut s)
+    if !d.find.replacing { find_open(mut d, true); return false }
+    d.find.replacement = read_string(get(d.find.field, c"stringValue"))
+    let _ = find_prepare(mut d, s)
+    if d.find.query.is_empty() {
+        let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.search)
+        find_paint(mut d, s.doc)
+        return false
+    }
+    if d.find.invalid { find_say(mut d, s.doc, "Invalid regular expression", true); return false }
+    true
+}
+
+/// The document now owns the newest undo step, so forget typing in the field
+/// that came before it. ⌘Z then takes back the replacement.
+priv fn find_replaced(mut d: Desk, mut s: Session) needs { Mac } {
+    s.dirty = true
+    d.outline.first = std.u64.MAX
+    d.find.steps = if d.find.stamp + 1 == s.history.generation { d.find.steps + 1 } else { 1 }
+    d.find.undone = 0
+    d.find.stamp = s.history.generation
+    let field = find_typing(d)
+    if field != 0 { call(get(get(field, c"currentEditor"), c"undoManager"), c"removeAllActions") }
+    refresh_reference(d, s.doc)
+}
+
+/// Replace the match on screen, then show the next one. Without a current
+/// match, show one first: never change text the person has not seen.
+priv fn find_replace_one(mut d: Desk, mut s: Session) needs { Mac } {
+    if !find_ready(mut d, mut s) { return }
+    if d.find.hit.is_none() { find_adopt(mut d) }
+    let .Some(hit) = d.find.hit else {
+        d.find.jump = true
+        find_next(mut d, mut s, false)
+        return
+    }
+    let sel = selected(d.panes[hit.block].editor)
+    if hit.block != d.active || sel.start != hit.start || sel.length != hit.length { find_next(mut d, mut s, false); return }
+    let options = d.find_options
+    let query = d.find.query.clone()
+    let replacement = d.find.replacement.clone()
+    let r = replace_next(mut s.history, mut s.doc, hit.block, !options.in_block, hit.start, query, replacement, options.regex, options.words, options.match_case)
+    if !r.ok { find_say(mut d, s.doc, r.error, true); return }
+    let hold = find_focus(d)
+    if r.changed {
+        find_replaced(mut d, mut s)
+        let block = if r.has_next { r.next_block } else { r.block }
+        restore_replacement_views(mut d, s.doc, s.history.undo, block, if r.has_next { r.next_start } else { r.offset + r.new_length })
+        find_refocus(d, hold)
+    }
+    let _ = find_follow(mut d, s)
+    find_scan(mut d, mut s, FIND_SLICE)
+    if r.has_next {
+        find_land(mut d, mut s, r.next_block, r.next_start, r.next_length, find_ordinal(d, s.doc, r.next_block, r.next_start))
+        d.find.anchor = FindHit { block: r.next_block, start: r.next_start, length: 0, ordinal: 0 }
+        status(d, if r.changed { "Unsaved changes" } else { "No changes" })
+        find_paint(mut d, s.doc)
+    } else {
+        position(d)
+        find_say(mut d, s.doc, if r.changed { "Replaced the last match" } else if r.count == 0 { "No matches" } else { "No changes" }, false)
+    }
+}
+
+/// Every match in scope as one undo step. The document is untouched when the
+/// expression, an attached image or the history limit rules it out.
+priv fn find_replace_all(mut d: Desk, mut s: Session) needs { Mac } {
+    if !find_ready(mut d, mut s) { return }
+    d.find.jump = false
+    let options = d.find_options
+    let active = d.active
+    let caret = selected(d.panes[active].editor).start
+    let query = d.find.query.clone()
+    let replacement = d.find.replacement.clone()
+    let r = replace_all(mut s.history, mut s.doc, active, !options.in_block, query, replacement, options.regex, options.words, options.match_case)
+    if !r.ok { find_say(mut d, s.doc, r.error, true); return }
+    if !r.changed { find_say(mut d, s.doc, if r.count == 0 { "No matches" } else { "No changes" }, false); return }
+    let hold = find_focus(d)
+    find_replaced(mut d, mut s)
+    let cursor = safe_cursor(s.doc.blocks[active].text, caret)
+    restore_replacement_views(mut d, s.doc, s.history.undo, active, cursor)
+    find_refocus(d, hold)
+    let blocks = s.history.undo[s.history.undo.len() - 1].replacements.len()
+    let _ = find_follow(mut d, s)
+    find_scan(mut d, mut s, FIND_SLICE)
+    find_adopt(mut d)
+    position(d)
+    find_say(mut d, s.doc, "Replaced ${grouped(r.count)} in ${counted(blocks, "block", "blocks")}", false)
+}
+
+/// ⌘Z in a field undoes typing first, then the replacements made from here.
+/// False lets the caller undo the document as usual.
+priv fn find_undo(mut d: Desk, mut s: Session, redo: bool) -> bool needs { Mac } {
+    let field = find_typing(d)
+    if field == 0 { return false }
+    let manager = get(get(field, c"currentEditor"), c"undoManager")
+    if redo && flag(manager, c"canRedo") { call(manager, c"redo"); return true }
+    if !redo && flag(manager, c"canUndo") { call(manager, c"undo"); return true }
+    if d.find.stamp != s.history.generation { d.find.steps = 0; d.find.undone = 0 }
+    if (if redo { d.find.undone } else { d.find.steps }) == 0 { return true }
+    let hold = find_focus(d)
+    let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.panes[d.active].editor)
+    undo(mut d, mut s, redo)
+    find_refocus(d, hold)
+    if redo { d.find.undone -= 1; d.find.steps += 1 } else { d.find.steps -= 1; d.find.undone += 1 }
+    d.find.stamp = s.history.generation
+    let _ = find_follow(mut d, s)
+    find_scan(mut d, mut s, FIND_SLICE)
+    find_adopt(mut d)
+    find_say(mut d, s.doc, if redo { "Replaced again" } else { "Replacement undone" }, false)
+    true
+}
+
+/// Affected blocks with a sample of the change in each. Choosing one shows it.
+priv fn find_spots_menu(mut d: Desk, mut s: Session) -> u64 needs { Mac } {
+    d.find.replacement = read_string(get(d.find.field, c"stringValue"))
+    let _ = find_prepare(mut d, s)
+    d.find.jump = false
+    while d.find.scanning { find_scan(mut d, mut s, std.u64.MAX) }
+    let menu = make(c"NSMenu")
+    let total = find_totals(d)
+    let add = Mac.sel(c"addItemWithTitle:action:keyEquivalent:")
+    let _ = Mac.three(menu, add, ns("${counted(total.edits, "replacement", "replacements")} in ${counted(total.blocks, "block", "blocks")}"), 0, ns(""))
+    set(menu, c"addItem:", get(Mac.cls(c"NSMenuItem"), c"separatorItem"))
+    d.find.targets.clear()
+    let first = if d.find_options.in_block { d.active } else { 0 }
+    let end = if d.find_options.in_block { d.active + 1 } else { s.doc.blocks.len() }
+    for i in first..end {
+        let tally = d.find.tallies[i]
+        if tally.edits == 0 { continue }
+        if d.find.targets.len() > FIND_LAST - FIND_JUMP { break }
+        let block = s.doc.blocks[i]
+        let title = if block.alias is .Some(alias) { "@$alias" } else { "Block ${i + 1}" }
+        title.push("  ·  ${block.lang}")
+        if tally.edits > 1 { title.push("  ·  ${grouped(tally.edits)}") }
+        action(menu, title, "", FIND_JUMP + d.find.targets.len())
+        let row = get(get(menu, c"itemArray"), c"lastObject")
+        if find_expansion(d, ns(block.text), 0) is .Some(change) {
+            let sample = find_change_text(change.0, change.1, 40)
+            if Mac.one(row, Mac.sel(c"respondsToSelector:"), Mac.sel(c"setSubtitle:")) & 1 == 1 { set(row, c"setSubtitle:", ns(sample)) }
+            else { set(row, c"setTitle:", ns("$title  ·  $sample")) }
+        }
+        d.find.targets.push(i)
+    }
+    if total.blocks > d.find.targets.len() {
+        set(menu, c"addItem:", get(Mac.cls(c"NSMenuItem"), c"separatorItem"))
+        let _ = Mac.three(menu, add, ns("…and ${counted(total.blocks - d.find.targets.len(), "more block", "more blocks")}"), 0, ns(""))
+    }
+    menu
+}

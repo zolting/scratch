@@ -1,0 +1,416 @@
+namespace scratch
+
+// Agent connections for the Blood UI window. The socket, grants, staging,
+// merging, reviews and saved choices are the ones in agent_*.blood. What lives
+// here is the part that used to read or draw AppKit views.
+//
+// Consent can't block this window, so a connection request holds its socket
+// open and waits in `ask`. Nothing is allowed until the user answers that exact
+// request in the Agents panel. Closing the panel, the client going away, a note
+// or project that changed meanwhile, or no answer at all all mean no.
+//
+// What the parent does:
+//   bui_agent_start  once the library is loaded and its lock is held.
+//   bui_agent_tick   between events, after `pending` is drained and with
+//                    b.s.doc holding what the editor shows.
+//   bui_agent_stop   before quitting or changing library.
+//   bui_agent_on     for every "agent-" action.
+//   bui_agent_moved  after renaming or moving a note.
+//   Show the window when agent.show is set, then clear it. Say so once with
+//   agent.shows, or window.show stays unavailable.
+// Redraw when `rev` changes. `busy` refuses requests for the open note, so set
+// it during text composition, drags and resizes.
+
+const BAG_WAIT:f64 = 110.0     // The connect client gives up after 120 seconds.
+const BAG_ARM:f64 = 0.6        // A click already on its way can't approve.
+const BAG_HELD:u64 = 8
+const BAG_UNSUPPORTED:str = "Not available in this version of Scratch yet. Nothing was changed."
+const BAG_BUSY:str = "Editor busy. Retry after the current interaction."
+
+priv struct BAgEdit { name:str, on:bool = false }
+/// One request waiting for the user. Everything here is what the panel shows,
+/// and is checked again when they answer.
+priv struct BAgAsk {
+    id:u64
+    kind:str               // connect, project or expand
+    peer:i32               // Socket waiting for the answer. -1 when it left.
+    label:str
+    until:f64
+    shown:f64 = 0.0        // First turn with the panel open. 0 until then.
+    buffer:str = ""        // connect: the note open when it was asked.
+    uid:str = ""
+    previous:Option<AgClient> = .None
+    scope:str = ""         // propose, edit, library, project or previous.
+    remember:bool = false
+    project:str = ""       // An offered or requested project.
+    epoch:u64 = 0
+    folder:str = ""
+    names:Vec<str> = []
+    token:str = ""         // expand: the grant that asked. Never drawn.
+    fresh:Vec<str> = []
+    extra:bool = false
+    edits:Vec<BAgEdit> = []
+}
+/// Undo history for a note an agent changed while it was closed.
+priv struct BAgHeld { name:str, disk:Option<std.sys.Stat>, history:History }
+priv struct BAgCard { title:str, tone:u8 = 0, details:Vec<str> = [], lines:Vec<AgrLine> = [], after:str = "" }
+priv struct BAgReview {
+    id:str
+    stamp:str = ""
+    revision:str = ""      // The note as compared. Accept needs the same one.
+    ready:bool = false
+    stale:bool = false
+    empty:bool = false
+    issue:str = ""
+    summary:str = ""
+    notice:str = ""
+    place:str = ""
+    page:u64 = 0
+    pages:u64 = 0
+    cards:Vec<BAgCard> = []
+    deck:Option<AgrDeck> = .None
+}
+priv struct BAgent {
+    a:Agents = Agents {}
+    ask:Option<BAgAsk> = .None
+    review:Option<BAgReview> = .None
+    confirm:str = ""       // An action waiting for a second click.
+    target:str = ""
+    serial:u64 = 0
+    rev:u64 = 0
+    busy:bool = false
+    opened:bool = false    // The panel was opened by a request.
+    started:bool = false
+    held:Vec<BAgHeld> = []
+    undo:Option<u64> = .None
+    undo_stamp:str = ""
+    now:f64 = 0.0
+    wall:f64 = 0.0
+    shows:bool = false     // Set by a parent that brings its window forward
+    show:bool = false      // when this is set, and clears it.
+}
+
+// ---- Small helpers ---------------------------------------------------------
+
+priv fn bag_say(mut b:Bui,text:str) {
+    b.agent.rev+=1
+    b.pending.push(BMsg {op:"notice",text:text.clone()})
+}
+priv fn bag_warn(mut b:Bui,text:str) {
+    b.agent.rev+=1
+    b.pending.push(BMsg {op:"error",text:text.clone()})
+}
+/// Names a grant in an action without putting its token there.
+priv fn bag_key(token:str)->u64 { revision_hash_text(token) }
+priv fn bag_pending(a:Agents,id:str)->Option<u64> {
+    for i in 0..a.pending.len() { if a.pending[i].id==id { return .Some(i) } }
+    .None
+}
+priv fn bag_owner(book:ProjectBook,name:str)->str {
+    if !name.contains("/") { return "" }
+    for p in book.items { if proj_contains(p.folder,name) { return p.id.clone() } }
+    ""
+}
+priv fn bag_project(book:ProjectBook,id:str)->Option<u64> {
+    if id.is_empty() { return .None }
+    for i in 0..book.items.len() { if book.items[i].id==id { return .Some(i) } }
+    .None
+}
+/// A project grant holds only while its project is active and unchanged.
+priv fn bag_live(book:ProjectBook,id:str,epoch:u64)->bool {
+    let .Some(i)=bag_project(book,id) else { return false }
+    !book.items[i].archived && book.items[i].epoch==epoch
+}
+priv fn bag_folder(book:ProjectBook,id:str)->str {
+    let .Some(i)=bag_project(book,id) else { return "" }
+    book.items[i].folder.clone()
+}
+priv fn bag_names(b:Bui,id:str)->Vec<str> {
+    let out:Vec<str> = []
+    if id.is_empty() { return move out }
+    for name in b.names { if bag_owner(b.book,name)==id { out.push(name.clone()) } }
+    move out
+}
+priv fn bag_current(book:ProjectBook,p:AgProposal)->bool {
+    p.project.is_empty() || (bag_live(book,p.project,p.epoch) && bag_owner(book,p.buffer)==p.project)
+}
+/// The document's stable ID as it is now, or nothing.
+priv fn bag_uid(b:Bui,name:str)->str needs { std.sys.Fs } {
+    if name==b.name { return b.s.doc.uid.clone() ?? "" }
+    if !b.names.contains(name) { return "" }
+    let other=Session {path:buffer_path(b.base,name),doc:blank()}
+    if !read_snapshot(mut other).ok { return "" }
+    other.doc.uid.clone() ?? ""
+}
+/// Give the open note stable IDs. They are part of the document, so the editor
+/// has to follow.
+priv fn bag_identify(mut b:Bui) needs { Mac } {
+    if ag_assign(mut b.s.doc) { b.s.dirty=true; b.generation+=1; b.reset=true; b.agent.rev+=1 }
+}
+/// Keep the user's block active when an agent adds, moves or removes others.
+priv fn bag_follow(mut b:Bui,id:str) {
+    b.active=ag_index(b.s.doc,id) ?? std.num.min(b.active,b.s.doc.blocks.len()-1)
+}
+priv fn bag_active_id(b:Bui)->str {
+    if b.active>=b.s.doc.blocks.len() { return "" }
+    b.s.doc.blocks[b.active].uid.clone() ?? ""
+}
+/// A panel that acts on the open note or on what was picked there.
+priv fn bag_picking(b:Bui)->bool {
+    !(b.panel.is_empty() || b.panel=="agents" || b.panel=="settings" || b.panel=="projects" || b.panel=="activity" || b.panel=="history" || b.panel=="tools" || b.panel=="find")
+}
+/// Panels that hold positions in the open note while they are up.
+priv fn bag_holding(b:Bui)->bool { b.panel=="history" || b.panel=="tools" || b.panel=="find" }
+
+// ---- Lifecycle -------------------------------------------------------------
+
+/// Load saved choices. Connections stay off until the user turns them on.
+priv fn bui_agent_start(mut b:Bui) needs { Mac,std.sys.Fs } {
+    if b.agent.started { bui_agent_stop(mut b) }
+    b.agent=BAgent {started:true,serial:b.agent.serial,rev:b.agent.rev+1,busy:b.agent.busy,shows:b.agent.shows,now:ag_now(),wall:ag_wall()}
+    ag_store_load(mut b.agent.a,b.base)
+    let n=b.agent.a.pending.len()
+    if b.agent.a.trouble { bag_warn(mut b,"Saved agent data needs attention. Open Agents to see it.") }
+    else if n>0 { bag_say(mut b,"$n ${agr_plural(n,"proposal","proposals")} waiting from last time") }
+}
+/// End every connection. Reviews and saved choices stay with the library.
+priv fn bui_agent_stop(mut b:Bui) needs { Mac } {
+    bag_close(mut b)
+    b.agent.started=false
+}
+priv fn bag_close(mut b:Bui) needs { Mac } {
+    bag_answer(mut b,ag_err("Connection declined"))
+    let now=ag_now()
+    for c in mut b.agent.a.server.clients { if !c.outgoing.is_empty() { let _=ag_flush_peer(mut c,now) } }
+    ag_stop(mut b.agent.a.server)
+    let old=std.mem.replace(mut b.agent.a,Agents {})
+    b.agent.a=Agents {pending:move old.pending,acts:move old.acts,keep:old.keep,clients:move old.clients,trouble:old.trouble,disk:move old.disk,ops:old.ops}
+    b.agent.rev+=1
+}
+/// Turn connections on. The library lock should already rule out a second
+/// Scratch, but taking over a socket that answers would cut its agents off.
+priv fn bag_listen(mut b:Bui)->str needs { Mac } {
+    if b.agent.a.server.fd>=0 { return "" }
+    if !b.agent.started || b.base.is_empty() || b.closing { return "Open a library before turning connections on." }
+    let other=ag_dial(b.base,false)
+    if other>=0 {
+        let _=Mac.ag_close(other)
+        return "Another copy of Scratch is already accepting agents for this library."
+    }
+    b.agent.a.server=ag_listen(b.base)
+    b.agent.rev+=1
+    if b.agent.a.server.fd<0 { "Could not turn connections on. Check the library and home directory." } else { "" }
+}
+/// Follow a rename, so grants, reviews and history name the right note. A plain
+/// grant stays with the old name and so ends there, as before.
+priv fn bui_agent_moved(mut b:Bui,from:str,to:str) needs { std.sys.Fs } {
+    if from==to { return }
+    prg_moved(mut b.agent.a,from,to)
+    let reviews=false
+    let known=false
+    for e in mut b.agent.a.acts { if e.buffer==from { e.buffer=to.clone() } }
+    for p in mut b.agent.a.pending { if p.buffer==from { p.buffer=to.clone(); reviews=true } }
+    for c in mut b.agent.a.clients { if c.buffer==from { c.buffer=to.clone(); known=true } }
+    for h in mut b.agent.held { if h.name==from { h.name=to.clone() } }
+    let saved=!reviews || ag_store_reviews(mut b.agent.a,b.base)
+    if known && !ag_store_setup(mut b.agent.a,b.base) { saved=false }
+    b.agent.rev+=1
+    if !saved { bag_warn(mut b,"Saved agent data still uses the old name. ${ag_store_why(b.agent.a)}.") }
+}
+
+// ---- Grants over time ------------------------------------------------------
+
+priv fn bag_disconnect(mut b:Bui,index:u64)->str {
+    let .Some(g)=b.agent.a.grants.try_remove(index) else { return "" }
+    b.agent.rev+=1
+    g.label.clone()
+}
+/// End grants whose project was archived, removed or revoked, and forget notes
+/// that left it. The full pass reads the library list.
+priv fn bag_sweep(mut b:Bui,full:bool) needs { Mac } {
+    let all=full || b.agent.a.roster!=b.names.len()
+    b.agent.a.roster=b.names.len()
+    let i=0u64
+    while i<b.agent.a.grants.len() {
+        if b.agent.a.grants[i].scope!="project" { i+=1; continue }
+        let id=b.agent.a.grants[i].project.clone()
+        if bag_live(b.book,id,b.agent.a.grants[i].epoch) {
+            if all {
+                b.agent.a.grants[i].place=bag_folder(b.book,id)
+                let kept:Vec<PrgNote> = []
+                for n in b.agent.a.grants[i].notes {
+                    if bag_owner(b.book,n.buffer)==id && b.names.contains(n.buffer) { kept.push(n.clone()) }
+                }
+                if kept.len()!=b.agent.a.grants[i].notes.len() { b.agent.a.grants[i].notes=move kept; b.agent.rev+=1 }
+            }
+            i+=1
+            continue
+        }
+        let place=b.agent.a.grants[i].place.clone()
+        let label=bag_disconnect(mut b,i)
+        ag_note(mut b.agent.a,AgAct {at:ag_wall(),agent:label.clone(),buffer:place.clone(),uid:"",kind:"revoke"})
+        bag_say(mut b,"$label disconnected. Access to $place ended.")
+    }
+}
+/// Uptime stops while the Mac sleeps, so the wall clock is checked as well.
+priv fn bag_expire(mut b:Bui,now:f64,wall:f64) needs { Mac } {
+    bag_sweep(mut b,false)
+    let i=0u64
+    while i<b.agent.a.grants.len() {
+        if b.agent.a.grants[i].used==0.0 { b.agent.a.grants[i].used=now; b.agent.a.grants[i].wall=wall }
+        if now-b.agent.a.grants[i].used<AG_IDLE && wall-b.agent.a.grants[i].wall<AG_IDLE { i+=1; continue }
+        let g=b.agent.a.grants[i].clone()
+        let _=bag_disconnect(mut b,i)
+        ag_note(mut b.agent.a,AgAct {at:wall,agent:g.label.clone(),buffer:g.buffer.clone(),uid:g.uid.clone(),kind:"expire"})
+        bag_say(mut b,"${g.label} disconnected after an hour without use")
+    }
+}
+/// Tell followers what the user did. These hold names and block IDs, no text.
+priv fn bag_observe(mut b:Bui) {
+    if b.agent.a.grants.is_empty() || b.active>=b.s.doc.blocks.len() { return }
+    let id=bag_active_id(b)
+    if b.agent.a.observed!=b.name {
+        ag_emit(mut b.agent.a,"buffer.changed","You",b.name,b.s.doc,id)
+        b.agent.a.observed=b.name.clone()
+    } else if b.agent.a.generation!=b.s.history.generation {
+        ag_emit(mut b.agent.a,"document.changed","You",b.name,b.s.doc,id)
+    }
+    b.agent.a.generation=b.s.history.generation
+    if b.agent.a.current!=id {
+        b.agent.a.current=id.clone()
+        ag_emit(mut b.agent.a,"editor.selection","You",b.name,b.s.doc,id)
+    }
+}
+/// Undo history an agent's edit left for a closed note, once it is opened. It
+/// only fits the exact file that edit wrote.
+priv fn bag_adopt(mut b:Bui) {
+    let i=for k in 0..b.agent.held.len() { if b.agent.held[k].name==b.name { break k } } else { return }
+    if !b.s.loaded { return }
+    let .Some(h)=b.agent.held.try_remove(i) else { return }
+    if h.disk==b.s.disk && !b.s.dirty && b.s.history.bytes==0 { b.s.history=move h.history }
+}
+priv fn bag_hold(mut b:Bui,name:str,disk:Option<std.sys.Stat>,move history:History) {
+    b.agent.held.retain { h => h.name!=name }
+    if b.agent.held.len()>=BAG_HELD { let _=b.agent.held.try_remove(0) }
+    b.agent.held.push(BAgHeld {name:name.clone(),disk,history:move history})
+}
+
+// ---- Turn ------------------------------------------------------------------
+
+/// Nothing but the peer's own hang-up or stray bytes can arrive while it waits.
+priv fn bag_gone(fd:i32,mut scratch:std.bytes.Bytes)->bool needs { Mac } {
+    Mac.ag_recv(fd,mut scratch.slice_mut(0,1),0x82)>=0
+}
+priv fn bui_agent_tick(mut b:Bui) needs { Mac,std.sys.Fs } {
+    if !b.agent.started { return }
+    let now=ag_now()
+    let wall=ag_wall()
+    // The panel counts in minutes. Don't redraw for less.
+    if (wall/60.0).to_u64()!=(b.agent.wall/60.0).to_u64() { b.agent.rev+=1 }
+    b.agent.now=now
+    b.agent.wall=wall
+    bag_expire(mut b,now,wall)
+    if b.closing { bag_answer(mut b,ag_err("Scratch is closing")); return }
+    // What the user just did comes first. Block actions name a position, and
+    // an agent must not move blocks between the click and its result.
+    if !b.pending.is_empty() { return }
+    bag_adopt(mut b)
+    bag_observe(mut b)
+    bag_ask_tick(mut b,now)
+    // Both compare whole notes, so only while someone is looking.
+    if b.panel=="agents" { bag_review_tick(mut b); bag_undo_tick(mut b) }
+    if b.agent.a.server.fd<0 { return }
+    let before=b.agent.a.seq
+    let generation=b.generation
+    let server=std.mem.replace(mut b.agent.a.server,AgServer {})
+    server.progressing=false
+    ag_accept(mut server,now)
+    let used=false
+    let i=0u64
+    while i<server.clients.len() {
+        let client=server.clients.try_remove(i) ?? break
+        let keep=true
+        let received=client.incoming.len()
+        let sent=client.sent
+        let waiting=if b.agent.ask is .Some(k) { k.peer==client.fd } else { false }
+        if waiting && client.outgoing.is_empty() {
+            if bag_gone(client.fd,mut server.scratch) { keep=false; bag_left(mut b,client.fd) }
+        } else if !client.stream.is_empty() && client.outgoing.is_empty() {
+            // An earlier request this turn may have moved a note or ended access.
+            if client.since<b.agent.a.seq { bag_sweep(mut b,true) }
+            if ag_grant(b.agent.a,client.stream) is .Some(k) {
+                if client.since<b.agent.a.seq {
+                    client.until=now+8.0
+                    let line=ag_log(b.agent.a,b.agent.a.grants[k],client.since)
+                    client.since=b.agent.a.seq
+                    ag_reply(mut client,line)
+                } else if now>=client.until {
+                    client.until=now+8.0
+                    ag_reply(mut client,"")
+                } else if bag_gone(client.fd,mut server.scratch) { keep=false }
+            } else { keep=false }
+        } else if now>client.until { keep=false }
+        else if client.outgoing.is_empty() && !used && b.pending.is_empty() {
+            if ag_read_peer(mut client,mut server.scratch) is .Some(raw) {
+                if raw.is_empty() { keep=false }
+                else {
+                    // Nothing yet means the user has to answer first.
+                    if bag_request(mut b,mut client,raw) is .Some(line) {
+                        ag_reply(mut client,line)
+                        client.until=ag_now()+8.0
+                    } else { client.until=now+BAG_WAIT+8.0 }
+                    used=true
+                }
+            }
+        }
+        if keep && !client.outgoing.is_empty() { keep=ag_flush_peer(mut client,now) }
+        if keep {
+            if client.incoming.len()>received || client.sent>sent { server.progressing=true }
+            server.clients.insert(i,move client) ?? break
+            i+=1
+        } else { let _=Mac.ag_close(client.fd) }
+    }
+    b.agent.a.server=move server
+    // Save on the parent's next turn, as after typing.
+    if b.s.dirty && b.generation!=generation && b.save_at==0 { b.save_at=1 }
+    if used { bag_observe(mut b) }
+    if used || b.agent.a.seq!=before { b.agent.rev+=1 }
+}
+/// Seconds the parent may sleep before the next turn.
+priv fn bui_agent_delay(b:Bui,delay:f64)->f64 {
+    if b.agent.a.server.fd<0 { return delay }
+    if b.agent.a.server.progressing { return 0.0 }
+    let peer=if b.agent.ask is .Some(k) { k.peer } else { -1 }
+    let out=if b.agent.a.server.watch==0 { std.num.min(delay,0.04) } else { delay }
+    for c in b.agent.a.server.clients {
+        // Waiting for the user, not for the client.
+        if c.fd==peer && c.outgoing.is_empty() { out=std.num.min(out,0.25); continue }
+        if !c.outgoing.is_empty() || c.incoming.len()>0 { return std.num.min(delay,0.001) }
+        if c.stream.is_empty() { out=std.num.min(out,0.004) }
+    }
+    out
+}
+priv fn bag_request(mut b:Bui,mut c:AgPeer,raw:str)->Option<str> needs { Mac,std.sys.Fs } {
+    let envelope=std.json.Value.parse(raw) ?? return .Some(ag_err("Invalid request"))
+    let method=ag_str(envelope,"method")
+    let token=ag_str(envelope,"token")
+    let args=ag_get(envelope,"args")
+    if method=="events.subscribe" {
+        bag_sweep(mut b,true)
+        let .Some(k)=ag_grant(b.agent.a,token) else { return .Some(ag_err("Connect an agent first")) }
+        c.stream=token.clone()
+        c.since=b.agent.a.seq
+        return .Some(ag_log(b.agent.a,b.agent.a.grants[k],ag_num(args,"since",c.since)))
+    }
+    bag_dispatch(mut b,c.fd,token,method,args)
+}
+
+/// Whether the latest change on the undo stack is an agent's. Checking replays
+/// it, so only look again when something moved.
+priv fn bag_undo_tick(mut b:Bui) {
+    let stamp="${b.name}/${b.s.history.generation}/${b.agent.a.acts.len()}/${b.agent.a.ops}/${b.agent.a.seq}"
+    if stamp==b.agent.undo_stamp { return }
+    b.agent.undo_stamp=move stamp
+    let next=ag_undo_act(b.agent.a,b.s)
+    if next!=b.agent.undo { b.agent.undo=next; b.agent.rev+=1 }
+}

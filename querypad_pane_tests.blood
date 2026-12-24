@@ -1,0 +1,489 @@
+namespace scratch
+
+const QT_ROWS: str = "[{\"name\":\"Ada\",\"cost\":0.1},{\"name\":\"Grace\",\"cost\":0.2},{\"name\":\"Linus\",\"cost\":4}]"
+
+priv fn qt_open(blocks: Vec<Block>, at: u64) -> (Desk, Session) needs { Mac, std.sys.Fs } {
+    let (d, s) = pt_open("Text", "")
+    s.doc.blocks = blocks.clone()
+    reset_views(mut d, s.doc, at, 0)
+    chrome(mut d)
+    menu_action(mut d, mut s, QUERYPAD_TAG_QUERY)
+    (move d, move s)
+}
+
+priv fn qt_block(lang: str, text: str) -> Block { Block { lang: lang.clone(), text: text.clone() } }
+
+priv fn qt_ask(mut d: Desk, mut s: Session, query: str) needs { Mac } {
+    set(d.query.sql, c"setString:", ns(query))
+    query_refresh(mut d, mut s)
+}
+
+priv fn qt_result(d: Desk) -> str needs { Mac } { read_string(get(d.query.result, c"string")) }
+
+test "CSV rows become typed columns with unique names" {
+    let raw = "id,id,,cost\n007,1,x,2.5\n8,,y\n"
+    let table = try { querypad_csv_table(raw)? } catch { QuerypadError { .. } => QTable {} }
+    assert table.columns == ["id", "id_2", "column3", "cost"]
+    assert table.rows.len() == 2
+    assert table.rows[0][0] is .Str { .. }
+    assert table.rows[0][3] is .Num { .. }
+    assert table.rows[1][0] is .Num { .. }
+    assert table.rows[1][1] is .Null && table.rows[1][3] is .Null
+    for text in ["+1", "1e", "-", "1234567890123456", " 1", "1.2.3", "0x1", "NaN", "00"] { assert querypad_csv_cell(text) is .Str { .. } }
+    for text in ["0", "-1", "0.5", "-0.25", "1e3", "12"] { assert querypad_csv_cell(text) is .Num { .. } }
+}
+
+test "one very wide CSV line is refused before rows are padded" {
+    let raw = "a\n${std.text.repeat("1\n", 4000)}${std.text.repeat(",", 200000)}"
+    let problem = try { let _ = querypad_csv_table(raw)?; "" } catch { QuerypadError { message } => message.clone() }
+    assert problem == "CSV line 4002: CSV has more than 128 columns"
+}
+
+test "totals cover every numeric column and hide binary fractions" {
+    let out = querypad_run(QT_ROWS, "SELECT * FROM data", "")
+    assert out.ok
+    assert querypad_totals(out.table) == "cost 4.3"
+    let two = querypad_run(QT_ROWS, "SELECT cost FROM data LIMIT 2", "")
+    assert querypad_totals(two.table) == "cost 0.3"
+    let one = querypad_run(QT_ROWS, "SELECT cost FROM data LIMIT 1", "")
+    assert querypad_totals(one.table) == ""
+}
+
+test "sources are found nearby and values are asked for only when used" {
+    let doc = Document { blocks: [qt_block("CSV", "a\n1"), qt_block("Text", "hello"), qt_block("Text", "more"), qt_block("JSON", " [ {\"a\":1}]"), qt_block("SQL", "SELECT 1"), qt_block("CSV", "b\n2")] }
+    assert querypad_source_near(doc, 0) == .Some(0)
+    assert querypad_source_near(doc, 1) == .Some(0)
+    // Fewest blocks away, on either side.
+    assert querypad_source_near(doc, 2) == .Some(3)
+    assert querypad_source_near(doc, 3) == .Some(3)
+    // One above and one below. Above wins.
+    assert querypad_source_near(doc, 4) == .Some(3)
+    assert querypad_source_near(note("x"), 0).is_none()
+    assert !querypad_candidate(qt_block("JSON", "{\"a\":1}"))
+    assert !querypad_candidate(qt_block("JSON", "["))
+    assert query_wants_values("SELECT a FROM data WHERE a > :min")
+    assert !query_wants_values("SELECT a FROM data WHERE a = '10:min'")
+}
+
+test "a query sits beside its source, follows edits and leaves the source intact" {
+    provide { Mac, std.sys.MemFs, PaletteTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = qt_open([qt_block("Text", "above"), qt_block("JSON", QT_ROWS)], 1)
+        assert d.query.root != 0 && d.query.block == 1 && !s.dirty
+        assert get(d.window, c"firstResponder") == d.query.sql
+        assert !flag(d.query.result, c"isEditable")
+        assert qt_result(d).contains("Grace") && qt_result(d).contains("Sum   cost 4.3")
+        let editor = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let pane = Mac.rect(d.query.root, Mac.sel(c"frame"))
+        assert editor.x + editor.w <= pane.x + 0.5 && pane.w >= 300.0
+        qt_ask(mut d, mut s, "SELECT name FROM data WHERE cost > :min")
+        assert !d.query.outcome.ok && qt_result(d).contains("Grace")
+        assert !flag(d.query.insert, c"isEnabled") && !flag(d.query.values_box, c"isHidden")
+        set(d.query.values, c"setString:", ns("min = 1"))
+        query_refresh(mut d, mut s)
+        assert d.query.outcome.ok && d.query.outcome.table.rows.len() == 1 && qt_result(d).contains("Linus")
+        // Escape goes back to the source and leaves the query open. Editing
+        // there refreshes the result.
+        assert pt_press(mut d, mut s, 0, 53, "\u{1B}")
+        assert d.active == 1 && get(d.window, c"firstResponder") == d.panes[1].editor && d.query.root != 0
+        set(d.panes[1].editor, c"selectAll:", 0)
+        set(d.panes[1].editor, c"insertText:", ns(QT_ROWS.replace("0.2", "9")))
+        changed(mut d, mut s)
+        sync_edit(mut d, mut s)
+        query_refresh(mut d, mut s)
+        assert d.query.outcome.table.rows.len() == 2
+        menu_action(mut d, mut s, QUERYPAD_TAG_QUERY)
+        assert d.query.query == "SELECT name FROM data WHERE cost > :min"
+        menu_action(mut d, mut s, QUERYPAD_TAG_CLOSE)
+        assert d.query.root == 0 && s.doc.blocks.len() == 2
+        assert s.doc.blocks[1].text == QT_ROWS.replace("0.2", "9")
+        chrome(mut d)
+        assert Mac.rect(d.scroll, Mac.sel(c"frame")).w > editor.w
+        pt_close(d)
+    }
+}
+
+test "Insert as Block adds one undoable CSV copy below the source" {
+    provide { Mac, std.sys.MemFs, PaletteTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = qt_open([qt_block("JSON", QT_ROWS), qt_block("Text", "after")], 0)
+        set(d.query.sql, c"setString:", ns("SELECT name FROM data ORDER BY name DESC LIMIT 2"))
+        // The snapshot uses the query as typed, without waiting for a pause.
+        assert pt_press(mut d, mut s, MOD_CMD, 36, "\r")
+        assert s.doc.blocks.len() == 3 && s.dirty
+        assert s.doc.blocks[1].lang == "CSV" && s.doc.blocks[1].text.trim() == "name\nLinus\nGrace"
+        assert s.doc.blocks[0].text == QT_ROWS && s.doc.blocks[2].text == "after"
+        assert d.query.block == 0 && d.query.root != 0
+        assert s.history.undo.len() == 1
+        undo(mut d, mut s, false)
+        assert s.doc.blocks.len() == 2 && s.doc.blocks[0].text == QT_ROWS
+        assert d.query.root != 0
+        pt_close(d)
+    }
+}
+
+test "a query follows its source and never switches to other data by itself" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = qt_open([qt_block("CSV", "a\n1\n2"), qt_block("CSV", "b\n3\n4")], 1)
+        command(mut d, mut s, "above", 0, "")
+        query_refresh(mut d, mut s)
+        assert d.query.block == 2 && d.query.table.columns == ["b"]
+        command(mut d, mut s, "delete", 2, "")
+        query_refresh(mut d, mut s)
+        assert d.query.block == std.u64.MAX
+        assert !flag(d.query.insert, c"isEnabled")
+        assert read_string(get(d.query.summary, c"stringValue")).contains("removed")
+        let count = s.doc.blocks.len()
+        menu_action(mut d, mut s, QUERYPAD_TAG_SNAPSHOT)
+        assert s.doc.blocks.len() == count
+        // Undo brings the source back, and the pane finds it again.
+        undo(mut d, mut s, false)
+        query_refresh(mut d, mut s)
+        assert d.query.block == 2 && flag(d.query.insert, c"isEnabled")
+        // Choosing another source from the pane's own menu is explicit.
+        let row = for i in 0..d.query.choices.len() { if d.query.choices[i] == 1 { break i } } else { std.u64.MAX }
+        assert row != std.u64.MAX
+        set(d.query.picker, c"selectItemAtIndex:", row)
+        menu_action(mut d, mut s, QUERYPAD_TAG_PICK)
+        assert d.query.block == 1 && d.query.table.columns == ["a"]
+        pt_close(d)
+    }
+}
+
+test "undo in the query field never changes the note" {
+    provide { Mac, std.sys.MemFs, PaletteTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = qt_open([qt_block("JSON", QT_ROWS)], 0)
+        command(mut d, mut s, "below", 0, "")
+        let count = s.doc.blocks.len()
+        query_focus(d)
+        assert pt_press(mut d, mut s, MOD_CMD, 6, "z")
+        assert s.doc.blocks.len() == count
+        assert pt_press(mut d, mut s, 0, 48, "\t") && get(d.window, c"firstResponder") == d.query.result
+        assert pt_press(mut d, mut s, MOD_SHIFT, 48, "\t") && get(d.window, c"firstResponder") == d.query.sql
+        pt_close(d)
+    }
+}
+
+test "bad data, SQL blocks, narrow windows and buffer switches are handled" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = qt_open([qt_block("JSON", "[{\"a\":1},"), qt_block("CSV", "a\n5\n6"), qt_block("SQL", "SELECT a FROM data WHERE a > 5")], 0)
+        assert !d.query.problem.is_empty() && !flag(d.query.copy, c"isEnabled")
+        d.active = 2
+        menu_action(mut d, mut s, QUERYPAD_TAG_QUERY)
+        assert d.query.block == 1 && d.query.outcome.ok && d.query.outcome.table.rows.len() == 1
+        Mac.size(d.window, Mac.sel(c"setContentSize:"), 480.0, 560.0)
+        resize_layout(mut d, s.doc)
+        let editor = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let pane = Mac.rect(d.query.root, Mac.sel(c"frame"))
+        assert pane.y + pane.h <= editor.y + 0.5 && editor.h > 100.0 && pane.h > 180.0
+        assert create_buffer("pad", "Other", note("x")) == ""
+        reload_buffers(mut d)
+        assert switch_to(mut d, mut s, "Other")
+        update_view(mut d, mut s)
+        assert d.query.root == 0
+        menu_action(mut d, mut s, QUERYPAD_TAG_QUERY)
+        assert d.query.root == 0
+        pt_close(d)
+    }
+}
+
+priv fn qt_lost(d: Desk) -> bool needs { Mac } {
+    d.query.block == std.u64.MAX && !flag(d.query.insert, c"isEnabled") && !flag(d.query.copy, c"isEnabled")
+}
+
+test "a copy of a deleted source is never adopted" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        // Copies with IDs of their own, and copies that have none yet.
+        for named in [true, false] {
+            for at in [0u64, 2] {
+                let (d, s) = qt_open([qt_block("CSV", "a\n1"), qt_block("Text", "gap"), qt_block("CSV", "a\n1")], at)
+                if named { ag_ensure(mut s.doc) }
+                let uid = d.query.uid.clone()
+                command(mut d, mut s, "delete", at, "")
+                query_refresh(mut d, mut s)
+                assert qt_lost(d)
+                menu_action(mut d, mut s, QUERYPAD_TAG_SNAPSHOT)
+                assert s.doc.blocks.len() == 2
+                undo(mut d, mut s, false)
+                query_refresh(mut d, mut s)
+                assert d.query.block == at && s.doc.blocks[at].uid == .Some(uid)
+                assert flag(d.query.insert, c"isEnabled")
+                undo(mut d, mut s, true)
+                query_refresh(mut d, mut s)
+                assert qt_lost(d)
+                pt_close(d)
+            }
+        }
+    }
+}
+
+test "deleting several blocks or clearing the note does not adopt what is left" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let table = qt_block("CSV", "a\n1")
+        let (d, s) = qt_open([table.clone(), qt_block("Text", "x"), table.clone()], 0)
+        // One recorded change replaces all three with one unnamed copy.
+        let next = Document { blocks: [table.clone()] }
+        assert revision_apply_document(mut s, next)
+        reset_views(mut d, s.doc, 0, 0)
+        query_refresh(mut d, mut s)
+        assert qt_lost(d)
+        pt_close(d)
+        let (e, u) = qt_open([table.clone()], 0)
+        command(mut e, mut u, "delete", 0, "")
+        query_refresh(mut e, mut u)
+        assert qt_lost(e)
+        pt_close(e)
+    }
+}
+
+test "undo past opening and a reload keep the same source and identity" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = pt_open("Text", "")
+        s.doc.blocks = [qt_block("CSV", "a\n1"), qt_block("CSV", "b\n2\n3"), qt_block("Text", "end")]
+        reset_views(mut d, s.doc, 0, 0)
+        // Both changes below remember the block without an ID.
+        command(mut d, mut s, "language", 0, "Text")
+        command(mut d, mut s, "language", 0, "CSV")
+        command(mut d, mut s, "down", 0, "")
+        d.active = 1
+        menu_action(mut d, mut s, QUERYPAD_TAG_QUERY)
+        let uid = d.query.uid.clone()
+        assert d.query.block == 1 && d.query.table.columns == ["a"]
+        undo(mut d, mut s, false)
+        query_refresh(mut d, mut s)
+        assert d.query.block == 0 && s.doc.blocks[0].uid == .Some(uid.clone()) && d.query.table.columns == ["a"]
+        undo(mut d, mut s, false)
+        query_refresh(mut d, mut s)
+        assert d.query.block == 0 && d.query.uid == uid
+        // Each redo is an event of its own.
+        for _ in 0..2 { undo(mut d, mut s, true); update_view(mut d, mut s) }
+        query_refresh(mut d, mut s)
+        assert d.query.block == 1 && d.query.uid == uid && d.query.table.columns == ["a"]
+        // The file never had the ID. Reload it with a block added above.
+        let disk = Document { blocks: [qt_block("Text", "new"), qt_block("CSV", "b\n2\n3"), qt_block("CSV", "a\n1")] }
+        assert record_document(mut s.history, s.doc, disk)
+        s.doc = move disk
+        reset_views(mut d, s.doc, 0, 0)
+        query_refresh(mut d, mut s)
+        assert d.query.block == 2 && s.doc.blocks[2].uid == .Some(uid.clone())
+        // The same contents again leave no history entry.
+        s.doc.blocks[2].uid = .None
+        query_refresh(mut d, mut s)
+        assert d.query.block == 2 && s.doc.blocks[2].uid == .Some(uid.clone())
+        // A block that already has another ID is another block.
+        s.doc.blocks[2].uid = .Some("b_other")
+        query_refresh(mut d, mut s)
+        assert qt_lost(d)
+        pt_close(d)
+    }
+}
+
+/// Controls on the page in reading order, top first. Each must be inside the
+/// page, readable, and clear of the ones around it.
+priv fn qt_page(d: Desk) needs { Mac } {
+    let page = bounds(d.query.body)
+    let views: Vec<u64> = [d.query.picker, d.query.sql_box]
+    if query_wants_values(d.query.query) { views.push(d.query.values_label); views.push(d.query.values_box) }
+    for view in [d.query.summary, d.query.result_box, d.query.insert] { views.push(view) }
+    let top = page.h
+    for view in views {
+        let r = Mac.rect(view, Mac.sel(c"frame"))
+        assert r.y >= 0.0 && r.y + r.h <= top + 0.5
+        assert r.x >= 0.0 && r.x + r.w <= page.w + 0.5 && r.w >= 60.0
+        assert r.h >= if view == d.query.result_box { 60.0 } else { 16.0 }
+        top = r.y
+    }
+    let picker = Mac.rect(d.query.picker, Mac.sel(c"frame"))
+    let back = Mac.rect(d.query.back, Mac.sel(c"frame"))
+    let close = Mac.rect(d.query.close, Mac.sel(c"frame"))
+    assert picker.x + picker.w <= back.x && back.x + back.w <= close.x + 2.0 && close.x + close.w <= page.w
+    let insert = Mac.rect(d.query.insert, Mac.sel(c"frame"))
+    let copy = Mac.rect(d.query.copy, Mac.sel(c"frame"))
+    assert insert.x + insert.w + 6.0 <= copy.x && copy.x + copy.w <= page.w
+}
+
+priv fn qt_seen(d: Desk, view: u64) -> bool needs { Mac } {
+    let clip = bounds(get(d.query.page, c"contentView"))
+    let r = Mac.rect(view, Mac.sel(c"frame"))
+    if r.h > clip.h { return r.y < clip.y + clip.h && r.y + r.h > clip.y }
+    r.y >= clip.y - 0.5 && r.y + r.h <= clip.y + clip.h + 0.5
+}
+
+test "every control stays clear and reachable at the smallest window" {
+    provide { Mac, std.sys.MemFs, PaletteTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        for mode in [WS_NONE, WS_RIGHT, WS_BELOW] {
+            let (d, s) = qt_open([qt_block("CSV", "a\n1\n3")], 0)
+            Mac.size(d.window, Mac.sel(c"setContentSize:"), 620.0, 320.0)
+            resize_layout(mut d, s.doc)
+            if mode != WS_NONE { workspace_open_split(mut d, mut s, mode) }
+            for query in ["SELECT * FROM data", "SELECT * FROM data WHERE a > :min"] {
+                qt_ask(mut d, mut s, query)
+                for step in 0..3 {
+                    if step == 1 { find_open(mut d, false) }
+                    if step == 2 { find_open(mut d, true) }
+                    qt_page(d)
+                    let pane = Mac.rect(d.query.root, Mac.sel(c"frame"))
+                    let editor = Mac.rect(d.scroll, Mac.sel(c"frame"))
+                    assert pane.h >= 60.0 && pane.w >= 200.0 && pane.y >= 28.0 && pane.y + pane.h <= 278.5
+                    assert editor.x + editor.w <= pane.x + 0.5 || editor.y >= pane.y + pane.h - 0.5
+                    if step > 0 {
+                        let bar = Mac.rect(d.find.root, Mac.sel(c"frame"))
+                        assert bar.x + bar.w <= pane.x + 0.5 || bar.y >= pane.y + pane.h - 0.5
+                        assert editor.y + editor.h <= bar.y + 0.5
+                    }
+                    assert editor.h >= 69.9
+                    // The keyboard brings every field into view.
+                    query_focus(d)
+                    assert qt_seen(d, d.query.sql_box)
+                    let tabs: u64 = if query_wants_values(d.query.query) { 2 } else { 1 }
+                    for _ in 0..tabs { assert pt_press(mut d, mut s, 0, 48, "\t") }
+                    let at = get(d.window, c"firstResponder")
+                    assert "$mode $step ${at == d.query.result} ${at == d.query.sql} ${at == d.query.values} ${qt_seen(d, d.query.result_box)}" == "$mode $step true false false true"
+                    // Scrolling reaches both ends.
+                    query_scroll(d.query, 0.0)
+                    assert qt_seen(d, d.query.picker) && qt_seen(d, d.query.close)
+                    query_scroll(d.query, 10000.0)
+                    assert qt_seen(d, d.query.insert) && qt_seen(d, d.query.copy)
+                    // A new layout keeps the place on the page.
+                    chrome(mut d)
+                    assert qt_seen(d, d.query.insert)
+                }
+                find_close(mut d)
+            }
+            Mac.size(d.window, Mac.sel(c"setContentSize:"), 1200.0, 800.0)
+            resize_layout(mut d, s.doc)
+            qt_page(d)
+            if mode != WS_BELOW { assert bounds(d.query.body).h == bounds(d.query.root).h }
+            pt_close(d)
+        }
+    }
+}
+
+test "the split leaves both halves usable at every size" {
+    let (beside, below) = (0u64, 0u64)
+    let w: f64 = 320.0
+    while w <= 1400.0 {
+        let h: f64 = 124.0
+        while h <= 900.0 {
+            for replacing in [0u64, 1, 2] {
+                // Below 432 points wide, the smallest window is 250 high.
+                if w < 432.0 && h < 250.0 { continue }
+                let bar = if replacing == 0 { 0.0 } else { find_height(w, replacing == 2) }
+                let (editor, pane) = query_split(Rect { x: 0.0, y: 0.0, w, h }, bar)
+                assert pane.w >= 220.0 && pane.h >= 70.0 && editor.w >= 180.0
+                if editor.y > pane.y {
+                    below += 1
+                    assert editor.h - bar >= 70.0 && editor.h + pane.h <= h + 0.5
+                } else {
+                    beside += 1
+                    assert editor.h == h && editor.w + pane.w <= w + 0.5
+                }
+            }
+            h += 31.0
+        }
+        w += 28.0
+    }
+    // 39 widths by 26 heights by 3 bars, less the 20 sizes skipped above.
+    assert beside + below == 2982
+    assert beside > 0 && below > 0
+}
+
+test "the wheel moves a short page from fields that cannot scroll" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let rows = std.text.repeat("1\n", 90)
+        let (d, s) = qt_open([qt_block("CSV", "a\n$rows")], 0)
+        let over = Mac.local(d.query.sql_box, Mac.sel(c"convertRect:toView:"), 20.0, 10.0, 1.0, 1.0, 0)
+        assert !query_wheel_page(d.query, over.x, over.y, -4.0)
+        Mac.size(d.window, Mac.sel(c"setContentSize:"), 620.0, 320.0)
+        resize_layout(mut d, s.doc)
+        workspace_open_split(mut d, mut s, WS_BELOW)
+        let over = Mac.local(d.query.sql_box, Mac.sel(c"convertRect:toView:"), 20.0, 10.0, 1.0, 1.0, 0)
+        assert query_wheel_page(d.query, over.x, over.y, -4.0) && query_wheel_page(d.query, over.x, over.y, 4.0)
+        // A long result scrolls itself first, then the page.
+        let over = Mac.local(d.query.result_box, Mac.sel(c"convertRect:toView:"), 20.0, 10.0, 1.0, 1.0, 0)
+        assert !query_wheel_page(d.query, over.x, over.y, -4.0) && query_wheel_page(d.query, over.x, over.y, 4.0)
+        pt_close(d)
+    }
+}
+
+test "idling and resizing never rescan a large note or repaint the result" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let blocks: Vec<Block> = [qt_block("Text", "sparse $i") for i in 0..20000]
+        blocks[19000] = qt_block("CSV", "a\n${std.text.repeat("2\n", 3000)}")
+        let (d, s) = qt_open(blocks, 5)
+        assert d.query.block == 19000 && d.query.totals == "a 6000"
+        let (scans, paints) = (d.query.scans, d.query.paints)
+        for _ in 0..200 { query_refresh(mut d, mut s); query_follow(mut d, mut s) }
+        for i in 0..20 {
+            Mac.size(d.window, Mac.sel(c"setContentSize:"), 900.0 + i.to_f64() * 10.0, 700.0)
+            resize_layout(mut d, s.doc)
+        }
+        assert d.query.scans == scans && d.query.paints == paints
+        // A new theme repaints once, and only once.
+        preview_appearance(mut d, s.doc, "Oxblood Library")
+        for _ in 0..5 { chrome(mut d) }
+        assert d.query.paints == paints + 1
+        preview_appearance(mut d, s.doc, "System")
+        // Naming a block, editing one and moving one each update the menu.
+        assert linked_apply_name(mut d, mut s, 19000, "costs")
+        query_refresh(mut d, mut s)
+        assert d.query.names.contains("@costs") && d.query.scans == scans + 1
+        for _ in 0..50 { query_refresh(mut d, mut s) }
+        assert d.query.scans == scans + 1
+        assert revision_replace_block(mut s, qt_block("CSV", "fresh\n1"), 0)
+        query_refresh(mut d, mut s)
+        assert d.query.choices == [0, 19000] && d.query.scans == scans + 2
+        assert revision_insert_block(mut s, qt_block("Text", "first"), 0)
+        query_refresh(mut d, mut s)
+        assert d.query.choices == [1, 19001] && d.query.block == 19001
+        // A missing source is looked for once, not on every event.
+        let before = s.doc.blocks.slice(19001, 19002)
+        let _ = s.doc.blocks.remove(19001) ?? return
+        record_owned_blocks(mut s.history, 19001, move before, [])
+        query_refresh(mut d, mut s)
+        assert qt_lost(d)
+        scans = d.query.scans
+        for _ in 0..200 { query_follow(mut d, mut s); query_refresh(mut d, mut s) }
+        assert d.query.scans == scans
+        let _ = undo_change(mut s.history, mut s.doc, false)
+        query_refresh(mut d, mut s)
+        assert d.query.block == 19001 && d.query.table.rows.len() == 3000
+        pt_close(d)
+    }
+}
+
+test "a source menu opened before a change cannot pick the wrong block" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = qt_open([qt_block("CSV", "a\n1"), qt_block("CSV", "b\n2")], 0)
+        assert revision_insert_block(mut s, qt_block("CSV", "c\n3"), 1)
+        set(d.query.picker, c"selectItemAtIndex:", 1)
+        menu_action(mut d, mut s, QUERYPAD_TAG_PICK)
+        assert d.query.block == 0 && d.query.choices == [0, 1, 2]
+        set(d.query.picker, c"selectItemAtIndex:", 1)
+        menu_action(mut d, mut s, QUERYPAD_TAG_PICK)
+        assert d.query.block == 1 && d.query.table.columns == ["c"]
+        pt_close(d)
+    }
+}

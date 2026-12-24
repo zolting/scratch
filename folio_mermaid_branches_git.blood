@@ -1,0 +1,446 @@
+namespace scratch
+
+// gitGraph: commands are replayed as Mermaid does, so a graph that git would
+// refuse is refused here. A history that fits runs left to right. A longer one
+// runs down the page, with its words beside the lanes.
+
+const FMB_MAX_COMMITS:u64 = 160
+const FMB_MAX_LANES:u64 = 20
+
+@derive(Copy, Eq)
+priv enum FmbCommitKind { Normal, Highlight, Reverse, Merge, Cherry }
+priv struct FmbCommit {
+    id:str = ""
+    // What is written beside it.
+    words:str = ""
+    merged:str = ""
+    tags:Vec<str> = []
+    kind:FmbCommitKind = .Normal
+    merge:bool = false
+    branch:u64 = 0
+    parent:u64 = std.u64.MAX
+    // Second parent of a merge, or the commit a cherry-pick copies.
+    other:u64 = std.u64.MAX
+    x:f64 = 0.0
+    y:f64 = 0.0
+    // Words, and the room they take with the tags.
+    label:FmbText = FmbText {}
+    w:f64 = 0.0
+    h:f64 = 0.0
+    below:bool = false
+}
+priv struct FmbBranch { name:str = "", head:u64 = std.u64.MAX, order:f64 = 0.0, lane:u64 = 0, y:f64 = 0.0 }
+priv struct FmbHistory {
+    commits:Vec<FmbCommit> = []
+    branches:Vec<FmbBranch> = []
+    now:u64 = 0
+    dir:str = "LR"
+    title:str = ""
+    // Settings from front matter or a directive.
+    lanes:bool = true
+    words:bool = true
+}
+priv struct FmbToken { text:str = "", quoted:bool = false, key:bool = false }
+
+priv fn fmb_git(doc:FmbDoc)->FmResult {
+    let g=FmbHistory { title:if doc.title.is_empty() { "Git graph" } else { doc.title.clone() } }
+    let error=fmb_git_read(doc,mut g)
+    if !error.is_empty() { return fm_fail(error) }
+    if g.commits.is_empty() { return fm_fail("Empty gitGraph. Add at least one 'commit'.") }
+    fmb_git_lanes(mut g)
+    if g.dir=="LR" {
+        let (w,h)=fmb_git_across(mut g)
+        if w<=FMB_WIDE { return FmResult { ui:fmb_git_draw_across(g,std.num.max(w,FMB_NARROW).ceil(),h.ceil()),title:g.title.clone() } }
+    }
+    fmb_git_down(g)
+}
+
+// ---- Reading ----
+
+priv fn fmb_tokens(text:str)->(Vec<FmbToken>,str) {
+    let out:Vec<FmbToken>=[]
+    let i=0u64
+    while i<text.len() {
+        let c=text.byte(i)
+        if c==32 || c==9 || c==13 { i+=1; continue }
+        if c==34 {
+            let end=text.find_from("\"",i+1) ?? return (out,"Text needs a closing quote")
+            out.push(FmbToken { text:text[i+1..end].clone(),quoted:true })
+            i=end+1
+            continue
+        }
+        let from=i
+        while i<text.len() && text.byte(i)!=32 && text.byte(i)!=9 && text.byte(i)!=13 && text.byte(i)!=34 && text.byte(i)!=':' { i+=1 }
+        let key=i<text.len() && text.byte(i)==':'
+        if from==i { return (out,"Unexpected ':'") }
+        out.push(FmbToken { text:text[from..i].clone(),key:key })
+        if key { i+=1 }
+    }
+    (out,"")
+}
+
+priv fn fmb_git_head(text:str,mut g:FmbHistory)->bool {
+    let raw=text.trim().clone()
+    if raw.ends_with(":") { raw=raw[0..raw.len()-1].trim().clone() }
+    let words=fg_words(raw.replace(":"," "))
+    if words.is_empty() || std.text.ascii_lower_str(words[0])!="gitgraph" || words.len()>2 { return false }
+    if words.len()==2 {
+        g.dir=words[1].clone()
+        return g.dir=="LR" || g.dir=="TB" || g.dir=="BT"
+    }
+    true
+}
+
+/// Replay every command. Returns what is wrong, or "".
+priv fn fmb_git_read(doc:FmbDoc,mut g:FmbHistory)->str {
+    let no=doc.lines[0].no
+    if !fmb_git_head(doc.lines[0].text,mut g) { return "Line $no: Start with 'gitGraph', 'gitGraph LR:', 'gitGraph TB:' or 'gitGraph BT:'." }
+    g.lanes=fmb_setting(doc.setup,"showBranches")!="false"
+    g.words=fmb_setting(doc.setup,"showCommitLabel")!="false"
+    let trunk=fmb_setting(doc.setup,"mainBranchName")
+    let order=std.num.parse_f64(fmb_setting(doc.setup,"mainBranchOrder")) ?? 0.0
+    g.branches.push(FmbBranch { name:if trunk.is_empty() { "main" } else { trunk },order:if std.f64.is_finite(order) { order } else { 0.0 } })
+    let aside=false
+    for i in 1..doc.lines.len() {
+        let line=doc.lines[i]
+        let text=line.text[0..mer_comment_at(line.text)].trim()
+        if aside { if text.contains("}") { aside=false }; continue }
+        if text.starts_with("accTitle") { continue }
+        if text.starts_with("accDescr") { aside=text.contains("{") && !text.contains("}"); continue }
+        if text.starts_with("title ") { g.title=fmb_words(text[6..text.len()]); continue }
+        if text.is_empty() { continue }
+        let (tokens,error)=fmb_tokens(text)
+        if error.is_empty() { error=fmb_git_command(tokens,mut g) }
+        if !error.is_empty() { return "Line ${line.no}: $error." }
+        if g.commits.len()>FMB_MAX_COMMITS { return "gitGraph has more than $FMB_MAX_COMMITS commits. Split it into smaller diagrams." }
+    }
+    ""
+}
+
+priv fn fmb_find_branch(g:FmbHistory,name:str)->u64 {
+    for i in 0..g.branches.len() { if g.branches[i].name==name { return i } }
+    FMB_NONE
+}
+/// The latest commit with this id.
+priv fn fmb_find_commit(g:FmbHistory,id:str)->u64 {
+    let i=g.commits.len()
+    while i>0 { if g.commits[i-1].id==id && !id.is_empty() { return i-1 }; i-=1 }
+    FMB_NONE
+}
+
+priv fn fmb_git_command(t:Vec<FmbToken>,mut g:FmbHistory)->str {
+    let verb=if t[0].quoted || t[0].key { "" } else { t[0].text.clone() }
+    let takes=match verb {
+        "commit" => "id tag type msg", "merge" => "id tag type", "cherry-pick" => "id tag parent", "branch" => "order",
+        "checkout" | "switch" => "", _ => { return "Expected commit, branch, checkout, switch, merge or cherry-pick" }
+    }
+    let i=1u64
+    let name=""
+    if verb!="commit" && verb!="cherry-pick" {
+        if t.len()<2 || t[1].key || t[1].text.is_empty() { return "'$verb' needs a branch name" }
+        name=t[1].text.clone()
+        if name.len()>FMB_MAX_LABEL { return "Branch name is too long" }
+        i=2
+    }
+    let id=""
+    let msg=""
+    let type=""
+    let from=""
+    let order=-1.0
+    let tags:Vec<str>=[]
+    let tagged=false
+    while i<t.len() {
+        let key="msg"
+        if t[i].key { key=t[i].text.clone(); i+=1 }
+        else if !t[i].quoted || verb!="commit" { return "Unexpected '${fmb_short(t[i].text,40)}' after '$verb'" }
+        if !fg_words(takes).contains(key) { return "'$verb' has no '${fmb_short(key,40)}:' setting" }
+        if i>=t.len() || t[i].key { return "'$key:' needs a value" }
+        let value=t[i].text.clone()
+        let quoted=t[i].quoted
+        i+=1
+        if value.len()>FMB_MAX_LABEL { return "'$key:' is longer than $FMB_MAX_LABEL bytes" }
+        if key!="type" && key!="order" && !quoted { return "'$key:' needs quotes, such as $key: \"one\"" }
+        match key {
+            "id" => { id=value }, "msg" => { msg=value }, "parent" => { from=value }
+            "tag" => { tagged=true; if !value.is_empty() { if tags.len()>=8 { return "A commit takes at most 8 tags" }; tags.push(fmb_words(value)) } }
+            "type" => { if value!="NORMAL" && value!="REVERSE" && value!="HIGHLIGHT" { return "'type:' is NORMAL, REVERSE or HIGHLIGHT" }; type=value }
+            _ => { order=std.num.parse_f64(value) ?? -1.0; if !(order>=0.0) || !std.f64.is_finite(order) { return "'order:' is a number from 0" } }
+        }
+    }
+    let head=g.branches[g.now].head
+    let kind:FmbCommitKind=if type=="HIGHLIGHT" { .Highlight } else if type=="REVERSE" { .Reverse } else { .Normal }
+    let shown=fmb_short(name,40)
+    if verb=="commit" {
+        let words=fmb_words(if id.is_empty() || msg.is_empty() { "$id$msg" } else { "$id · $msg" })
+        fmb_git_add(mut g,FmbCommit { id:id,words:words,tags:tags,kind:kind })
+        return ""
+    }
+    if verb=="branch" {
+        if fmb_find_branch(g,name)!=FMB_NONE { return "Branch '$shown' already exists. Use 'checkout $shown'" }
+        if g.branches.len()>=FMB_MAX_LANES { return "gitGraph has more than $FMB_MAX_LANES branches" }
+        // Unordered branches keep source order, after main and before order 1.
+        let place=if order>=0.0 { order } else { g.branches.len().to_f64()*0.001 }
+        g.branches.push(FmbBranch { name:name,head:head,order:place })
+        g.now=g.branches.len()-1
+        return ""
+    }
+    if verb=="checkout" || verb=="switch" {
+        let at=fmb_find_branch(g,name)
+        if at==FMB_NONE { return "Branch '$shown' does not exist yet. Use 'branch $shown'" }
+        g.now=at
+        return ""
+    }
+    if head==FMB_NONE { return "The current branch has no commits yet" }
+    if verb=="merge" {
+        let at=fmb_find_branch(g,name)
+        if at==FMB_NONE { return "Branch '$shown' does not exist" }
+        if at==g.now { return "A branch cannot be merged into itself" }
+        let tip=g.branches[at].head
+        if tip==FMB_NONE { return "Branch '$shown' has no commits" }
+        if tip==head { return "Branch '$shown' has nothing new to merge" }
+        if fmb_find_commit(g,id)!=FMB_NONE { return "Commit '${fmb_short(id,40)}' already exists" }
+        if type.is_empty() { kind=.Merge }
+        fmb_git_add(mut g,FmbCommit { words:fmb_words(id),id:id,tags:tags,kind:kind,merge:true,merged:name,other:tip })
+        return ""
+    }
+    if id.is_empty() { return "'cherry-pick' needs an id, such as id: \"one\"" }
+    let at=fmb_find_commit(g,id)
+    let short=fmb_short(id,40)
+    if at==FMB_NONE { return "Commit '$short' does not exist" }
+    if g.commits[at].branch==g.now { return "Commit '$short' is already on this branch" }
+    if g.commits[at].merge && from.is_empty() { return "Commit '$short' is a merge. Name its 'parent:'" }
+    if !from.is_empty() {
+        let p=g.commits[at].parent
+        let o=if g.commits[at].merge { g.commits[at].other } else { FMB_NONE }
+        if !(p!=FMB_NONE && g.commits[p].id==from || o!=FMB_NONE && g.commits[o].id==from) { return "'${fmb_short(from,40)}' is not a parent of '$short'" }
+    }
+    if !tagged { tags.push(if from.is_empty() { "cherry-pick: ${fmb_words(id)}" } else { "cherry-pick: ${fmb_words(id)} | parent: ${fmb_words(from)}" }) }
+    fmb_git_add(mut g,FmbCommit { tags:tags,kind:.Cherry,other:at })
+    ""
+}
+priv fn fmb_git_add(mut g:FmbHistory,commit:FmbCommit) {
+    let c=commit.clone()
+    c.branch=g.now
+    c.parent=g.branches[g.now].head
+    g.branches[g.now].head=g.commits.len()
+    g.commits.push(move c)
+}
+
+// ---- Arranging ----
+
+priv fn fmb_git_lanes(mut g:FmbHistory) {
+    for i in 0..g.branches.len() {
+        let lane=0u64
+        for j in 0..g.branches.len() {
+            let a=g.branches[j].order
+            let b=g.branches[i].order
+            if a<b || a==b && j<i { lane+=1 }
+        }
+        g.branches[i].lane=lane
+    }
+}
+priv fn fmb_lane(g:FmbHistory,commit:u64)->u64 { g.branches[g.commits[commit].branch].lane }
+priv fn fmb_chip(text:str)->f64 { (fmb_width(text,11.0)+16.0).ceil() }
+
+/// Give every commit a place in a row of lanes. Returns the size.
+priv fn fmb_git_across(mut g:FmbHistory)->(f64,f64) {
+    let lanes=g.branches.len()
+    let gutter=24.0
+    if g.lanes { for b in g.branches { gutter=std.num.max(gutter,fmb_chip(fmb_short(b.name,28))+36.0) } }
+    let over:Vec<f64>=[]
+    let under:Vec<f64>=[]
+    let last_over:Vec<f64>=[]
+    let last_under:Vec<f64>=[]
+    for i in 0..lanes { over.push(12.0); under.push(12.0); last_over.push(gutter-14.0); last_under.push(gutter-14.0) }
+    let x=gutter-20.0
+    let w=0.0
+    for i in 0..g.commits.len() {
+        let c=g.commits[i].clone()
+        let lane=fmb_lane(g,i)
+        c.label=if g.words && !c.words.is_empty() { fmb_wrap(c.words,12.0,96.0) } else { FmbText {} }
+        c.w=c.label.w
+        c.h=if c.label.h>0.0 { c.label.h+12.0 } else { 10.0 }
+        for tag in c.tags { c.w=std.num.max(c.w,fmb_chip(fmb_short(tag,32))); c.h+=22.0 }
+        // Words keep to the side no line arrives from.
+        let fork=c.parent!=FMB_NONE && fmb_lane(g,c.parent)!=lane
+        c.below=c.other!=FMB_NONE && fmb_lane(g,c.other)<lane || fork && c.other==FMB_NONE && fmb_lane(g,c.parent)<lane
+        x+=36.0
+        x=std.num.max(x,(if c.below { last_under[lane] } else { last_over[lane] })+c.w*0.5+10.0)
+        if fork { x=std.num.max(x,g.commits[c.parent].x+44.0) }
+        c.x=x
+        let edge=x+c.w*0.5
+        if c.below { last_under[lane]=edge; under[lane]=std.num.max(under[lane],c.h+4.0) } else { last_over[lane]=edge; over[lane]=std.num.max(over[lane],c.h+4.0) }
+        w=std.num.max(w,std.num.max(edge,x+10.0)+20.0)
+        g.commits[i]=move c
+    }
+    let y=16.0
+    let at:Vec<f64>=[]
+    for i in 0..lanes {
+        let step=over[i]+(if i>0 { under[i-1]+14.0 } else { 0.0 })
+        y+=if i>0 { std.num.max(46.0f64,step) } else { step }
+        at.push(y)
+    }
+    for i in 0..lanes { g.branches[i].y=at[g.branches[i].lane] }
+    for i in 0..g.commits.len() { g.commits[i].y=at[fmb_lane(g,i)] }
+    (w,y+under[lanes-1]+16.0)
+}
+
+// ---- Drawing ----
+
+/// Links, one outline for each lane and kind. `down` swaps the running axis.
+priv fn fmb_git_links(mut ui:FolioComponent,g:FmbHistory,down:bool) {
+    let solid:Vec<str>=[]
+    let picked:Vec<str>=[]
+    for i in 0..g.branches.len() { solid.push(""); picked.push("") }
+    for i in 0..g.commits.len() {
+        let c=g.commits[i]
+        let lane=fmb_lane(g,i)
+        if c.parent!=FMB_NONE { solid[lane].push(fmb_git_link(g.commits[c.parent],c,down,true)) }
+        if c.other!=FMB_NONE {
+            let from=fmb_lane(g,c.other)
+            if c.merge { solid[from].push(fmb_git_link(g.commits[c.other],c,down,false)) }
+            else { picked[from].push(fmb_git_link(g.commits[c.other],c,down,false)) }
+        }
+    }
+    for i in 0..solid.len() {
+        fmb_path(mut ui,picked[i],"stroke=${fmb_hue(i)}/70 thick=1.25 dash=3,4 cap=round")
+        fmb_path(mut ui,solid[i],"stroke=${fmb_hue(i)} thick=2 cap=round")
+    }
+}
+/// Change lanes near one end, then follow the lane: early for a new branch,
+/// late for a merge.
+priv fn fmb_git_link(a:FmbCommit,b:FmbCommit,down:bool,early:bool)->str {
+    if down && a.x==b.x || !down && a.y==b.y { return fmb_segment(a.x,a.y,b.x,b.y) }
+    let run=if down { b.y-a.y } else { b.x-a.x }
+    let bend=std.num.max(-34.0,std.num.min(34.0,run))
+    if early {
+        let x=if down { b.x } else { a.x+bend }
+        let y=if down { a.y+bend } else { b.y }
+        "${fmb_curve(a.x,a.y,x,y,down)}L${fmb_xy(b.x,b.y)}"
+    } else {
+        let x=if down { a.x } else { b.x-bend }
+        let y=if down { b.y-bend } else { a.y }
+        let curve=fmb_curve(x,y,b.x,b.y,down)
+        "M${fmb_xy(a.x,a.y)}L${curve[1..curve.len()]}"
+    }
+}
+
+priv fn fmb_git_dot(mut ui:FolioComponent,c:FmbCommit,hue:str) {
+    match c.kind {
+        .Normal => { fmb_circle(mut ui,c.x,c.y,6.0,"fill=$hue stroke=paper thick=1.5") }
+        .Highlight => { fmb_box(mut ui,c.x-8.0,c.y-8.0,16.0,16.0,"radius=3 fill=$hue stroke=paper thick=1.5") }
+        .Reverse => {
+            fmb_circle(mut ui,c.x,c.y,8.0,"fill=paper stroke=$hue thick=2")
+            fmb_path(mut ui,"${fmb_segment(c.x-3.0,c.y-3.0,c.x+3.0,c.y+3.0)}${fmb_segment(c.x+3.0,c.y-3.0,c.x-3.0,c.y+3.0)}","stroke=$hue thick=1.75 cap=round")
+        }
+        .Merge => {
+            fmb_circle(mut ui,c.x,c.y,8.0,"fill=paper stroke=$hue thick=2")
+            fmb_circle(mut ui,c.x,c.y,3.5,"fill=$hue")
+        }
+        .Cherry => { fmb_circle(mut ui,c.x,c.y,7.0,"fill=paper stroke=$hue thick=2 dash=3,2.5") }
+    }
+}
+priv fn fmb_git_tag(mut ui:FolioComponent,x:f64,cy:f64,text:str) {
+    let w=fmb_chip(text)
+    fmb_box(mut ui,x,cy-9.0,w,18.0,"radius=4 fill=surface stroke=muted/50 thick=1")
+    fmb_words_at(mut ui,x+w*0.5,cy,text,"size=11 weight=500 color=muted")
+}
+priv fn fmb_git_name(mut ui:FolioComponent,x:f64,cy:f64,text:str,hue:str) {
+    let w=fmb_chip(text)+4.0
+    fmb_box(mut ui,x,cy-11.0,w,22.0,"radius=11 fill=$hue/14 stroke=$hue/60 thick=1")
+    fmb_words_at(mut ui,x+w*0.5,cy,text,"size=11 weight=600 color=text")
+}
+
+priv fn fmb_git_draw_across(g:FmbHistory,w:f64,h:f64)->FolioComponent {
+    let ui=fm_canvas(w,h)
+    if g.lanes {
+        for b in g.branches {
+            let name=fmb_short(b.name,28)
+            let from=16.0+fmb_chip(name)+4.0
+            fm_line(mut ui,fmb_at(from),fmb_at(b.y),w-12.0,fmb_at(b.y),"stroke=muted/35 thick=1 dash=2,5")
+            fmb_git_name(mut ui,16.0,b.y,name,fmb_hue(b.lane))
+        }
+    }
+    fmb_git_links(mut ui,g,false)
+    for i in 0..g.commits.len() { fmb_git_dot(mut ui,g.commits[i],fmb_hue(fmb_lane(g,i))) }
+    for c in g.commits {
+        let side=if c.below { 1.0 } else { -1.0 }
+        let y=c.y+side*12.0
+        if c.label.h>0.0 {
+            fmb_words_at(mut ui,c.x,y+side*c.label.h*0.5,c.label.text,"size=12 weight=500 color=text halo=true")
+            y+=side*(c.label.h+2.0)
+        }
+        for tag in c.tags {
+            let text=fmb_short(tag,32)
+            fmb_git_tag(mut ui,c.x-fmb_chip(text)*0.5,y+side*9.0,text)
+            y+=side*22.0
+        }
+    }
+    ui
+}
+
+/// Lanes down the page; branch names step down so none crosses a lane.
+priv fn fmb_git_down(source:FmbHistory)->FmResult {
+    let g=source.clone()
+    let lanes=g.branches.len()
+    let flip=g.dir=="BT"
+    let gap=if lanes>10 { 18.0 } else { 26.0 }
+    let first=30.0
+    let words=first+(lanes-1).to_f64()*gap+26.0
+    let y=if g.lanes { 14.0+lanes.to_f64()*26.0 } else { 6.0 }
+    let w=FMB_NARROW
+    // Chips flow after the words and wrap: commit, x, y, text.
+    let chips:Vec<(u64,f64,f64,str)>=[]
+    for i in 0..g.commits.len() {
+        let c=g.commits[i].clone()
+        if c.words.is_empty() && c.merge { c.words="Merge ${fmb_short(c.merged,40)}" }
+        c.label=if g.words && !c.words.is_empty() { fmb_wrap(c.words,12.0,330.0) } else { FmbText {} }
+        let x=words+(if c.label.w>0.0 { c.label.w+10.0 } else { 0.0 })
+        let row=std.num.max(18.0,c.label.h)
+        let top=0.0
+        let deep=row
+        w=std.num.max(w,words+c.label.w+20.0)
+        for tag in c.tags {
+            let text=fmb_short(tag,32)
+            let wide=fmb_chip(text)
+            if x>words && x+wide>FMB_WIDE-20.0 { x=words; top=deep+4.0; deep=top+18.0 }
+            chips.push((i,x,if top==0.0 { row*0.5 } else { top+9.0 },text))
+            w=std.num.max(w,x+wide+20.0)
+            x+=wide+6.0
+        }
+        c.h=deep
+        y+=std.num.max(6.0,(32.0-deep)*0.5)
+        c.x=first+fmb_lane(g,i).to_f64()*gap
+        // Centre of the words; the dot sits level with them.
+        c.y=y+row*0.5
+        y+=deep+std.num.max(6.0,(32.0-deep)*0.5)
+        g.commits[i]=move c
+    }
+    let h=(y+12.0).ceil()
+    if h>FMB_TALL { return fm_fail("gitGraph is too tall. Split it into smaller diagrams.") }
+    let tops=[(chips[k].2+g.commits[chips[k].0].y-std.num.max(18.0,g.commits[chips[k].0].label.h)*0.5) for k in 0..chips.len()]
+    if flip { for i in 0..g.commits.len() { g.commits[i].y=h-g.commits[i].y } }
+    let ui=fm_canvas(w.ceil(),h)
+    if g.lanes {
+        for b in g.branches {
+            let x=first+b.lane.to_f64()*gap
+            let cy=29.0+b.lane.to_f64()*26.0
+            fm_line(mut ui,x,if flip { h-cy } else { cy },x,if flip { 10.0 } else { h-10.0 },"stroke=muted/35 thick=1 dash=2,5")
+        }
+    }
+    fmb_git_links(mut ui,g,true)
+    if g.lanes {
+        for b in g.branches {
+            let cy=18.0+b.lane.to_f64()*26.0
+            fmb_git_name(mut ui,first+b.lane.to_f64()*gap-12.0,if flip { h-cy } else { cy },fmb_short(b.name,28),fmb_hue(b.lane))
+        }
+    }
+    for i in 0..g.commits.len() {
+        let c=g.commits[i]
+        fmb_git_dot(mut ui,c,fmb_hue(fmb_lane(g,i)))
+        let own=!(c.merge && c.id.is_empty())
+        if c.label.h>0.0 { fmb_words_at(mut ui,words,c.y,c.label.text,if own { "anchor=left size=12 weight=500 color=text" } else { "anchor=left size=12 weight=400 color=muted" }) }
+    }
+    for k in 0..chips.len() { fmb_git_tag(mut ui,chips[k].1,if flip { h-tops[k] } else { tops[k] },chips[k].3) }
+    FmResult { ui:ui,title:g.title.clone() }
+}

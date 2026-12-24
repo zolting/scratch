@@ -1,0 +1,380 @@
+namespace scratch
+
+// Native desktop integration: editor typography, always-on-top, the optional
+// menu bar item, Dock visibility, launch at login and start hidden. Nothing is
+// registered with the system until the user opts in through Settings.
+
+/// Native action tags for desktop integration (wired by the main event loop).
+///   186 show and focus the window
+///   187 hide Scratch (keeps the menu bar item or hotkey alive)
+///   188 toggle Always on Top and persist it
+///   189 toggle window visibility
+pub const DESKTOP_TAG_SHOW: u64 = 186
+pub const DESKTOP_TAG_HIDE: u64 = 187
+pub const DESKTOP_TAG_TOP: u64 = 188
+pub const DESKTOP_TAG_TOGGLE: u64 = 189
+
+const DESKTOP_SLOT_TAG: u64 = 0x5343524444534B31
+const DESKTOP_WINDOW_FLOAT: u64 = 3
+const DESKTOP_WINDOW_NORMAL: u64 = 0
+const DESKTOP_BEHAVIOR_FLOAT: u64 = 257 // canJoinAllSpaces | fullScreenAuxiliary
+const SERVICE_MANAGEMENT_PATH: str = "/System/Library/Frameworks/ServiceManagement.framework"
+
+/// Resolve the configured editor font, falling back to the system monospaced
+/// face when the name is empty, missing or not installable on this Mac.
+pub fn editor_font_object(prefs: Settings, size: f64) -> u64 needs { Mac } {
+    let point = std.num.clamp(size, 11.0, 30.0)
+    let family = prefs.font.trim()
+    if !family.is_empty() {
+        let base = Mac.pair(Mac.cls(c"NSFont"), Mac.sel(c"fontWithName:matrix:"), ns(family), 0u64)
+        if base != 0 {
+            let sized = Mac.number(base, Mac.sel(c"fontWithSize:"), point)
+            if sized != 0 { return sized }
+            return base
+        }
+    }
+    Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"monospacedSystemFontOfSize:weight:"), point, 0.0)
+}
+
+/// True when `family` resolves to an installed font on this Mac.
+pub fn desktop_font_available(family: str) -> bool needs { Mac } {
+    let name = family.trim()
+    if name.is_empty() { return true }
+    Mac.pair(Mac.cls(c"NSFont"), Mac.sel(c"fontWithName:matrix:"), ns(name), 0u64) != 0
+}
+
+/// Apply editor typography in one call: editor font family/size, paragraph
+/// line spacing and tab stops sized for the configured indent width, and
+/// whitespace visibility. Safe to call on every mount, zoom and settings save.
+/// Tab and auto-pair key handling remain input decisions driven by
+/// `editor_indent_unit(prefs)` and `editor_auto_pair(prefs)`.
+pub fn apply_editor_settings(e: u64, prefs: Settings, size: f64) needs { Mac } {
+    if e == 0 { return }
+    Mac.assoc_set(e, Mac.sel(c"scratchCompact"), if prefs.compact { boxed(1.0) } else { 0 }, 1)
+    Mac.size(e, Mac.sel(c"setTextContainerInset:"), if prefs.line_numbers { 52.0 } else { 21.0 }, 8.0)
+    let point = std.num.clamp(size, 11.0, 30.0)
+    let font = editor_font_object(prefs, point)
+    if font != 0 {
+        set(e, c"setFont:", font)
+        theme_editor(e)
+    }
+    let ligature = boxed(if prefs.ligatures { 1.0 } else { 0.0 })
+    let paragraph = make(c"NSMutableParagraphStyle")
+    Mac.scalar(paragraph, Mac.sel(c"setLineSpacing:"), 3.0)
+    let empty_stops = Mac.get(Mac.cls(c"NSArray"), Mac.sel(c"array"))
+    if empty_stops != 0 { set(paragraph, c"setTabStops:", empty_stops) }
+    Mac.scalar(paragraph, Mac.sel(c"setDefaultTabInterval:"), editor_tab_interval(prefs, point))
+    set(e, c"setDefaultParagraphStyle:", paragraph)
+    // Keep typing attributes in sync with the paragraph style, as mount does.
+    let typing = get(e, c"typingAttributes")
+    if typing != 0 {
+        let attributes = get(typing, c"mutableCopy")
+        if attributes != 0 {
+            Mac.two(attributes, Mac.sel(c"setObject:forKey:"), paragraph, ns("NSParagraphStyle"))
+            Mac.two(attributes, Mac.sel(c"setObject:forKey:"), ligature, ns("NSLigature"))
+            set(e, c"setTypingAttributes:", attributes)
+            call(attributes, c"release")
+        }
+    }
+    // Apply the paragraph style to existing text too, so tabs already in the
+    // block pick up the configured width immediately.
+    let storage = get(e, c"textStorage")
+    if storage != 0 {
+        let length = get(get(e, c"string"), c"length")
+        if length > 0 {
+            let attributes = make(c"NSMutableDictionary")
+            Mac.two(attributes, Mac.sel(c"setObject:forKey:"), paragraph, ns("NSParagraphStyle"))
+            Mac.two(attributes, Mac.sel(c"setObject:forKey:"), ligature, ns("NSLigature"))
+            let _ = Mac.three(storage, Mac.sel(c"addAttributes:range:"), attributes, 0u64, length)
+        }
+    }
+    let manager = get(e, c"layoutManager")
+    if manager != 0 {
+        set(manager, c"setShowsInvisibleCharacters:", if prefs.whitespace { 1 } else { 0 })
+    }
+}
+
+/// Always-on-top uses the floating window level and makes the window follow
+/// spaces and full-screen windows. Disabling restores the normal level and
+/// clears only the bits this module owns.
+pub fn apply_always_on_top(window: u64, enabled: bool) needs { Mac } {
+    if window == 0 { return }
+    if enabled {
+        set(window, c"setLevel:", DESKTOP_WINDOW_FLOAT)
+        let behavior = get(window, c"collectionBehavior")
+        set(window, c"setCollectionBehavior:", behavior | DESKTOP_BEHAVIOR_FLOAT)
+        set(window, c"setHidesOnDeactivate:", 0)
+    } else {
+        set(window, c"setLevel:", DESKTOP_WINDOW_NORMAL)
+        let behavior = get(window, c"collectionBehavior")
+        set(window, c"setCollectionBehavior:", behavior - (behavior & DESKTOP_BEHAVIOR_FLOAT))
+        set(window, c"setHidesOnDeactivate:", 0)
+    }
+}
+
+/// The menu bar item is also used when Scratch starts hidden or lives only in
+/// the menu bar with no Dock icon, so the window always has a way back.
+pub fn desktop_menu_bar_effective(prefs: Settings) -> bool {
+    prefs.menu_bar || prefs.start_hidden || !prefs.show_in_dock
+}
+
+/// Store the live NSStatusItem token in a hidden main-menu item's represented
+/// object so state survives across calls without adding it to Desk or writing
+/// anything to disk.
+priv fn ensure_main_menu(app: u64) -> u64 needs { Mac } {
+    let bar = get(app, c"mainMenu")
+    if bar != 0 { return bar }
+    let menu = make(c"NSMenu")
+    set(app, c"setMainMenu:", menu)
+    menu
+}
+
+priv fn desktop_slot(create: bool) -> u64 needs { Mac } {
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let bar = if create { ensure_main_menu(app) } else { get(app, c"mainMenu") }
+    if bar == 0 { return 0 }
+    let item = Mac.one(bar, Mac.sel(c"itemWithTag:"), DESKTOP_SLOT_TAG)
+    if item != 0 { return get(item, c"representedObject") }
+    if !create { return 0 }
+    let holder = make(c"NSMutableArray")
+    let slot = make(c"NSMenuItem")
+    set(slot, c"setTitle:", ns("Scratch Desktop"))
+    set(slot, c"setHidden:", 1)
+    set(slot, c"setTag:", DESKTOP_SLOT_TAG)
+    set(slot, c"setRepresentedObject:", holder)
+    set(bar, c"addItem:", slot)
+    holder
+}
+
+priv fn stored_status_item() -> u64 needs { Mac } {
+    let holder = desktop_slot(false)
+    if holder == 0 { return 0 }
+    if get(holder, c"count") == 0 { return 0 }
+    let value = Mac.one(holder, Mac.sel(c"objectAtIndex:"), 0u64)
+    if value == 0 { return 0 }
+    // NSNull has no pointerValue; treat it as no status item.
+    if (Mac.one(value, Mac.sel(c"isKindOfClass:"), Mac.cls(c"NSValue")) & 1) == 0 { return 0 }
+    Mac.get(value, Mac.sel(c"pointerValue"))
+}
+
+priv fn store_status_item(item: u64) needs { Mac } {
+    let holder = desktop_slot(true)
+    if holder == 0 { return }
+    let pending = stored_pending_hotkey()
+    call(holder, c"removeAllObjects")
+    if item != 0 {
+        let value = Mac.one(Mac.cls(c"NSValue"), Mac.sel(c"valueWithPointer:"), item)
+        if value != 0 { set(holder, c"addObject:", value) }
+        else { set(holder, c"addObject:", get(Mac.cls(c"NSNull"), c"null")) }
+    } else {
+        set(holder, c"addObject:", get(Mac.cls(c"NSNull"), c"null"))
+    }
+    if pending {
+        let mark = Mac.one(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithBool:"), 1u64)
+        if mark != 0 { set(holder, c"addObject:", mark) }
+    }
+}
+
+priv fn stored_pending_hotkey() -> bool needs { Mac } {
+    let holder = desktop_slot(false)
+    if holder == 0 { return false }
+    if get(holder, c"count") < 2 { return false }
+    let value = Mac.one(holder, Mac.sel(c"objectAtIndex:"), 1u64)
+    if value == 0 { return false }
+    flag(value, c"boolValue")
+}
+
+/// Mark that the registered shortcut must be replaced on the next event-loop
+/// pass. Stored with the other desktop state; no system change happens here.
+pub fn desktop_set_pending_hotkey(pending: bool) needs { Mac } {
+    let holder = desktop_slot(true)
+    if holder == 0 { return }
+    let count = get(holder, c"count")
+    if pending {
+        if count == 0 { set(holder, c"addObject:", get(Mac.cls(c"NSNull"), c"null")) }
+        if get(holder, c"count") < 2 {
+            let mark = Mac.one(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithBool:"), 1u64)
+            if mark != 0 { set(holder, c"addObject:", mark) }
+        }
+    } else if count >= 2 {
+        call(holder, c"removeLastObject")
+    }
+}
+
+/// Read and clear the pending shortcut replacement marker.
+pub fn desktop_take_pending_hotkey() -> bool needs { Mac } {
+    let pending = stored_pending_hotkey()
+    if !pending { return false }
+    let holder = desktop_slot(false)
+    if holder != 0 && get(holder, c"count") >= 2 { call(holder, c"removeLastObject") }
+    true
+}
+
+priv fn status_menu_item(menu: u64, title: str, tag: u64) needs { Mac } {
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let entry = Mac.three(menu, Mac.sel(c"addItemWithTitle:action:keyEquivalent:"), ns(title), Mac.sel(c"scratchAction:"), ns(""))
+    set(entry, c"setTarget:", get(app, c"delegate"))
+    set(entry, c"setTag:", tag)
+}
+
+priv fn status_quit_item(menu: u64) needs { Mac } {
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let entry = Mac.three(menu, Mac.sel(c"addItemWithTitle:action:keyEquivalent:"), ns("Quit Scratch"), Mac.sel(c"terminate:"), ns("q"))
+    set(entry, c"setTarget:", app)
+}
+
+priv fn update_status_checkmark(prefs: Settings) needs { Mac } {
+    let item = stored_status_item()
+    if item == 0 { return }
+    let menu = get(item, c"menu")
+    if menu == 0 { return }
+    let entry = Mac.one(menu, Mac.sel(c"itemWithTag:"), DESKTOP_TAG_TOP)
+    if entry != 0 { set(entry, c"setState:", if prefs.always_on_top { 1 } else { 0 }) }
+}
+
+/// Create or remove the menu bar icon to match preferences. The icon's menu
+/// posts the reserved tags (160 Settings, 186 Show, 187 Hide, 188 Always on
+/// Top) to the existing scratchAction: delegate and never installs anything
+/// while all desktop preferences are off.
+pub fn apply_menu_bar(window: u64, prefs: Settings) needs { Mac } {
+    let effective = desktop_menu_bar_effective(prefs)
+    let existing = stored_status_item()
+    if effective && existing == 0 {
+        let bar = Mac.get(Mac.cls(c"NSStatusBar"), Mac.sel(c"systemStatusBar"))
+        if bar == 0 { return }
+        let item = Mac.number(bar, Mac.sel(c"statusItemWithLength:"), -1.0)
+        if item == 0 { return }
+        call(item, c"retain")
+        let button = get(item, c"button")
+        if button != 0 {
+            let image = symbol("note.text", "Scratch")
+            if image != 0 { set(image, c"setTemplate:", 1) }
+            set(button, c"setImage:", image)
+            set(button, c"setToolTip:", ns("Scratch"))
+        }
+        let menu = make(c"NSMenu")
+        set(menu, c"setTitle:", ns("Scratch"))
+        status_menu_item(menu, "Show Scratch", DESKTOP_TAG_SHOW)
+        status_menu_item(menu, "Hide Scratch", DESKTOP_TAG_HIDE)
+        status_menu_item(menu, "Quick Capture…", 1000)
+        status_menu_item(menu, "Append Clipboard", 1001)
+        set(menu, c"addItem:", get(Mac.cls(c"NSMenuItem"), c"separatorItem"))
+        status_menu_item(menu, "Always on Top", DESKTOP_TAG_TOP)
+        status_menu_item(menu, "Settings…", 160)
+        set(menu, c"addItem:", get(Mac.cls(c"NSMenuItem"), c"separatorItem"))
+        status_quit_item(menu)
+        set(item, c"setMenu:", menu)
+        store_status_item(item)
+    } else if !effective && existing != 0 {
+        let bar = Mac.get(Mac.cls(c"NSStatusBar"), Mac.sel(c"systemStatusBar"))
+        if bar != 0 { Mac.set(bar, Mac.sel(c"removeStatusItem:"), existing) }
+        call(existing, c"release")
+        store_status_item(0)
+    }
+    update_status_checkmark(prefs)
+}
+
+priv fn apply_dock_icon(visible: bool) needs { Mac } {
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    // 0 regular (Dock icon), 1 accessory (menu bar only).
+    set(app, c"setActivationPolicy:", if visible { 0 } else { 1 })
+}
+
+/// Restore the regular Dock activation policy. Only used when the user turns
+/// "Show in Dock" back on, since the default policy is already regular.
+pub fn desktop_show_dock_icon() needs { Mac } {
+    apply_dock_icon(true)
+}
+
+/// Synchronize window-level and app-level desktop preferences. Idempotent and
+/// safe to call on startup and after any settings change. Login items are not
+/// touched here because enabling them requires explicit user opt-in.
+pub fn desktop_sync(window: u64, prefs: Settings) needs { Mac } {
+    apply_always_on_top(window, prefs.always_on_top);
+    apply_menu_bar(window, prefs);
+    if !prefs.show_in_dock { apply_dock_icon(false) }
+}
+
+/// True when the user asked Scratch to start with its window hidden.
+priv fn desktop_starts_hidden(prefs: Settings) -> bool {
+    prefs.start_hidden
+}
+
+/// Synchronize state that belongs to the start of the run loop. Call after
+/// setup_preferences; replaces the unconditional makeKeyAndOrderFront and
+/// activateIgnoringOtherApps at startup so Start Hidden can take effect.
+/// When hidden, the app stays asleep with its menu bar item available.
+pub fn desktop_show_at_start(d: Desk, prefs: Settings) needs { Mac } {
+    if prefs.start_hidden {
+        let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        set(app, c"hide:", 0)
+        return
+    }
+    scratch_show_window(d.window)
+}
+
+/// Bring Scratch back from hidden, minimized or behind other apps.
+pub fn scratch_show_window(window: u64) needs { Mac } {
+    if window == 0 { return }
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    set(app, c"unhide:", 0)
+    if flag(window, c"isMiniaturized") { set(window, c"deminiaturize:", 0) }
+    set(window, c"makeKeyAndOrderFront:", 0)
+    set(app, c"activateIgnoringOtherApps:", 1)
+}
+
+/// Hide Scratch without closing its window, so the event loop keeps running
+/// for the menu bar item and the global shortcut.
+pub fn scratch_hide_window(window: u64) needs { Mac } {
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    set(app, c"hide:", 0)
+}
+
+/// Toggle visibility the same way the global shortcut does.
+pub fn scratch_toggle_window(window: u64) needs { Mac } {
+    if window == 0 { return }
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    if flag(app, c"isActive") && flag(window, c"isKeyWindow") { scratch_hide_window(window) }
+    else { scratch_show_window(window) }
+}
+
+/// Flip Always on Top, synchronize the window and menu bar checkmark, and
+/// persist the change. Used by the tag 188 menu action.
+priv fn toggle_always_on_top(mut d: Desk) -> bool needs { Mac, std.sys.Fs } {
+    d.settings.always_on_top = !d.settings.always_on_top;
+    desktop_sync(d.window, d.settings);
+    if !d.base.is_empty() {
+        let _ = save_settings("${d.base}.settings", d.settings);
+    }
+    d.settings.always_on_top
+}
+
+/// Load ServiceManagement on demand and return SMAppService.mainAppService.
+priv fn login_service() -> u64 needs { Mac } {
+    let bundle = Mac.one(Mac.cls(c"NSBundle"), Mac.sel(c"bundleWithPath:"), ns(SERVICE_MANAGEMENT_PATH))
+    if bundle == 0 { return 0 }
+    let _ = flag(bundle, c"load")
+    let cls = Mac.cls(c"SMAppService")
+    if cls == 0 { return 0 }
+    Mac.get(cls, Mac.sel(c"mainAppService"))
+}
+
+/// True when macOS exposes SMAppService in this process.
+pub fn login_item_available() -> bool needs { Mac } {
+    login_service() != 0
+}
+
+/// Register or unregister the main app as a login item. Only called when the
+/// user changes "Launch at login" in Settings (or 188-style explicit opt-in).
+/// Returns false and leaves the system untouched when unavailable or refused.
+pub fn set_login_item(enabled: bool) -> bool needs { Mac } {
+    let service = login_service()
+    if service == 0 { return false }
+    if enabled {
+        (Mac.one(service, Mac.sel(c"registerAndReturnError:"), 0u64) & 1) != 0
+    } else {
+        // Not registered is already the desired state.
+        if Mac.get(service, Mac.sel(c"status")) == 0 { return true }
+        (Mac.one(service, Mac.sel(c"unregisterAndReturnError:"), 0u64) & 1) != 0
+    }
+}

@@ -1,0 +1,229 @@
+namespace scratch
+
+priv fn ag_methods()->Vec<AgentMethod> {
+    let all:Vec<AgentMethod> = [
+        ag_method("connect","agent! project edit","Request a session grant in the native app. Requires Agents → Enable Connections. Name a project to read and suggest changes in its current notes. List notes in edit to also ask for direct edits.","control"),
+        ag_method("whoami","","Inspect this grant, the target buffer and its current revision. A project grant without a target returns its notes.","read"),
+        ag_method("project.open","name! source","Open or create Agents/NAME. Use source rex to share the Rex project picker namespace.","control"),
+        ag_method("block.ls","offset limit","List stable IDs, languages and sizes. Pass target for a background buffer.","read"),
+        ag_method("block.inspect","id! offset limit","Read one block. Offset and limit are UTF-8 bytes. Returns a revision for edits.","read"),
+        ag_method("transaction","steps!","Apply 1–128 flat block commands as one undo step. Include method on each step. Supply revision from block.ls for existing blocks.","write"),
+        ag_method("proposal.new","title! steps!","Submit flat block commands for human diff review. Requires revision from block.ls.","write"),
+        ag_method("proposal.ls","","List pending changes in this buffer.","read"),
+        ag_method("activity","","See connected collaborators and their last actions.","read"),
+        ag_method("events","since","Read recent metadata events after a sequence number. Check gap if the log rolled over.","read")
+    ]
+    for entry in move prg_methods() { all.push(move entry) }
+    for entry in move ag_block_methods() { all.push(move entry) }
+    for entry in move ag_folio_methods() { all.push(move entry) }
+    for entry in move ag_folio_semantic_methods() { all.push(move entry) }
+    for entry in move tm_methods() { all.push(move entry) }
+    for entry in move ag_tile_methods() { all.push(move entry) }
+    for entry in move ag_library_methods() { all.push(move entry) }
+    for entry in move ag_workspace_methods() { all.push(move entry) }
+    for entry in move ag_data_methods() { all.push(move entry) }
+    // Guard live replacement against stale reads. Steps inside a batch
+    // inherit its revision and cannot override it individually.
+    for method in mut all {
+        if (method.name.starts_with("block.") && !method.name.starts_with("block.float") && method.name!="block.new" && method.access!="read") ||
+           method.name=="transaction" || method.name=="proposal.new" || method.name=="folio.set" {
+            method.args.push(" revision!")
+        }
+    }
+    move all
+}
+
+priv fn ag_lookup(methods:Vec<AgentMethod>,name:str)->Option<AgentMethod> {
+    for m in methods { if m.name==name { return .Some(m.clone()) } }
+    .None
+}
+priv fn ag_check_args(m:AgentMethod,a:std.json.Value,nested:bool)->str {
+    let .Object {keys,values} = a else { return "Expected a JSON object" }
+    let args = m.args.split(" ")
+    for field in args {
+        if field.ends_with("!") && !agb_has(a,field[0..field.len()-1]) { return "Missing $field" }
+    }
+    let seen:Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if values[i] is .Null { return "Missing $key" }
+        if !seen.insert(key.clone()) { return "Repeated argument" }
+        if nested && key=="method" { continue }
+        if !nested && (key=="revision" || key=="agent" || key=="target") {
+            if !(values[i] is .Str { .. }) { return "Expected a string for $key" }
+            continue
+        }
+        if key.is_empty() || key.ends_with("!") || (!args.contains(key) && !args.contains("$key!")) { return "Unexpected argument $key" }
+        if key=="edit" && (m.name=="connect" || m.name=="project.expand") {
+            if !(values[i] is .List { .. }) && !(values[i] is .Str { .. }) { return "Expected note names for edit" }
+        } else if key=="steps" {
+            if !(values[i] is .List { .. }) { return "Expected an array of steps" }
+        } else if key=="events" {
+            if !(values[i] is .List { .. }) { return "Expected an array of events" }
+        } else if m.name=="telemetry.report" && tm_numeric(key) {
+            continue // Checked with the event, where fractions are rounded.
+        } else if key=="cases" {
+            if !(values[i] is .List { .. }) { return "Expected an array of cases" }
+        } else if key=="set" && m.name=="folio.simulate" {
+            if !(values[i] is .Object { .. }) { return "Expected an object of names and values for set" }
+        } else if key=="value" && m.name=="folio.set" {
+            if values[i] is .List { .. } || values[i] is .Object { .. } { return "Expected a number, text, true or false for value" }
+        } else if key=="positions" && values[i] is .List { .. } {
+            continue
+        } else if key=="share" || key=="level" || key=="start" || key=="length" || key=="width" || key=="height" || key=="x" || key=="y" || key=="limit" || key=="offset" || key=="index" || key=="since" {
+            if ag_num(a,key,std.u64.MAX)==std.u64.MAX { return "Expected an unsigned integer for $key" }
+        } else if !(values[i] is .Str { .. }) { return "Expected text for $key" }
+    }
+    ""
+}
+
+priv fn ag_read(doc:Document,name:str,method:str,a:std.json.Value)->str {
+    let header = "\"buffer\":${std.json.encode(name)},\"uid\":${std.json.encode(doc.uid)},\"revision\":${std.json.encode(ag_revision(doc))}"
+    let start = ag_num(a,"offset",0)
+    if method=="block.ls" {
+        if start>doc.blocks.len() { return ag_err("Offset past block count") }
+        let end = std.num.min(doc.blocks.len(),start+std.num.clamp(ag_num(a,"limit",100),1,1000))
+        let rows:Vec<str> = []
+        for i in start..end {
+            let b = doc.blocks[i]
+            rows.push("{\"index\":$i,\"id\":${std.json.encode(b.uid)},\"lang\":${std.json.encode(b.lang)},\"alias\":${std.json.encode(b.alias)},\"bytes\":${b.text.len()},\"folded\":${b.folded ?? false}}")
+        }
+        return ag_ok("{$header,\"total\":${doc.blocks.len()},\"blocks\":[${std.text.join(rows,",")}]}")
+    }
+    let .Some(i) = ag_index(doc,ag_str(a,"id")) else { return ag_err("Unknown block ID") }
+    let b = doc.blocks[i]
+    if start>b.text.len() || !b.text.is_char_boundary(start) { return ag_err("Offset must be a UTF-8 boundary") }
+    let stop = std.num.min(b.text.len(),start+std.num.clamp(ag_num(a,"limit",524288),4,524288))
+    let end = b.text.floor_char_boundary(stop)
+    let text = std.json.encode(b.text[start..end].clone())
+    ag_ok("{$header,\"index\":$i,\"id\":${std.json.encode(b.uid)},\"lang\":${std.json.encode(b.lang)},\"alias\":${std.json.encode(b.alias)},\"offset\":$start,\"next\":$end,\"total\":${b.text.len()},\"text\":$text}")
+}
+
+priv fn ag_equal(x:Block,y:Block)->bool {
+    x.uid==y.uid && x.folded==y.folded && same_block(x,y)
+}
+
+// A single move is a rotation of a contiguous interval. Check every
+// survivor, including identity and presentation state, before compressing it.
+priv fn ag_rotation(a:Document,b:Document,lo:u64,hi:u64,down:bool)->bool {
+    if down {
+        if !ag_equal(a.blocks[lo],b.blocks[hi]) { return false }
+        for j in lo..hi { if !ag_equal(a.blocks[j+1],b.blocks[j]) { return false } }
+    } else {
+        if !ag_equal(a.blocks[hi],b.blocks[lo]) { return false }
+        for j in lo..hi { if !ag_equal(a.blocks[j],b.blocks[j+1]) { return false } }
+    }
+    true
+}
+
+// Commit only the changed interval. Retain text deltas for high-frequency
+// append/replace operations, including updates to live result blocks.
+priv fn ag_commit(mut s:Session,move next:Document)->Reply {
+    if !valid(next) || next.uid!=s.doc.uid { return reject("Invalid document") }
+    let n = s.doc.blocks.len()
+    let m = next.blocks.len()
+    let first = 0u64
+    while first<n && first<m && ag_equal(s.doc.blocks[first],next.blocks[first]) { first+=1 }
+    if first==n && first==m { return success(0) }
+    let tail = 0u64
+    while tail<n-first && tail<m-first && ag_equal(s.doc.blocks[n-1-tail],next.blocks[m-1-tail]) { tail+=1 }
+    let compact=false
+    if n==m && n-first-tail>1 {
+        let end=n-tail-1
+        let down=ag_rotation(s.doc,next,first,end,true)
+        if down || ag_rotation(s.doc,next,first,end,false) {
+            discard_redo(mut s.history)
+            push_change(mut s.history,Change {
+                index:if down {first} else {end},destination:if down {end} else {first},
+                kind:3,prefix:0,suffix:0,removed:"",inserted:"",before:[],after:[],bytes:HISTORY_ENTRY_OVERHEAD
+            })
+            compact=true
+        } else {
+            let edits:Vec<TextReplacement> = []
+            let sparse=true
+            let cost=HISTORY_ENTRY_OVERHEAD
+            for i in first..=end {
+                let old=s.doc.blocks[i]
+                let new=next.blocks[i]
+                if ag_equal(old,new) { continue }
+                if old.uid!=new.uid || old.lang!=new.lang || old.lang=="Image" || old.folded!=new.folded || old.images!=new.images || old.automatic!=new.automatic || old.alias!=new.alias || old.created!=new.created || old.origin!=new.origin || old.width!=new.width {
+                    sparse=false
+                    break
+                }
+                cost+=block_size(old)+block_size(new)
+                if cost>HISTORY_MAX_BYTES { return reject("Transaction exceeds undo budget") }
+                edits.push(TextReplacement {index:i,old:old.clone(),new:new.clone()})
+            }
+            if sparse {
+                if !commit_sparse(mut s.history,mut s.doc,move edits) { return reject("Cannot record batch") }
+                s.dirty=true
+                s.agent_generation=.Some(s.history.generation)
+                return success(first)
+            }
+        }
+    }
+    let delta = false
+    if n==m && n-first-tail==1 && s.doc.blocks[first].text!=next.blocks[first].text {
+        let old = s.doc.blocks[first]
+        let new = next.blocks[first]
+        delta = old.uid==new.uid && old.lang==new.lang && old.automatic==new.automatic && old.width==new.width &&
+            old.images==new.images && old.created==new.created && old.alias==new.alias && old.origin==new.origin && old.folded==new.folded
+    }
+    if delta {
+        let old = s.doc.blocks[first].text
+        let new = next.blocks[first].text
+        if old.len()+new.len()+HISTORY_ENTRY_OVERHEAD > HISTORY_MAX_BYTES {
+            let (p,q)=common_affixes(old,new)
+            if old.len()+new.len()-2*(p+q)+HISTORY_ENTRY_OVERHEAD>HISTORY_MAX_BYTES { return reject("Edit exceeds undo budget") }
+        }
+        record_edit(mut s.history,first,old,new)
+    } else if !compact {
+        let cost = HISTORY_ENTRY_OVERHEAD
+        for i in first..n-tail { cost+=block_size(s.doc.blocks[i]) }
+        for i in first..m-tail { cost+=block_size(next.blocks[i]) }
+        if cost>HISTORY_MAX_BYTES { return reject("Transaction exceeds undo budget") }
+        let c = Change { index:first,kind:1,prefix:0,suffix:0,removed:"",inserted:"",
+            before:s.doc.blocks.slice(first,n-tail),after:next.blocks.slice(first,m-tail),bytes:cost }
+        discard_redo(mut s.history)
+        push_change(mut s.history,move c)
+    }
+    s.doc=move next
+    s.dirty=true
+    s.agent_generation=.Some(s.history.generation)
+    success(std.num.min(m-1,first))
+}
+
+priv fn ag_stage(mut doc:Document,method:str,a:std.json.Value)->Reply needs { Mac } {
+    if method!="transaction" && method!="proposal.new" {
+        let reply = if method=="folio.set" { ag_folio_set(mut doc,a) } else { ag_step(mut doc,method,a) }
+        if reply.ok {
+            ag_ensure(mut doc)
+            if doc.blocks.len()>200000 || blocks_size(doc.blocks)>33554432 { return reject("Transaction too large") }
+        }
+        return move reply
+    }
+    let .List { items } = ag_get(a,"steps") else { return reject("Expected steps") }
+    if items.len()==0 || items.len()>128 { return reject("Use 1–128 steps") }
+    let allowed = ag_block_methods()
+    allowed.push(ag_folio_set_method())
+    let last = success(0)
+    let bytes=blocks_size(doc.blocks)
+    for i in 0..items.len() {
+        let op = ag_str(items[i],"method")
+        let .Some(m) = ag_lookup(allowed,op) else { return reject("Step ${i+1} must be a block command or folio.set") }
+        let error = ag_check_args(m,items[i],true)
+        if !error.is_empty() { return reject("Step ${i+1}: $error") }
+        last = if op=="folio.set" { ag_folio_set(mut doc,items[i]) } else { ag_step(mut doc,op,items[i]) }
+        if !last.ok { return reject("Step ${i+1}: ${last.error}") }
+        // A creation only adds the returned leaf. Keep checking the budget
+        // after every step without rescanning a large buffer per insertion.
+        if op=="block.new" { bytes+=block_size(doc.blocks[last.index]) }
+        else if op!="block.move" { bytes=blocks_size(doc.blocks) }
+        if doc.blocks.len()>200000 || bytes>33554432 { return reject("Transaction too large") }
+    }
+    // The caller can only reference IDs it read before the transaction.
+    // New leaves have no public ID until the entire batch is validated.
+    ag_ensure(mut doc)
+    if blocks_size(doc.blocks)>33554432 { return reject("Transaction too large") }
+    move last
+}

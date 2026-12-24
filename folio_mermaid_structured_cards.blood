@@ -1,0 +1,478 @@
+namespace scratch
+
+// JSON and YAML as linked cards: one card for each object or list, one row for
+// each key. Nested values get their own card, joined to the row they came from.
+// Documents too wide for that become an outline, and long outlines two columns.
+
+const FSD_ROW:f64 = 12.0
+
+priv struct FsdRow {
+    // The value this row shows.
+    value:u64 = 0
+    key:str = ""
+    text:str = ""
+    ink:str = "text"
+    // A color the value names.
+    swatch:str = ""
+    tone:str = ""
+    // The nested value an alias points at.
+    target:u64 = std.u64.MAX
+    kids:Vec<u64> = []
+    folded:bool = false
+    k:FmbText = FmbText {}
+    v:FmbText = FmbText {}
+    y:f64 = 0.0
+    h:f64 = 0.0
+}
+priv struct FsdCard {
+    value:u64 = 0
+    depth:u64 = 0
+    up:u64 = std.u64.MAX
+    row:u64 = 0
+    head:str = ""
+    // The whole path, for outlines where the parent may be far away.
+    path:str = ""
+    tone:str = ""
+    // A folded list item: only its header.
+    stub:bool = false
+    rows:Vec<FsdRow> = []
+    title:FmbText = FmbText {}
+    top:f64 = 0.0
+    keys:f64 = 0.0
+    column:u64 = 0
+    x:f64 = 0.0
+    y:f64 = 0.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+}
+priv struct FsdSheet {
+    cards:Vec<FsdCard> = []
+    // For each value: 1 folded, 2 kept open.
+    fold:Vec<u8> = []
+    tone:Vec<str> = []
+    limit:u64 = std.u64.MAX
+    count:u64 = 0
+}
+@derive(Copy, Eq)
+priv enum FsdPlan { Across, Down, Outline }
+
+priv fn fsd_data(doc:FsdDoc,yaml:bool)->FmResult {
+    let notes=FsdNotes {}
+    let i=0u64
+    let read=false
+    let tree=FsdTree {}
+    if !fsd_quiet(doc.rows[0]) { return fm_fail("Line ${doc.no}: Put the ${if yaml { "YAML document" } else { "JSON value" }} on the line below the header.") }
+    i=1
+    while i<doc.rows.len() {
+        if fsd_quiet(doc.rows[i]) { i+=1; continue }
+        let from=i
+        if doc.rows[i].trim().starts_with("%%{") { i+=1; continue }
+        if fsd_statement(doc.rows,mut i,mut notes) {
+            if !notes.error.is_empty() { return fm_fail("Line ${doc.no+from}: ${notes.error}") }
+            continue
+        }
+        if read { return fm_fail("Line ${doc.no+from}: Unexpected text after the JSON value.") }
+        read=true
+        if yaml {
+            tree=fsd_yaml(doc.rows,i)
+            if !tree.error.is_empty() { return fm_fail("Line ${doc.no+from+tree.at}: ${tree.error}") }
+            break
+        }
+        let rest:Vec<str>=[]
+        for k in i..doc.rows.len() { rest.push(doc.rows[k].clone()) }
+        let text=std.text.join(rest,"\n")
+        let at=0u64
+        fsd_json(text,mut at,mut tree,0)
+        let stop=if tree.error.is_empty() { at } else { std.num.min(tree.at,text.len()) }
+        for k in 0..stop { if text.byte(k)==10 { i+=1 } }
+        if !tree.error.is_empty() { return fm_fail("Line ${doc.no+i}: ${tree.error}") }
+        if !fsd_quiet(text[at..text.find_from("\n",at) ?? text.len()]) { return fm_fail("Line ${doc.no+i}: Unexpected text after the JSON value.") }
+        i+=1
+    }
+    if !read { return fm_fail("Add a ${if yaml { "YAML document" } else { "JSON value" }} below the header.") }
+
+    let sheet=FsdSheet {}
+    for _ in tree.all { sheet.fold.push(0); sheet.tone.push("") }
+    let depth=fmb_setting(doc.setup,"collapseDepth")
+    if !depth.is_empty() { sheet.limit=std.num.parse_u64(depth) ?? FSD_NONE }
+    fsd_apply(tree,notes,mut sheet)
+    let title=fsd_words(doc.title,false)
+    fsd_card(tree,mut sheet,0,0,FSD_NONE,0,title,"$",false,false)
+    if sheet.count>FUD_MAX_NODES { return fm_fail("Too many values to draw. Fold a branch with path@{ view: collapsed }, or show a smaller part of the document.") }
+
+    let (plan,w,h)=fsd_arrange(mut sheet.cards,notes.dir)
+    if h>FSD_TALL || w>FSD_WIDE { return fm_fail("Diagram is too large. Fold a branch with path@{ view: collapsed }, or show a smaller part of the document.") }
+    let ui=fsd_cards(sheet.cards,plan,notes.dir,w,h)
+    if !ui.diagnostics.is_empty() { return fm_fail("Too many values to draw. Fold a branch with path@{ view: collapsed }, or show a smaller part of the document.") }
+    FmResult { ui:ui,title:title }
+}
+
+// ---- What to draw ----
+
+/// The value at a path. A repeated key means its first value.
+priv fn fsd_find(t:FsdTree,path:Vec<FsdStep>)->u64 {
+    let at=0u64
+    for step in path {
+        let next=FSD_NONE
+        for kid in t.all[at].kids {
+            if step.index==t.all[kid].index && (step.index!=FSD_NONE || t.all[kid].key==step.key) { next=kid; break }
+        }
+        if next==FSD_NONE { return next }
+        at=next
+    }
+    at
+}
+/// Paths and classes that name nothing are left out, as Mermaid does.
+priv fn fsd_apply(t:FsdTree,n:FsdNotes,mut sheet:FsdSheet) {
+    for op in [FsdOp.Class,FsdOp.Style,FsdOp.Fold] {
+        for m in n.marks {
+            if m.op!=op && !(op is .Fold && m.op is .Open) { continue }
+            let at=fsd_find(t,m.path)
+            if at==FSD_NONE { continue }
+            match m.op {
+                .Fold => { if at!=0 { sheet.fold[at]=1 } }
+                .Open => { sheet.fold[at]=2 }
+                .Style => { if !m.value.is_empty() { sheet.tone[at]=m.value.clone() } }
+                .Class => { for i in 0..n.names.len() { if n.names[i]==m.value && !n.tones[i].is_empty() { sheet.tone[at]=n.tones[i].clone() } } }
+            }
+        }
+    }
+}
+
+priv fn fsd_nested(v:FsdValue)->bool { v.kind is .Object | .Array && !v.kids.is_empty() }
+/// A list of nothing but objects and lists has no card. Each item does.
+priv fn fsd_spreads(t:FsdTree,v:FsdValue)->bool {
+    if !(v.kind is .Array) || v.kids.is_empty() { return false }
+    for kid in v.kids { if !fsd_nested(t.all[kid]) { return false } }
+    true
+}
+priv fn fsd_count(n:u64,one:str)->str { if n==1 { "$n $one" } else { "$n ${one}s" } }
+/// A string on one row, with breaks written as they are in JSON.
+priv fn fsd_shown(text:str)->str { fsd_safe(text.replace("\r","\\r").replace("\n","\\n").replace("\t","\\t")) }
+
+priv fn fsd_row(t:FsdTree,at:u64)->FsdRow {
+    let r=FsdRow { value:at }
+    let v=t.all[at]
+    let name=""
+    let of=at
+    if v.kind is .Alias {
+        of=v.target
+        // An alias of an alias can't be written, so one step is enough.
+        name="*${v.name}"
+        if fsd_nested(t.all[of]) { r.text=name; r.ink="violet"; r.target=of; return r }
+    }
+    let s=t.all[of]
+    match s.kind {
+        .Text => {
+            let text=s.text.trim_end().clone()
+            r.text=if s.lines { fsd_safe(text) } else { fsd_shown(s.text) }
+            if r.text.trim().is_empty() { r.text="\"${if s.lines { "" } else { r.text }}\""; r.ink="muted" }
+            if fsd_hex(s.text) { r.swatch=s.text.clone() }
+        }
+        .Number => { r.text=s.text.clone(); r.ink="accent" }
+        .Bool => { r.text=s.text.clone(); r.ink="positive" }
+        .Null | .Alias => { r.text="null"; r.ink="muted" }
+        .Object => { r.text=if s.kids.is_empty() { "{ }" } else { "{${fsd_count(s.kids.len(),"key")}}" }; r.ink="muted" }
+        .Array => { r.text=if s.kids.is_empty() { "[ ]" } else { "[${fsd_count(s.kids.len(),"item")}]" }; r.ink="muted" }
+    }
+    if !name.is_empty() { r.text="${r.text} ($name)" }
+    r
+}
+
+priv fn fsd_dotted(path:str,key:str)->str {
+    let plain=!key.is_empty() && !fsd_digit(key.byte(0))
+    for i in 0..key.len() { if !fsd_letter(key.byte(i)) && !fsd_digit(key.byte(i)) && key.byte(i)<128 && key.byte(i)!='-' { plain=false } }
+    if !plain { "$path[\"${fsd_shown(key)}\"]" } else if path=="$" { key.clone() } else { "$path.$key" }
+}
+
+/// Add the card for a value, and the cards its rows lead to.
+priv fn fsd_card(t:FsdTree,mut sheet:FsdSheet,at:u64,depth:u64,up:u64,row:u64,head:str,path:str,open:bool,stub:bool) {
+    let here=sheet.cards.len()
+    sheet.cards.push(FsdCard { value:at,depth:depth,up:up,row:row,head:head.clone(),path:path.clone(),tone:sheet.tone[at].clone(),stub:stub })
+    sheet.count+=3
+    if stub || sheet.count>FUD_MAX_NODES { return }
+    let v=t.all[at]
+    if !fsd_nested(v) {
+        let r=fsd_row(t,at)
+        r.tone=sheet.tone[at].clone()
+        sheet.cards[here].rows.push(move r)
+        return
+    }
+    let list=v.kind is .Array
+    let name=if head.is_empty() || at==0 { "$" } else { head.clone() }
+    for n in 0..v.kids.len() {
+        let kid=v.kids[n]
+        let r=fsd_row(t,kid)
+        r.key=if list { "$n" } else { fsd_shown(t.all[kid].key) }
+        if !fsd_nested(t.all[kid]) { r.tone=sheet.tone[kid].clone() }
+        sheet.count+=2
+        sheet.cards[here].rows.push(move r)
+        // Later rows can't be drawn once the budget is spent.
+        if sheet.count>FUD_MAX_NODES { return }
+        if !fsd_nested(t.all[kid]) { continue }
+        let label=if list { "$name[$n]" } else { fsd_shown(t.all[kid].key) }
+        let whole=if list { "$path[$n]" } else { fsd_dotted(path,t.all[kid].key) }
+        let spread=fsd_spreads(t,t.all[kid])
+        let wide=if spread { t.all[kid].kids.len() } else { 1u64 }
+        for k in 0..wide {
+            let to=if spread { t.all[kid].kids[k] } else { kid }
+            let keep=open || sheet.fold[at]==2 || sheet.fold[kid]==2 || sheet.fold[to]==2
+            let deep=sheet.limit!=FSD_NONE && depth+1>sheet.limit && !keep
+            let shut=sheet.fold[to]==1
+            if deep || sheet.fold[kid]==1 || shut && !spread { continue }
+            let next=sheet.cards.len()
+            let tail=if spread { "[$k]" } else { "" }
+            // A color on the list colors its items.
+            if spread && sheet.tone[to].is_empty() { sheet.tone[to]=sheet.tone[kid].clone() }
+            fsd_card(t,mut sheet,to,depth+1,here,n,"$label$tail","$whole$tail",keep,shut)
+            sheet.cards[here].rows[n].kids.push(next)
+            if sheet.count>FUD_MAX_NODES { return }
+        }
+        if sheet.cards[here].rows[n].kids.is_empty() { sheet.cards[here].rows[n].folded=true }
+    }
+}
+
+// ---- Arranging ----
+
+/// A diagram drawn small sets its words up to this much wider than measured.
+const FSD_SLACK:f64=1.08
+/// Fit a card's words. Outlines name the whole path.
+priv fn fsd_fit(mut c:FsdCard,keys:f64,values:f64,outline:bool) {
+    let head=if outline && c.up!=FSD_NONE { c.path.clone() } else { c.head.clone() }
+    if c.stub { head="▸ $head" }
+    c.top=0.0
+    c.title=FmbText {}
+    if !head.is_empty() {
+        c.title=fsd_wrap(head,13.0,(keys+values)/FSD_SLACK,2)
+        c.top=c.title.h+9.0
+    }
+    c.keys=0.0
+    let wide=0.0
+    let y=c.top
+    let port=false
+    for i in 0..c.rows.len() {
+        let folded=c.rows[i].folded
+        c.rows[i].k=if c.rows[i].key.is_empty() { FmbText {} } else { fsd_wrap(c.rows[i].key,FSD_ROW,keys,3) }
+        let gap=if c.rows[i].swatch.is_empty() { 0.0 } else { 17.0 }
+        c.rows[i].v=fsd_wrap(if folded { "▸ ${c.rows[i].text}" } else { c.rows[i].text.clone() },FSD_ROW,(values-gap)/FSD_SLACK,8)
+        c.keys=std.num.max(c.keys,c.rows[i].k.w)
+        wide=std.num.max(wide,c.rows[i].v.w*FSD_SLACK+gap)
+        port=port || !c.rows[i].kids.is_empty()
+        c.rows[i].y=y
+        c.rows[i].h=std.num.max(c.rows[i].k.h,c.rows[i].v.h)+6.0
+        y+=c.rows[i].h
+    }
+    let inner=c.keys+(if c.keys>0.0 { 16.0 } else { 0.0 })+wide+(if port { 8.0 } else { 0.0 })
+    c.w=std.num.max(92.0f64,std.num.max(inner,c.title.w*FSD_SLACK)+24.0).ceil()
+    c.h=y.ceil()
+}
+
+priv fn fsd_arrange(mut cards:Vec<FsdCard>,dir:str)->(FsdPlan,f64,f64) {
+    let down=dir=="TB" || dir=="BT"
+    let plan:FsdPlan=if down { .Down } else { .Across }
+    let w=0.0
+    let h=0.0
+    let done=false
+    for size in [(170.0f64,230.0f64),(140.0,170.0),(116.0,132.0)] {
+        for i in 0..cards.len() { fsd_fit(mut cards[i],size.0,size.1,false) }
+        let (wide,tall)=if down { fsd_down(mut cards) } else { fsd_across(mut cards) }
+        w=wide
+        h=tall
+        if w<=FSD_WIDE && h<=FSD_TALL { done=true; break }
+    }
+    if done {
+        for i in 0..cards.len() {
+            if dir=="RL" { cards[i].x=w-cards[i].x-cards[i].w }
+            if dir=="BT" { cards[i].y=h-cards[i].y-cards[i].h }
+        }
+    } else {
+        plan=.Outline
+        for columns in [1u64,2] {
+            let (wide,tall)=fsd_outline(mut cards,columns)
+            w=wide
+            h=tall
+            // Past a page or so, two columns read better than one.
+            if h<=900.0 { break }
+        }
+    }
+    if w<FSD_NARROW {
+        for i in 0..cards.len() { cards[i].x+=((FSD_NARROW-w)*0.5).floor() }
+        w=FSD_NARROW
+    }
+    (plan,w.ceil(),h.ceil())
+}
+
+/// Columns by depth. A branch starts level with the card it came from.
+priv fn fsd_across(mut cards:Vec<FsdCard>)->(f64,f64) {
+    let span:Vec<f64>=[]
+    let below:Vec<f64>=[]
+    let wide:Vec<f64>=[]
+    let next:Vec<f64>=[]
+    for _ in cards { span.push(0.0); below.push(0.0); next.push(0.0) }
+    for _ in 0..FSD_MAX_DEPTH+2 { wide.push(0.0) }
+    for step in 0..cards.len() {
+        let i=cards.len()-1-step
+        span[i]=std.num.max(cards[i].h,below[i])
+        wide[cards[i].depth]=std.num.max(wide[cards[i].depth],cards[i].w)
+        if i>0 { let up=cards[i].up; below[up]+=span[i]+(if below[up]>0.0 { 14.0 } else { 0.0 }) }
+    }
+    let left:Vec<f64>=[]
+    let x=20.0
+    for w in wide { left.push(x); if w>0.0 { x+=w+46.0 } }
+    for i in 0..cards.len() {
+        let y=20.0
+        if i>0 { let up=cards[i].up; y=next[up]; next[up]=y+span[i]+14.0 }
+        cards[i].x=left[cards[i].depth]
+        cards[i].y=y
+        next[i]=y
+    }
+    (x-46.0+20.0,span[0]+40.0)
+}
+
+/// Rows by depth, each card centered over its branch.
+priv fn fsd_down(mut cards:Vec<FsdCard>)->(f64,f64) {
+    let span:Vec<f64>=[]
+    let below:Vec<f64>=[]
+    let tall:Vec<f64>=[]
+    let next:Vec<f64>=[]
+    for _ in cards { span.push(0.0); below.push(0.0); next.push(0.0) }
+    for _ in 0..FSD_MAX_DEPTH+2 { tall.push(0.0) }
+    for step in 0..cards.len() {
+        let i=cards.len()-1-step
+        span[i]=std.num.max(cards[i].w,below[i])
+        tall[cards[i].depth]=std.num.max(tall[cards[i].depth],cards[i].h)
+        if i>0 { let up=cards[i].up; below[up]+=span[i]+(if below[up]>0.0 { 16.0 } else { 0.0 }) }
+    }
+    let top:Vec<f64>=[]
+    let y=20.0
+    for h in tall { top.push(y); if h>0.0 { y+=h+44.0 } }
+    for i in 0..cards.len() {
+        let x=20.0
+        if i>0 { let up=cards[i].up; x=next[up]; next[up]=x+span[i]+16.0 }
+        cards[i].x=x+(span[i]-cards[i].w)*0.5
+        cards[i].y=top[cards[i].depth]
+        next[i]=x+(span[i]-below[i])*0.5
+    }
+    (span[0]+40.0,y-44.0+20.0)
+}
+
+/// Cards below each other, indented by depth, in one or two columns.
+priv fn fsd_outline(mut cards:Vec<FsdCard>,columns:u64)->(f64,f64) {
+    let deepest=1u64
+    for c in cards { deepest=std.num.max(deepest,c.depth) }
+    let room=(FSD_WIDE-40.0-(columns-1).to_f64()*24.0)/columns.to_f64()
+    let step=std.num.min(20.0,room*0.28/deepest.to_f64())
+    let words=room-deepest.to_f64()*step-60.0
+    let total=0.0
+    let tallest=0.0
+    for i in 0..cards.len() {
+        fsd_fit(mut cards[i],words*0.4,words*0.6,true)
+        total+=cards[i].h+12.0
+        tallest=std.num.max(tallest,cards[i].h)
+    }
+    let limit=std.num.max(total/columns.to_f64(),tallest)
+    let column=0u64
+    let y=20.0f64
+    let w=0.0f64
+    let h=0.0f64
+    for i in 0..cards.len() {
+        if column+1<columns && y>20.0 && y-20.0+cards[i].h*0.5>limit { column+=1; y=20.0 }
+        cards[i].column=column
+        cards[i].x=20.0+column.to_f64()*(room+24.0)+cards[i].depth.to_f64()*step
+        cards[i].y=y
+        y+=cards[i].h+12.0
+        w=std.num.max(w,cards[i].x+cards[i].w+20.0)
+        h=std.num.max(h,y+8.0)
+    }
+    (w,h)
+}
+
+// ---- Drawing ----
+
+priv fn fsd_shade(depth:u64)->str { match depth%5 { 0 => "accent", 1 => "teal", 2 => "violet", 3 => "orange", _ => "green" } }
+/// Rounded at the top only, or everywhere for a header alone.
+priv fn fsd_cap(x:f64,y:f64,w:f64,h:f64,whole:bool)->str {
+    let r=x+w
+    let b=y+h
+    let k=8.0
+    if whole { return "M${fmb_xy(x,y+k)}Q${fmb_xy(x,y)},${fmb_xy(x+k,y)}L${fmb_xy(r-k,y)}Q${fmb_xy(r,y)},${fmb_xy(r,y+k)}L${fmb_xy(r,b-k)}Q${fmb_xy(r,b)},${fmb_xy(r-k,b)}L${fmb_xy(x+k,b)}Q${fmb_xy(x,b)},${fmb_xy(x,b-k)}Z" }
+    "M${fmb_xy(x,b)}L${fmb_xy(x,y+k)}Q${fmb_xy(x,y)},${fmb_xy(x+k,y)}L${fmb_xy(r-k,y)}Q${fmb_xy(r,y)},${fmb_xy(r,y+k)}L${fmb_xy(r,b)}Z"
+}
+priv fn fsd_ring(x:f64,y:f64,r:f64)->str { "M${fmb_xy(x-r,y)}A$r,$r,0,0,1,${fmb_xy(x+r,y)}A$r,$r,0,0,1,${fmb_xy(x-r,y)}Z" }
+
+priv fn fsd_cards(cards:Vec<FsdCard>,plan:FsdPlan,dir:str,w:f64,h:f64)->FolioComponent {
+    let ui=fm_canvas(w,h)
+    let links=["","","","",""]
+    let dots=""
+    let rules=""
+    let back=dir=="RL"
+    for i in 1..cards.len() {
+        let c=cards[i]
+        let p=cards[c.up]
+        let head=c.y+(if c.stub { c.h } else { c.top })*0.5
+        let row=p.y+p.rows[c.row].y+p.rows[c.row].h*0.5
+        let line=match plan {
+            .Across => if back { fmb_curve(p.x,row,c.x+c.w,head,false) } else { fmb_curve(p.x+p.w,row,c.x,head,false) }
+            .Down => if dir=="BT" { fmb_curve(p.x+p.w*0.5,p.y,c.x+c.w*0.5,c.y+c.h,true) } else { fmb_curve(p.x+p.w*0.5,p.y+p.h,c.x+c.w*0.5,c.y,true) }
+            // The next column starts with a full path instead of a link.
+            .Outline => if p.column!=c.column { "" } else {
+                let x=p.x+std.num.min(10.0,(c.x-p.x)*0.5)
+                let k=std.num.min(5.0,c.x-x)
+                "M${fmb_xy(x,p.y+p.h)}L${fmb_xy(x,head-k)}Q${fmb_xy(x,head)},${fmb_xy(x+k,head)}L${fmb_xy(c.x,head)}"
+            }
+        }
+        links[(c.depth%5)].push(line)
+    }
+    for k in 0..5u64 { fmb_path(mut ui,links[k],"stroke=${if plan is .Outline { "muted" } else { fsd_shade(k) }}/55 thick=1.5 cap=round") }
+    // Dashed lines lead from an alias to what it repeats.
+    let spots:Map<u64,u64>=Map.new<u64,u64>()
+    for i in 0..cards.len() {
+        spots.insert(cards[i].value,i)
+        // A list drawn item by item is found at its first item.
+        if i>0 && !spots.contains(cards[cards[i].up].rows[cards[i].row].value) { spots.insert(cards[cards[i].up].rows[cards[i].row].value,i) }
+    }
+    if !(plan is .Outline) {
+        for i in 0..cards.len() {
+            for r in cards[i].rows {
+                if r.target==FSD_NONE { continue }
+                let c=cards[spots.lookup(r.target) ?? continue]
+                let a=cards[i]
+                let y1=a.y+r.y+r.h*0.5
+                let y2=c.y+std.num.max(c.top,20.0)*0.5
+                // Leave by the side that faces the target. Cards in one column
+                // are joined around their right edges.
+                let before=c.x+c.w<a.x
+                let after=c.x>a.x+a.w
+                let x1=if before { a.x } else { a.x+a.w }
+                let x2=if after { c.x } else { c.x+c.w }
+                let out=if before { -26.0f64 } else { 26.0 }
+                let turn=if after { x2-26.0 } else { x2+26.0 }
+                fmb_path(mut ui,"M${fmb_xy(x1,y1)}C${fmb_xy(x1+out,y1)},${fmb_xy(turn,y2)},${fmb_xy(x2,y2)}","stroke=violet/70 thick=1.25 dash=4,3 arrow=end")
+            }
+        }
+    }
+    for c in cards {
+        let tone=if c.tone.is_empty() { fsd_shade(c.depth) } else { c.tone.clone() }
+        let edge=if c.tone.is_empty() { "stroke=$tone/50 thick=1" } else { "stroke=$tone thick=1.75" }
+        fmb_box(mut ui,c.x,c.y,c.w,c.h,"radius=8 fill=surface $edge")
+        if !c.tone.is_empty() { fmb_box(mut ui,c.x,c.y,c.w,c.h,"radius=8 fill=$tone/8") }
+        if c.top>0.0 {
+            fmb_path(mut ui,fsd_cap(c.x,c.y,c.w,if c.stub { c.h } else { c.top },c.stub),"fill=$tone/15")
+            fsd_left(mut ui,c.x+12.0,c.y+c.top*0.5,c.title.text,"size=13 weight=650 color=text")
+        }
+        for i in 0..c.rows.len() {
+            let r=c.rows[i]
+            let y=c.y+r.y
+            if i>0 { rules.push(fmb_segment(c.x+1.0,y,c.x+c.w-1.0,y)) }
+            if !r.tone.is_empty() { fmb_box(mut ui,c.x+3.0,y+2.0,c.w-6.0,r.h-4.0,"radius=4 fill=${r.tone}/18 stroke=${r.tone}/60 thick=1") }
+            fsd_left(mut ui,c.x+12.0,y+3.0+r.k.h*0.5,r.k.text,"size=12 weight=500 color=muted")
+            let x=c.x+12.0+c.keys+(if c.keys>0.0 { 16.0 } else { 0.0 })
+            if !r.swatch.is_empty() { fmb_box(mut ui,x,y+r.h*0.5-5.5,11.0,11.0,"radius=3 fill=${r.swatch} stroke=muted/50 thick=1"); x+=17.0 }
+            fsd_left(mut ui,x,y+3.0+r.v.h*0.5,r.v.text,"size=12 weight=${if r.ink=="text" { "500" } else { "600" }} color=${r.ink}")
+            if !r.kids.is_empty() && plan is .Across { dots.push(fsd_ring(if back { c.x } else { c.x+c.w },y+r.h*0.5,3.0)) }
+        }
+    }
+    fmb_path(mut ui,rules,"stroke=muted/18 thick=1")
+    fmb_path(mut ui,dots,"fill=surface stroke=muted thick=1.25")
+    ui
+}

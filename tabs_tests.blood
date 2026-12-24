@@ -1,0 +1,584 @@
+namespace scratch
+
+extern service TabTestMouse {
+    fn mouse_event(cls: u64, sel: u64, kind: u64, x: f64, y: f64, mods: u64, time: f64,
+                   window: u64, ctx: u64, number: u64, clicks: u64, pressure: f64) -> u64 = "objc_msgSend";
+    fn point(obj: u64, sel: u64, x: f64, y: f64, view: u64) -> Size = "objc_msgSend";
+}
+
+priv fn tabtest_note(text: str) -> Document {
+    Document { blocks: [Block { lang: "Text", text: text.clone() }] }
+}
+
+priv fn tabtest_names(d: Desk) -> Vec<str> {
+    let names: Vec<str> = []
+    for tab in d.tabs { names.push(tab.name.clone()) }
+    names
+}
+
+priv fn tabtest_mouse(d: Desk, kind: u64, x: f64, y: f64) -> u64 needs { Mac, TabTestMouse } {
+    let p = TabTestMouse.point(d.tab_paper, Mac.sel(c"convertPoint:toView:"), x, y, 0)
+    let num = get(d.window, c"windowNumber")
+    TabTestMouse.mouse_event(Mac.cls(c"NSEvent"),
+        Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+        kind, p.w, p.h, 0, 0.0, num, 0, 1, 1, 1.0)
+}
+
+priv fn tabtest_center(d: Desk, i: u64) -> (f64, f64) needs { Mac } {
+    let r = Mac.rect(d.tabs[i].root, Mac.sel(c"frame"))
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn tabtest_close_point(d: Desk, i: u64) -> (f64, f64) needs { Mac } {
+    let r = Mac.rect(d.tabs[i].root, Mac.sel(c"frame"))
+    let c = Mac.rect(d.tabs[i].close, Mac.sel(c"frame"))
+    (r.x + c.x + c.w * 0.5, r.y + c.y + c.h * 0.5)
+}
+
+priv fn tabtest_event(mut d: Desk, mut s: Session, kind: u64, x: f64, y: f64) -> bool needs { Mac, std.sys.Fs, TabTestMouse } {
+    let ev = tabtest_mouse(d, kind, x, y)
+    if ev == 0 { return false }
+    tab_event(mut d, mut s, ev)
+}
+
+priv fn tabtest_click_tab(mut d: Desk, mut s: Session, i: u64) -> bool needs { Mac, std.sys.Fs, TabTestMouse } {
+    let (x, y) = tabtest_center(d, i)
+    let down = tabtest_event(mut d, mut s, 1, x, y)
+    let up = tabtest_event(mut d, mut s, 2, x, y)
+    down && up
+}
+
+priv fn tabtest_drag_tab(mut d: Desk, mut s: Session, from: u64, to: u64) needs { Mac, std.sys.Fs, TabTestMouse } {
+    let (fx, fy) = tabtest_center(d, from)
+    let ev = tabtest_mouse(d, 1, fx, fy)
+    let _ = tab_event(mut d, mut s, ev)
+    let (tx, _ty) = tabtest_center(d, to)
+    let drag = tabtest_mouse(d, 6, tx, fy)
+    let _ = tab_event(mut d, mut s, drag)
+    let up = tabtest_mouse(d, 2, tx, fy)
+    let _ = tab_event(mut d, mut s, up)
+}
+
+priv fn tabtest_fixture(mut d: Desk, mut s: Session, base: str, names: Vec<str>) needs { Mac, std.sys.Fs } {
+    d.base = base.clone()
+    s.path = base.clone()
+    s.doc = blank()
+    s.loaded = true
+    s.dirty = false
+    for name in names {
+        if d.names.contains(name) { continue }
+        let _ = create_buffer(base, name, tabtest_note("$name content"))
+    }
+    reload_buffers(mut d)
+    let _ = ensure_tab(mut d, "Scratchpad")
+    reset_views(mut d, s.doc, 0, 0)
+}
+
+test "tab drag hit testing reorders live persists order and clicks switch" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        tabtest_fixture(mut d, mut s, "pad.json", ["A", "B", "C"])
+        let _ = switch_to(mut d, mut s, "A")
+        let _ = switch_to(mut d, mut s, "B")
+        let _ = switch_to(mut d, mut s, "C")
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C"]
+        assert d.name == "C"
+
+        // Mouse down only initializes hit testing; it must not change order.
+        let (cx, cy) = tabtest_center(d, 3)
+        let down = tabtest_mouse(d, 1, cx, cy)
+        assert tab_event(mut d, mut s, down)
+        assert d.tab_state.press == "C"
+        assert !d.tab_state.press_close
+        assert !d.tab_state.dragging
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C"]
+
+        // Dragging left over the first slot reorders immediately, before mouse up.
+        let (ax, _ay) = tabtest_center(d, 0)
+        let drag = tabtest_mouse(d, 6, ax, cy)
+        assert tab_event(mut d, mut s, drag)
+        assert d.tab_state.dragging
+        assert tabtest_names(d) == ["C", "Scratchpad", "A", "B"]
+        assert d.name == "C"
+
+        // Dropping persists the order in the existing bookmark.
+        let up = tabtest_mouse(d, 2, ax, cy)
+        assert tab_event(mut d, mut s, up)
+        assert !d.tab_state.dragging
+        assert d.name == "C"
+        let raw = std.sys.Fs.read_text("${d.base}.position") ?? ""
+        let mark: Bookmark = std.json.decode(raw) ?? Bookmark { name: "Scratchpad", index: 0, cursor: 0 }
+        assert mark.open == .Some(["C", "Scratchpad", "A", "B"])
+        assert mark.name == "C"
+
+        // A plain click on another tab still switches and loads its content.
+        assert tabtest_click_tab(mut d, mut s, 2)
+        assert d.name == "A"
+        assert s.doc.blocks[0].text == "A content"
+
+        // Clicking outside the tabs is not consumed.
+        let outside = tabtest_mouse(d, 1, 2.0, 2.0)
+        assert !tab_event(mut d, mut s, outside)
+        assert d.tab_state.press == ""
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "tab close button click closes without drag and reopens at original position" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        tabtest_fixture(mut d, mut s, "pad.json", ["A", "B", "C"])
+        let _ = switch_to(mut d, mut s, "A")
+        let _ = switch_to(mut d, mut s, "B")
+        let _ = switch_to(mut d, mut s, "C")
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C"]
+
+        let (bx, by) = tabtest_close_point(d, 2)
+        assert flag(d.tabs[2].close, c"isHidden")
+        pointer_moved(mut d, tabtest_mouse(d, 5, bx, by))
+        assert !flag(d.tabs[2].close, c"isHidden")
+        let down = tabtest_mouse(d, 1, bx, by)
+        assert tab_event(mut d, mut s, down)
+        assert d.tab_state.press == "B"
+        assert d.tab_state.press_close
+        let up = tabtest_mouse(d, 2, bx, by)
+        assert tab_event(mut d, mut s, up)
+        assert tabtest_names(d) == ["Scratchpad", "A", "C"]
+        assert d.tab_state.closed.len() == 1
+        assert d.tab_state.closed[0].name == "B"
+        assert d.tab_state.closed[0].index == 2
+
+        // Closing a non-active tab leaves the active buffer and its content alone.
+        assert d.name == "C"
+
+        reopen_tab(mut d, mut s)
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C"]
+        assert d.name == "B"
+        assert s.doc.blocks[0].text == "B content"
+        assert d.tab_state.closed.len() == 0
+
+        // The visible close control still reaches the same helper.
+        let _ = switch_to(mut d, mut s, "A")
+        assert tab_control(mut d, mut s, d.tabs[2].close)
+        assert tabtest_names(d) == ["Scratchpad", "A", "C"]
+        assert d.name == "A"
+        assert tab_control(mut d, mut s, d.tabs[1].select)
+        assert d.name == "A"
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "tab context actions close others and right with reopen order and unsaved state" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        tabtest_fixture(mut d, mut s, "pad.json", ["A", "B", "C", "D"])
+        let _ = switch_to(mut d, mut s, "A")
+        let _ = switch_to(mut d, mut s, "B")
+        let _ = switch_to(mut d, mut s, "C")
+        let _ = switch_to(mut d, mut s, "D")
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C", "D"]
+
+        let menu = tab_context_menu(d, 2)
+        assert get(menu, c"numberOfItems") == 5
+        let close_item = Mac.one(menu, Mac.sel(c"itemAtIndex:"), 0)
+        let others_item = Mac.one(menu, Mac.sel(c"itemAtIndex:"), 1)
+        let right_item = Mac.one(menu, Mac.sel(c"itemAtIndex:"), 2)
+        let reopen_item = Mac.one(menu, Mac.sel(c"itemAtIndex:"), 4)
+        assert get(close_item, c"tag") == 180
+        assert get(others_item, c"tag") == 181
+        assert get(right_item, c"tag") == 182
+        assert get(reopen_item, c"tag") == 183
+        assert flag(others_item, c"isEnabled")
+        assert flag(right_item, c"isEnabled")
+        assert !flag(reopen_item, c"isEnabled")
+        assert get(close_item, c"action") == Mac.sel(c"scratchAction:")
+
+        // Leave unsaved text in the active rightmost tab; closing other tabs
+        // targeting B must flush D before switching away from it.
+        set(d.panes[d.active].editor, c"insertText:", ns("unsaved "))
+        changed(mut d, mut s)
+        assert d.pending.is_some()
+        d.tab_state.context = "B"
+        tab_action(mut d, mut s, 181)
+        assert tabtest_names(d) == ["B"]
+        assert d.name == "B"
+        assert !s.dirty
+        let saved = std.sys.Fs.read_text(buffer_path(d.base, "D")) ?? ""
+        let doc: Document = std.json.decode(saved) ?? blank()
+        assert doc.blocks[0].text == "unsaved D content"
+        assert d.tab_state.closed.len() == 4
+
+        // Reopen restores every tab and its original position.
+        reopen_tab(mut d, mut s)
+        reopen_tab(mut d, mut s)
+        reopen_tab(mut d, mut s)
+        reopen_tab(mut d, mut s)
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C", "D"]
+        let _ = switch_to(mut d, mut s, "D")
+        assert s.doc.blocks[0].text == "unsaved D content"
+
+        // Close tabs to the right from A: B, C and D go away, active D switches to A.
+        d.tab_state.context = "A"
+        tab_action(mut d, mut s, 182)
+        assert tabtest_names(d) == ["Scratchpad", "A"]
+        assert d.name == "A"
+        assert d.tab_state.closed.len() == 3
+        reopen_tab(mut d, mut s)
+        reopen_tab(mut d, mut s)
+        reopen_tab(mut d, mut s)
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C", "D"]
+
+        // Close Tab is tag 180 and uses the context target.
+        d.tab_state.context = "C"
+        tab_action(mut d, mut s, 180)
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "D"]
+        assert d.tab_state.closed[0].name == "C"
+        assert d.tab_state.closed[0].index == 3
+
+        // Next/previous tab wrap across the open list.
+        let _ = switch_to(mut d, mut s, "A")
+        tab_action(mut d, mut s, 184)
+        assert d.name == "B"
+        tab_action(mut d, mut s, 185)
+        assert d.name == "A"
+        tab_action(mut d, mut s, 185)
+        assert d.name == "Scratchpad"
+        tab_action(mut d, mut s, 185)
+        assert d.name == "D"
+        tab_action(mut d, mut s, 184)
+        assert d.name == "Scratchpad"
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "last tab keeps scratchpad closes to scratchpad and failed saves block closing" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        tabtest_fixture(mut d, mut s, "pad.json", ["Work", "Other"])
+        let _ = ensure_tab(mut d, "Scratchpad")
+        reset_views(mut d, s.doc, 0, 0)
+
+        // The only Scratchpad tab cannot be closed.
+        assert d.tabs.len() == 1
+        close_tab(mut d, mut s, 0)
+        assert d.tabs.len() == 1
+        assert d.name == "Scratchpad"
+
+        // Close the last non-scratchpad tab -> Scratchpad becomes active.
+        let _ = switch_to(mut d, mut s, "Work")
+        assert tabtest_names(d) == ["Scratchpad", "Work"]
+        assert d.name == "Work"
+        close_tab(mut d, mut s, 1)
+        assert tabtest_names(d) == ["Scratchpad"]
+        assert d.name == "Scratchpad"
+        assert d.tab_state.closed[0].name == "Work"
+
+        // A sole non-scratchpad tab also falls back to Scratchpad.
+        let _ = switch_to(mut d, mut s, "Work")
+        assert tabtest_names(d) == ["Scratchpad", "Work"]
+        close_tab(mut d, mut s, 0)
+        assert tabtest_names(d) == ["Work"]
+        assert d.name == "Work"
+        close_tab(mut d, mut s, 0)
+        assert tabtest_names(d) == ["Scratchpad"]
+        assert d.name == "Scratchpad"
+
+        // Closing the active rightmost tab selects the previous tab.
+        let _ = switch_to(mut d, mut s, "Work")
+        let _ = switch_to(mut d, mut s, "Other")
+        assert tabtest_names(d) == ["Scratchpad", "Work", "Other"]
+        close_tab(mut d, mut s, 2)
+        assert tabtest_names(d) == ["Scratchpad", "Work"]
+        assert d.name == "Work"
+
+        // Closing an active tab flushes pending native edits before loading
+        // the fallback tab and stores the saved text on disk.
+        set(d.panes[d.active].editor, c"insertText:", ns("keep "))
+        changed(mut d, mut s)
+        close_tab(mut d, mut s, 1)
+        assert tabtest_names(d) == ["Scratchpad"]
+        assert d.name == "Scratchpad"
+        let saved = std.sys.Fs.read_text(buffer_path(d.base, "Work")) ?? ""
+        let doc: Document = std.json.decode(saved) ?? blank()
+        assert doc.blocks[0].text == "keep Work content"
+        reopen_tab(mut d, mut s)
+        assert tabtest_names(d) == ["Scratchpad", "Work"]
+        assert d.name == "Work"
+        assert s.doc.blocks[0].text == "keep Work content"
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "failed save keeps unsaved edits and refuses to close or switch tabs" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        std.sys.write_text("blocker", "not a directory")?
+        let d = build_desk()
+        d.base = "pad.json"
+        let s = Session { path: "blocker/bad.json", doc: tabtest_note("keep me"), loaded: true, dirty: true }
+        let _ = ensure_tab(mut d, "Scratchpad")
+        let _ = ensure_tab(mut d, "Work")
+        reset_views(mut d, s.doc, 0, 0)
+        d.name = "Work"
+        close_tab(mut d, mut s, 1)
+        assert tabtest_names(d) == ["Scratchpad", "Work"]
+        assert d.name == "Work"
+        assert s.dirty
+        assert s.doc.blocks[0].text == "keep me"
+        d.tab_state.context = "Scratchpad"
+        tab_action(mut d, mut s, 181)
+        assert tabtest_names(d) == ["Scratchpad", "Work"]
+        assert d.name == "Work"
+        assert s.dirty
+        assert s.doc.blocks[0].text == "keep me"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "reopen stack is bounded and skips buffers already open or missing" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        d.base = "pad.json"
+        s.path = "pad.json"
+        s.doc = blank()
+        s.loaded = true
+        std.sys.write_text("pad.json", std.json.encode(blank()))?
+        let names: Vec<str> = []
+        for i in 1..=11 {
+            let name = "N$i"
+            names.push(name.clone())
+            assert create_buffer("pad.json", name, tabtest_note("$name")) == ""
+        }
+        reload_buffers(mut d)
+        let _ = ensure_tab(mut d, "Scratchpad")
+        reset_views(mut d, s.doc, 0, 0)
+        for name in names { let _ = ensure_tab(mut d, name) }
+        assert d.tabs.len() == 12
+        for i in 1..=11u64 {
+            let name = "N$i"
+            let .Some(index) = tab_index(d, name) else { continue }
+            close_tab(mut d, mut s, index)
+        }
+        assert d.tabs.len() == 1
+        assert d.tab_state.closed.len() == 10
+        assert d.tab_state.closed[0].name == "N11"
+        assert d.tab_state.closed[9].name == "N2"
+        reopen_tab(mut d, mut s)
+        assert d.name == "N11"
+
+        // Remove the closed entry's buffer from the library to make sure
+        // missing entries are skipped and older entries remain reachable.
+        let moved = try {
+            std.sys.Fs.remove(buffer_path("pad.json", "N10"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert moved
+        reload_buffers(mut d)
+        let _ = d.tab_state.closed.insert(0, ClosedTab { name: "Gone", index: 0 }) ?? ()
+        reopen_tab(mut d, mut s)
+        assert d.name == "N9"
+        assert d.tabs.len() == 3
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "restore reads the bookmark order saved after dragging" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        tabtest_fixture(mut d, mut s, "pad.json", ["A", "B", "C"])
+        let _ = switch_to(mut d, mut s, "A")
+        let _ = switch_to(mut d, mut s, "B")
+        let _ = switch_to(mut d, mut s, "C")
+        tabtest_drag_tab(mut d, mut s, 3, 0)
+        assert tabtest_names(d) == ["C", "Scratchpad", "A", "B"]
+        assert d.name == "C"
+        call(d.window, c"close")
+        call(d.window, c"release")
+
+        let next = build_desk()
+        next.base = "pad.json"
+        reload_buffers(mut next)
+        let ns = Session { path: "pad.json", doc: blank() }
+        restore(mut next, mut ns)
+        assert tabtest_names(next) == ["C", "Scratchpad", "A", "B"]
+        assert next.name == "C"
+        assert ns.doc.blocks[0].text == "C content"
+        call(next.window, c"close")
+        call(next.window, c"release")
+    }
+}
+
+test "tab drag moves rightward across several slots and persists" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        tabtest_fixture(mut d, mut s, "pad.json", ["A", "B", "C"])
+        let _ = switch_to(mut d, mut s, "A")
+        let _ = switch_to(mut d, mut s, "B")
+        let _ = switch_to(mut d, mut s, "C")
+        assert tabtest_names(d) == ["Scratchpad", "A", "B", "C"]
+        tabtest_drag_tab(mut d, mut s, 0, 3)
+        assert tabtest_names(d) == ["A", "B", "C", "Scratchpad"]
+        assert d.name == "C"
+        let raw = std.sys.Fs.read_text("${d.base}.position") ?? ""
+        let mark: Bookmark = std.json.decode(raw) ?? Bookmark { name: "Scratchpad", index: 0, cursor: 0 }
+        assert mark.open == .Some(["A", "B", "C", "Scratchpad"])
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "tab widths shrink together, then whole tabs collapse around the open one" {
+    // Plenty of room keeps natural widths.
+    assert tab_fit([100.0, 198.0], [0], 400.0) == [100.0, 198.0]
+    // Only the long titles give up room, evenly.
+    assert tab_fit([100.0, 198.0, 198.0], [0], 437.0) == [100.0, 150.0, 150.0]
+    let many: Vec<f64> = Vec.filled(9, 180.0)
+    for active in 0..9u64 {
+        for width in [238.0f64, 300.0, 402.0, 538.0, 700.0, 1000.0] {
+            let fit = tab_fit(many, [active], width)
+            assert fit[active] >= TAB_FLOOR
+            let hidden = false
+            for w in fit { assert w == 0.0 || w >= TAB_FLOOR; if w == 0.0 { hidden = true } }
+            assert tab_strip_width(fit) + (if hidden { TAB_MORE } else { 0.0 }) <= width
+        }
+    }
+    assert tab_fit([], [0], 238.0).is_empty()
+}
+
+test "narrow windows show whole tabs and list the rest in a menu" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        let folder = "Nightfall exhibition and catalogue for the winter season"
+        let names = ["Printer quotes", "A rather long title about paper stock", "Shots", "Budget", "Guest list"]
+        let paths: Vec<str> = []
+        for name in names { paths.push("$folder/$name") }
+        tabtest_fixture(mut d, mut s, "pad.json", paths)
+        d.projects.loaded = true
+        d.projects.book.items = [Project { id: "p_night", folder: folder.clone() }]
+        for path in paths { assert switch_to(mut d, mut s, path) }
+        for active in ["p_night", ""] {
+            d.projects.book.active = active.clone()
+            for w in [620.0f64, 760.0, 849.0, 850.0, 900.0, 1130.0, 1600.0] {
+                Mac.size(d.window, Mac.sel(c"setContentSize:"), w, 600.0)
+                relayout_tabs(mut d)
+                let h = d.project_header
+                assert !flag(h.back, c"isHidden") && !flag(d.tab_scroll, c"isHidden")
+                assert flag(h.title, c"isHidden") == active.is_empty()
+                assert flag(d.logo, c"isHidden") != active.is_empty()
+                let strip = Mac.rect(d.tab_scroll, Mac.sel(c"frame"))
+                let lead = Mac.rect(if active.is_empty() { d.logo } else { h.title }, Mac.sel(c"frame"))
+                let back = Mac.rect(h.back, Mac.sel(c"frame"))
+                assert back.x + back.w <= lead.x && lead.x + lead.w <= strip.x
+                assert strip.x + strip.w <= Mac.rect(d.layout_button, Mac.sel(c"frame")).x
+                let edge = 0.0
+                let hidden: u64 = 0
+                for t in d.tabs {
+                    if flag(t.root, c"isHidden") { assert t.name != d.name; hidden += 1; continue }
+                    let r = Mac.rect(t.root, Mac.sel(c"frame"))
+                    assert r.x >= edge && r.w >= 100.0
+                    edge = r.x + r.w
+                }
+                assert flag(d.tab_more, c"isHidden") == (hidden == 0)
+                if hidden > 0 {
+                    let more = Mac.rect(d.tab_more, Mac.sel(c"frame"))
+                    assert more.x >= edge
+                    edge = more.x + more.w
+                    assert get(tab_overflow_menu(d), c"numberOfItems") == hidden && tab_hidden_names(d).len() == hidden
+                }
+                let add = Mac.rect(d.tab_add, Mac.sel(c"frame"))
+                assert add.x >= edge && add.x + add.w <= strip.w
+                if w == 620.0 { assert hidden > 0 }
+                if w == 1600.0 { assert hidden == 0 }
+            }
+        }
+        // Choosing from the menu brings that tab on screen.
+        Mac.size(d.window, Mac.sel(c"setContentSize:"), 620.0, 600.0)
+        relayout_tabs(mut d)
+        let waiting = tab_hidden_names(d)
+        let pick = waiting[waiting.len() - 1].clone()
+        tab_overflow_pick(mut d, mut s, waiting, waiting.len() - 1)
+        relayout_tabs(mut d)
+        assert d.name == pick && !tab_hidden_names(d).contains(pick)
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "a lone project tab stays in the strip and its menu protects Scratchpad" {
+    provide { Mac, std.sys.MemFs, TabTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        tabtest_fixture(mut d, mut s, "pad.json", ["Work"])
+        relayout_tabs(mut d)
+        // Without projects the compact title keeps its place and answers a right click.
+        assert flag(d.tab_scroll, c"isHidden") && !flag(d.buffers, c"isHidden")
+        let r = bounds(d.buffers)
+        let p = TabTestMouse.point(d.buffers, Mac.sel(c"convertPoint:toView:"), r.w * 0.5, r.h * 0.5, 0)
+        let ev = TabTestMouse.mouse_event(Mac.cls(c"NSEvent"),
+            Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            3, p.w, p.h, 0, 0.0, get(d.window, c"windowNumber"), 0, 1, 1, 1.0)
+        assert tab_title_hit(d, ev) == .Some(0)
+        let menu = tab_context_menu(d, 0)
+        assert !flag(Mac.one(menu, Mac.sel(c"itemWithTag:"), 180), c"isEnabled")
+        d.projects.book.items = [Project { id: "p_work", folder: "Field" }]
+        relayout_tabs(mut d)
+        assert !flag(d.tab_scroll, c"isHidden") && !flag(d.project_header.back, c"isHidden")
+        assert tab_title_hit(d, ev).is_none()
+        assert switch_to(mut d, mut s, "Work")
+        close_tab(mut d, mut s, 0)
+        assert tabtest_names(d) == ["Work"]
+        assert flag(Mac.one(tab_context_menu(d, 0), Mac.sel(c"itemWithTag:"), 180), c"isEnabled")
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

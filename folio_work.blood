@@ -1,0 +1,720 @@
+namespace scratch
+
+// Coordination ledger for `::show #assignments as work`. Everything here reads
+// document text and proposes text edits. The ledger records what someone wrote.
+// It never identifies a person, grants access or starts a worker.
+
+const FW_MAX_TASKS:u64 = 128
+const FW_LEDGER_HEAD:str = "| task | state | holder | until | basis | result | outcome | history |"
+const FW_LEDGER_RULE:str = "| --- | --- | --- | --- | --- | --- | --- | --- |"
+
+// ---- Source text ---------------------------------------------------------
+
+/// Physical lines without their endings, so line N matches other Folio origins.
+priv fn fw_lines(text:str)->Vec<str> {
+    let out:Vec<str> = []
+    for line in text.split("\n") {
+        if line.ends_with("\r") { out.push(line[0..line.len()-1].clone()) } else { out.push(line.clone()) }
+    }
+    out
+}
+priv fn fw_fenced(lines:Vec<str>)->Vec<bool> {
+    let out:Vec<bool> = []
+    let fence=MdFence {}
+    for line in lines {
+        let edge=md_fence_line(line,mut fence)
+        out.push(edge || fence.ch!=0)
+    }
+    out
+}
+priv fn fw_slug(text:str)->str {
+    let out=""
+    let gap=false
+    for i in 0..text.len() {
+        let b=md_lower(text.byte(i))
+        if (b>=97 && b<=122) || (b>=48 && b<=57) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap=false
+            std.text.push_byte(mut out,b)
+        } else { gap=true }
+    }
+    out
+}
+priv fn fw_heading(line:str)->u64 {
+    let n=0u64
+    while n<line.len() && line.byte(n)==35 { n+=1 }
+    if n==0 || n>6 || n>=line.len() || line.byte(n)!=32 { return 0 }
+    n
+}
+
+@derive(Copy)
+priv struct FwSpan { matches:u64 = 0, start:u64 = 0, end:u64 = 0 }
+/// Zero-based line range of a heading and its contents.
+priv fn fw_section(lines:Vec<str>,fenced:Vec<bool>,slug:str)->FwSpan {
+    let out=FwSpan {}
+    if slug.is_empty() { return out }
+    let level=0u64
+    for i in 0..lines.len() {
+        if fenced[i] { continue }
+        let n=fw_heading(lines[i])
+        if n==0 { continue }
+        if level>0 && n<=level { out.end=i; level=0 }
+        if fw_slug(lines[i][n..])==slug {
+            out.matches+=1
+            if out.matches==1 { out.start=i; out.end=lines.len(); level=n }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct FwCell { start:u64, end:u64 }
+/// Byte ranges between unescaped pipes. Empty unless the row has outer pipes.
+priv fn fw_cells(line:str)->Vec<FwCell> {
+    let bars:Vec<u64> = []
+    let i=0u64
+    while i<line.len() {
+        let b=line.byte(i)
+        if b==92 { i+=2; continue }
+        if b==124 { bars.push(i) }
+        i+=1
+    }
+    let out:Vec<FwCell> = []
+    if bars.len()<2 || !line[0..bars[0]].trim().is_empty() || !line[bars[bars.len()-1]+1..].trim().is_empty() { return out }
+    for n in 1..bars.len() { out.push(FwCell {start:bars[n-1]+1,end:bars[n]}) }
+    out
+}
+priv fn fw_values(line:str)->Vec<str> {
+    let out:Vec<str> = []
+    for cell in fw_cells(line) { out.push(line[cell.start..cell.end].trim().replace("\\|","|")) }
+    out
+}
+
+priv struct FwRow { line:u64, raw:str, cells:Vec<str> }
+priv struct FwTable {
+    header:Vec<str> = []
+    rows:Vec<FwRow> = []
+    last:u64 = 0
+    error:str = ""
+}
+priv fn fw_rule(cells:Vec<str>)->bool {
+    if cells.is_empty() { return false }
+    for cell in cells {
+        let dash=false
+        for i in 0..cell.len() {
+            if cell.byte(i)==45 { dash=true } else if cell.byte(i)!=58 { return false }
+        }
+        if !dash { return false }
+    }
+    true
+}
+/// First literal table in a section. Ragged rows are errors, never guesses.
+priv fn fw_table(lines:Vec<str>,fenced:Vec<bool>,span:FwSpan,required:Vec<str>)->FwTable {
+    let out=FwTable {}
+    let i=span.start+1
+    while i+1<span.end && (fenced[i] || fw_cells(lines[i]).is_empty() || !fw_rule(fw_values(lines[i+1]))) { i+=1 }
+    if i+1>=span.end { out.error="has no table"; return out }
+    for name in fw_values(lines[i]) {
+        let key=std.text.ascii_lower_str(name)
+        if out.header.contains(key) { out.error="repeats the column “${fw_plain(key)}”"; return out }
+        out.header.push(move key)
+    }
+    if fw_cells(lines[i+1]).len()!=out.header.len() { out.error="has a divider that does not match its columns"; return out }
+    for name in required {
+        if !out.header.contains(name) { out.error="needs a column named “$name”"; return out }
+    }
+    out.last=i+2
+    let at=i+2
+    while at<span.end && !lines[at].trim().is_empty() && lines[at].contains("|") {
+        let cells=fw_values(lines[at])
+        if cells.len()!=out.header.len() { out.error="has ${cells.len()} cells on line ${at+1}, expected ${out.header.len()}"; return out }
+        out.rows.push(FwRow {line:at+1,raw:lines[at].clone(),cells:move cells})
+        out.last=at+1
+        at+=1
+    }
+    out
+}
+priv fn fw_get(table:FwTable,row:FwRow,name:str)->str {
+    for i in 0..table.header.len() { if table.header[i]==name { return row.cells[i].clone() } }
+    ""
+}
+priv fn fw_escape_cell(text:str)->str {
+    text.replace("\r"," ").replace("\n"," ").replace("\\|","|").replace("|","\\|")
+}
+/// Replace named cells. Every byte outside those cells stays as written.
+priv fn fw_set(table:FwTable,row:FwRow,changes:Vec<(str,str)>)->str {
+    let cells=fw_cells(row.raw)
+    let out=""
+    let from=0u64
+    for i in 0..cells.len() {
+        for (name,value) in changes {
+            if table.header[i]!=name { continue }
+            out.push(row.raw[from..cells[i].start])
+            let safe=fw_escape_cell(value)
+            if safe.is_empty() { out.push(" ") } else { out.push(" $safe ") }
+            from=cells[i].end
+        }
+    }
+    out.push(row.raw[from..])
+    out
+}
+/// Authored text shown as plain words, whatever Markdown it spells.
+priv fn fw_plain(text:str)->str {
+    let out=""
+    let from=0u64
+    for i in 0..text.len() {
+        let b=text.byte(i)
+        if b==92 || b==96 || b==42 || b==95 || b==91 || b==93 || b==60 || b==126 {
+            out.push(text[from..i])
+            out.push("\\")
+            from=i
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+// ---- References and fingerprints -----------------------------------------
+
+/// Change detection only. This is not a signature.
+priv fn fw_print(text:str)->str {
+    let n=revision_hash_text(text)
+    let out=""
+    let shift=60u64
+    for _ in 0..16 {
+        let digit=((n>>shift)&15).to_u8()
+        std.text.push_byte(mut out,if digit<10 {48+digit} else {87+digit})
+        if shift>=4 { shift-=4 }
+    }
+    out
+}
+priv fn fw_block_print(b:Block)->str {
+    fw_print("${b.lang}\n${std.text.join(b.images.clone() ?? [],"\n")}\n${b.text}")
+}
+/// Commas inside a filter or string do not separate references.
+priv fn fw_list(text:str)->Vec<str> {
+    let out:Vec<str> = []
+    let from=0u64
+    let depth=0u64
+    let quoted=false
+    let i=0u64
+    while i<=text.len() {
+        let b=if i<text.len() {text.byte(i)} else {44}
+        if i==text.len() || (b==44 && !quoted && depth==0) {
+            let part=text[from..std.num.min(i,text.len())].trim()
+            if !part.is_empty() && !out.contains(part) { out.push(move part) }
+            from=std.num.min(i+1,text.len())
+        } else if quoted {
+            if b==92 && i+1<text.len() { i+=1 } else if b==34 { quoted=false }
+        } else if b==34 { quoted=true }
+        else if b==91 { depth+=1 }
+        else if b==93 && depth>0 { depth-=1 }
+        i+=1
+    }
+    out
+}
+
+priv struct FwInput {
+    key:str = ""      // @name or @name#slug
+    print:str = ""
+    block:u64 = 0
+    line:u64 = 1
+    found:bool = false
+    wrong:str = ""    // The reference itself needs correcting.
+    wait:str = ""     // The reference is fine but nothing answers it yet.
+}
+/// A filter still tracks its whole block, so a new row can never go unnoticed.
+priv fn fw_input(doc:Document,index:u64,ref:str)->FwInput {
+    let out=FwInput {}
+    let shown=fw_plain(ref)
+    let end=1u64
+    while end<ref.len() && linked_is_ident_part(ref.byte(end)) { end+=1 }
+    let name=if ref.starts_with("@") {ref[1..end].clone()} else {""}
+    let tail=if name.is_empty() {""} else {ref[end..].clone()}
+    let slug=if tail.starts_with("#") {tail[1..].clone()} else {""}
+    let filtered=tail.starts_with("[") && tail.ends_with("]")
+    if !linked_valid_alias(name) || (!tail.is_empty() && !filtered && (slug.is_empty() || fw_slug(slug)!=slug)) {
+        out.wrong="“$shown” is not a block reference"
+        return out
+    }
+    out.key=if slug.is_empty() {"@$name"} else {"@$name#$slug"}
+    let owner=linked_block_by_alias(doc,name)
+    let .Some(at)=owner else { out.wait="No block is named @${fw_plain(name)}"; return out }
+    if linked_alias_owner(doc,name,at).is_some() && fw_alias_count(doc,name)>1 { out.wait="More than one block is named @${fw_plain(name)}"; return out }
+    if at==index { out.wrong="An assignment cannot use the page that holds its ledger"; return out }
+    out.block=at
+    if slug.is_empty() { out.print=fw_block_print(doc.blocks[at]) }
+    else {
+        let lines=fw_lines(doc.blocks[at].text)
+        let span=fw_section(lines,fw_fenced(lines),slug)
+        if span.matches!=1 {
+            out.wait=if span.matches==0 {"$shown has no matching heading"} else {"$shown matches more than one heading"}
+            return out
+        }
+        let body=""
+        for i in span.start..span.end { body.push(lines[i]); body.push("\n") }
+        out.print=fw_print(body)
+        out.line=span.start+1
+    }
+    out.found=true
+    out
+}
+priv fn fw_alias_count(doc:Document,name:str)->u64 {
+    let n=0u64
+    for b in doc.blocks { if b.alias is .Some(alias) && alias==name { n+=1 } }
+    n
+}
+
+// ---- Tasks ---------------------------------------------------------------
+
+priv struct FwTask {
+    id:str
+    role:str
+    deliverable:str
+    line:u64
+    inputs:Vec<FwInput> = []
+    out_name:str = ""
+    output:FwInput = FwInput {}
+    after:Vec<str> = []
+    needs_at:Vec<u64> = []
+    contract:str = ""
+    entry:Option<u64> = .None   // Row in the ledger table.
+    stored:str = ""             // Empty without an entry.
+    wrong:Vec<str> = []
+    waits:Vec<str> = []
+    conflicts:Vec<str> = []
+    changes:Vec<str> = []
+    basis:str = ""
+    state:str = ""
+}
+priv fn fw_id(id:str)->bool {
+    if id.is_empty() || id.len()>64 || !linked_is_ident_start(id.byte(0)) { return false }
+    for i in 0..id.len() { if !linked_is_ident_part(id.byte(i)) && id.byte(i)!=45 { return false } }
+    true
+}
+priv fn fw_find(tasks:Vec<FwTask>,id:str)->Option<u64> {
+    for i in 0..tasks.len() { if tasks[i].id==id { return .Some(i) } }
+    .None
+}
+priv fn fw_add(mut list:Vec<str>,move text:str) { if !list.contains(text) { list.push(move text) } }
+
+priv fn fw_tasks(doc:Document,index:u64,table:FwTable)->Vec<FwTask> {
+    let tasks:Vec<FwTask> = []
+    let known:Map<str,FwInput> = Map.new()
+    for row in table.rows {
+        if tasks.len()>=FW_MAX_TASKS { break }
+        let t=FwTask {id:fw_get(table,row,"id"),role:fw_get(table,row,"role"),deliverable:fw_get(table,row,"deliverable"),line:row.line}
+        let reads=fw_get(table,row,"reads")
+        let output=fw_get(table,row,"output")
+        let after=fw_get(table,row,"after")
+        let terms:Vec<str> = [t.role.clone(),reads.clone(),output.clone(),after.clone(),t.deliverable.clone()]
+        t.contract=fw_print(std.json.encode(terms))
+        if !fw_id(t.id) { t.wrong.push("Give this assignment an ID of letters, digits, hyphens or underscores") }
+        if t.deliverable.is_empty() { t.wrong.push("Describe the deliverable") }
+        for ref in fw_list(reads) {
+            if !known.contains(ref) { known.insert(ref.clone(),fw_input(doc,index,ref)) }
+            let input=known.lookup(ref) ?? FwInput {}
+            if !input.wrong.is_empty() { fw_add(mut t.wrong,input.wrong.clone()); continue }
+            let seen=false
+            for old in t.inputs { if old.key==input.key { seen=true } }
+            if !seen { t.inputs.push(move input) }
+        }
+        if !output.is_empty() {
+            t.output=fw_input(doc,index,output)
+            if t.output.wrong.is_empty() && t.output.key!=output { t.output.wrong="The output must be one whole block, such as @report" }
+            if t.output.key.contains("#") { t.output.wrong="The output must be one whole block, such as @report" }
+            if !t.output.wrong.is_empty() { fw_add(mut t.wrong,t.output.wrong.clone()) }
+            t.out_name=t.output.key.clone()
+        }
+        t.after=fw_list(after)
+        tasks.push(move t)
+    }
+    for i in 0..tasks.len() {
+        for j in 0..tasks.len() {
+            if i!=j && tasks[i].id==tasks[j].id && !tasks[i].id.is_empty() { fw_add(mut tasks[i].wrong,"Another assignment uses the ID ${fw_plain(tasks[i].id)}") }
+        }
+        let links:Vec<u64> = []
+        let missing:Vec<str> = []
+        for id in tasks[i].after {
+            if fw_find(tasks,id) is .Some(at) { links.push(at) } else { missing.push("No assignment is called “${fw_plain(id)}”") }
+        }
+        tasks[i].needs_at=move links
+        for text in missing { fw_add(mut tasks[i].wrong,text.clone()) }
+    }
+    tasks
+}
+
+/// Prerequisites come first in `order`. Every task on a found cycle is wrong.
+priv fn fw_visit(mut tasks:Vec<FwTask>,at:u64,mut seen:Vec<u8>,mut path:Vec<u64>,mut order:Vec<u64>,mut issues:Vec<str>) {
+    if seen[at]==2 { return }
+    if seen[at]==1 {
+        let from=0u64
+        while path[from]!=at { from+=1 }
+        let names:Vec<str> = []
+        for i in from..path.len() { names.push(fw_plain(tasks[path[i]].id)) }
+        names.push(fw_plain(tasks[at].id))
+        let text="Prerequisites form a loop: ${std.text.join(names," → ")}"
+        for i in from..path.len() { let hit=path[i]; fw_add(mut tasks[hit].wrong,text.clone()) }
+        fw_add(mut issues,move text)
+        return
+    }
+    seen[at]=1
+    path.push(at)
+    let links=tasks[at].needs_at.clone()
+    for next in links { fw_visit(mut tasks,next,mut seen,mut path,mut order,mut issues) }
+    let _=path.pop() ?? 0
+    seen[at]=2
+    order.push(at)
+}
+/// reach[a][b] means a waits for b, directly or through others.
+priv fn fw_reach(tasks:Vec<FwTask>,order:Vec<u64>)->Vec<Vec<bool>> {
+    let reach:Vec<Vec<bool>> = []
+    for _ in 0..tasks.len() {
+        let row:Vec<bool> = []
+        for _ in 0..tasks.len() { row.push(false) }
+        reach.push(move row)
+    }
+    for at in order {
+        for b in tasks[at].needs_at {
+            reach[at][b]=true
+            for c in 0..tasks.len() { if reach[b][c] { reach[at][c]=true } }
+        }
+    }
+    reach
+}
+priv fn fw_open(t:FwTask)->bool { t.stored=="" || t.stored=="open" }
+/// A later assignment that has begun revising this block explains its changes.
+priv fn fw_handed_on(tasks:Vec<FwTask>,reach:Vec<Vec<bool>>,at:u64,block:u64)->bool {
+    for i in 0..tasks.len() {
+        if i!=at && reach[i][at] && !reach[at][i] && tasks[i].output.found && tasks[i].output.block==block && !fw_open(tasks[i]) { return true }
+    }
+    false
+}
+
+// ---- Ledger --------------------------------------------------------------
+
+priv fn fw_entry_value(ledger:FwTable,t:FwTask,name:str)->str {
+    if t.entry is .Some(at) { return fw_get(ledger,ledger.rows[at],name) }
+    ""
+}
+priv fn fw_attach(mut tasks:Vec<FwTask>,ledger:FwTable) {
+    for i in 0..ledger.rows.len() {
+        let row=ledger.rows[i]
+        let .Some(at)=fw_find(tasks,fw_get(ledger,row,"task")) else { continue }
+        if tasks[at].entry.is_some() { fw_add(mut tasks[at].wrong,"The ledger lists this assignment twice"); continue }
+        tasks[at].entry=.Some(i)
+        let state=fw_get(ledger,row,"state")
+        let outcome=fw_get(ledger,row,"outcome")
+        if state!="open" && state!="reserved" && state!="review" && state!="settled" { fw_add(mut tasks[at].wrong,"The ledger state must be open, reserved, review or settled") }
+        else if state=="settled" && outcome!="accepted" && outcome!="declined" { fw_add(mut tasks[at].wrong,"A settled assignment needs the outcome accepted or declined") }
+        tasks[at].stored=move state
+    }
+}
+priv fn fw_pairs(basis:str)->Vec<(str,str)> {
+    let out:Vec<(str,str)> = []
+    for part in basis.split(" ") {
+        let at=std.text.rfind(part,"=") ?? continue
+        out.push((part[0..at].clone(),part[at+1..].clone()))
+    }
+    out
+}
+priv fn fw_change_name(key:str)->str {
+    if key=="task" { return "the assignment" }
+    if key.starts_with("after:") { return "the outcome of ${fw_plain(key[6..])}" }
+    fw_plain(key)
+}
+priv fn fw_evaluate(mut tasks:Vec<FwTask>,order:Vec<u64>,reach:Vec<Vec<bool>>,ledger:FwTable) {
+    for at in order {
+        let waits:Vec<str> = []
+        let conflicts:Vec<str> = []
+        let changes:Vec<str> = []
+        let basis="task=${tasks[at].contract}"
+        let skipped:Vec<str> = []
+        for input in tasks[at].inputs {
+            if !input.found { fw_add(mut waits,input.wait.clone()); continue }
+            // Its own output changes as it works.
+            if tasks[at].output.found && input.block==tasks[at].output.block { continue }
+            if fw_handed_on(tasks,reach,at,input.block) { skipped.push(input.key.clone()) }
+            basis.push(" ${input.key}=${input.print}")
+        }
+        if !tasks[at].out_name.is_empty() && !tasks[at].output.found && !tasks[at].output.wait.is_empty() { fw_add(mut waits,tasks[at].output.wait.clone()) }
+        for need in tasks[at].needs_at {
+            let id=fw_plain(tasks[need].id)
+            if tasks[need].state!="settled" {
+                fw_add(mut waits,if tasks[need].state=="stale" {"$id needs another look"} else {"$id is not settled"})
+                continue
+            }
+            let settled=fw_print("${fw_entry_value(ledger,tasks[need],"outcome")}\n${fw_entry_value(ledger,tasks[need],"result")}")
+            basis.push(" after:${tasks[need].id}=$settled")
+        }
+        for i in 0..tasks.len() {
+            if i!=at && tasks[at].output.found && tasks[i].output.found && tasks[i].output.block==tasks[at].output.block && (tasks[i].stored=="reserved" || tasks[i].stored=="review") {
+                conflicts.push("${fw_plain(tasks[i].id)} already holds ${fw_plain(tasks[at].out_name)}")
+            }
+        }
+        let stored=tasks[at].stored.clone()
+        if !fw_open(tasks[at]) {
+            let was=fw_pairs(fw_entry_value(ledger,tasks[at],"basis"))
+            let now=fw_pairs(basis)
+            if was.is_empty() { changes.push("no basis was recorded") }
+            else {
+                for (key,print) in now {
+                    let same=skipped.contains(key)
+                    for (old,before) in was { if old==key && before==print { same=true } }
+                    if !same { changes.push("${fw_change_name(key)} changed") }
+                }
+                for (old,_) in was {
+                    let kept=false
+                    for (key,_) in now { if key==old { kept=true } }
+                    // Missing sources and unsettled prerequisites explain themselves.
+                    if !kept && waits.is_empty() { changes.push("${fw_change_name(old)} is no longer an input") }
+                }
+            }
+            if stored!="reserved" && waits.is_empty() && fw_result(tasks[at])!=fw_entry_value(ledger,tasks[at],"result") && !fw_handed_on(tasks,reach,at,tasks[at].output.block) {
+                changes.push("${if tasks[at].out_name.is_empty() {"the recorded result"} else {fw_plain(tasks[at].out_name)}} changed after submission")
+            }
+        }
+        tasks[at].state=if !tasks[at].wrong.is_empty() { "invalid" }
+            else if fw_open(tasks[at]) { if waits.is_empty() && conflicts.is_empty() {"ready"} else {"blocked"} }
+            else if !waits.is_empty() || !changes.is_empty() { "stale" }
+            else { move stored }
+        tasks[at].basis=move basis
+        tasks[at].waits=move waits
+        tasks[at].conflicts=move conflicts
+        tasks[at].changes=move changes
+    }
+}
+priv fn fw_result(t:FwTask)->str {
+    if t.out_name.is_empty() { "none" } else { t.output.print.clone() }
+}
+
+// ---- Page ----------------------------------------------------------------
+
+priv fn fw_row(mut page:FolioPage,mut rows:u64,text:str)->u64 {
+    if rows>0 { page.text.push("\n") }
+    page.text.push(text)
+    rows+=1
+    rows
+}
+/// Offer a jump only where the label is the first match in its row.
+priv fn fw_jump(mut page:FolioPage,row:u64,rendered:str,label:str,block:u64,line:u64) {
+    let at=rendered.find(label) ?? return
+    let end=at+label.len()
+    if end<rendered.len() && (linked_is_ident_part(rendered.byte(end)) || rendered.byte(end)==35 || rendered.byte(end)==45) { return }
+    page.actions.push(FolioAction {row,label:label.clone(),kind:"jump",block,line})
+}
+priv struct FwEdit { label:str, changes:Vec<(str,str)>, detail:str = "" }
+priv fn fw_past(ledger:FwTable,t:FwTask,note:str)->str {
+    let old=fw_entry_value(ledger,t,"history")
+    let outcome=if note.is_empty() {fw_entry_value(ledger,t,"outcome")} else {note.clone()}
+    let result=fw_entry_value(ledger,t,"result")
+    if outcome.is_empty() { return old }
+    let line="$outcome $result".trim()
+    if old.is_empty() { line } else { "$old; $line" }
+}
+/// The next edits a reader may make. Gated steps are left out, not disabled.
+priv fn fw_edits(ledger:FwTable,t:FwTask,filled:bool)->Vec<FwEdit> {
+    let out:Vec<FwEdit> = []
+    if t.state=="invalid" || t.state=="blocked" || t.entry.is_none() { return out }
+    let current=t.waits.is_empty() && t.conflicts.is_empty()
+    let result=fw_result(t)
+    let clear:Vec<(str,str)> = [("state","open"),("holder",""),("until",""),("basis",""),("result",""),("outcome","")]
+    if t.state=="ready" {
+        let holder=fw_entry_value(ledger,t,"holder")
+        if holder.is_empty() { holder=t.role.clone() }
+        out.push(FwEdit {label:"Reserve task",changes:[("state","reserved"),("holder",move holder),("basis",t.basis.clone()),("result",""),("outcome","")],detail:"Record the current inputs and hold the output"})
+        return out
+    }
+    if t.stored=="reserved" {
+        if t.state=="reserved" && current && filled { out.push(FwEdit {label:"Submit for review",changes:[("state","review"),("result",move result),("outcome","")],detail:"Record the output as it is now"}) }
+        if t.state=="stale" && current { out.push(FwEdit {label:"Use current inputs",changes:[("basis",t.basis.clone())],detail:"Continue from the changed inputs"}) }
+        out.push(FwEdit {label:"Release task",changes:move clear,detail:"Give up the reservation"})
+        return out
+    }
+    if t.stored=="review" {
+        if t.state=="review" && current {
+            out.push(FwEdit {label:"Accept result",changes:[("state","settled"),("outcome","accepted")],detail:"Settle the assignment and keep its result"})
+            out.push(FwEdit {label:"Decline result",changes:[("state","settled"),("outcome","declined")],detail:"Settle the question without adopting the result"})
+            out.push(FwEdit {label:"Request changes",changes:[("state","reserved"),("history",fw_past(ledger,t,"changes requested")),("outcome","changes requested"),("result","")],detail:"Return the work to its holder"})
+        } else if t.state=="stale" && current {
+            out.push(FwEdit {label:"Return to work",changes:[("state","reserved"),("history",fw_past(ledger,t,"superseded")),("basis",t.basis.clone()),("result",""),("outcome","")],detail:"Check the result against the current inputs"})
+        }
+        clear.push(("history",fw_past(ledger,t,"withdrawn")))
+        out.push(FwEdit {label:"Withdraw submission",changes:move clear,detail:"Open the assignment again"})
+        return out
+    }
+    if t.state=="stale" && current && filled {
+        out.push(FwEdit {label:"Confirm result",changes:[("basis",t.basis.clone()),("result",move result),("history",fw_past(ledger,t,""))],detail:"Keep the outcome after checking what changed"})
+    }
+    clear.push(("history",fw_past(ledger,t,"")))
+    out.push(FwEdit {label:"Reopen task",changes:move clear,detail:"Keep the old outcome in the history and start again"})
+    out
+}
+priv fn fw_state_name(ledger:FwTable,t:FwTask)->str {
+    if t.state=="settled" { return if fw_entry_value(ledger,t,"outcome")=="declined" {"Settled, declined"} else {"Settled, accepted"} }
+    if t.state=="invalid" { "Needs correction" }
+    else if t.state=="ready" { "Ready" }
+    else if t.state=="blocked" { "Blocked" }
+    else if t.state=="reserved" { if fw_entry_value(ledger,t,"outcome")=="changes requested" {"Changes requested"} else {"Reserved"} }
+    else if t.state=="review" { "In review" }
+    else { "Stale" }
+}
+priv fn fw_summary(tasks:Vec<FwTask>)->str {
+    let out="${tasks.len()} ${if tasks.len()==1 {"assignment"} else {"assignments"}}"
+    for (state,name) in [("invalid","to correct"),("stale","stale"),("review","in review"),("ready","ready"),("reserved","reserved"),("blocked","blocked"),("settled","settled")] {
+        let n=0u64
+        for t in tasks { if t.state==state { n+=1 } }
+        if n>0 { out.push(" · $n $name") }
+    }
+    out
+}
+priv fn fw_fail(move text:str)->FolioPage { FolioPage {text:text.clone(),diagnostics:[move text]} }
+
+/// Pure projection of one Folio block's work queue. Empty when it has none.
+priv fn folio_work(doc:Document,index:u64)->FolioPage {
+    let page=FolioPage {}
+    if index>=doc.blocks.len() { return page }
+    let source=doc.blocks[index].text.clone()
+    let lines=fw_lines(source)
+    let fenced=fw_fenced(lines)
+    let slug=""
+    let show=0u64
+    for i in 0..lines.len() {
+        if fenced[i] || !lines[i].starts_with("::show") { continue }
+        let name=fw_show_slug(lines[i]) ?? continue
+        if show==0 { slug=name; show=i+1 }
+        else { fw_add(mut page.diagnostics,"Only the first work queue on a page is shown") }
+    }
+    if show==0 { return page }
+    let span=fw_section(lines,fenced,slug)
+    if span.matches!=1 { return fw_fail(if span.matches==0 {"No heading matches #${fw_plain(slug)}"} else {"More than one heading matches #${fw_plain(slug)}"}) }
+    let table=fw_table(lines,fenced,span,["id","role","reads","output","after","deliverable"])
+    if !table.error.is_empty() { return fw_fail("The #${fw_plain(slug)} section ${table.error}") }
+    if table.rows.is_empty() { return fw_fail("Add an assignment to the table") }
+    if table.rows.len()>FW_MAX_TASKS { return fw_fail("A work queue holds at most $FW_MAX_TASKS assignments") }
+
+    let tasks=fw_tasks(doc,index,table)
+    let ledger=FwTable {}
+    let started=false
+    let area=fw_section(lines,fenced,"$slug-ledger")
+    if area.matches>0 {
+        let found=if area.matches>1 { FwTable {error:"appears more than once"} } else { fw_table(lines,fenced,area,["task","state","holder","until","basis","result","outcome","history"]) }
+        if !found.error.is_empty() { return fw_fail("The #${fw_plain(slug)}-ledger section ${found.error}") }
+        ledger=move found
+        started=true
+    }
+    fw_attach(mut tasks,ledger)
+    let seen:Vec<u8> = []
+    for _ in 0..tasks.len() { seen.push(0) }
+    let order:Vec<u64> = []
+    let path:Vec<u64> = []
+    for i in 0..tasks.len() { fw_visit(mut tasks,i,mut seen,mut path,mut order,mut page.diagnostics) }
+    let reach=fw_reach(tasks,order)
+    fw_evaluate(mut tasks,order,reach,ledger)
+    for i in 0..tasks.len() {
+        for text in tasks[i].wrong { if !text.starts_with("Prerequisites") { fw_add(mut page.diagnostics,"Line ${tasks[i].line}: $text") } }
+        for j in 0..tasks.len() {
+            if i==j || reach[i][j] || reach[j][i] || !tasks[j].output.found { continue }
+            for input in tasks[i].inputs {
+                if input.found && input.block==tasks[j].output.block { fw_add(mut page.diagnostics,"${fw_plain(tasks[i].id)} reads ${fw_plain(input.key)}, which ${fw_plain(tasks[j].id)} writes, without waiting for it") }
+            }
+        }
+    }
+
+    let nl=if source.contains("\r\n") {"\r\n"} else {"\n"}
+    let rows=0u64
+    rows=fw_row(mut page,mut rows,fw_summary(tasks))
+    rows=fw_row(mut page,mut rows,"")
+    if !started {
+        let sound=true
+        let body="## ${lines[span.start][fw_heading(lines[span.start])..].trim()} ledger$nl$nl$FW_LEDGER_HEAD$nl$FW_LEDGER_RULE"
+        for i in 0..tasks.len() {
+            if !fw_id(tasks[i].id) || (fw_find(tasks,tasks[i].id) ?? i)!=i { sound=false }
+            body.push("$nl| ${tasks[i].id} | open | | | | | | |")
+        }
+        if sound {
+            // The ledger closes the line it extends, so one edit and one undo cover it.
+            let before=lines[show-1].clone()
+            rows=fw_row(mut page,mut rows,"- Start ledger")
+            page.actions.push(FolioAction {row:rows,label:"Start ledger",kind:"replace",block:index,line:show,after:"$before$nl$nl$body",before:move before,detail:"Add a ledger table below this queue"})
+        } else { rows=fw_row(mut page,mut rows,"Correct the assignment IDs to start a ledger.") }
+        rows=fw_row(mut page,mut rows,"")
+    }
+    for t in tasks {
+        let head="- **${fw_plain(if t.id.is_empty() {"Untitled"} else {t.id})}** · ${fw_state_name(ledger,t)}"
+        if !t.role.is_empty() { head.push(" · ${fw_plain(t.role)}") }
+        rows=fw_row(mut page,mut rows,head)
+        page.actions.push(FolioAction {row:rows,label:if t.id.is_empty() {"Untitled"} else {t.id.clone()},kind:"jump",block:index,line:t.line})
+        if !t.deliverable.is_empty() { rows=fw_row(mut page,mut rows,"  - ${fw_plain(t.deliverable)}") }
+        let flow=""
+        let plain=""
+        for input in t.inputs {
+            plain.push(if plain.is_empty() {"Reads "} else {", "})
+            plain.push(input.key)
+        }
+        if !t.out_name.is_empty() {
+            plain.push(if plain.is_empty() {"Writes "} else {" · Writes "})
+            plain.push(t.out_name)
+        }
+        if !plain.is_empty() {
+            flow.push(fw_plain(plain))
+            rows=fw_row(mut page,mut rows,"  - $flow")
+            let linked:Vec<str> = []
+            for input in t.inputs { if input.found { fw_jump(mut page,rows,plain,input.key,input.block,input.line); linked.push(input.key.clone()) } }
+            if t.output.found && !linked.contains(t.out_name) { fw_jump(mut page,rows,plain,t.out_name,t.output.block,1) }
+        }
+        let why:Vec<str> = []
+        for text in t.wrong { why.push(text.clone()) }
+        for text in t.changes { why.push(text.clone()) }
+        for text in t.waits { why.push(text.clone()) }
+        for text in t.conflicts { if t.stored!="settled" { why.push(text.clone()) } }
+        let filled=t.out_name.is_empty() || (t.output.found && !doc.blocks[t.output.block].text.trim().is_empty())
+        if t.state=="reserved" && !filled { why.push("${fw_plain(t.out_name)} is empty") }
+        if !why.is_empty() { rows=fw_row(mut page,mut rows,"  - ${std.text.join(why,". ")}.") }
+        let holder=fw_entry_value(ledger,t,"holder")
+        let until=fw_entry_value(ledger,t,"until")
+        if !fw_open(t) && !holder.is_empty() {
+            rows=fw_row(mut page,mut rows,"  - Held as ${fw_plain(holder)}${if until.is_empty() {""} else {" until ${fw_plain(until)}, not enforced"}}")
+        }
+        let past=fw_entry_value(ledger,t,"history")
+        if !past.is_empty() { rows=fw_row(mut page,mut rows,"  - Earlier: ${fw_plain(past)}") }
+        if started && t.entry.is_none() && fw_id(t.id) && t.wrong.is_empty() {
+            let before=lines[ledger.last-1].clone()
+            rows=fw_row(mut page,mut rows,"  - Add to ledger")
+            let fresh="|"
+            for name in ledger.header { fresh.push(if name=="task" {" ${t.id} |"} else if name=="state" {" open |"} else {" |"}) }
+            page.actions.push(FolioAction {row:rows,label:"Add to ledger",kind:"replace",block:index,line:ledger.last,after:"$before$nl$fresh",before:move before,detail:"Add an open row for this assignment"})
+        }
+        if t.entry is .Some(entry) {
+            let edits=fw_edits(ledger,t,filled)
+            let labels:Vec<str> = []
+            for edit in edits { labels.push(edit.label.clone()) }
+            if !labels.is_empty() { rows=fw_row(mut page,mut rows,"  - ${std.text.join(labels," · ")}") }
+            let origin=ledger.rows[entry]
+            for edit in edits {
+                page.actions.push(FolioAction {row:rows,label:edit.label.clone(),kind:"replace",block:index,line:origin.line,before:origin.raw.clone(),after:fw_set(ledger,origin,edit.changes),detail:edit.detail.clone()})
+            }
+        }
+    }
+    for row in ledger.rows {
+        let id=fw_get(ledger,row,"task")
+        if fw_find(tasks,id).is_some() { continue }
+        fw_add(mut page.diagnostics,"Line ${row.line}: the ledger keeps “${fw_plain(id)}”, which has no assignment")
+        let label=if id.is_empty() {"Untitled"} else {id.clone()}
+        rows=fw_row(mut page,mut rows,"- **${fw_plain(label)}** · Orphaned · ${fw_plain(fw_get(ledger,row,"state"))}")
+        page.actions.push(FolioAction {row:rows,label:move label,kind:"jump",block:index,line:row.line})
+    }
+    if started {
+        rows=fw_row(mut page,mut rows,"")
+        rows=fw_row(mut page,mut rows,"Names and decisions here are editable notes. They do not identify anyone or grant access.")
+    }
+    page
+}
+
+priv fn fw_show_slug(line:str)->Option<str> {
+    if !line.starts_with("::show") { return .None }
+    let words:Vec<str> = []
+    for word in line.replace("\t"," ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    if words.len()!=4 || words[0]!="::show" || !words[1].starts_with("#") || words[2]!="as" || words[3]!="work" { return .None }
+    .Some(words[1][1..].clone())
+}

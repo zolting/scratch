@@ -1,0 +1,493 @@
+namespace scratch
+
+// Layered layout, one level at a time. Each subgraph is laid out on its own,
+// in its own direction, and then stands as a single box in the level around it.
+// Subgraphs therefore never overlap other nodes. In flow coordinates `c` runs
+// across the direction and `m` along it.
+
+const FMF_MARGIN:f64 = 26.0
+const FMF_PAD:f64 = 18.0
+
+priv struct FmfItem {
+    node:u64 = std.u64.MAX
+    group:u64 = std.u64.MAX
+    label:bool = false
+    row:u64 = 0
+    c:f64 = 0.0
+    m:f64 = 0.0
+    // Room for loops on the high side.
+    extra:f64 = 0.0
+    at:f64 = 0.0
+    up:Vec<u64> = []
+    down:Vec<u64> = []
+}
+priv struct FmfPass { edge:u64, a:u64, b:u64, len:u64, back:bool = false, chain:Vec<u64> = [] }
+
+/// Break text at spaces to fit `most` points. Only longer words are cut.
+priv fn fmf_lines(text:str,size:f64,most:f64)->Vec<str> {
+    let out:Vec<str>=[]
+    for part in text.split("\n") {
+        let line=""
+        for word in part.split(" ") {
+            if word.is_empty() { continue }
+            let next=if line.is_empty() { word.clone() } else { "$line $word" }
+            if canvas_text_width(next,size)<=most { line=next; continue }
+            if !line.is_empty() { out.push(std.mem.take(mut line)) }
+            let width=0.0
+            for c in word.chars() {
+                let w=canvas_scalar_width(c,size)
+                if width+w>most && !line.is_empty() { out.push(std.mem.take(mut line)); width=0.0 }
+                std.text.push_scalar(mut line,c)
+                width+=w
+            }
+        }
+        out.push(line)
+    }
+    while out.len()>1 && out[out.len()-1].is_empty() { out.truncate(out.len()-1) }
+    out
+}
+priv fn fmf_widest(lines:Vec<str>,size:f64)->f64 {
+    let w=0.0
+    for l in lines { w=std.num.max(w,canvas_text_width(l,size)) }
+    w
+}
+priv fn fmf_dir(f:FmFlow,group:u64)->CanvasDir {
+    let at=group
+    while at!=std.u64.MAX { if f.clusters[at].direction is .Some(d) { return d }; at=f.clusters[at].parent }
+    f.g.direction
+}
+
+/// The thing standing for one end of a link at this level: (node, subgraph).
+priv fn fmf_lift(f:FmFlow,level:u64,node:u64,group:u64)->(u64,u64) {
+    let none=std.u64.MAX
+    let at=group
+    if at==none {
+        at=f.looks[node].parent
+        if at==level { return (node,none) }
+    }
+    while at!=none { if f.clusters[at].parent==level { return (none,at) }; at=f.clusters[at].parent }
+    (none,none)
+}
+priv fn fmf_item_of(items:Vec<FmfItem>,end:(u64,u64))->u64 {
+    if end.0==std.u64.MAX && end.1==std.u64.MAX { return std.u64.MAX }
+    for i in 0..items.len() { if items[i].node==end.0 && items[i].group==end.1 { return i } }
+    std.u64.MAX
+}
+
+priv fn fmf_visit(at:u64,mut passes:Vec<FmfPass>,mut seen:Vec<u8>) {
+    seen[at]=1
+    for i in 0..passes.len() {
+        if passes[i].a!=at || passes[i].back { continue }
+        let to=passes[i].b
+        if seen[to]==1 { passes[i].back=true } else if seen[to]==0 { fmf_visit(to,mut passes,mut seen) }
+    }
+    seen[at]=2
+}
+priv fn fmf_ranks(n:u64,mut passes:Vec<FmfPass>)->Vec<u64> {
+    let rank:Vec<u64>=Vec.filled(n,0)
+    if passes.is_empty() {
+        // Loose boxes form a block and not one long row.
+        if n>5 {
+            let per=std.f64.sqrt(n.to_f64()).ceil().to_u64()+1
+            for i in 0..n { rank[i]=i/per }
+        }
+        return rank
+    }
+    // Reading order decides which link of a cycle points back.
+    let seen:Vec<u8>=Vec.filled(n,0)
+    let entered:Vec<bool>=Vec.filled(n,false)
+    for p in passes { entered[p.b]=true }
+    for i in 0..n { if !entered[i] && seen[i]==0 { fmf_visit(i,mut passes,mut seen) } }
+    for i in 0..n { if seen[i]==0 { fmf_visit(i,mut passes,mut seen) } }
+    for _ in 0..n+1 {
+        let moved=false
+        for p in passes {
+            let (a,b)=if p.back { (p.b,p.a) } else { (p.a,p.b) }
+            if rank[b]<rank[a]+p.len { rank[b]=rank[a]+p.len; moved=true }
+        }
+        if !moved { break }
+    }
+    // Starting boxes sit next to what they lead to.
+    for i in 0..n {
+        let near=std.u64.MAX
+        let first=true
+        for p in passes {
+            let (a,b)=if p.back { (p.b,p.a) } else { (p.a,p.b) }
+            if b==i { first=false }
+            if a==i { near=std.num.min(near,rank[b]-p.len) }
+        }
+        if first && near!=std.u64.MAX { rank[i]=near }
+    }
+    rank
+}
+
+priv fn fmf_lane(i:FmfItem)->bool { i.node==std.u64.MAX && i.group==std.u64.MAX }
+priv fn fmf_apart(a:FmfItem,b:FmfItem,upright:bool)->f64 {
+    let box_a=!fmf_lane(a)
+    let box_b=!fmf_lane(b)
+    let gap=if box_a && box_b { if upright { 40.0 } else { 28.0 } } else if box_a || box_b { 22.0 } else { 14.0 }
+    (a.c+b.c)*0.5+gap
+}
+priv fn fmf_crossings(items:Vec<FmfItem>,rows:Vec<Vec<u64>>)->u64 {
+    let total=0u64
+    for row in rows {
+        let hops:Vec<(f64,f64)>=[]
+        for i in row { for k in items[i].down { hops.push((items[i].at,items[k].at)) } }
+        for i in 0..hops.len() { for j in 0..i { if (hops[i].0-hops[j].0)*(hops[i].1-hops[j].1)<0.0 { total+=1 } } }
+    }
+    total
+}
+/// Order rows by the average place of their neighbours and keep the best try.
+priv fn fmf_order(mut items:Vec<FmfItem>,mut rows:Vec<Vec<u64>>) {
+    for row in rows { for i in 0..row.len() { items[row[i]].at=i.to_f64() } }
+    let best=rows.clone()
+    let least=fmf_crossings(items,rows)
+    let tries=if items.len()>900 { 4u64 } else { 14u64 }
+    for pass in 0..tries {
+        if least==0 { break }
+        for step in 0..rows.len() {
+            let r=if pass%2==0 { step } else { rows.len()-1-step }
+            let keyed:Vec<(f64,u64)>=[]
+            for i in rows[r] {
+                let sum=0.0
+                let n=0.0f64
+                if pass%2==0 { for k in items[i].up { sum+=items[k].at; n+=1.0 } } else { for k in items[i].down { sum+=items[k].at; n+=1.0 } }
+                let key=if n==0.0 { items[i].at } else { sum/n }
+                let k=keyed.len()
+                keyed.push((key,i))
+                // Alternate how ties fall, or two equal boxes never trade places.
+                while k>0 && (keyed[k-1].0>key || pass%4>1 && keyed[k-1].0==key) { let was=keyed[k-1]; keyed[k]=was; keyed[k-1]=(key,i); k-=1 }
+            }
+            for i in 0..keyed.len() { rows[r][i]=keyed[i].1; items[keyed[i].1].at=i.to_f64() }
+        }
+        let now=fmf_crossings(items,rows)
+        if now<least { least=now; best=rows.clone() }
+    }
+    rows=best
+}
+/// Move a row toward its wishes, least squares, keeping order and gaps.
+priv fn fmf_settle(mut items:Vec<FmfItem>,row:Vec<u64>,wish:Vec<f64>,upright:bool) {
+    let base:Vec<f64>=[]
+    let x=0.0
+    for i in 0..row.len() { if i>0 { x+=fmf_apart(items[row[i-1]],items[row[i]],upright) }; base.push(x) }
+    let pools:Vec<(f64,f64,u64)>=[]
+    for i in 0..row.len() {
+        let weight=if fmf_lane(items[row[i]]) { 3.0 } else { 1.0 }
+        pools.push(((wish[i]-base[i])*weight,weight,1))
+        while pools.len()>1 {
+            let k=pools.len()-1
+            let a=pools[k-1]
+            let b=pools[k]
+            if a.0/a.1<=b.0/b.1 { break }
+            pools.truncate(k)
+            pools[k-1]=(a.0+b.0,a.1+b.1,a.2+b.2)
+        }
+    }
+    let i=0u64
+    for pool in pools { for _ in 0..pool.2 { items[row[i]].at=base[i]+pool.0/pool.1; i+=1 } }
+}
+priv fn fmf_place(mut items:Vec<FmfItem>,rows:Vec<Vec<u64>>,upright:bool) {
+    for row in rows {
+        let x=0.0
+        let wish:Vec<f64>=[]
+        for i in 0..row.len() { if i>0 { x+=fmf_apart(items[row[i-1]],items[row[i]],upright) }; wish.push(x) }
+        for i in 0..row.len() { items[row[i]].at=wish[i]-x*0.5 }
+    }
+    for pass in 0..18 {
+        for step in 0..rows.len() {
+            let r=if pass%2==0 { step } else { rows.len()-1-step }
+            let wish:Vec<f64>=[]
+            for i in rows[r] {
+                let sum=0.0
+                let n=0.0f64
+                // Lanes pull hard on each other, which keeps long links straight.
+                let near:Vec<u64>=[]
+                if pass%2==0 || pass>11 { for k in items[i].up { near.push(k) } }
+                if pass%2==1 || pass>11 { for k in items[i].down { near.push(k) } }
+                for k in near {
+                    let pull=if fmf_lane(items[i]) && fmf_lane(items[k]) { 8.0 } else { 1.0 }
+                    sum+=(items[k].at-items[k].extra*0.5)*pull
+                    n+=pull
+                }
+                wish.push(if n==0.0 { items[i].at } else { sum/n+items[i].extra*0.5 })
+            }
+            fmf_settle(mut items,rows[r],wish,upright)
+        }
+    }
+}
+
+/// Flow coordinates to the page, for one level.
+priv fn fmf_xy(d:CanvasDir,m_all:f64,c:f64,m:f64)->(f64,f64) {
+    match d { .TD => (c,m), .BT => (c,m_all-m), .LR => (m,c), .RL => (m_all-m,c) }
+}
+
+/// Lay out one level and return its size. Positions start from its corner.
+priv fn fmf_level(mut f:FmFlow,level:u64)->(f64,f64) {
+    let none=std.u64.MAX
+    let d=fmf_dir(f,level)
+    let upright=d is .TD | .BT
+    let keyed:Vec<(u64,FmfItem)>=[]
+    for i in 0..f.looks.len() {
+        if f.looks[i].parent!=level { continue }
+        let n=f.g.nodes[i].clone()
+        keyed.push((i,FmfItem { node:i,c:if upright { n.w } else { n.h },m:if upright { n.h } else { n.w } }))
+    }
+    for c in 0..f.clusters.len() {
+        if f.clusters[c].parent!=level { continue }
+        let (w,h)=fmf_level(mut f,c)
+        let lines:Vec<str>=if f.clusters[c].name.is_empty() { [] } else { fmf_lines(f.clusters[c].name,12.0,std.num.max(190.0,w)) }
+        let head=if lines.is_empty() { FMF_PAD } else { lines.len().to_f64()*16.0+18.0 }
+        let wide=std.num.max(w+FMF_PAD*2.0,fmf_widest(lines,12.0)+28.0)
+        let tall=h+head+FMF_PAD
+        f.clusters[c].lines=move lines
+        f.clusters[c].inner_x=(wide-w)*0.5
+        f.clusters[c].inner_y=head
+        f.clusters[c].w=wide
+        f.clusters[c].h=tall
+        let first=none
+        for i in 0..f.looks.len() { if first==none && fmf_ancestor(f,c,f.looks[i].parent) { first=i } }
+        let at=keyed.len()
+        keyed.push((first,FmfItem { group:c,c:if upright { wide } else { tall },m:if upright { tall } else { wide } }))
+        while at>0 && keyed[at-1].0>first { keyed.swap(at-1,at); at-=1 }
+    }
+    let items:Vec<FmfItem>=[]
+    for k in keyed { items.push(k.1.clone()) }
+    let count=items.len()
+    let passes:Vec<FmfPass>=[]
+    for i in 0..f.links.len() {
+        let e=f.g.edges[i].clone()
+        let a=fmf_item_of(items,fmf_lift(f,level,e.from,f.links[i].from_group))
+        let b=fmf_item_of(items,fmf_lift(f,level,e.to,f.links[i].to_group))
+        if a==none || b==none { continue }
+        if e.from==e.to && items[a].node==e.from {
+            let room=if upright { 40.0+f.links[i].lw } else { 34.0+f.links[i].lh }
+            items[a].extra=std.num.max(items[a].extra+12.0,room)
+            continue
+        }
+        if a==b { continue }
+        f.links[i].home=level
+        passes.push(FmfPass { edge:i,a:a,b:b,len:std.num.max(1u64,f.links[i].len) })
+    }
+    for i in 0..count { items[i].c+=items[i].extra }
+    let rank=fmf_ranks(count,mut passes)
+    let top=0u64
+    for r in rank { top=std.num.max(top,r) }
+    // Each label takes the emptiest gap its link crosses, which gets a row.
+    let load:Vec<f64>=Vec.filled(top+1,0.0)
+    let gap_of:Vec<u64>=[]
+    for p in passes {
+        let low=std.num.min(rank[p.a],rank[p.b])
+        let best=low
+        let size=if upright { f.links[p.edge].lw } else { f.links[p.edge].lh }
+        if size>0.0 {
+            for g in low..std.num.max(rank[p.a],rank[p.b]) { if load[g]<load[best] { best=g } }
+            load[best]=load[best]+size+14.0
+        }
+        gap_of.push(best)
+    }
+    let rows:Vec<Vec<u64>>=[]
+    let row_of:Vec<u64>=[]
+    let labels:Vec<bool>=[]
+    for r in 0..top+1 {
+        row_of.push(rows.len())
+        rows.push([])
+        labels.push(false)
+        if load[r]>0.0 { rows.push([]); labels.push(true) }
+    }
+    for i in 0..count {
+        items[i].row=row_of[rank[i]]
+        if items[i].node!=none { let n=items[i].node; f.g.nodes[n].layer=rank[i] }
+        rows[items[i].row].push(i)
+    }
+    for k in 0..passes.len() {
+        let (a,b)=if passes[k].back { (passes[k].b,passes[k].a) } else { (passes[k].a,passes[k].b) }
+        let link=f.links[passes[k].edge].clone()
+        let last=a
+        for r in items[a].row+1..items[b].row+1 {
+            let next=b
+            if r<items[b].row {
+                let label=link.lw>0.0 && r==row_of[gap_of[k]]+1
+                next=items.len()
+                items.push(FmfItem { label:label,row:r,c:if !label { 6.0 } else if upright { link.lw } else { link.lh },m:if !label { 0.0 } else if upright { link.lh } else { link.lw } })
+                rows[r].push(next)
+                passes[k].chain.push(next)
+            }
+            items[last].down.push(next)
+            items[next].up.push(last)
+            last=next
+        }
+    }
+    fmf_order(mut items,mut rows)
+    fmf_place(mut items,rows,upright)
+    let low=1000000.0
+    let high=-1000000.0
+    for i in items { low=std.num.min(low,i.at-i.c*0.5); high=std.num.max(high,i.at+i.c*0.5) }
+    if items.is_empty() { return (0.0,0.0) }
+    let starts:Vec<f64>=[]
+    let talls:Vec<f64>=[]
+    let m=0.0
+    for r in 0..rows.len() {
+        let tall=0.0
+        let far=0.0
+        let hops=0.0f64
+        for i in rows[r] {
+            tall=std.num.max(tall,items[i].m)
+            for k in items[i].down { far=std.num.max(far,std.f64.abs(items[k].at-items[i].at)); hops+=1.0 }
+        }
+        starts.push(m)
+        talls.push(tall)
+        m+=tall
+        if r+1==rows.len() { break }
+        let base=if labels[r] || labels[r+1] { if upright { 22.0 } else { 24.0 } } else if hops==0.0 { 30.0 } else if upright { 46.0 } else { 54.0 }
+        // Wide sweeps and crowded gaps need more height to stay readable.
+        m+=base+std.num.min(34.0,far*0.06)+std.num.min(18.0,hops)
+    }
+    for i in items {
+        let (x,y)=fmf_xy(d,m,i.at-i.extra*0.5-low,starts[i.row]+talls[i.row]*0.5)
+        if i.node!=none { let n=i.node; f.g.nodes[n].x=x-f.g.nodes[n].w*0.5; f.g.nodes[n].y=y-f.g.nodes[n].h*0.5 }
+        if i.group!=none { let c=i.group; f.clusters[c].x=x-f.clusters[c].w*0.5; f.clusters[c].y=y-f.clusters[c].h*0.5 }
+    }
+    for p in passes {
+        let via:Vec<FmfVia>=[]
+        let n=p.chain.len()
+        for k in 0..n {
+            let i=items[p.chain[if p.back { n-1-k } else { k }]].clone()
+            let (x,y)=fmf_xy(d,m,i.at-low,starts[i.row]+talls[i.row]*0.5)
+            via.push(FmfVia { x:x,y:y,half:talls[i.row]*0.5,label:i.label })
+        }
+        let ra=items[p.a].row
+        let rb=items[p.b].row
+        let (ax,ay)=fmf_xy(d,m,0.0,starts[ra]+(if p.back { 0.0 } else { talls[ra] }))
+        let (bx,by)=fmf_xy(d,m,0.0,starts[rb]+(if p.back { talls[rb] } else { 0.0 }))
+        let e=p.edge
+        f.links[e].via=move via
+        f.links[e].gated=true
+        f.links[e].leave=if upright { ay } else { ax }
+        f.links[e].enter=if upright { by } else { bx }
+    }
+    if upright { (high-low,m) } else { (m,high-low) }
+}
+/// Move a level and everything inside it to its place on the page.
+priv fn fmf_offset(mut f:FmFlow,level:u64,x:f64,y:f64) {
+    let upright=fmf_dir(f,level) is .TD | .BT
+    for i in 0..f.looks.len() { if f.looks[i].parent==level { f.g.nodes[i].x+=x; f.g.nodes[i].y+=y } }
+    for i in 0..f.links.len() {
+        if f.links[i].home!=level || !f.links[i].gated { continue }
+        for k in 0..f.links[i].via.len() { f.links[i].via[k].x+=x; f.links[i].via[k].y+=y }
+        f.links[i].leave+=if upright { y } else { x }
+        f.links[i].enter+=if upright { y } else { x }
+    }
+    for c in 0..f.clusters.len() {
+        if f.clusters[c].parent!=level { continue }
+        f.clusters[c].x+=x
+        f.clusters[c].y+=y
+        let inner_x=f.clusters[c].x+f.clusters[c].inner_x
+        let inner_y=f.clusters[c].y+f.clusters[c].inner_y
+        fmf_offset(mut f,c,inner_x,inner_y)
+    }
+}
+
+priv fn fmf_size(p:FmPaint,usual:f64)->f64 { if p.size>0.0 { p.size } else { usual } }
+priv fn fmf_layout(mut f:FmFlow) {
+    if f.g.nodes.is_empty() { mer_fail(mut f.g,"Diagram has no nodes. Add one, for example A[Start] --> B[End]"); return }
+    for i in 0..f.looks.len() {
+        let look=f.looks[i].clone()
+        if look.panel_w>0.0 {
+            f.g.nodes[i].w=look.panel_w
+            f.g.nodes[i].h=look.panel_h
+            continue
+        }
+        let size=fmf_size(look.paint,13.0)
+        let lines:Vec<str>=if fmf_silent(look.shape) { [] } else { fmf_lines(f.g.nodes[i].label,size,if look.shape is .Diamond | .Triangle | .FlipTriangle { 150.0 } else { 200.0 }*size/13.0) }
+        let (w,h,dx,dy)=fmf_box(look.shape,fmf_widest(lines,size),lines.len().to_f64()*size*1.4,fmf_dir(f,look.parent) is .TD | .BT)
+        f.g.nodes[i].w=w
+        f.g.nodes[i].h=h
+        f.looks[i].dx=dx
+        f.looks[i].dy=dy
+        f.looks[i].lines=move lines
+    }
+    for i in 0..f.links.len() {
+        let text=f.g.edges[i].label.clone()
+        if text.trim().is_empty() || f.links[i].hidden { continue }
+        let size=fmf_size(f.links[i].paint,12.0)
+        let lines=fmf_lines(text,size,180.0)
+        f.links[i].lw=fmf_widest(lines,size)+14.0
+        f.links[i].lh=lines.len().to_f64()*size*1.34+5.0
+        f.links[i].lines=move lines
+    }
+    let (w,h)=fmf_level(mut f,std.u64.MAX)
+    fmf_offset(mut f,std.u64.MAX,FMF_MARGIN,FMF_MARGIN)
+    f.g.width=w+FMF_MARGIN*2.0
+    f.g.height=h+FMF_MARGIN*2.0
+    if f.g.width>16000.0 || f.g.height>16000.0 { mer_fail(mut f.g,"Diagram is too large to preview. Reduce the number of nodes or connections"); return }
+    f.g.ok=true
+}
+
+/// Put nodes where the reader left them. Centres stay inside the canvas, and
+/// subgraphs grow or shrink around what they hold.
+priv fn fmf_move(mut f:FmFlow,positions:Map<str,MerPoint>) {
+    let none=std.u64.MAX
+    let moved:Vec<bool>=Vec.filled(f.g.nodes.len(),false)
+    let any=false
+    for i in 0..f.g.nodes.len() {
+        let .Some(p)=positions.lookup(f.g.nodes[i].id) else { continue }
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { continue }
+        let n=f.g.nodes[i].clone()
+        let edge_x=std.num.min(n.w*0.5+8.0,f.g.width*0.5)
+        let edge_y=std.num.min(n.h*0.5+8.0,f.g.height*0.5)
+        let x=std.num.clamp(p.x,edge_x,f.g.width-edge_x)-n.w*0.5
+        let y=std.num.clamp(p.y,edge_y,f.g.height-edge_y)-n.h*0.5
+        if std.f64.abs(x-n.x)<0.5 && std.f64.abs(y-n.y)<0.5 { continue }
+        f.g.nodes[i].x=x
+        f.g.nodes[i].y=y
+        moved[i]=true
+        any=true
+    }
+    if !any { return }
+    // Inner subgraphs first: a parent is never deeper than its child.
+    let done:Vec<bool>=Vec.filled(f.clusters.len(),false)
+    let changed:Vec<bool>=Vec.filled(f.clusters.len(),false)
+    for _ in 0..f.clusters.len() {
+        let c=none
+        for k in 0..f.clusters.len() {
+            if done[k] { continue }
+            let ready=true
+            for j in 0..f.clusters.len() { if f.clusters[j].parent==k && !done[j] { ready=false } }
+            if ready { c=k; break }
+        }
+        if c==none { break }
+        done[c]=true
+        let x=1000000.0
+        let y=1000000.0
+        let right=0.0
+        let bottom=0.0
+        for i in 0..f.looks.len() {
+            if f.looks[i].parent!=c { continue }
+            let n=f.g.nodes[i].clone()
+            if moved[i] { changed[c]=true }
+            x=std.num.min(x,n.x); y=std.num.min(y,n.y); right=std.num.max(right,n.x+n.w); bottom=std.num.max(bottom,n.y+n.h)
+        }
+        for j in 0..f.clusters.len() {
+            if f.clusters[j].parent!=c { continue }
+            let n=f.clusters[j].clone()
+            if changed[j] { changed[c]=true }
+            x=std.num.min(x,n.x); y=std.num.min(y,n.y); right=std.num.max(right,n.x+n.w); bottom=std.num.max(bottom,n.y+n.h)
+        }
+        if !changed[c] { continue }
+        let title=fmf_widest(f.clusters[c].lines,12.0)+28.0
+        let side=std.num.max(FMF_PAD,(title-(right-x))*0.5)
+        let left=std.num.max(3.0,x-side)
+        let top=std.num.max(3.0,y-f.clusters[c].inner_y)
+        f.clusters[c].x=left
+        f.clusters[c].y=top
+        f.clusters[c].w=std.num.min(f.g.width-3.0,right+side)-left
+        f.clusters[c].h=std.num.min(f.g.height-3.0,bottom+FMF_PAD)-top
+    }
+    // Planned lanes only hold for ends that stayed put.
+    for i in 0..f.links.len() {
+        let a=f.links[i].from_group
+        let b=f.links[i].to_group
+        let e=f.g.edges[i].clone()
+        if (if a==none { moved[e.from] } else { changed[a] }) || (if b==none { moved[e.to] } else { changed[b] }) { f.links[i].via=[]; f.links[i].gated=false }
+    }
+}

@@ -1,0 +1,393 @@
+namespace scratch
+
+/// One rendered run in page coordinates. Only the two ends of a selection
+/// need glyph offsets. Interior runs can use their presented boxes directly.
+priv struct BReadRun {
+    start:u64
+    end:u64
+    box:ui.Rect
+    font:ui.Font
+    stops:Vec<u64> = []
+    xs:Vec<f32> = []
+}
+
+priv struct BRead {
+    root:ui.Id=ui.Id.none()
+    i:u64=0
+    key:u64=0
+    room:f32=0.0
+    text:str=""
+    runs:Vec<BReadRun> = []
+    anchor:u64=0
+    caret:u64=0
+    drag:u64=0
+    mouse_x:f32=0.0
+    mouse_y:f32=0.0
+    left:u64=0
+    right:u64=0
+}
+
+/// Index presented boxes once on mouse-down. No full scene lookup for
+/// each span, no selection layout in idle frames, and no scroll offsets
+/// baked into the snapshot.
+priv fn br_boxes(w:ui.Scene<BMsg>,root:ui.Id)->Map<u64,ui.Rect> {
+    let boxes:Map<u64,ui.Rect> = Map.new()
+    let home=w.rect_of(root) ?? return boxes
+    let start=w.slab.v.decl.find(root) ?? return boxes
+    let end=std.num.min(w.slab.v.decl.end[start.to_u64()].to_u64(),w.slab.shown.presented.len())
+    for j in start.to_u64()..end {
+        let r=w.slab.shown.presented[j]
+        boxes.insert(w.slab.v.decl.id[j].bits,ui.Rect {x:r.x-home.x,y:r.y-home.y,w:r.w,h:r.h})
+    }
+    move boxes
+}
+
+priv fn br_push(mut read:BRead,text:str,box:ui.Rect,font:ui.Font) {
+    if text.is_empty() { return }
+    let start=read.text.len()
+    read.text.push(text)
+    read.runs.push(BReadRun {start,end:read.text.len(),box,font})
+}
+
+priv fn br_words(mut read:BRead,boxes:Map<u64,ui.Rect>,parent:ui.Id,words:Vec<BmWord>,size:f32,strong:bool) {
+    let id=parent.child("lines")
+    let home=boxes.lookup(id.bits) ?? return
+    let lines=bm_lines(words,home.w)
+    let image=false
+    let any=false
+    for n in 0..lines.len() {
+        let line=lines[n]
+        if line.picture.is_some() { image=true; continue }
+        let row=id.index(n)
+        for k in 0..line.segs.len() {
+            let seg=line.segs[k]
+            if any {
+                if image || (k==0 && line.fresh) { read.text.push("\n") }
+                else if seg.lead>0.0 || (k==0 && line.gap) { read.text.push(" ") }
+            }
+            image=false
+            any=true
+            let plain=seg.style==0 || (seg.style>=2 && seg.style<=4)
+            let node=if plain { row.child("text-$k") } else { row.index(k) }
+            let r=boxes.lookup(node.bits) ?? continue
+            let pad:f32=if seg.style==1 { BM_CODE_PAD } else if seg.style==BM_CHIP { 20.0 } else { 0.0 }
+            let tail:f32=if seg.style==1 || seg.style==BM_CHIP { 4.0 } else { 0.0 }
+            let box=ui.Rect {x:r.x+seg.lead+pad,y:r.y,w:std.num.max(1.0,seg.w-pad-tail),h:r.h}
+            br_push(mut read,seg.text,box,bm_font(seg.style,size,strong))
+        }
+    }
+}
+
+/// Use the same breaks as the code painter, keeping only real newlines.
+priv fn br_code(mut read:BRead,boxes:Map<u64,ui.Rect>,id:ui.Id,page:BmPage,part:BmPart) {
+    let root=id.child("code").child("source")
+    let columns=std.num.max(8.0f32,(read.room-28.0)/page.column).to_u64()
+    let font=bm_font(1,page.size,false)
+    let row=0u64
+    for n in 0..part.code.len() {
+        if n>0 { read.text.push("\n") }
+        for piece in bm_code_rows(part.code[n],columns) {
+            for k in 0..piece.len() {
+                let r=boxes.lookup(root.index(row).child("ink-$k").bits) ?? continue
+                br_push(mut read,piece[k].text,r,font)
+            }
+            row+=1
+        }
+    }
+}
+
+priv fn br_build(w:ui.Scene<BMsg>,root:ui.Id,i:u64,page:BmPage,room:f32)->BRead {
+    let read=BRead {root,i,key:page.key,room}
+    let boxes=br_boxes(w,root)
+    let group=0u64
+    let list=false
+    for k in 0..page.parts.len() {
+        let part=page.parts[k]
+        if part.kind is .Diagram { group=k+1; continue }
+        if part.kind is .Rule { continue }
+        let id=root.child("text-$group").index(k)
+        let item=part.kind is .Item || part.kind is .Task
+        let before=read.text.len()
+        if before>0 { read.text.push(if list && item { "\n" } else { "\n\n" }) }
+        let start=read.text.len()
+        if part.kind is .Code { br_code(mut read,boxes,id,page,part) }
+        else if part.kind is .Table && part.columns>0 {
+            for j in 0..part.cells.len() {
+                let col=j%part.columns
+                if j>0 { read.text.push(if col==0 { "\n" } else { "\t" }) }
+                let cell=id.child("table").index(j/part.columns).index(col)
+                br_words(mut read,boxes,cell,part.cells[j],page.size-0.5,j<part.columns)
+            }
+        } else {
+            let parent=id
+            if part.kind is .Quote { parent=id.child("quote").child("words") }
+            if item {
+                parent=id.child("item")
+                if boxes.lookup(parent.child("mark").bits) is .Some(r) {
+                    let marker=if part.kind is .Task { if part.checked { "☑" } else { "☐" } } else { part.marker.clone() }
+                    br_push(mut read,marker,r,bm_font(0,page.size,false))
+                    read.text.push(" ")
+                }
+            }
+            br_words(mut read,boxes,parent,part.words,bm_part_size(part,page.size),part.kind is .Heading)
+        }
+        if read.text.len()==start { read.text=read.text[0..before].clone() }
+        else { list=item }
+    }
+    move read
+}
+
+priv fn br_measure(mut read:BRead,k:u64,host:u64) needs {ui.WindowHost} {
+    if !read.runs[k].xs.is_empty() { return }
+    let a=read.runs[k].start
+    let e=read.runs[k].end
+    let font=read.runs[k].font
+    let f=BEdFont {face:font.face,size:font.size_pt,adv:font.size_pt*0.55}
+    let stops:Vec<u64> = []
+    let widths:Vec<f32> = []
+    bed_clusters(read.text,a,e,f,mut stops,mut widths)
+    let xs:Vec<f32> = []
+    if host==0 || !bed_offsets(host,read.text,stops,0,widths.len(),f,mut xs) {
+        xs=[0.0]
+        let x:f32=0.0
+        for d in widths { x+=std.num.max(1.0,d); xs.push(x) }
+        for p in mut xs { p=p*read.runs[k].box.w/x }
+    }
+    read.runs[k].stops=move stops
+    read.runs[k].xs=move xs
+}
+
+priv fn br_hit(mut read:BRead,x:f32,y:f32,host:u64)->u64 needs {ui.WindowHost} {
+    if read.runs.is_empty() { return 0 }
+    if y<read.runs[0].box.y { return 0 }
+    let best=0u64
+    let score:f32=1.0e30
+    for k in 0..read.runs.len() {
+        let r=read.runs[k].box
+        let dx=x-std.num.clamp(x,r.x,r.x+r.w)
+        let dy=y-std.num.clamp(y,r.y,r.y+r.h)
+        let d=dx*dx+dy*dy*16.0+(if dy==0.0 { 0.0 } else { 1000000.0 })
+        if d<score { score=d; best=k }
+        if d==0.0 { break }
+    }
+    br_measure(mut read,best,host)
+    let run=read.runs[best]
+    let near=0u64
+    let u=x-run.box.x
+    for n in 1..run.xs.len() {
+        if std.f32.abs(u-run.xs[n])<std.f32.abs(u-run.xs[near]) { near=n }
+    }
+    run.stops[near]
+}
+
+priv fn br_edge(run:BReadRun,at:u64)->f32 {
+    if at<=run.start { return 0.0 }
+    if at>=run.end { return run.box.w }
+    for n in 0..run.stops.len() { if run.stops[n]>=at { return std.num.clamp(run.xs[n],0.0,run.box.w) } }
+    0.0
+}
+
+priv fn br_paint(read:BRead,mut v:ui.View<BMsg>,color:ui.Color) {
+    let lo=std.num.min(read.anchor,read.caret)
+    let hi=std.num.max(read.anchor,read.caret)
+    if lo==hi { return }
+    // Join adjacent styles into the same band, without crossing cell gaps.
+    let band=ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    let fill=color.scale_alpha(0.24)
+    for run in read.runs {
+        if run.end<=lo { continue }
+        if run.start>=hi { break }
+        let left=br_edge(run,lo)
+        let right=br_edge(run,hi)
+        let box=run.box
+        let x=box.x+std.num.min(left,right)
+        let end=box.x+std.num.max(left,right)
+        if band.w>0.0 && band.y==box.y && band.h==box.h && x>=band.x && x-band.x-band.w<box.h*0.6 {
+            band.w=std.num.max(band.w,end-band.x)
+        } else {
+            if band.w>0.0 { let _=v.paint_rect(ui.PaintRect {at:band,fill,radius:2.0}) }
+            band=ui.Rect {x,y:box.y,w:end-x,h:box.h}
+        }
+    }
+    if band.w>0.0 { let _=v.paint_rect(ui.PaintRect {at:band,fill,radius:2.0}) }
+}
+
+priv fn br_range(text:str,at:u64,by:u64)->(u64,u64) {
+    if by<=1 { return (at,at) }
+    let a=at
+    let e=at
+    while a>0 && text.byte(a-1)!=10 { a-=1 }
+    while e<text.len() && text.byte(e)!=10 { e+=1 }
+    if by==3 || a==e { return (a,e) }
+    let bytes:[u8]=text
+    let (s,t)=ui.edit_run(bytes,a,e-a,at-a)
+    (a+s,a+t)
+}
+
+priv fn br_event(i:u64,root:ui.Id,move e:ui.InputEvent)->ui.Reply<BMsg> {
+    let op=""
+    match move e.kind {
+        .Down {button,clicks} => {
+            if !(button is .Left) || e.mods.ctrl { return .Pass }
+            op=if e.mods.shift { "read-extend" } else if clicks>=3 { "read-line" } else if clicks==2 { "read-word" } else { "read-down" }
+        }
+        .Move => op="read-drag"
+        .Up {button:_} | .Cancel => op="read-up"
+        .Blur => op="read-clear"
+        .Key {key,repeat:_} => {
+            if key is .Escape { op="read-clear" }
+            else {
+                match ui.edit_key(key,e.mods) {
+                    .Copy => op="read-copy"
+                    .SelectAll => op="read-all"
+                    _ => { return .Pass }
+                }
+            }
+        }
+        _ => { return .Pass }
+    }
+    let x=bm_pack(e.x)
+    let y=((std.num.max(-65536.0f32,e.y)+65536.0)*16.0).to_u64()
+    .Send(BMsg {op,i,j:root.bits,text:"$x",value:"$y"})
+}
+
+priv fn br_on(mut b:Bui,w:ui.Scene<BMsg>,host:u64,m:BMsg) needs {Mac,ui.WindowHost} {
+    let root=ui.Id {bits:m.j}
+    if m.op=="read-clear" {
+        if b.read.root==root { b.read=BRead {} }
+        return
+    }
+    if m.op=="read-up" { b.read.drag=0; return }
+    if m.op=="read-drag" && (b.read.drag==0 || root!=b.read.root) { return }
+    if m.i>=b.s.doc.blocks.len() || !(b.s.doc.blocks[m.i].preview ?? false) || b.s.doc.blocks[m.i].lang!="Markdown" { return }
+    if m.op=="read-copy" {
+        if b.read.root!=root { return }
+        let a=std.num.min(b.read.caret,b.read.anchor)
+        let e=std.num.max(b.read.caret,b.read.anchor)
+        if e>a { bed_board_write(b,b.read.text[a..e].clone()) }
+        return
+    }
+    if m.op!="read-drag" {
+        let key=bm_key(b.s.doc.blocks[m.i],bm_size(b.prefs))
+        let room=std.num.min(BM_PROSE,bm_room(b,w.vp(),m.i))
+        if b.read.root!=root || b.read.key!=key || b.read.room!=room {
+            b.read=BRead {}
+            for page in b.media.pages {
+                if page.key==key { b.read=br_build(w,root,m.i,page,room); break }
+            }
+            if b.read.root!=root { return }
+        }
+        b.active=m.i
+        b.editor.want=false
+        b.editor.reveal=false
+    }
+    if m.op=="read-all" {
+        if w.focused()!=root { b.focus=root }
+        b.read.anchor=0
+        b.read.caret=b.read.text.len()
+        b.read.drag=0
+        return
+    }
+    let x=bm_point(std.num.parse_u64(m.text) ?? return)
+    let y=bm_point(std.num.parse_u64(m.value) ?? return)
+    let home=w.rect_of(root) ?? return
+    b.read.mouse_x=x
+    b.read.mouse_y=home.y+y
+    let at=br_hit(mut b.read,x,y,host)
+    if m.op=="read-extend" {
+        b.read.drag=1
+        b.read.left=b.read.anchor
+        b.read.right=b.read.anchor
+        b.read.caret=at
+        return
+    }
+    if m.op!="read-drag" {
+        b.read.drag=if m.op=="read-word" { 2 } else if m.op=="read-line" { 3 } else { 1 }
+        let (a,e)=br_range(b.read.text,at,b.read.drag)
+        b.read.left=a
+        b.read.right=e
+    }
+    br_extend(mut b.read,at)
+}
+
+priv fn br_extend(mut read:BRead,at:u64) {
+    let (lo,hi)=br_range(read.text,at,read.drag)
+    if lo<read.left { read.anchor=read.right; read.caret=lo }
+    else { read.anchor=read.left; read.caret=std.num.max(hi,read.right) }
+}
+
+/// While a drag is captured, follow the pointer past the visible edge of
+/// either an independent tile or the main scrolling document.
+priv fn br_scroll(mut b:Bui,mut w:ui.Scene<BMsg>,host:u64)->bool needs {ui.WindowHost} {
+    if b.read.drag==0 || !b.panel.is_empty() { return false }
+    let id=b.read.root
+    let home=w.rect_of(id) ?? return false
+    let node=w.slab.v.decl.find(id) ?? return false
+    let up=w.slab.v.decl.parent[node.to_u64()]
+    while up!=ui.NO_NODE {
+        let p=up.to_u64()
+        up=w.slab.v.decl.parent[p]
+        if !(w.slab.v.decl.kind[p] is ui.engine.Kind.Scroll) { continue }
+        let scroll=w.slab.v.decl.id[p]
+        let view=w.rect_of(scroll) ?? continue
+        let y=b.read.mouse_y
+        let edge=std.num.clamp(y,view.y+6.0,view.y+std.num.max(6.0,view.h-6.0))
+        let dy=std.num.clamp((y-edge)*0.5,-26.0,26.0)
+        if dy==0.0 { continue }
+        for s in w.routing.displayed.scrolls {
+            if s.key!=scroll.bits || s.most<=0.0 { continue }
+            let most=s.most
+            let was=w.scroll_of(scroll)
+            if !w.eph.scroll_by(scroll,dy,most,w.now_ns) { break }
+            let x=b.read.mouse_x
+            let at=br_hit(mut b.read,x,edge-home.y+w.scroll_of(scroll)-was,host)
+            br_extend(mut b.read,at)
+            w.invalidate()
+            return true
+        }
+    }
+    false
+}
+
+/// Reproject both ends after rewrapping. Never let an old selection refer
+/// to a different note, a replaced block or a changed page.
+priv fn br_refresh(mut b:Bui,w:ui.Scene<BMsg>,host:u64)->bool needs {ui.WindowHost} {
+    if b.read.root.is_none() { return false }
+    let i=b.read.i
+    if i>=b.s.doc.blocks.len() || !(b.s.doc.blocks[i].preview ?? false) || w.rect_of(b.read.root).is_none() {
+        b.read=BRead {}
+        return false
+    }
+    let room=std.num.min(BM_PROSE,bm_room(b,w.vp(),i))
+    if b.read.room==room { return false }
+    for page in b.media.pages {
+        if page.key!=b.read.key { continue }
+        let next=br_build(w,b.read.root,i,page,room)
+        if next.text!=b.read.text { break }
+        next.anchor=b.read.anchor
+        next.caret=b.read.caret
+        for k in 0..next.runs.len() {
+            let a=next.runs[k].start
+            let z=next.runs[k].end
+            if (a<next.anchor && next.anchor<z) || (a<next.caret && next.caret<z) { br_measure(mut next,k,host) }
+        }
+        b.read=move next
+        return true
+    }
+    b.read=BRead {}
+    false
+}
+
+priv fn br_cursor(b:Bui,w:ui.Scene<BMsg>)->bool {
+    if !b.panel.is_empty() || b.media.pages.is_empty() { return false }
+    if b.read.drag!=0 { return true }
+    let over=w.hovered()
+    if over.is_none() { return false }
+    let root=bui_blocks_root().child("scroll").child("blocks")
+    for block in b.s.doc.blocks {
+        if block.lang!="Markdown" || !(block.preview ?? false) { continue }
+        let key=block.uid ?? continue
+        if root.child(key).child("card").child("view").child("body").child("markdown")==over { return true }
+    }
+    false
+}

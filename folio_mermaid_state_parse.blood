@@ -1,0 +1,523 @@
+namespace scratch
+
+// Parser for Mermaid stateDiagram and stateDiagram-v2. States live in areas:
+// the page, and one for each concurrent region of a composite state.
+
+const FMST_MAX_STATES:u64 = 128
+const FMST_MAX_EDGES:u64 = 256
+const FMST_MAX_NOTES:u64 = 64
+const FMST_MAX_DEPTH:u64 = 12
+const FMST_MAX_TEXT:u64 = 240
+const FMST_MAX_NOTE:u64 = 1200
+const FMST_NONE:u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv enum FmstKind { State, Start, Stop, Choice, Bar, Memo }
+
+priv struct FmstNote { left:bool = false, text:str = "" }
+priv struct FmstNode {
+    id:str = ""
+    kind:FmstKind = .State
+    // The first description is the title, later ones form the body.
+    words:Vec<str> = []
+    area:u64 = 0
+    areas:Vec<u64> = []
+    notes:Vec<FmstNote> = []
+    gone:bool = false
+    // Set by the layout: size, and wrapped words.
+    w:f64 = 0.0
+    h:f64 = 0.0
+    done:bool = false
+    beside:bool = false
+    title:Vec<str> = []
+    body:Vec<str> = []
+}
+/// `home` is the area that holds both ends, as the states `up` and `down` there.
+priv struct FmstEdge { a:u64 = 0, b:u64 = 0, label:str = "", home:u64 = FMST_NONE, up:u64 = 0, down:u64 = 0 }
+priv struct FmstArea {
+    owner:u64 = FMST_NONE
+    flow:FmrFlow = .Down
+    start:u64 = FMST_NONE
+    stop:u64 = FMST_NONE
+    nodes:Vec<u64> = []
+    // Transitions between a composite and a state inside it.
+    own:Vec<FmstGate> = []
+    gates:Vec<FmstGate> = []
+    lay:FmstLay = FmstLay {}
+}
+priv struct FmstGraph {
+    error:str = ""
+    title:str = ""
+    nodes:Vec<FmstNode> = []
+    areas:Vec<FmstArea> = []
+    edges:Vec<FmstEdge> = []
+    notes:u64 = 0
+    ids:Map<str,u64> = Map.new<str,u64>()
+    // Areas whose braces are open, the page first.
+    open:Vec<u64> = []
+}
+
+priv fn fmst_error(mut g:FmstGraph,message:str) { if g.error.is_empty() { g.error=message.clone() } }
+
+// ---- Words ----
+
+/// Whether ASCII `word` starts at `at`, which may fall inside a character.
+priv fn fmst_at(s:str,at:u64,word:str)->bool {
+    if at>s.len() || s.len()-at<word.len() { return false }
+    for i in 0..word.len() { if s.byte(at+i)!=word.byte(i) { return false } }
+    true
+}
+
+/// `#59;`, `#quot;` and `&amp;`, as one character and the byte after it.
+priv fn fmst_entity(s:str,at:u64)->Option<(str,u64)> {
+    let end=at+1
+    while end<s.len() && end<at+10 && s.byte(end)!=';' { end+=1 }
+    if end>=s.len() || s.byte(end)!=';' || end==at+1 { return .None }
+    for i in at+1..end { if !mer_ident_char(s.byte(i)) && !(i==at+1 && s.byte(i)=='#') || s.byte(i)>=128 { return .None } }
+    let name=s[at+1..end].clone()
+    if name.starts_with("#") { name=name[1..].clone() }
+    let one=match name {
+        "quot" => "\"", "amp" => "&", "lt" => "<", "gt" => ">", "apos" => "'", "nbsp" => " ", "colon" => ":", "semi" => ";",
+        _ => "",
+    }
+    if !one.is_empty() { return .Some((one,end+1)) }
+    let code=std.num.parse_u64(name) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if code<32 || code>0x10FFFF || code>=0xD800 && code<0xE000 { return .None }
+    .Some((fg_char(code.to_u32()),end+1))
+}
+/// Authored words with line breaks and character codes resolved.
+priv fn fmst_text(mut g:FmstGraph,raw:str,most:u64)->str {
+    let s=raw.trim().replace("\\n","\n")
+    let out=""
+    let from=0u64
+    let i=0u64
+    while i<s.len() {
+        let b=s.byte(i)
+        if b=='<' && i+3<s.len() && ascii_lower(s[i+1..s.floor_char_boundary(i+3)])=="br" {
+            let end=i+3
+            while end<s.len() && (s.byte(end)<=32 || s.byte(end)=='/') { end+=1 }
+            if end<s.len() && s.byte(end)=='>' { out.push(s[from..i]); out.push("\n"); i=end+1; from=i; continue }
+        }
+        if b=='#' || b=='&' {
+            if fmst_entity(s,i) is .Some(e) { out.push(s[from..i]); out.push(e.0); i=e.1; from=i; continue }
+        }
+        i+=1
+    }
+    out.push(s[from..])
+    if out.len()>most { fmst_error(mut g,"Text is longer than $most bytes. Shorten it."); return "" }
+    out
+}
+
+/// Where a statement ends: `;`, a comment, or a brace that closes a composite.
+priv fn fmst_end(s:str,braces:bool)->u64 {
+    let depth=0u64
+    let quote=false
+    let i=0u64
+    while i<s.len() {
+        let b=s.byte(i)
+        if b=='"' && (quote || s[i+1..].contains("\"")) { quote=!quote; i+=1; continue }
+        if quote { i+=1; continue }
+        if b=='#' || b=='&' { if fmst_entity(s,i) is .Some(e) { i=e.1; continue } }
+        if b==';' || b=='%' && fmst_at(s,i,"%%") { return i }
+        if b=='{' { depth+=1 }
+        if b=='}' { if depth==0 { if braces { return i } } else { depth-=1 } }
+        i+=1
+    }
+    s.len()
+}
+
+/// A state name at the start of `s`, and what follows it. `:::style` is dropped.
+priv fn fmst_name(s:str)->(str,str) {
+    let from=mer_skip_ws(s,0)
+    let end=from
+    while end<s.len() && s.byte(end)>32 && s.byte(end)!=':' && !fmst_at(s,end,"-->") { end+=1 }
+    let next=mer_skip_ws(s,end)
+    while fmst_at(s,next,":::") {
+        next+=3
+        while next<s.len() && (mer_ident_char(s.byte(next)) || s.byte(next)=='-' && !fmst_at(s,next,"-->")) { next+=1 }
+        next=mer_skip_ws(s,next)
+    }
+    (s[from..end].clone(),s[next..].trim().clone())
+}
+
+// ---- States ----
+
+priv fn fmst_add(mut g:FmstGraph,area:u64,id:str,kind:FmstKind)->u64 {
+    if g.nodes.len()>=FMST_MAX_STATES { fmst_error(mut g,"More than $FMST_MAX_STATES states. Split the diagram."); return 0 }
+    let at=g.nodes.len()
+    g.nodes.push(FmstNode { id:id.clone(),kind:kind,area:area })
+    g.areas[area].nodes.push(at)
+    at
+}
+priv fn fmst_get(mut g:FmstGraph,id:str,from:bool)->Option<u64> {
+    let area=g.open[g.open.len()-1]
+    if id=="[*]" {
+        let known=if from { g.areas[area].start } else { g.areas[area].stop }
+        if known!=FMST_NONE { return .Some(known) }
+        let at=fmst_add(mut g,area,id,if from { .Start } else { .Stop })
+        if from { g.areas[area].start=at } else { g.areas[area].stop=at }
+        return .Some(at)
+    }
+    if id.is_empty() { fmst_error(mut g,"Expected a state name, or [*] for the start or end."); return .None }
+    if id.len()>FMST_MAX_TEXT { fmst_error(mut g,"A state name is too long."); return .None }
+    if id.contains("\"") || id.contains("{") || id.contains("}") {
+        fmst_error(mut g,"Name a state with spaces as: state \"Long name\" as short")
+        return .None
+    }
+    // Names never hold spaces, so the key is unique.
+    let key="$area $id"
+    if g.ids.lookup(key) is .Some(at) { return .Some(at) }
+    let at=fmst_add(mut g,area,id,.State)
+    g.ids.insert(key,at)
+    .Some(at)
+}
+priv fn fmst_describe(mut g:FmstGraph,at:u64,raw:str) {
+    let text=fmst_text(mut g,raw,FMST_MAX_TEXT)
+    if text.is_empty() || g.nodes[at].words.contains(text) { return }
+    g.nodes[at].words.push(text)
+}
+
+/// The rest of `state …`. True when a composite body follows.
+priv fn fmst_state(mut g:FmstGraph,raw:str,opens:bool) {
+    let s=raw.trim().clone()
+    let kind:FmstKind=.State
+    let low=ascii_lower(s)
+    for pair in [("fork",FmstKind.Bar),("join",FmstKind.Bar),("choice",FmstKind.Choice)] {
+        for mark in ["<<${pair.0}>>","[[${pair.0}]]"] {
+            if low.ends_with(mark) { kind=pair.1; s=s[0..s.len()-mark.len()].trim().clone(); low="" }
+        }
+    }
+    let words=""
+    if s.starts_with("\"") {
+        let end=s.find_from("\"",1) ?? { fmst_error(mut g,"A state description is missing its closing quote."); return }
+        words=s[1..end].clone()
+        let rest=s[end+1..].trim().clone()
+        if rest.is_empty() {
+            // Without a short name the description names the state.
+            s=words.trim().replace(" ","\u{a0}").replace("\n","\u{a0}")
+        } else {
+            if ascii_lower(mer_first_word(rest))!="as" { fmst_error(mut g,"Write a described state as: state \"Description\" as name"); return }
+            s=rest[2..].trim().clone()
+        }
+    } else if s.contains(" as ") {
+        let k=s.find(" as ") ?? 0
+        words=s[0..k].clone()
+        s=s[k+4..].trim().clone()
+    }
+    let (id,rest)=fmst_name(s)
+    if id=="[*]" { fmst_error(mut g,"[*] cannot be declared. Use it in a transition."); return }
+    let more=rest.starts_with(":")
+    if !rest.is_empty() && !more { fmst_error(mut g,"A state name must be a single word. Use: state \"Long name\" as short"); return }
+    let at=fmst_get(mut g,id,false) ?? return
+    if !(kind is .State) { g.nodes[at].kind=kind }
+    if !words.is_empty() { fmst_describe(mut g,at,words) }
+    if more { fmst_describe(mut g,at,rest[1..]) }
+    if !opens || !g.error.is_empty() { return }
+    if g.open.len()>FMST_MAX_DEPTH { fmst_error(mut g,"States are nested more than $FMST_MAX_DEPTH deep."); return }
+    if !(g.nodes[at].kind is .State) { fmst_error(mut g,"A fork, join or choice cannot hold other states."); return }
+    // Reopening a composite continues its last region.
+    if g.nodes[at].areas.is_empty() {
+        g.nodes[at].areas.push(g.areas.len())
+        g.areas.push(FmstArea { owner:at })
+    }
+    let inner=g.nodes[at].areas[g.nodes[at].areas.len()-1]
+    g.open.push(inner)
+}
+priv fn fmst_region(mut g:FmstGraph) {
+    let at=g.open.len()-1
+    let area=g.open[at]
+    if g.areas[area].nodes.is_empty() { return }
+    if g.areas.len()>=FMST_MAX_STATES { fmst_error(mut g,"More than $FMST_MAX_STATES regions. Split the diagram."); return }
+    let owner=g.areas[area].owner
+    let flow=g.areas[area].flow
+    let next=g.areas.len()
+    g.areas.push(FmstArea { owner:owner,flow:flow })
+    if owner!=FMST_NONE { g.nodes[owner].areas.push(next) }
+    g.open[at]=next
+}
+
+priv fn fmst_flow(mut g:FmstGraph,raw:str) {
+    let flow:FmrFlow=match ascii_lower(raw) {
+        "tb" | "td" => .Down, "bt" => .Up, "lr" => .Right, "rl" => .Left,
+        _ => { fmst_error(mut g,"Expected a direction: TB, BT, LR or RL"); return }
+    }
+    let area=g.open[g.open.len()-1]
+    g.areas[area].flow=flow
+}
+
+/// A transition, a description or a lone name.
+priv fn fmst_statement(mut g:FmstGraph,s:str) {
+    let (id,rest)=fmst_name(s)
+    if rest.starts_with("-->") {
+        let from=fmst_get(mut g,id,true) ?? return
+        while rest.starts_with("-->") {
+            let step=fmst_name(rest[3..])
+            let to=fmst_get(mut g,step.0,false) ?? return
+            rest=step.1.clone()
+            let label=""
+            if rest.starts_with(":") { label=fmst_text(mut g,rest[1..],FMST_MAX_TEXT); rest="" }
+            if g.edges.len()>=FMST_MAX_EDGES { fmst_error(mut g,"More than $FMST_MAX_EDGES transitions. Split the diagram."); return }
+            g.edges.push(FmstEdge { a:from,b:to,label:label })
+            from=to
+        }
+        if !rest.is_empty() { fmst_error(mut g,"Unexpected text “${mer_snippet(rest,0)}”. Put a label after a colon.") }
+        return
+    }
+    if id=="[*]" { fmst_error(mut g,"Expected --> before or after [*]"); return }
+    if !rest.is_empty() && !rest.starts_with(":") { fmst_error(mut g,"Expected --> or a colon at “${mer_snippet(rest,0)}”"); return }
+    let at=fmst_get(mut g,id,false) ?? return
+    if rest.starts_with(":") { fmst_describe(mut g,at,rest[1..]) }
+}
+
+/// Notes end at their line, or at `end note` when no colon follows the name.
+priv fn fmst_note(mut g:FmstGraph,s:str,lines:Vec<str>,mut row:u64)->str {
+    let body=s[4..].trim().clone()
+    if g.notes>=FMST_MAX_NOTES { fmst_error(mut g,"More than $FMST_MAX_NOTES notes. Split the diagram."); return "" }
+    g.notes+=1
+    if body.starts_with("\"") {
+        let end=body.find_from("\"",1) ?? { fmst_error(mut g,"A note is missing its closing quote."); return "" }
+        let area=g.open[g.open.len()-1]
+        let at=fmst_add(mut g,area,"",.Memo)
+        let text=fmst_text(mut g,body[1..end],FMST_MAX_NOTE)
+        if g.error.is_empty() { g.nodes[at].words.push(text) }
+        return ""
+    }
+    let low=ascii_lower(body)
+    let left=low.starts_with("left of ")
+    if !left && !low.starts_with("right of ") { fmst_error(mut g,"Write a note as: note right of Name : Text"); return "" }
+    let (id,rest)=fmst_name(body[if left { 8u64 } else { 9 }..])
+    if id=="[*]" { fmst_error(mut g,"A note needs a named state, not [*]."); return "" }
+    let at=fmst_get(mut g,id,false) ?? return ""
+    let left_over=""
+    let raw=""
+    if rest.starts_with(":") {
+        let end=fmst_end(rest,g.open.len()>1)
+        raw=rest[1..end].clone()
+        left_over=rest[end..].trim().clone()
+    } else {
+        raw=if rest.starts_with("%%") { "" } else { rest.clone() }
+        let closed=false
+        while row<lines.len() {
+            let line=lines[row].trim()
+            row+=1
+            if ascii_lower(line)=="end note" { closed=true; break }
+            raw.push("\n")
+            raw.push(line)
+        }
+        if !closed { fmst_error(mut g,"Expected end note"); return "" }
+    }
+    let text=fmst_text(mut g,raw,FMST_MAX_NOTE)
+    if text.is_empty() { fmst_error(mut g,"A note needs text."); return "" }
+    g.nodes[at].notes.push(FmstNote { left:left,text:text })
+    left_over
+}
+
+priv fn fmst_line(mut g:FmstGraph,raw:str,lines:Vec<str>,mut row:u64) {
+    let rest=raw.trim().clone()
+    while !rest.is_empty() && g.error.is_empty() {
+        if rest.starts_with("#") || rest.starts_with("%%") { return }
+        if rest.starts_with(";") { rest=rest[1..].trim().clone(); continue }
+        if rest.starts_with("}") {
+            if g.open.len()<2 { fmst_error(mut g,"This } closes nothing."); return }
+            g.open.truncate(g.open.len()-1)
+            rest=rest[1..].trim().clone()
+            continue
+        }
+        let word=ascii_lower(mer_first_word(rest))
+        let after=rest[word.len()..].trim().clone()
+        if word.starts_with("acctitle") && rest.contains(":") { g.title=rest[(rest.find(":") ?? 0)+1..].trim().clone(); return }
+        if word.starts_with("accdescr") {
+            if !word.contains(":") && !after.starts_with(":") {
+                let tail=rest.clone()
+                while !tail.contains("}") {
+                    if row>=lines.len() { fmst_error(mut g,"accDescr is missing its closing }"); return }
+                    tail=lines[row].clone()
+                    row+=1
+                }
+            }
+            return
+        }
+        // Keywords may still name states: `note --> done` is a transition.
+        let named=after.is_empty() || after.starts_with("-->") || after.starts_with(":")
+        if !named {
+            match word {
+                // Appearance follows the page, and nothing here can run or open.
+                "classdef" | "class" | "style" | "linkstyle" | "click" | "hide" | "scale" => { return }
+                "note" => { rest=fmst_note(mut g,rest,lines,mut row); continue }
+                "direction" => {
+                    let k=0u64
+                    while k<after.len() && mer_ident_char(after.byte(k)) { k+=1 }
+                    fmst_flow(mut g,after[0..k])
+                    rest=after[k..].trim().clone()
+                    continue
+                }
+                "state" => {
+                    // A quoted description may run over several lines.
+                    while after.starts_with("\"") && !after[1..].contains("\"") && row<lines.len() {
+                        after="$after\n${lines[row].trim()}"
+                        row+=1
+                    }
+                    let brace=0u64
+                    let quote=false
+                    while brace<after.len() && (quote || after.byte(brace)!='{') { if after.byte(brace)=='"' { quote=!quote }; brace+=1 }
+                    let end=std.num.min(brace,fmst_end(after,g.open.len()>1))
+                    let opens=end<after.len() && after.byte(end)=='{'
+                    fmst_state(mut g,after[0..end],opens)
+                    rest=after[(if opens { end+1 } else { end })..].trim().clone()
+                    continue
+                }
+                _ => {}
+            }
+        }
+        let end=fmst_end(rest,g.open.len()>1)
+        let part=rest[0..end].trim().clone()
+        rest=rest[end..].trim().clone()
+        if part=="--" || part=="---" { fmst_region(mut g) } else if !part.is_empty() { fmst_statement(mut g,part) }
+        // Not a composite, so a stray brace here would never move on.
+        if end==0 && !rest.starts_with(";") && !rest.starts_with("}") && !rest.starts_with("%%") { fmst_error(mut g,"Unexpected text “${mer_snippet(rest,0)}”"); return }
+    }
+}
+
+priv fn fmst_parse(source:str)->FmstGraph {
+    let g=FmstGraph {}
+    g.areas.push(FmstArea {})
+    g.open.push(0)
+    let lines=source.replace("\r","").split("\n")
+    let first=lines[0].trim().clone()
+    let k=0u64
+    while k<first.len() && (mer_ident_char(first.byte(k)) || first.byte(k)=='-') { k+=1 }
+    let head=ascii_lower(first[0..k])
+    if head!="statediagram" && head!="statediagram-v2" { fmst_error(mut g,"Expected stateDiagram-v2"); return g }
+    let row=1u64
+    fmst_line(mut g,first[k..],lines,mut row)
+    let at=1u64
+    while row<lines.len() && g.error.is_empty() {
+        at=row+1
+        let line=lines[row].clone()
+        row+=1
+        fmst_line(mut g,line,lines,mut row)
+    }
+    if !g.error.is_empty() { g.error="Line $at: ${g.error}"; return g }
+    if g.open.len()>1 {
+        let owner=g.areas[g.open[g.open.len()-1]].owner
+        g.error="The state ${g.nodes[owner].id} is missing its closing }"
+        return g
+    }
+    if g.nodes.is_empty() { fmst_error(mut g,"Add a state or a transition, for example [*] --> Ready"); return g }
+    fmst_unify(mut g)
+    fmst_homes(mut g)
+    g
+}
+
+// ---- Scope ----
+
+/// Whether `area` lies inside the composite state `node`.
+priv fn fmst_inside(g:FmstGraph,area:u64,node:u64)->bool {
+    let at=area
+    while g.areas[at].owner!=FMST_NONE {
+        if g.areas[at].owner==node { return true }
+        at=g.nodes[g.areas[at].owner].area
+    }
+    false
+}
+/// Whether `inner` lies inside `outer`, through any composite there.
+priv fn fmst_below(g:FmstGraph,inner:u64,outer:u64)->bool {
+    let at=inner
+    while g.areas[at].owner!=FMST_NONE {
+        at=g.nodes[g.areas[at].owner].area
+        if at==outer { return true }
+    }
+    false
+}
+/// A name used both outside and inside one composite is one state, and lives
+/// inside, as in Mermaid. Equal names in unrelated composites stay separate.
+priv fn fmst_unify(mut g:FmstGraph) {
+    let alias:Vec<u64>=[]
+    for i in 0..g.nodes.len() { alias.push(i) }
+    for back in 0..g.areas.len() {
+        let area=g.areas.len()-1-back
+        for n in g.areas[area].nodes.clone() {
+            if g.nodes[n].gone || g.nodes[n].id.is_empty() || g.nodes[n].id=="[*]" { continue }
+            let found=FMST_NONE
+            let many=false
+            for k in 0..g.nodes.len() {
+                if k==n || g.nodes[k].gone || g.nodes[k].id!=g.nodes[n].id || !fmst_below(g,g.nodes[k].area,area) || fmst_inside(g,g.nodes[k].area,n) { continue }
+                if found!=FMST_NONE { many=true }
+                found=k
+            }
+            if found==FMST_NONE || many || !g.nodes[found].areas.is_empty() && !g.nodes[n].areas.is_empty() { continue }
+            let old=std.mem.replace(mut g.nodes[n],FmstNode { id:g.nodes[n].id.clone(),area:area,gone:true })
+            alias[n]=found
+            if g.nodes[found].kind is .State { g.nodes[found].kind=old.kind }
+            for w in g.nodes[found].words { if !old.words.contains(w) { old.words.push(w.clone()) } }
+            g.nodes[found].words=old.words.clone()
+            for note in old.notes { g.nodes[found].notes.push(FmstNote { left:note.left,text:note.text.clone() }) }
+            for a in old.areas { g.areas[a].owner=found; g.nodes[found].areas.push(a) }
+        }
+    }
+    for i in 0..g.edges.len() {
+        for _ in 0..FMST_MAX_DEPTH+1 { g.edges[i].a=alias[g.edges[i].a]; g.edges[i].b=alias[g.edges[i].b] }
+    }
+    for k in 0..g.areas.len() {
+        let keep:Vec<u64>=[]
+        // The start leads, so cycles are read from it.
+        if g.areas[k].start!=FMST_NONE { keep.push(g.areas[k].start) }
+        for n in g.areas[k].nodes { if !g.nodes[n].gone && n!=g.areas[k].start { keep.push(n) } }
+        g.areas[k].nodes=keep
+    }
+    for i in 0..g.nodes.len() {
+        let kept:Vec<u64>=[]
+        for a in g.nodes[i].areas { if !g.areas[a].nodes.is_empty() { kept.push(a) } }
+        g.nodes[i].areas=kept
+    }
+}
+/// The state itself or the composite around it that lies directly in `area`.
+priv fn fmst_lift(g:FmstGraph,node:u64,area:u64)->u64 {
+    let at=node
+    while g.nodes[at].area!=area && g.areas[g.nodes[at].area].owner!=FMST_NONE { at=g.areas[g.nodes[at].area].owner }
+    at
+}
+/// The region of `owner` that holds `node`.
+priv fn fmst_child(g:FmstGraph,node:u64,owner:u64)->u64 {
+    let area=g.nodes[node].area
+    while g.areas[area].owner!=owner && g.areas[area].owner!=FMST_NONE { area=g.nodes[g.areas[area].owner].area }
+    area
+}
+priv fn fmst_root(g:FmstGraph,node:u64)->u64 {
+    let area=g.nodes[node].area
+    while g.areas[area].owner!=FMST_NONE { area=g.nodes[g.areas[area].owner].area }
+    area
+}
+/// Find the area where each transition runs.
+priv fn fmst_homes(mut g:FmstGraph) {
+    for i in 0..g.edges.len() {
+        let a=g.edges[i].a
+        let b=g.edges[i].b
+        if a==b { g.edges[i].home=g.nodes[a].area; g.edges[i].up=a; g.edges[i].down=a; continue }
+        let area=fmst_root(g,a)
+        let split=area!=fmst_root(g,b)
+        let up=if split { a } else { fmst_lift(g,a,area) }
+        let down=if split { b } else { fmst_lift(g,b,area) }
+        while !split && up==down && up!=a && up!=b {
+            area=fmst_child(g,a,up)
+            if area!=fmst_child(g,b,up) { split=true; break }
+            up=fmst_lift(g,a,area)
+            down=fmst_lift(g,b,area)
+        }
+        if split {
+            fmst_error(mut g,"A transition joins ${g.nodes[a].id} and ${g.nodes[b].id} across concurrent regions. Join the regions with a fork or join outside them.")
+            return
+        }
+        if up==down {
+            // Between a composite and something inside it.
+            let out=up==b
+            let inner=if out { a } else { b }
+            let child=fmst_child(g,inner,up)
+            g.areas[child].own.push(FmstGate { edge:i,high:out,inner:inner,tip:!out,rim:out,label:true })
+            continue
+        }
+        g.edges[i].home=area
+        g.edges[i].up=up
+        g.edges[i].down=down
+    }
+}

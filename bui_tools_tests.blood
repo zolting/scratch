@@ -1,0 +1,361 @@
+namespace scratch
+
+const BTT:str = "lib/pad.json"
+
+priv fn btt_open(blocks:Vec<(str,str)>)->Bui needs { std.sys.Fs,Mac } {
+    std.sys.Fs.make_dir_all("lib") catch { std.sys.IoError { .. } => { assert false } }
+    let b=Bui {base:BTT}
+    assert bui_store_start(mut b)
+    b.s.doc.blocks=[]
+    for (lang,text) in blocks { b.s.doc.blocks.push(Block {lang:lang.clone(),text:text.clone()}) }
+    ag_ensure(mut b.s.doc)
+    b.s.dirty=true
+    b.generation+=1
+    assert bui_store_save(mut b)
+    b
+}
+/// Send a message the way the window does, with everything it queues.
+priv fn btt_send(mut b:Bui,move m:BMsg) needs { ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock } {
+    b.pending.push(move m)
+    let rounds=0u64
+    while !b.pending.is_empty() {
+        rounds+=1
+        assert rounds<16
+        let work=move b.pending
+        b.pending=[]
+        for next in move work { bui_handle(mut b,move next) }
+    }
+}
+priv fn btt_do(mut b:Bui,op:str,text:str) needs { ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock } { btt_send(mut b,bt_say(op,text)) }
+priv fn btt_at(mut b:Bui,op:str,i:u64) needs { ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock } { btt_send(mut b,bt_msg(op,i)) }
+priv fn btt_type(mut b:Bui,name:str,text:str) needs { ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock } { btt_send(mut b,bt_set(name,0,text.clone())) }
+priv fn btt_draw(mut b:Bui) {
+    for w in [480.0f32,760.0,1100.0,1680.0] {
+        b.width=w
+        let scene=ui.Scene.new<BMsg>(w,b.height)
+        let sh=ui.FakeShell {}
+        let _=scene.step_with(b,mut sh,ui.OutlineText {},bui_draw)
+    }
+}
+priv fn btt_text(line:BtLine)->str { std.text.join([s.text.clone() for s in line.spans],"") }
+
+test "blood tools pick a tool for the block and draw every one at every width" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([
+            ("JSON","{\"name\":\"Ada\",\"tags\":[1,true,null,{\"deep\":\"x\"}]}"),
+            ("CSV","city,people\nOslo,709000\nBergen,289000\n"),
+            ("Math","rent = 1200\nrent * 12\n1 +"),
+            ("Text","2024-05-01T10:00:00Z ERROR failed #ff8800\nhttps://example.com/a?b=1#c"),
+            ("Text",""),
+            ("Image","picture.png"),
+        ])
+        btt_do(mut b,"panel","tools")
+        assert b.panel=="tools" && b.tools.tool=="json"
+        for tool in bt_tools() {
+            btt_do(mut b,"tools-tool",tool.id)
+            for i in 0..b.s.doc.blocks.len() {
+                btt_at(mut b,"tools-block",i)
+                assert b.tools.at==i && !bt_stale(b)
+                btt_draw(mut b)
+            }
+        }
+        btt_at(mut b,"tools-pick",0)
+        assert b.tools.picking
+        btt_draw(mut b)
+        assert b.error.is_empty() && b.s.history.undo.is_empty()
+        btt_do(mut b,"panel","")
+        b.active=1
+        btt_do(mut b,"panel","tools")
+        assert b.tools.tool=="table"
+    }
+}
+
+test "blood tools replace a block, or add one, as a single undo" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("Text","first"),("JSON","{\"a\":[1,2]}")])
+        b.active=1
+        let uid=b.s.doc.blocks[1].uid.clone()
+        btt_do(mut b,"panel","tools")
+        btt_do(mut b,"tools-use","replace")
+        assert b.s.doc.blocks[1].text.contains("\n") && b.s.doc.blocks[1].lang=="JSON" && b.panel=="tools" && b.s.dirty
+        assert b.s.history.undo.len()==1 && b.tools.json.lean
+        // A change of language and text comes back with one undo.
+        btt_do(mut b,"tools-tool","convert")
+        btt_do(mut b,"tools-convert-pick","JSON to YAML")
+        assert b.tools.convert.output.is_some() && b.tools.convert.lang=="YAML"
+        btt_do(mut b,"tools-use","replace")
+        assert b.panel=="tools" && b.active==1 && b.tools.at==1 && !bt_stale(b)
+        assert b.s.doc.blocks[1].lang=="YAML" && b.s.doc.blocks[1].uid==uid && b.s.doc.blocks[0].text=="first"
+        btt_do(mut b,"undo","")
+        assert b.s.doc.blocks[1].lang=="JSON" && b.s.doc.blocks[1].text.starts_with("{")
+        btt_do(mut b,"redo","")
+        assert b.s.doc.blocks[1].lang=="YAML"
+        btt_do(mut b,"tools-refresh","")
+        btt_do(mut b,"tools-convert-pick","YAML to JSON")
+        btt_do(mut b,"tools-use","insert")
+        assert b.error.is_empty() && b.s.doc.blocks.len()==3 && b.s.doc.blocks[2].lang=="JSON" && b.s.doc.blocks[2].text.contains("\"a\"")
+        btt_do(mut b,"undo","")
+        assert b.s.doc.blocks.len()==2
+        assert bui_store_save(mut b)
+    }
+}
+
+test "blood tools never act on results from older text or drop images" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("JSON","{\"a\":1}"),("Text","b\na")])
+        btt_do(mut b,"panel","tools")
+        b.s.doc.blocks[0].text="{\"a\":2}"
+        assert bt_stale(b)
+        btt_draw(mut b)
+        btt_do(mut b,"tools-use","replace")
+        assert b.s.doc.blocks[0].text=="{\"a\":2}" && !b.tools.said.is_empty() && !bt_stale(b)
+        // The block it was reading can go away.
+        btt_at(mut b,"tools-block",1)
+        let _=b.s.doc.blocks.try_remove(1)
+        btt_draw(mut b)
+        btt_do(mut b,"tools-use","replace")
+        assert b.s.doc.blocks.len()==1 && b.tools.at==0 && b.s.doc.blocks[0].text=="{\"a\":2}"
+        b.s.doc.blocks[0].text="b\u{FFFC}\na"
+        b.s.doc.blocks[0].images=.Some(["a.png"])
+        btt_do(mut b,"tools-refresh","")
+        btt_do(mut b,"tools-tool","convert")
+        btt_do(mut b,"tools-convert-pick","UPPERCASE")
+        assert !bt_can_replace(b)
+        btt_do(mut b,"tools-use","replace")
+        assert !b.error.is_empty() && b.s.doc.blocks[0].text=="b\u{FFFC}\na"
+        btt_draw(mut b)
+    }
+}
+
+test "blood tools edit a table one undoable cell at a time" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("CSV","city,people\nOslo,700\nBergen,280\nTromso,77\n")])
+        btt_do(mut b,"panel","tools")
+        btt_at(mut b,"tools-table-sort",1)
+        assert b.tools.table.rows==[3,2,1]
+        btt_send(mut b,BMsg {op:"tools-table-cell",i:2,j:1})
+        assert b.tools.table.cell=="280" && b.tools.table.about.starts_with("Sum 1")
+        btt_draw(mut b)
+        btt_type(mut b,"table-cell","900, about")
+        btt_do(mut b,"tools-table-set","")
+        assert b.s.doc.blocks[0].text.contains("Bergen,\"900, about\"") && b.s.history.undo.len()==1
+        assert b.tools.table.sort==1 && b.tools.table.up && b.tools.table.row==std.u64.MAX
+        btt_type(mut b,"query","oslo")
+        assert b.tools.table.rows==[1]
+        btt_do(mut b,"undo","")
+        assert b.s.doc.blocks[0].text=="city,people\nOslo,700\nBergen,280\nTromso,77\n"
+        btt_do(mut b,"tools-refresh","")
+        btt_do(mut b,"tools-tool","sql")
+        btt_type(mut b,"sql-query","SELECT city FROM data WHERE people > 100")
+        btt_do(mut b,"tools-sql-run","")
+        assert b.tools.sql.error.is_empty() && b.tools.sql.result.rows.len()==2
+        btt_draw(mut b)
+        btt_type(mut b,"sql-query","SELECT nope FROM")
+        btt_do(mut b,"tools-sql-run","")
+        assert !b.tools.sql.error.is_empty()
+        btt_draw(mut b)
+    }
+}
+
+test "blood tools chain conversions, sums, patterns and comparisons" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("Text","pear\napple\npear"),("Text","apple\nplum"),("Math","rent = 1200")])
+        btt_do(mut b,"panel","tools")
+        btt_do(mut b,"tools-tool","convert")
+        btt_do(mut b,"tools-convert-pick","Remove Duplicate Lines")
+        btt_do(mut b,"tools-convert-then","")
+        btt_do(mut b,"tools-convert-pick","UPPERCASE")
+        assert b.tools.convert.output==.Some("PEAR\nAPPLE")
+        btt_draw(mut b)
+        btt_do(mut b,"tools-convert-pick","JSON Pretty Print")
+        assert b.tools.convert.output.is_none()
+        btt_draw(mut b)
+
+        btt_do(mut b,"tools-tool","regex")
+        btt_type(mut b,"regex-pattern","^p(\\w+)")
+        btt_type(mut b,"regex-swap","B$1")
+        assert b.tools.regex.result.matches.len()==2 && b.tools.regex.lines.len()==2 && b.tools.regex.lines[1].b==3
+        btt_at(mut b,"tools-regex-view",1)
+        assert b.tools.regex.lines.len()==3 && btt_text(b.tools.regex.lines[0])=="Bear"
+        btt_draw(mut b)
+        btt_do(mut b,"tools-use","replace")
+        assert b.s.doc.blocks[0].text=="Bear\napple\nBear"
+        btt_type(mut b,"regex-pattern","(")
+        assert !b.tools.regex.result.ok
+        btt_draw(mut b)
+
+        btt_do(mut b,"tools-tool","compare")
+        assert b.tools.compare.other==1 && b.tools.compare.diff.added==1 && b.tools.compare.diff.removed==2
+        btt_draw(mut b)
+        btt_at(mut b,"tools-compare-with",2)
+        assert b.tools.compare.text=="rent = 1200"
+
+        btt_do(mut b,"tools-tool","math")
+        btt_at(mut b,"tools-block",2)
+        btt_type(mut b,"math-expr","rent * 2")
+        assert b.tools.math.answer.replace(",","")=="2400"
+        btt_draw(mut b)
+        btt_do(mut b,"tools-math-keep","")
+        assert b.tools.math.answers[1].replace(",","")=="2400"
+        assert b.s.doc.blocks[2].text=="rent = 1200\nrent * 2" && b.tools.math.answers.len()==2
+    }
+}
+
+test "blood tools read and rewrite web addresses, colors, dates and logs" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("Text","see https://example.com/a?b=1 now"),("CSS","a { color: #FF0000 }\nb { color: #ff0000; border: #00ff00 }"),
+            ("Text","at 2024-05-01T10:00:00Z end"),("Text","2024-05-01 ERROR boom\n  at line 3\n2024-05-01 INFO fine")])
+        btt_do(mut b,"panel","tools")
+        btt_do(mut b,"tools-tool","url")
+        assert b.tools.lens.found
+        btt_type(mut b,"url-value","two words")
+        btt_draw(mut b)
+        btt_do(mut b,"tools-url-apply","")
+        let text=b.s.doc.blocks[0].text.clone()
+        assert text.starts_with("see https://example.com/a?b=two") && text.ends_with(" now") && !text.contains("two words")
+
+        btt_at(mut b,"tools-block",1)
+        btt_do(mut b,"tools-tool","colors")
+        assert b.tools.lens.colors.len()==2 && b.tools.lens.colors[0].count==2
+        btt_draw(mut b)
+        btt_do(mut b,"tools-color-swap","#123456")
+        assert b.s.doc.blocks[1].text=="a { color: #123456 }\nb { color: #123456; border: #00ff00 }"
+
+        btt_at(mut b,"tools-block",2)
+        btt_do(mut b,"tools-tool","dates")
+        assert b.tools.lens.zones[1].value=="1714557600"
+        btt_do(mut b,"tools-date-swap","1714557600")
+        assert b.s.doc.blocks[2].text=="at 1714557600 end"
+
+        btt_at(mut b,"tools-block",3)
+        btt_do(mut b,"tools-tool","log")
+        assert b.tools.lens.rows.len()==3 && b.tools.lens.counts[1]==1
+        btt_at(mut b,"tools-log-level",1)
+        assert b.tools.lens.rows.len()==1
+        btt_draw(mut b)
+    }
+}
+
+test "blood history compares and restores a version as one undo" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("Text","one\ntwo"),("JSON","{}")])
+        let uid=b.s.doc.uid.clone()
+        btt_do(mut b,"panel","history")
+        assert b.tools.history.able && b.tools.history.versions.is_empty()
+        btt_draw(mut b)
+        btt_do(mut b,"tools-history-save","")
+        assert b.tools.history.versions.len()==1 && b.tools.said=="Version saved" && b.tools.history.same
+        btt_do(mut b,"tools-history-save","")
+        assert b.tools.history.versions.len()==1
+        btt_draw(mut b)
+        btt_send(mut b,BMsg {op:"replace",i:0,text:"one\n2"})
+        btt_at(mut b,"drop",1)
+        // The version on show is from before the edit, so the panel asks first.
+        btt_at(mut b,"tools-history-restore",0)
+        assert b.s.doc.blocks.len()==1 && b.panel=="history" && !b.tools.said.is_empty()
+        assert !b.tools.history.same && b.tools.history.added==1 && b.tools.history.removed>=1
+        btt_draw(mut b)
+        btt_do(mut b,"tools-history-view","text")
+        assert !b.tools.history.lines.is_empty()
+        btt_draw(mut b)
+        btt_do(mut b,"tools-history-view","blocks")
+        assert b.tools.history.blocks[0].state==1 && b.tools.history.blocks[1].state==2
+        btt_draw(mut b)
+        let steps=b.s.history.undo.len()
+        btt_at(mut b,"tools-history-block",1)
+        assert b.s.doc.blocks.len()==2 && b.s.doc.blocks[1].lang=="JSON" && b.s.doc.blocks[0].text=="one\n2" && b.s.history.undo.len()==steps+1
+        btt_do(mut b,"panel","history")
+        btt_at(mut b,"tools-history-restore",0)
+        assert b.s.doc.blocks[0].text=="one\ntwo" && b.s.doc.uid==uid && b.panel.is_empty() && b.error.is_empty() && !b.notice.is_empty()
+        btt_do(mut b,"undo","")
+        assert b.s.doc.blocks[0].text=="one\n2" && b.s.doc.blocks.len()==2
+        assert bui_store_save(mut b)
+        btt_do(mut b,"panel","history")
+        btt_do(mut b,"tools-history-save","")
+        assert b.tools.history.versions.len()==2 && b.tools.history.pick==0
+        btt_do(mut b,"tools-history-view","changes")
+        btt_at(mut b,"tools-history-against",1)
+        assert b.tools.history.added==1 && b.tools.history.removed==1
+        btt_draw(mut b)
+    }
+}
+
+test "blood history turns automatic versions on and off, and survives a lost file" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("Text","one")])
+        btt_do(mut b,"panel","history")
+        btt_do(mut b,"tools-history-keep","")
+        assert b.tools.history.keep && b.s.revision_enabled && b.tools.history.versions.len()==1
+        btt_do(mut b,"tools-history-keep","")
+        assert !b.tools.history.keep && !b.s.revision_enabled
+        std.sys.Fs.remove(revision_snapshot_path(BTT,b.name,b.tools.history.entries[0].id))?
+        btt_do(mut b,"tools-history-refresh","")
+        assert b.tools.history.doc.is_none()
+        btt_at(mut b,"tools-history-restore",0)
+        assert b.s.doc.blocks[0].text=="one" && b.s.history.undo.is_empty()
+        btt_draw(mut b)
+    }
+}
+
+test "blood activity follows a project from the last time it was marked seen" {
+    provide { Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=btt_open([("Text","pad")])
+        for (name,text) in [("Trip/Plan","go\nstay"),("Trip/Rates","12"),("Loose","loose")] {
+            assert create_buffer(BTT,name,pactt_doc([text.clone()])).is_empty()
+        }
+        btt_do(mut b,"refresh","")
+        btt_do(mut b,"panel","activity")
+        assert !b.tools.activity.project && b.tools.activity.items.len()==b.names.len()
+        btt_draw(mut b)
+        b.book.items=[Project {id:"p_trip",folder:"Trip"}]
+        b.book.active="p_trip"
+        btt_do(mut b,"panel","activity")
+        assert b.tools.activity.project && b.tools.activity.done && b.tools.activity.run.since==0
+        btt_draw(mut b)
+        btt_do(mut b,"tools-activity-seen","")
+        assert b.tools.said=="Marked as seen" && b.tools.activity.run.changes.is_empty() && b.tools.activity.run.since>0
+        // Edited, added and left alone.
+        let plan=pactt_read(BTT,"Trip/Plan")
+        plan.blocks[0].text="go\nleave"
+        pactt_write(BTT,"Trip/Plan",plan)
+        assert create_buffer(BTT,"Trip/New",pactt_doc(["fresh"])).is_empty()
+        b.names=buffer_names(BTT)
+        btt_do(mut b,"tools-activity-refresh","")
+        assert b.tools.activity.run.changes.len()==2 && b.tools.activity.recent==2
+        let seen:Vec<str> = []
+        for i in 0..2 {
+            btt_at(mut b,"tools-activity-pick",i)
+            seen.push(b.tools.activity.title.clone())
+            assert !b.tools.activity.lines.is_empty() || !b.tools.activity.facts.is_empty()
+            btt_draw(mut b)
+        }
+        assert seen.contains("Plan") && seen.contains("New")
+        for i in 0..2 { if b.tools.activity.items[i].title=="Plan" { btt_at(mut b,"tools-activity-pick",i) } }
+        btt_do(mut b,"tools-activity-history","")
+        assert b.name=="Trip/Plan" && b.panel=="history" && b.tools.history.name=="Trip/Plan"
+        btt_do(mut b,"panel","activity")
+        btt_do(mut b,"tools-activity-open","")
+        assert b.panel.is_empty() && b.error.is_empty()
+        btt_do(mut b,"panel","activity")
+        btt_do(mut b,"tools-activity-seen","")
+        assert b.tools.activity.run.changes.is_empty()
+    }
+}

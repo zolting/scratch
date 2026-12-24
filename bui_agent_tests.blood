@@ -1,0 +1,579 @@
+namespace scratch
+
+// A library with two projects and a loose note, open in a Blood UI session.
+priv fn bagt_open(base:str)->Bui needs { Mac,std.sys.Fs } {
+    let first=Session {path:base.clone(),doc:note("home"),loaded:true,dirty:true}
+    first.doc.blocks.push(Block {lang:"Text",text:"second"})
+    ag_ensure(mut first.doc)
+    assert save(mut first).ok
+    for name in ["Night/Brief","Night/Costs","Other/Secret","Loose"] {
+        let doc=note("$name text")
+        ag_ensure(mut doc)
+        assert create_buffer(base,name,doc)==""
+    }
+    let b=Bui {base:base.clone()}
+    assert bui_store_start(mut b)
+    b.book.items.push(Project {id:"p_night",folder:"Night",epoch:3})
+    b.book.items.push(Project {id:"p_other",folder:"Other"})
+    bui_agent_start(mut b)
+    bagt_drain(mut b)
+    move b
+}
+// What the window does with the actions agents share with it.
+priv fn bagt_drain(mut b:Bui) needs { Mac,std.sys.Fs } {
+    while !b.pending.is_empty() {
+        let m=b.pending.try_remove(0) ?? break
+        if m.op=="panel" { b.panel=m.text.clone() }
+        else if m.op=="notice" { b.notice=m.text.clone() }
+        else if m.op=="error" { b.error=m.text.clone() }
+        else if m.op.starts_with("agent-") { bui_agent_on(mut b,move m) }
+        else { bui_store_on(mut b,move m) }
+    }
+}
+priv fn bagt_turn(mut b:Bui) needs { Mac,std.sys.Fs } { bui_agent_tick(mut b); bagt_drain(mut b) }
+priv fn bagt_act(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs } { bui_agent_on(mut b,move m); bagt_drain(mut b) }
+priv fn bagt_json(raw:str)->std.json.Value { std.json.Value.parse(raw) ?? .Null }
+priv fn bagt_quiet(fd:i32)->bool needs { Mac } {
+    let probe=std.bytes.Bytes.zeroed(1)
+    !bag_gone(fd,mut probe)
+}
+priv fn bagt_send(mut b:Bui,method:str,args:str)->i32 needs { Mac,std.sys.Fs } {
+    let fd=ag_dial(b.base,false)
+    assert fd>=0 && ag_send_all(fd,"{\"method\":\"$method\",\"args\":$args}\n")
+    for _ in 0..3 { bagt_turn(mut b) }
+    fd
+}
+// The request has been on screen long enough to be read.
+priv fn bagt_seen(mut b:Bui) {
+    let .Some(k)=std.mem.replace(mut b.agent.ask,.None) else { assert false; return }
+    assert k.shown>0.0
+    k.shown-=2.0
+    b.agent.ask=.Some(move k)
+}
+priv fn bagt_id(b:Bui)->u64 { if b.agent.ask is .Some(k) { k.id } else { 0 } }
+priv fn bagt_grant(mut b:Bui,scope:str)->str {
+    let token="token-$scope"
+    b.agent.a.grants.push(AgGrant {label:"Codex",token:token.clone(),scope:scope.clone(),buffer:b.name.clone(),uid:b.s.doc.uid.clone() ?? ""})
+    move token
+}
+priv fn bagt_call(mut b:Bui,token:str,method:str,raw:str)->str needs { Mac,std.sys.Fs } {
+    bag_dispatch(mut b,-1,token,method,bagt_json(raw)) ?? "waiting"
+}
+priv fn bagt_doc(b:Bui,name:str)->Document needs { std.sys.Fs } {
+    let other=Session {path:buffer_path(b.base,name),doc:blank()}
+    assert load(mut other).ok
+    other.doc.clone()
+}
+priv fn bagt_edit(doc:Document,i:u64,text:str)->str {
+    "\"revision\":\"${ag_revision(doc)}\",\"id\":\"${doc.blocks[i].uid ?? ""}\",\"text\":\"$text\""
+}
+priv fn bagt_suggest(doc:Document,i:u64,text:str)->str {
+    "{\"title\":\"Tidy\",\"revision\":\"${ag_revision(doc)}\",\"steps\":[{\"method\":\"block.replace\",\"id\":\"${doc.blocks[i].uid ?? ""}\",\"text\":\"$text\"}]}"
+}
+priv fn bagt_view(b:Bui,mut v:ui.View<BMsg>) { v.col("root",ui.Box {h:.Fill},|mut v| { bui_agent(b,mut v) }) }
+priv fn bagt_text(b:Bui)->str {
+    let w=ui.Scene.open<BMsg>(512,900.0,4000.0)
+    let sh=ui.FakeShell {}
+    let _=w.step_with(b,mut sh,ui.OutlineText {},bagt_view)
+    w.slab.v.decl.bytes.to_str() ?? ""
+}
+
+test "Blood UI agents wait for a click, then the approved client gets working access" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open(ag_uuid())
+        defer { bui_agent_stop(mut b) }
+        // Off until the user turns it on.
+        assert b.agent.a.server.fd<0 && ag_dial(b.base,false)<0
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        assert b.agent.a.server.fd>=0
+        let fd=bagt_send(mut b,"connect","{\"agent\":\"Codex\"}")
+        defer { let _=Mac.ag_close(fd) }
+        assert b.panel=="agents" && b.agent.ask.is_some() && b.agent.a.grants.is_empty() && bagt_quiet(fd)
+        let id=bagt_id(b)
+        // Too soon, or for another request.
+        bagt_act(mut b,BMsg {op:"agent-allow",i:id})
+        assert b.agent.ask.is_some() && b.agent.a.grants.is_empty()
+        bagt_seen(mut b)
+        bagt_act(mut b,BMsg {op:"agent-allow",i:id+1})
+        assert b.agent.ask.is_some() && b.agent.a.grants.is_empty()
+        // Only one request at a time.
+        let other=bagt_send(mut b,"connect","{\"agent\":\"Claude\"}")
+        assert ag_receive(other).contains("Another request is waiting")
+        let _=Mac.ag_close(other)
+        assert bagt_id(b)==id
+        bagt_act(mut b,BMsg {op:"agent-allow",i:id})
+        bagt_turn(mut b)
+        let reply=ag_receive(fd)
+        assert ag_good(reply) && b.agent.ask.is_none() && b.panel.is_empty() && b.agent.a.grants.len()==1
+        assert b.agent.a.grants[0].scope=="propose" && b.agent.a.clients.is_empty()
+        let token=ag_str(ag_get(bagt_json(reply),"result"),"token")
+        assert !token.is_empty() && ag_good(bagt_call(mut b,token,"block.ls","{}"))
+        // A second click on the old button does nothing.
+        bagt_act(mut b,BMsg {op:"agent-allow",i:id})
+        assert b.agent.a.grants.len()==1
+        bagt_act(mut b,BMsg {op:"agent-disconnect",i:bag_key(token)})
+        assert !ag_good(bagt_call(mut b,token,"block.ls","{}"))
+    }
+}
+
+test "Blood UI agents get nothing from Deny, leaving, a timeout or a client that left" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open(ag_uuid())
+        defer { bui_agent_stop(mut b) }
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        for how in ["deny","leave","timeout","gone","note","closing"] {
+            let fd=bagt_send(mut b,"connect","{\"agent\":\"Codex\"}")
+            assert b.agent.ask.is_some()
+            bagt_seen(mut b)
+            let id=bagt_id(b)
+            if how=="deny" { bagt_act(mut b,BMsg {op:"agent-deny",i:id}) }
+            if how=="leave" { b.panel="" }
+            if how=="timeout" {
+                let .Some(k)=std.mem.replace(mut b.agent.ask,.None) else { assert false; return }
+                k.until=ag_now()-1.0
+                b.agent.ask=.Some(move k)
+                bagt_act(mut b,BMsg {op:"agent-allow",i:id})
+            }
+            if how=="gone" { let _=Mac.ag_close(fd); bagt_act(mut b,BMsg {op:"agent-allow",i:id}) }
+            if how=="note" {
+                // Another document took the name that was on screen.
+                let was=b.s.doc.uid.clone()
+                b.s.doc.uid=.Some("d_${ag_uuid()}")
+                bagt_act(mut b,BMsg {op:"agent-allow",i:id})
+                b.s.doc.uid=was
+            }
+            if how=="closing" { b.closing=true }
+            bagt_turn(mut b)
+            b.closing=false
+            bagt_turn(mut b)
+            assert b.agent.ask.is_none() && b.agent.a.grants.is_empty() && b.agent.a.clients.is_empty()
+            if how!="gone" { assert !ag_good(ag_receive(fd)); let _=Mac.ag_close(fd) }
+            bagt_act(mut b,BMsg {op:"agent-allow",i:id})
+            assert b.agent.a.grants.is_empty()
+            b.panel=""
+        }
+    }
+}
+
+test "Blood UI agent requests wait behind user actions and busy editing" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open(ag_uuid())
+        defer { bui_agent_stop(mut b) }
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        let fd=ag_dial(b.base,false)
+        defer { let _=Mac.ag_close(fd) }
+        assert ag_send_all(fd,"{\"method\":\"connect\",\"args\":{\"agent\":\"Codex\"}}\n")
+        b.pending.push(BMsg {op:"notice"})
+        for _ in 0..3 { bui_agent_tick(mut b) }
+        assert b.agent.ask.is_none() && b.agent.a.server.clients.is_empty()
+        b.pending=[]
+        b.agent.busy=true
+        for _ in 0..3 { bagt_turn(mut b) }
+        assert ag_receive(fd).contains("Finish editing") && b.agent.ask.is_none()
+        let token=bagt_grant(mut b,"edit")
+        assert bagt_call(mut b,token,"block.new","{\"text\":\"x\"}")==ag_err(BAG_BUSY)
+        b.agent.busy=false
+        b.panel="find"
+        assert ag_good(bagt_call(mut b,token,"block.ls","{}"))
+        assert bagt_call(mut b,token,"block.new","{\"text\":\"x\"}")==ag_err(BAG_BUSY)
+        b.panel="language"
+        assert bagt_call(mut b,token,"block.ls","{}")==ag_err(BAG_BUSY)
+        assert b.s.doc.blocks.len()==2
+    }
+}
+
+test "Blood UI agent grants keep their scope, target, identity and revision checks" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        let start=ag_revision(b.s.doc)
+        let edit="{${bagt_edit(b.s.doc,1,"changed")}}"
+        for token in ["","nope"] { assert !ag_good(bagt_call(mut b,token,"block.ls","{}")) }
+        let propose=bagt_grant(mut b,"propose")
+        assert ag_good(bagt_call(mut b,propose,"block.ls","{}")) && !ag_good(bagt_call(mut b,propose,"block.replace",edit))
+        let token=bagt_grant(mut b,"edit")
+        assert bagt_call(mut b,token,"block.ls","{\"target\":\"Loose\"}")==ag_err("Target outside grant")
+        assert !ag_good(bagt_call(mut b,token,"buffer.ls","{}")) && !ag_good(bagt_call(mut b,token,"project.ls","{}"))
+        assert !ag_good(bagt_call(mut b,token,"block.replace","{\"id\":\"x\",\"text\":\"y\"}"))
+        assert !ag_good(bagt_call(mut b,token,"block.replace","{\"revision\":\"old\",\"id\":\"${b.s.doc.blocks[0].uid ?? ""}\",\"text\":\"y\"}"))
+        // The same name with another document in it.
+        let was=b.s.doc.uid.clone()
+        b.s.doc.uid=.Some("d_other")
+        assert !ag_good(bagt_call(mut b,token,"block.replace",edit))
+        b.s.doc.uid=was
+        assert ag_revision(b.s.doc)==start && b.s.history.undo.is_empty()
+        // Someone else wrote the file.
+        let outside=Session {path:b.base.clone(),doc:blank()}
+        assert load(mut outside).ok
+        outside.doc.blocks[0].text="written by another program"
+        outside.dirty=true
+        assert save(mut outside).ok
+        assert bagt_call(mut b,token,"block.replace",edit).contains("changed on disk")
+        assert ag_revision(b.s.doc)==start
+    }
+}
+
+test "Blood UI agent methods that need the old window refuse without changing anything" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        let narrow=bagt_grant(mut b,"propose")
+        let token=bagt_grant(mut b,"library")
+        let before=ag_revision(b.s.doc)
+        let names=b.names.clone()
+        let refused=0u64
+        for m in ag_methods() {
+            if bag_ready(m.name) || m.name=="connect" || m.name=="events.subscribe" { continue }
+            // With no arguments a call stops at the argument check or here.
+            let reply=bagt_call(mut b,token,m.name,"{}")
+            assert !ag_good(reply)
+            if reply==ag_err(BAG_UNSUPPORTED) { refused+=1 }
+            assert bagt_call(mut b,"nope",m.name,"{}")!=ag_err(BAG_UNSUPPORTED)
+        }
+        assert refused>5
+        assert bagt_call(mut b,token,"layout.save","{\"name\":\"Desk\"}")==ag_err(BAG_UNSUPPORTED)
+        // A grant that never allowed it is told that instead.
+        assert bagt_call(mut b,narrow,"layout.save","{\"name\":\"Desk\"}")==ag_err("This grant does not permit that operation")
+        assert ag_revision(b.s.doc)==before && b.names==names && !b.s.dirty
+        let list=bagt_call(mut b,token,"buffer.ls","{}")
+        assert ag_good(list) && list.contains("Other/Secret")
+    }
+}
+
+test "Blood UI agent edits reach the open note as one undo step and keep the user's block" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        let token=bagt_grant(mut b,"edit")
+        b.active=1
+        let mine=b.s.doc.blocks[1].uid.clone()
+        let before=ag_revision(b.s.doc)
+        let gen=b.generation
+        let first=b.s.doc.blocks[0].uid.clone() ?? ""
+        let made=bagt_call(mut b,token,"transaction","{\"revision\":\"$before\",\"steps\":[{\"method\":\"block.new\",\"after\":\"$first\",\"text\":\"added\"},{\"method\":\"block.replace\",\"id\":\"$first\",\"text\":\"rewritten\"}]}")
+        assert ag_good(made)
+        assert b.generation>gen && b.s.dirty && b.s.doc.blocks.len()==3 && b.s.doc.blocks[b.active].uid==mine
+        assert b.s.history.undo.len()==1
+        b.panel="agents"
+        bagt_turn(mut b)
+        assert b.agent.undo.is_some()
+        bagt_act(mut b,BMsg {op:"agent-undo"})
+        assert ag_revision(b.s.doc)==before && b.s.doc.blocks[b.active].uid==mine
+        // The user's own change is never taken back by that button.
+        let i=0u64
+        record_edit(mut b.s.history,i,b.s.doc.blocks[0].text.clone(),"typed")
+        b.s.doc.blocks[0].text="typed"
+        bagt_act(mut b,BMsg {op:"agent-undo"})
+        assert b.s.doc.blocks[0].text=="typed"
+        // Failed steps leave nothing behind.
+        let now=ag_revision(b.s.doc)
+        assert !ag_good(bagt_call(mut b,token,"transaction","{\"revision\":\"$now\",\"steps\":[{\"method\":\"block.new\",\"text\":\"a\"},{\"method\":\"block.delete\",\"id\":\"missing\"}]}"))
+        assert ag_revision(b.s.doc)==now
+    }
+}
+
+test "Blood UI agent edits to a closed note are saved and can be undone once it opens" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        let token=bagt_grant(mut b,"library")
+        let doc=bagt_doc(b,"Loose")
+        let here=ag_revision(b.s.doc)
+        assert ag_good(bagt_call(mut b,token,"block.replace","{\"target\":\"Loose\",${bagt_edit(doc,0,"agent wrote")}}"))
+        assert bagt_doc(b,"Loose").blocks[0].text=="agent wrote" && ag_revision(b.s.doc)==here && b.name=="Scratchpad"
+        assert !ag_good(bagt_call(mut b,token,"block.ls","{\"target\":\"Missing\"}"))
+        bui_store_on(mut b,BMsg {op:"open",text:"Loose"})
+        assert b.name=="Loose" && b.error.is_empty()
+        b.panel="agents"
+        bagt_turn(mut b)
+        assert b.s.history.undo.len()==1 && b.agent.held.is_empty()
+        bagt_act(mut b,BMsg {op:"agent-undo"})
+        assert b.s.doc.blocks[0].text=="Loose text"
+        // Steps the user left behind survive an agent's edit made later.
+        assert bui_store_save(mut b)
+        let steps=b.s.history.undo.len()+b.s.history.redo.len()
+        record_edit(mut b.s.history,0,"Loose text","mine")
+        b.s.doc.blocks[0].text="mine"
+        b.s.dirty=true
+        bui_store_on(mut b,BMsg {op:"open",text:"Scratchpad"})
+        assert b.name=="Scratchpad" && steps>0
+        assert ag_good(bagt_call(mut b,token,"block.replace","{\"target\":\"Loose\",${bagt_edit(bagt_doc(b,"Loose"),0,"later")}}"))
+        bui_store_on(mut b,BMsg {op:"open",text:"Loose"})
+        bagt_turn(mut b)
+        assert b.s.doc.blocks[0].text=="later" && b.s.history.undo.len()==2
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks[0].text=="mine"
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks[0].text=="Loose text"
+        // Undo history for a file that changed since is not used.
+        bag_hold(mut b,"Loose",.None,History {})
+        b.s.history=History {}
+        bagt_turn(mut b)
+        assert b.s.history.undo.is_empty() && b.agent.held.is_empty()
+    }
+}
+
+test "Blood UI agent proposals apply only what was on screen" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        let token=bagt_grant(mut b,"propose")
+        let before=ag_revision(b.s.doc)
+        for text in ["better","discard me"] { assert ag_good(bagt_call(mut b,token,"proposal.new",bagt_suggest(b.s.doc,1,text))) }
+        assert b.agent.a.pending.len()==2 && ag_revision(b.s.doc)==before
+        let id=b.agent.a.pending[0].id.clone()
+        let other=b.agent.a.pending[1].id.clone()
+        b.panel="agents"
+        // Not opened, so not reviewed.
+        bagt_act(mut b,BMsg {op:"agent-accept",text:id.clone()})
+        assert ag_revision(b.s.doc)==before && !b.error.is_empty()
+        bagt_act(mut b,BMsg {op:"agent-review",text:id.clone()})
+        bagt_turn(mut b)
+        assert bagt_text(b).contains("better")
+        bagt_act(mut b,BMsg {op:"agent-accept",text:other.clone()})
+        assert ag_revision(b.s.doc)==before
+        // The user typed since. Compare again before applying.
+        b.s.doc.blocks[0].text="typed"
+        let typed=ag_revision(b.s.doc)
+        bagt_act(mut b,BMsg {op:"agent-accept",text:id.clone()})
+        assert ag_revision(b.s.doc)==typed && b.agent.a.pending.len()==2 && b.error.contains("compared again")
+        let gen=b.generation
+        bagt_act(mut b,BMsg {op:"agent-accept",text:id.clone()})
+        assert b.s.doc.blocks[1].text=="better" && b.s.doc.blocks[0].text=="typed" && b.generation>gen
+        assert b.agent.a.pending.len()==1 && b.agent.review.is_none() && b.s.history.undo.len()==1
+        // The second now conflicts, and can only be discarded.
+        bagt_act(mut b,BMsg {op:"agent-review",text:other.clone()})
+        bagt_turn(mut b)
+        let now=ag_revision(b.s.doc)
+        bagt_act(mut b,BMsg {op:"agent-accept",text:other.clone()})
+        assert ag_revision(b.s.doc)==now && b.agent.a.pending.len()==1
+        bagt_act(mut b,BMsg {op:"agent-review-close"})
+        // Discarding asks first, and the answer must match the question.
+        bagt_act(mut b,BMsg {op:"agent-confirm",text:"discard",value:other.clone()})
+        assert b.agent.a.pending.len()==1
+        bagt_act(mut b,BMsg {op:"agent-ask",text:"discard",value:other.clone()})
+        bagt_act(mut b,BMsg {op:"agent-confirm",text:"discard-all"})
+        assert b.agent.a.pending.len()==1 && b.agent.a.grants.len()==1
+        bagt_act(mut b,BMsg {op:"agent-ask",text:"discard",value:other.clone()})
+        bagt_act(mut b,BMsg {op:"agent-confirm",text:"discard",value:other.clone()})
+        assert b.agent.a.pending.is_empty() && ag_revision(b.s.doc)==now
+    }
+}
+
+test "Blood UI project access covers the approved notes and ends with the project" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open(ag_uuid())
+        defer { bui_agent_stop(mut b) }
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        let fd=bagt_send(mut b,"connect","{\"agent\":\"Codex\",\"project\":\"Night\",\"edit\":[\"Brief\",\"Costs\"]}")
+        defer { let _=Mac.ag_close(fd) }
+        bagt_seen(mut b)
+        let id=bagt_id(b)
+        // Asking for edits selects none of them, and a stale row is ignored.
+        bagt_act(mut b,BMsg {op:"agent-edit",i:id,j:0,text:"Night/Costs"})
+        bagt_act(mut b,BMsg {op:"agent-edit",i:id,j:1,text:"Night/Costs"})
+        bagt_act(mut b,BMsg {op:"agent-scope",i:id,text:"library"})
+        bagt_act(mut b,BMsg {op:"agent-allow",i:id})
+        bagt_turn(mut b)
+        let token=ag_str(ag_get(bagt_json(ag_receive(fd)),"result"),"token")
+        assert b.agent.a.grants.len()==1 && b.agent.a.grants[0].scope=="project"
+        let brief=bagt_doc(b,"Night/Brief")
+        assert !ag_good(bagt_call(mut b,token,"block.replace","{\"target\":\"Night/Brief\",${bagt_edit(brief,0,"x")}}"))
+        assert ag_good(bagt_call(mut b,token,"block.replace","{\"target\":\"Night/Costs\",${bagt_edit(bagt_doc(b,"Night/Costs"),0,"x")}}"))
+        for name in ["Other/Secret","Scratchpad","Loose","Nothing"] {
+            assert bagt_call(mut b,token,"block.ls","{\"target\":\"$name\"}")==ag_err(PRG_OUTSIDE)
+        }
+        assert !ag_good(bagt_call(mut b,token,"buffer.ls","{}")) && !bagt_call(mut b,token,"project.ls","{}").contains("Other")
+        // More access is a new question, even after its client stops waiting.
+        let late=note("late")
+        ag_ensure(mut late)
+        assert create_buffer(b.base,"Night/Late",late)==""
+        b.names=buffer_names(b.base)
+        assert bagt_call(mut b,token,"block.ls","{\"target\":\"Night/Late\"}")==ag_err(PRG_OUTSIDE)
+        b.panel=""
+        assert bagt_call(mut b,token,"project.expand","{\"edit\":[\"Late\"]}")=="waiting"
+        bagt_drain(mut b)
+        bagt_turn(mut b)
+        bagt_seen(mut b)
+        bagt_act(mut b,BMsg {op:"agent-extra",i:bagt_id(b)})
+        bagt_act(mut b,BMsg {op:"agent-allow",i:bagt_id(b)})
+        assert ag_good(bagt_call(mut b,token,"block.ls","{\"target\":\"Night/Late\"}"))
+        assert !ag_good(bagt_call(mut b,token,"block.replace","{\"target\":\"Night/Late\",${bagt_edit(late,0,"x")}}"))
+        // Ownership is checked again for every request.
+        b.book.items[0].epoch+=1
+        assert !ag_good(bagt_call(mut b,token,"block.ls","{\"target\":\"Night/Brief\"}")) && b.agent.a.grants.is_empty()
+    }
+}
+
+test "Blood UI project approval is void when the project changed while it waited" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open(ag_uuid())
+        defer { bui_agent_stop(mut b) }
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        for how in ["epoch","archive"] {
+            let fd=bagt_send(mut b,"connect","{\"agent\":\"Codex\",\"project\":\"Night\"}")
+            bagt_seen(mut b)
+            if how=="epoch" { b.book.items[0].epoch+=1 } else { b.book.items[0].archived=true }
+            bagt_act(mut b,BMsg {op:"agent-allow",i:bagt_id(b)})
+            bagt_turn(mut b)
+            assert !ag_good(ag_receive(fd)) && b.agent.a.grants.is_empty()
+            let _=Mac.ag_close(fd)
+            b.panel=""
+        }
+    }
+}
+
+test "Blood UI hides excerpts of notes a project grant does not cover" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        let secret=bagt_doc(b,"Other/Secret")
+        let far=ProjectRef {note:"Other/Secret",uid:secret.uid.clone() ?? "",block:secret.blocks[0].uid.clone() ?? ""}
+        b.book.items[0].refs.push(far.clone())
+        let s=Session {path:buffer_path(b.base,"Night/Brief"),doc:blank()}
+        assert load(mut s).ok
+        s.doc.blocks.push(Block {lang:"Markdown",text:"SECRET-QUOTE",uid:.Some(brief_key(far)),origin:.Some("brief:x"),alias:.Some("far")})
+        s.dirty=true
+        assert valid(s.doc) && save(mut s).ok
+        let ask=BAgAsk {id:1,kind:"project",peer:-1,label:"Codex",until:0.0,project:"p_night",epoch:3,folder:"Night",names:["Night/Brief","Night/Costs"]}
+        let token=ag_str(ag_get(bagt_json(bag_approve_project(mut b,ask,["Night/Brief"])),"result"),"token")
+        let key=brief_key(far)
+        let raw=bagt_call(mut b,token,"block.inspect","{\"target\":\"Night/Brief\",\"id\":\"$key\"}")
+        assert ag_good(raw) && !raw.contains("SECRET-QUOTE")
+        let rev=ag_str(ag_get(bagt_json(bagt_call(mut b,token,"block.ls","{\"target\":\"Night/Brief\"}")),"result"),"revision")
+        for step in ["{\"method\":\"block.duplicate\",\"id\":\"$key\"}","{\"method\":\"block.replace\",\"id\":\"$key\",\"text\":\"x\"}","{\"method\":\"block.delete\",\"id\":\"$key\"}"] {
+            let reply=bagt_call(mut b,token,"transaction","{\"target\":\"Night/Brief\",\"revision\":\"$rev\",\"steps\":[$step]}")
+            let copies=0u64
+            for block in bagt_doc(b,"Night/Brief").blocks { if block.text.contains("SECRET-QUOTE") { copies+=1 } }
+            assert copies==1 && !reply.contains("SECRET-QUOTE")
+            if ag_good(reply) { rev=ag_str(ag_get(bagt_json(reply),"result"),"revision") }
+        }
+        assert !ag_good(bagt_call(mut b,token,"telemetry.read","{\"target\":\"Night/Brief\",\"table\":\"far\"}"))
+    }
+}
+
+test "Blood UI remembered agents still need a click and never keep a token" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let base=ag_uuid()
+        let b=bagt_open(base)
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        let fd=bagt_send(mut b,"connect","{\"agent\":\"Codex\"}")
+        bagt_seen(mut b)
+        bagt_act(mut b,BMsg {op:"agent-scope",i:bagt_id(b),text:"edit"})
+        bagt_act(mut b,BMsg {op:"agent-remember",i:bagt_id(b)})
+        bagt_act(mut b,BMsg {op:"agent-allow",i:bagt_id(b)})
+        bagt_turn(mut b)
+        let token=ag_str(ag_get(bagt_json(ag_receive(fd)),"result"),"token")
+        let _=Mac.ag_close(fd)
+        assert b.agent.a.clients.len()==1 && !std.sys.Fs.read_text(ag_store_path(base,"setup"))?.contains(token)
+        bui_agent_stop(mut b)
+        assert b.agent.a.grants.is_empty() && b.agent.a.server.fd<0 && ag_dial(base,false)<0
+        bui_agent_start(mut b)
+        defer { bui_agent_stop(mut b) }
+        assert b.agent.a.clients.len()==1 && b.agent.a.grants.is_empty() && b.agent.a.server.fd<0
+        assert !ag_good(bagt_call(mut b,token,"block.ls","{}"))
+        bagt_drain(mut b)
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        b.panel=""
+        let again=bagt_send(mut b,"connect","{\"agent\":\"Codex\"}")
+        defer { let _=Mac.ag_close(again) }
+        assert b.agent.a.grants.is_empty()
+        // The earlier choice is offered. The safe one is still selected.
+        if b.agent.ask is .Some(k) { assert k.previous.is_some() && k.scope=="propose" } else { assert false }
+        bagt_seen(mut b)
+        bagt_act(mut b,BMsg {op:"agent-scope",i:bagt_id(b),text:"previous"})
+        // Forgotten while the question was open.
+        b.agent.a.clients=[]
+        bagt_act(mut b,BMsg {op:"agent-allow",i:bagt_id(b)})
+        bagt_turn(mut b)
+        assert !ag_good(ag_receive(again)) && b.agent.a.grants.is_empty()
+    }
+}
+
+test "Blood UI agent access expires on either clock and will not replace a live socket" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open(ag_uuid())
+        let token=bagt_grant(mut b,"edit")
+        assert ag_good(bagt_call(mut b,token,"block.ls","{}"))
+        let now=ag_now()
+        let wall=ag_wall()
+        bag_expire(mut b,now+3500.0,wall+3500.0)
+        assert b.agent.a.grants.len()==1
+        bag_expire(mut b,now+1.0,wall+3700.0)
+        assert b.agent.a.grants.is_empty() && !ag_good(bagt_call(mut b,token,"block.ls","{}"))
+        let other=ag_listen(b.base)
+        assert other.fd>=0
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        assert b.agent.a.server.fd<0 && b.error.contains("Another copy")
+        ag_stop(mut other)
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        assert b.agent.a.server.fd>=0
+        bui_agent_stop(mut b)
+        bagt_act(mut b,BMsg {op:"agent-enable"})
+        assert b.agent.a.server.fd<0
+    }
+}
+
+test "Blood UI agent telemetry starts, reports and reads through the same checks" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        let read=bagt_grant(mut b,"propose")
+        assert !ag_good(bagt_call(mut b,read,"telemetry.start","{\"table\":\"trace\",\"run\":\"r1\"}"))
+        let token=bagt_grant(mut b,"edit")
+        let gen=b.generation
+        assert ag_good(bagt_call(mut b,token,"telemetry.start","{\"table\":\"trace\",\"run\":\"r1\"}"))
+        assert ag_good(bagt_call(mut b,token,"telemetry.report","{\"table\":\"trace\",\"run\":\"r1\",\"step\":\"build\",\"status\":\"running\"}"))
+        assert b.generation>gen && b.s.doc.blocks.len()==3
+        let seen=bagt_call(mut b,read,"telemetry.read","{\"table\":\"trace\"}")
+        assert ag_good(seen) && seen.contains("build")
+        assert !ag_good(bagt_call(mut b,token,"telemetry.report","{\"table\":\"trace\",\"run\":\"r2\",\"step\":\"build\",\"status\":\"done\"}"))
+    }
+}
+
+test "Blood UI Agents panel draws every state without showing a token" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bagt_open("lib.json")
+        b.panel="agents"
+        assert bagt_text(b).contains("Enable Connections")
+        let token=bagt_grant(mut b,"edit")
+        assert ag_good(bagt_call(mut b,token,"block.new","{\"text\":\"hello\"}"))
+        assert ag_good(bagt_call(mut b,token,"proposal.new",bagt_suggest(b.s.doc,1,"better")))
+        // The notice comes first, then the panel catches up.
+        for _ in 0..2 { bagt_turn(mut b) }
+        let all=bagt_text(b)
+        assert all.contains("Codex")
+        assert all.contains("Tidy")
+        assert b.agent.undo.is_some()
+        assert all.contains("Undo")
+        assert !all.contains(token)
+        let _=bag_wait(mut b,BAgAsk {id:0,kind:"connect",peer:-1,label:"Claude",until:ag_now()+60.0,buffer:"Scratchpad",scope:"propose"})
+        let ask=bagt_text(b)
+        assert ask.contains("Allow Claude to use Scratch?") && ask.contains("Suggest changes in this note") && ask.contains("Deny")
+        // A request has the panel to itself.
+        assert !ask.contains("Tidy") && !ask.contains("Disconnect All") && !ask.contains(token)
+        bagt_act(mut b,BMsg {op:"agent-disable"})
+        assert b.agent.a.grants.len()==1 && b.agent.ask.is_some()
+    }
+}

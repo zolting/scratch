@@ -1,0 +1,227 @@
+namespace scratch
+
+// What changed in the project since its last visit, and which notes were
+// edited most recently. The comparison is project_activity.blood's.
+
+const BT_RECENT:u64 = 60
+const BT_SCAN_NS:u64 = 1500000000    // Longest a single pass may take.
+
+priv struct BtNews { change:u64 = std.u64.MAX, name:str = "", title:str, detail:str }
+priv struct BtActivity {
+    run:ProjectActivity = ProjectActivity {}
+    project:bool = false
+    done:bool = false
+    items:Vec<BtNews> = []
+    recent:u64 = 0                   // Where the recent notes start.
+    pick:u64 = 0
+    title:str = ""
+    detail:str = ""
+    notice:str = ""
+    facts:Vec<str> = []
+    lines:Vec<BtLine> = []
+    block:str = ""                   // First changed block, to open at.
+}
+
+priv fn bt_project(b:Bui)->Option<u64> {
+    if b.book.active.is_empty() { return .None }
+    for i in 0..b.book.items.len() { if b.book.items[i].id==b.book.active { return .Some(i) } }
+    .None
+}
+priv fn bt_activity_load(mut b:Bui) needs { std.sys.Fs,Mac } {
+    b.tools.activity=BtActivity {}
+    b.tools.page=0
+    if bt_project(b) is .Some(at) {
+        b.tools.activity.project=true
+        b.tools.activity.run.id=b.book.items[at].id.clone()
+        b.tools.activity.run.folder=b.book.items[at].folder.clone()
+        b.tools.activity.run.arrived=pact_clock()
+        bt_activity_scan(mut b)
+    } else { b.tools.activity.done=true }
+    bt_activity_items(mut b)
+    bt_activity_pick(mut b,0)
+}
+/// Read on until the comparison is finished or the time is up.
+priv fn bt_activity_scan(mut b:Bui) needs { std.sys.Fs } {
+    let start=std.perf.now_ns()
+    while b.tools.activity.run.stage!=PACT_READY {
+        if !pact_advance(b.base,b.names,mut b.tools.activity.run) { break }
+        if std.perf.now_ns()-start>=BT_SCAN_NS { break }
+    }
+    b.tools.activity.done=b.tools.activity.run.stage==PACT_READY
+}
+priv fn bt_activity_items(mut b:Bui) needs { std.sys.Fs,Mac } {
+    let folder=b.tools.activity.run.folder.clone()
+    let items:Vec<BtNews> = []
+    for i in 0..b.tools.activity.run.changes.len() {
+        let c=b.tools.activity.run.changes[i]
+        items.push(BtNews {change:i,name:pact_full(folder,c.name),title:c.name.clone(),detail:pact_change_text(c)})
+    }
+    b.tools.activity.recent=items.len()
+    let edited:Vec<(i64,str)> = []
+    for name in b.names {
+        if b.tools.activity.project && !proj_contains(folder,name) { continue }
+        edited.push((revision_stat_time(buffer_path(b.base,name)),name.clone()))
+    }
+    edited.sort_by(|x,y| std.Ord.cmp(y.0,x.0))
+    let now=ag_wall()
+    for i in 0..std.num.min(edited.len(),BT_RECENT) {
+        let (at,name)=edited[i].clone()
+        items.push(BtNews {name:name.clone(),title:if b.tools.activity.project { pact_short(folder,name) } else { name.clone() }
+            detail:if at>0 { ag_ago(std.num.max(0.0f64,now-at.to_f64()/1000000000.0)) } else { "" }})
+    }
+    b.tools.activity.items=move items
+}
+priv fn bt_note_doc(b:Bui,name:str,uid:str)->Option<Document> needs { std.sys.Fs } {
+    if name==b.name { return if uid.is_empty() || b.s.doc.uid==.Some(uid.clone()) { .Some(b.s.doc.clone()) } else { .None } }
+    if !b.names.contains(name) { return .None }
+    let other=Session {path:buffer_path(b.base,name),doc:blank()}
+    if !read_snapshot(mut other).ok || (!uid.is_empty() && other.doc.uid!=.Some(uid.clone())) { return .None }
+    .Some(other.doc.clone())
+}
+priv fn bt_activity_pick(mut b:Bui,pick:u64) needs { std.sys.Fs } {
+    b.tools.activity.pick=pick
+    b.tools.activity.title=""
+    b.tools.activity.detail=""
+    b.tools.activity.notice=""
+    b.tools.activity.facts=[]
+    b.tools.activity.lines=[]
+    b.tools.activity.block=""
+    b.tools.page=0
+    if pick>=b.tools.activity.items.len() { return }
+    let item=b.tools.activity.items[pick].clone()
+    b.tools.activity.title=item.title.clone()
+    b.tools.activity.detail=item.detail.clone()
+    if item.change==std.u64.MAX {
+        if bt_note_doc(b,item.name,"") is .Some(doc) {
+            b.tools.activity.detail="${if item.detail.is_empty() { "" } else { "${item.detail} · " }}${bt_plural(doc.blocks.len(),"block","blocks")}"
+            b.tools.activity.lines=bt_note_lines(bt_plain_lines(revision_preview_text(doc)))
+        } else { b.tools.activity.notice="This note can’t be read right now." }
+        return
+    }
+    let c=b.tools.activity.run.changes[item.change].clone()
+    let folder=b.tools.activity.run.folder.clone()
+    if c.kind=="gone" { b.tools.activity.notice="It may have been moved to another folder or deleted."; return }
+    for touch in c.touches { if touch.verb!=2 { b.tools.activity.block=touch.id.clone(); break } }
+    let .Some(live)=bt_note_doc(b,item.name,c.uid) else { b.tools.activity.notice="This note can’t be read right now."; return }
+    if c.kind=="new" { b.tools.activity.lines=bt_note_lines(bt_diff_lines(pg_diff_compute("",revision_preview_text(live)))); return }
+    let before=pact_baseline(b.base,item.name,c.sig)
+    if before.is_none() && !c.was.is_empty() { before=pact_baseline(b.base,pact_full(folder,c.was),c.sig) }
+    if before is .Some(old) {
+        let diff=pg_diff_compute(revision_preview_text(old),revision_preview_text(live))
+        b.tools.activity.notice=diff.error.clone()
+        b.tools.activity.lines=bt_note_lines(bt_diff_lines(diff))
+        if diff.ok && b.tools.activity.lines.is_empty() { b.tools.activity.notice="The text did not change." }
+        return
+    }
+    if c.known && ag_counts_total(c.counts)==0 { b.tools.activity.notice="The text did not change."; return }
+    for page in pact_folio(live,c.touches) { b.tools.activity.facts.push("May read differently: $page") }
+    for touch in c.touches {
+        if b.tools.activity.facts.len()>=200 { break }
+        let verb=match touch.verb { 0u8 => "added", 1 => "edited", 2 => "removed", _ => "moved" }
+        let text=if touch.verb!=2 && touch.index<live.blocks.len() { bt_line(live.blocks[touch.index].text.trim()) } else { "" }
+        b.tools.activity.facts.push("Block ${touch.index+1} · ${touch.lang} · $verb${if text.is_empty() { "" } else { "\n$text" }}")
+    }
+    b.tools.activity.notice=if c.known { "Earlier text isn’t available because no version was kept from your last visit." } else { "This note changed, but there is no record of which blocks." }
+}
+/// Make the notes as they are now the ones to compare with next time.
+priv fn bt_activity_record(mut b:Bui) needs { std.sys.Fs,Mac } {
+    bt_activity_load(mut b)
+    if !b.tools.activity.project || !b.tools.activity.done || b.tools.activity.run.trouble { b.tools.said="Could not mark these notes as seen"; return }
+    let visit=PactVisit {id:b.tools.activity.run.id.clone(),at:std.num.max(1u64,b.tools.activity.run.arrived),seen:b.tools.activity.run.seen.clone()}
+    for n in b.tools.activity.run.now {
+        // A note that couldn't be read hasn't been seen, so its record stays.
+        if n.sig.is_empty() { for old in b.tools.activity.run.old { if old.name==n.name { visit.notes.push(old.clone()); break } } }
+        else { visit.notes.push(n.clone()) }
+    }
+    let ok=pact_store(b.base,visit)
+    bt_activity_load(mut b)
+    b.tools.said=if ok { "Marked as seen" } else { "Could not mark these notes as seen" }
+}
+priv fn bt_activity_on(mut b:Bui,m:BMsg) needs { std.sys.Fs,Mac } {
+    match m.op {
+        "tools-activity-pick" => bt_activity_pick(mut b,m.i)
+        "tools-activity-more" => { bt_activity_scan(mut b); bt_activity_items(mut b); bt_activity_pick(mut b,0) }
+        "tools-activity-refresh" => bt_activity_load(mut b)
+        "tools-activity-seen" => {
+            // The record is of files, so the open note is saved first.
+            if b.s.dirty { b.pending.push(bt_msg("save",0)) }
+            b.pending.push(bt_msg("tools-activity-record",0))
+        }
+        "tools-activity-record" => bt_activity_record(mut b)
+        "tools-activity-open" | "tools-activity-history" => if b.tools.activity.pick<b.tools.activity.items.len() {
+            let name=b.tools.activity.items[b.tools.activity.pick].name.clone()
+            if !b.names.contains(name) { b.tools.said="This note is no longer here"; return }
+            let open=BMsg {op:"open",text:name,value:b.tools.activity.block.clone()}
+            b.pending.push(move open)
+            if m.op=="tools-activity-history" { b.pending.push(bt_say("panel","history")) }
+        }
+        _ => {}
+    }
+}
+
+priv fn bt_activity_about(b:Bui)->str {
+    let a=b.tools.activity
+    if !a.project { return "Recently edited notes" }
+    let name=leaf_name(a.run.folder)
+    if a.run.trouble { return "$name · The record of your last visit is damaged and was left alone" }
+    if !a.done { return "$name · Still checking" }
+    if a.run.since==0 { return "$name · No earlier visit to compare with" }
+    let gap=pact_away(pact_gap(a.run))
+    if a.run.changes.is_empty() { "$name · Nothing changed since you marked it seen $gap ago" } else { "$name · ${pact_notes_text(a.run.changes.len())} since you marked it seen $gap ago" }
+}
+priv fn bt_activity(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let a=b.tools.activity
+    bt_head(mut v,"Activity",bt_activity_about(b),b.tools.said,t) { mut v =>
+        if a.project && !a.done { bui_button(mut v,"more","Keep checking",bt_msg("tools-activity-more",0),t,true) }
+        if a.project && a.done && !a.run.trouble && (a.run.since==0 || !a.run.changes.is_empty()) {
+            bui_button(mut v,"seen",if a.run.since==0 { "Track changes from now" } else { "Mark all as seen" },bt_msg("tools-activity-seen",0),t,false)
+        }
+        bt_chip(mut v,"refresh","Refresh",false,bt_msg("tools-activity-refresh",0),t)
+    }
+    if a.items.is_empty() { bt_empty(mut v,if a.project { "This project has no notes yet" } else { "No notes yet" },"",t); return }
+    bt_split(b,mut v,"activity",b.width<700.0,bt_side(b))
+}
+priv fn bt_activity_list(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let a=b.tools.activity
+    v.scroll("items",ui.Box {w:.Fill,h:.Fill,gap:1.0,pad:ui.Insets.xy(10.0,10.0)}) { mut v =>
+        for i in 0..a.items.len() {
+            if a.recent>0 && (i==0 || i==a.recent) {
+                v.row(if i==0 { "changed-head" } else { "recent-head" },ui.Box {w:.Fill,h:.Fixed {pt:if i==0 { 22.0 } else { 36.0 }},align:.End,pad:ui.Insets {left:10.0,top:0.0,right:0.0,bottom:3.0}}) { mut v =>
+                    bt_text(mut v,"label",if i==0 { "Changed" } else { "Recent" },.Fill,16.0,11.5,0,t.subtle)
+                }
+            }
+            bt_item(mut v,"item-$i",a.items[i].title,a.items[i].detail,i==a.pick,bt_msg("tools-activity-pick",i),t)
+        }
+    }
+}
+priv fn bt_activity_detail(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let a=b.tools.activity
+        v.row("note-head",ui.Box {w:.Fill,h:.Fixed {pt:56.0},gap:6.0,align:.Center,pad:ui.Insets.xy(16.0,0.0)}) { mut v =>
+            v.col("name",ui.Box {w:.Fill,h:.Hug,gap:1.0}) { mut v =>
+                bt_text(mut v,"title",a.title,.Fill,18.0,13.0,BT_BOLD,t.text)
+                bt_text(mut v,"detail",a.detail,.Fill,16.0,12.0,0,t.muted)
+            }
+            if a.pick<a.items.len() && b.names.contains(a.items[a.pick].name) {
+                bui_button(mut v,"history","History",bt_msg("tools-activity-history",0),t,false)
+                bui_button(mut v,"open","Open note",bt_msg("tools-activity-open",0),t,true)
+            }
+        }
+        bt_rule(mut v,"note-rule",false,t)
+        if a.lines.is_empty() && a.facts.is_empty() { bt_empty(mut v,a.notice,"",t); return }
+        if !a.notice.is_empty() {
+            v.row("notice",ui.Box {w:.Fill,h:.Fixed {pt:36.0},align:.Center,pad:ui.Insets.xy(16.0,0.0)}) { mut v => bt_text(mut v,"text",a.notice,.Fill,18.0,12.0,0,t.muted) }
+        }
+        if !a.lines.is_empty() { bt_lines(mut v,"lines",a.lines,b.tools.page,a.pick<a.recent && a.items[a.pick].detail!="New note",t); return }
+        v.scroll("facts",ui.Box {w:.Fill,h:.Fill,gap:10.0,pad:ui.Insets.xy(16.0,10.0)}) { mut v =>
+            for i in 0..a.facts.len() {
+                let end=a.facts[i].find("\n") ?? a.facts[i].len()
+                v.col_ix(i,ui.Box {w:.Fill,h:.Hug,gap:2.0}) { mut v =>
+                    bt_text(mut v,"what",a.facts[i][0..end],.Fill,18.0,12.5,0,t.text)
+                    if end<a.facts[i].len() { bt_text(mut v,"text",a.facts[i][end+1..],.Fill,18.0,12.0,BT_MONO,t.muted) }
+                }
+            }
+        }
+}

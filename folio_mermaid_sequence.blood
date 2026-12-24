@@ -1,0 +1,653 @@
+namespace scratch
+
+// Sequence diagram layout and drawing. Columns are spaced by the words that
+// must fit between them, then rows are stacked, then everything is painted
+// back to front: boxes, frames, lifelines, activation bars, words, arrows,
+// notes. A created participant's name stands on the row that creates it, and a
+// destroyed one's lifeline ends in a cross.
+
+const FMS_TEXT:f64 = 13.0
+const FMS_LEAD:f64 = 18.0
+const FMS_NAME:f64 = 14.0
+const FMS_NAME_LEAD:f64 = 19.0
+const FMS_WIDE:f64 = 760.0
+const FMS_LEAST:f64 = 520.0
+const FMS_EDGE:f64 = 16.0
+const FMS_LOOP:f64 = 38.0
+// Room between a box's edge and the names inside it.
+const FMS_PAD:f64 = 10.0
+// A diagram taller than this repeats its names at the bottom.
+const FMS_TALL:f64 = 720.0
+
+priv struct FmsPlan {
+    names:Vec<str> = []
+    // Name box widths, and where each lifeline stands.
+    widths:Vec<f64> = []
+    xs:Vec<f64> = []
+    // Each lifeline's ends. A stop of -1 runs to the bottom.
+    starts:Vec<f64> = []
+    stops:Vec<f64> = []
+    // Middle of the arrow that creates a participant, or -1.
+    births:Vec<f64> = []
+    // Height of every name.
+    tall:f64 = 0.0
+    left:f64 = 0.0
+    right:f64 = 0.0
+}
+@derive(Copy)
+priv struct FmsSpan { at:u64, left:f64 = 1000000.0, right:f64 = -1000000.0, need:f64 = 0.0 }
+@derive(Copy)
+priv struct FmsBar { who:u64, level:u64, y1:f64, y2:f64 = -1.0 }
+
+// ---- Words ----
+
+priv fn fms_width(text:str,size:f64)->f64 {
+    let most=0.0
+    for line in text.split("\n") { most=std.num.max(most,canvas_text_width(line,size)) }
+    most.ceil()
+}
+priv fn fms_rows(text:str)->f64 { if text.is_empty() { 0.0 } else { text.split("\n").len().to_f64() } }
+
+/// Break at spaces, and inside a word only when it can't fit a line alone.
+priv fn fms_wrap(text:str,size:f64,limit:f64)->str {
+    let out:Vec<str>=[]
+    for raw in text.split("\n") {
+        let line=""
+        for word in raw.split(" ") {
+            if word.is_empty() { continue }
+            let joined=if line.is_empty() { word.clone() } else { "$line $word" }
+            if canvas_text_width(joined,size)<=limit { line=joined; continue }
+            if !line.is_empty() { out.push(line.clone()); line="" }
+            for c in word.chars() {
+                if !line.is_empty() && canvas_text_width(line,size)+canvas_scalar_width(c,size)>limit { out.push(line.clone()); line="" }
+                std.text.push_scalar(mut line,c)
+            }
+        }
+        out.push(line)
+    }
+    std.text.join(out,"\n")
+}
+
+// ---- Columns ----
+
+/// Widen the gaps between two lifelines, evenly, until they are `need` apart.
+priv fn fms_apart(mut gaps:Vec<f64>,a:u64,b:u64,need:f64) {
+    let have=0.0
+    for i in a..b { have+=gaps[i] }
+    if have>=need || a>=b { return }
+    let more=(need-have)/(b-a).to_f64()
+    for i in a..b { gaps[i]+=more }
+}
+/// A participant's shape. `actor` alone is enough for a figure.
+priv fn fms_look(who:FmsPerson)->FmsShape { if who.actor && who.shape is .Plain { .Actor } else { who.shape } }
+priv fn fms_figure(shape:FmsShape)->bool { shape is .Actor | .Boundary | .Control | .Entity | .Database }
+/// From a created participant's middle to its side.
+priv fn fms_half(p:FmsPlan,people:Vec<FmsPerson>,who:u64)->f64 { if fms_figure(fms_look(people[who])) { 18.0 } else { p.widths[who]*0.5+(if people[who].shape is .Collections { 5.0 } else { 0.0 }) } }
+/// What a message takes from the space between its lifelines, beside its words.
+priv fn fms_pad(p:FmsPlan,people:Vec<FmsPerson>,e:FmsEvent)->f64 {
+    let pad=if e.number.is_empty() { 34.0 } else { 50.0 }
+    if e.ring_a { pad+=if e.number.is_empty() { 8.0 } else { 22.0 } }
+    if e.ring_b { pad+=8.0 }
+    if e.born { pad+=fms_half(p,people,e.b) }
+    pad
+}
+/// Extra distance from `from` to its neighbour `to` when a box edge is between.
+priv fn fms_border(p:FmsPlan,people:Vec<FmsPerson>,from:u64,to:u64)->f64 {
+    if people[from].boxed==people[to].boxed { return 0.0 }
+    p.widths[to]*0.5+(if people[to].boxed==FMS_NONE { 8.0 } else { FMS_PAD+8.0 })
+}
+
+/// Columns for a diagram without boxes. ZenUML shares it.
+priv fn fms_columns(people:Vec<FmsPerson>,mut events:Vec<FmsEvent>,wrap:f64)->FmsPlan {
+    let none:Vec<FmsBox>=[]
+    fms_boxed_columns(people,mut events,mut none,wrap)
+}
+priv fn fms_boxed_columns(people:Vec<FmsPerson>,mut events:Vec<FmsEvent>,mut boxes:Vec<FmsBox>,wrap:f64)->FmsPlan {
+    let p=FmsPlan {}
+    let n=people.len()
+    for who in people {
+        let name=fms_wrap(who.name,FMS_NAME,std.num.min(150.0,wrap))
+        let least=if fms_figure(fms_look(who)) { 56.0 } else { 88.0 }
+        p.widths.push(std.num.max(least,fms_width(name,FMS_NAME)+(if fms_look(who) is .Queue { 44.0 } else { 28.0 })))
+        p.names.push(name)
+    }
+    let gaps:Vec<f64>=[]
+    // A box around one name grows that name to hold its label.
+    for b in boxes {
+        let label=fms_width(fms_wrap(b.label,FMS_TEXT,150.0),FMS_TEXT)+4.0
+        if b.first==b.last { p.widths[b.first]=std.num.max(p.widths[b.first],label) }
+    }
+    for i in 1..n {
+        let edge=if people[i-1].boxed==people[i].boxed { 0.0 } else { FMS_PAD+2.0 }
+        gaps.push((p.widths[i-1]+p.widths[i])*0.5+24.0+(if people[i-1].boxed==FMS_NONE { 0.0 } else { edge })+(if people[i].boxed==FMS_NONE { 0.0 } else { edge }))
+    }
+    for b in boxes {
+        let label=fms_width(fms_wrap(b.label,FMS_TEXT,std.num.max(150.0,wrap)),FMS_TEXT)+4.0
+        fms_apart(mut gaps,b.first,b.last,label-(p.widths[b.first]+p.widths[b.last])*0.5)
+    }
+    // Words settle first where they have least room to spread.
+    let aside=std.num.min(wrap,170.0)
+    for span in 0..n {
+        for i in 0..events.len() {
+            let e=events[i].clone()
+            if !(e.kind is .Message | .Note) { continue }
+            let a=std.num.min(e.a,e.b)
+            let b=std.num.max(e.a,e.b)
+            if b-a!=span { continue }
+            if span>0 {
+                let words=fms_wrap(e.text,FMS_TEXT,std.num.min(380.0,wrap*span.to_f64()))
+                fms_apart(mut gaps,a,b,fms_width(words,FMS_TEXT)+(if e.kind is .Note { -12.0 } else { fms_pad(p,people,e) }))
+                continue
+            }
+            events[i].text=fms_wrap(e.text,FMS_TEXT,aside)
+            let w=fms_width(events[i].text,FMS_TEXT)
+            let before=0.0
+            let after=0.0
+            if e.kind is .Message { after=FMS_LOOP+w+24.0+(if e.ring_a && !e.number.is_empty() { 16.0 } else { 0.0 }) }
+            else if e.side is .Right { after=w+56.0 }
+            else if e.side is .Left { before=w+64.0 }
+            else { before=w*0.5+24.0; after=before }
+            if a>0 && before>0.0 { fms_apart(mut gaps,a-1,a,before+fms_border(p,people,a,a-1)) }
+            if a+1<n && after>0.0 { fms_apart(mut gaps,a,a+1,after+fms_border(p,people,a,a+1)) }
+        }
+    }
+    let total=0.0
+    for g in gaps { total+=g }
+    if n>1 {
+        let room=FMS_LEAST-FMS_EDGE*2.0-(p.widths[0]+p.widths[n-1])*0.5-total
+        if room>0.0 { for i in 0..gaps.len() { gaps[i]+=std.num.min(170.0,room/(n-1).to_f64()) } }
+    }
+    let x=0.0
+    for i in 0..n { p.xs.push(x.floor()); if i<gaps.len() { x+=gaps[i].ceil() } }
+    // Use the room the columns ended up with.
+    for i in 0..events.len() {
+        let e=events[i].clone()
+        if !(e.kind is .Message | .Note) || e.a==e.b { continue }
+        let room=std.f64.abs(p.xs[e.b]-p.xs[e.a])
+        events[i].text=fms_wrap(e.text,FMS_TEXT,room+(if e.kind is .Note { 12.0 } else { -fms_pad(p,people,e) })+0.5)
+    }
+    fms_extents(mut p,people,mut events,mut boxes)
+    p
+}
+
+priv fn fms_tag(word:str)->f64 { fms_width(word,FMS_TEXT)+20.0 }
+
+/// Outer edges of every event, every frame, and the drawing.
+priv fn fms_extents(mut p:FmsPlan,people:Vec<FmsPerson>,mut events:Vec<FmsEvent>,mut boxes:Vec<FmsBox>) {
+    let n=p.xs.len()
+    let all=FmsSpan { at:0 }
+    for i in 0..n {
+        all.left=std.num.min(all.left,p.xs[i]-p.widths[i]*0.5)
+        all.right=std.num.max(all.right,p.xs[i]+p.widths[i]*0.5+(if people[i].shape is .Collections { 5.0 } else { 0.0 }))
+    }
+    for i in 0..boxes.len() {
+        boxes[i].left=p.xs[boxes[i].first]-p.widths[boxes[i].first]*0.5-FMS_PAD
+        boxes[i].right=p.xs[boxes[i].last]+p.widths[boxes[i].last]*0.5+FMS_PAD
+    }
+    let open:Vec<FmsSpan>=[]
+    for i in 0..events.len() {
+        let e=events[i].clone()
+        let left=1000000.0
+        let right= -1000000.0
+        match e.kind {
+            .Message => {
+                left=std.num.min(p.xs[e.a],p.xs[e.b])-16.0
+                right=std.num.max(p.xs[e.a],p.xs[e.b])+16.0
+                if e.a==e.b { right=p.xs[e.a]+FMS_LOOP+12.0+fms_width(e.text,FMS_TEXT)+(if e.ring_a && !e.number.is_empty() { 16.0 } else { 0.0 }) }
+                if e.born {
+                    let half=fms_half(p,people,e.b)+8.0
+                    left=std.num.min(left,p.xs[e.b]-std.num.max(half,p.widths[e.b]*0.5))
+                    right=std.num.max(right,p.xs[e.b]+std.num.max(half,p.widths[e.b]*0.5))
+                }
+            }
+            .Note => {
+                let w=fms_width(e.text,FMS_TEXT)+24.0
+                let mid=(p.xs[e.a]+p.xs[e.b])*0.5
+                if e.side is .Right { left=p.xs[e.a]+16.0; right=left+w }
+                else if e.side is .Left { right=p.xs[e.a]-12.0; left=right-w }
+                else {
+                    if e.a!=e.b { w=std.num.max(w,p.xs[e.b]-p.xs[e.a]+36.0) }
+                    left=mid-w*0.5; right=mid+w*0.5
+                }
+            }
+            .Begin => {
+                let need=if e.word=="rect" { 0.0 } else { fms_tag(e.word)+std.num.min(150.0,fms_width(e.text,FMS_TEXT))+30.0 }
+                open.push(FmsSpan { at:i,need:need })
+                continue
+            }
+            .Section => {
+                let k=open.len()-1
+                open[k].need=std.num.max(open[k].need,std.num.min(150.0,fms_width(e.text,FMS_TEXT))+30.0)
+                continue
+            }
+            .End => {
+                let k=open.len()-1
+                let f=open[k]
+                open.truncate(k)
+                // An empty block still shows, across everyone.
+                if f.left>f.right { f.left=p.xs[0]-16.0; f.right=p.xs[n-1]+16.0 }
+                left=f.left-12.0
+                right=std.num.max(f.right+12.0,left+f.need)
+                events[f.at].left=left
+                events[f.at].right=right
+            }
+            .Activate | .Deactivate => { continue }
+        }
+        events[i].left=left
+        events[i].right=right
+        // What stays within a box widens it.
+        let home=if e.kind is .End { FMS_NONE } else { people[e.a].boxed }
+        if home!=FMS_NONE && people[e.b].boxed==home {
+            boxes[home].left=std.num.min(boxes[home].left,left-6.0)
+            boxes[home].right=std.num.max(boxes[home].right,right+6.0)
+        }
+        if open.is_empty() { all.left=std.num.min(all.left,left); all.right=std.num.max(all.right,right) }
+        else {
+            let k=open.len()-1
+            open[k].left=std.num.min(open[k].left,left)
+            open[k].right=std.num.max(open[k].right,right)
+        }
+    }
+    for i in 0..boxes.len() {
+        all.left=std.num.min(all.left,boxes[i].left)
+        all.right=std.num.max(all.right,boxes[i].right)
+        boxes[i].label=fms_wrap(boxes[i].label,FMS_TEXT,boxes[i].right-boxes[i].left-12.0)
+    }
+    p.left=all.left
+    p.right=all.right
+}
+
+// ---- Rows ----
+
+priv fn fms_level(bars:Vec<FmsBar>,who:u64)->u64 {
+    let n=0u64
+    for b in bars { if b.who==who && b.y2<0.0 { n+=1 } }
+    n
+}
+/// Distance from a lifeline to the edge of what stands on it.
+priv fn fms_reach(level:u64,right:bool)->f64 { if level==0 { 0.0 } else if right { level.to_f64()*5.0 } else { 5.0 } }
+
+priv fn fms_close(mut bars:Vec<FmsBar>,who:u64,y:f64)->bool {
+    let i=bars.len()
+    while i>0 {
+        i-=1
+        if bars[i].who==who && bars[i].y2<0.0 { bars[i].y2=std.num.max(y,bars[i].y1+14.0); return true }
+    }
+    false
+}
+
+priv fn fms_badge(number:str)->f64 { if number.is_empty() { 0.0 } else { std.num.max(20.0,fms_width(number,11.0)+10.0) } }
+
+/// Middle of a ring: on the lifeline, or on the bar that covers it.
+priv fn fms_ring(x:f64,level:u64)->f64 { if level==0 { x } else { x+(level-1).to_f64()*5.0 } }
+/// Sets where a message leaves its sender. `way` is 1 to the right, -1 to the left.
+priv fn fms_leave(mut e:FmsEvent,x:f64,level:u64,way:f64) {
+    let badge=fms_badge(e.number)*0.5
+    let start=x+way*(fms_reach(level,way>0.0)+(if e.back { 2.0 } else { 0.0 }))
+    e.number_x=x
+    if e.ring_a {
+        e.ring_ax=fms_ring(x,level)
+        start=e.ring_ax+way*(if e.back { 8.0 } else { 6.0 })
+        if badge>0.0 { e.number_x=e.ring_ax+way*(7.0+badge); start=e.number_x+way*badge }
+    } else if badge>0.0 && way*(start-x)<badge { start=x+way*badge }
+    e.x1=start
+}
+
+/// Places events when no one is created or destroyed. ZenUML shares it.
+priv fn fms_stack(m:FmsModel,p:FmsPlan,mut events:Vec<FmsEvent>,mut bars:Vec<FmsBar>,top:f64)->(f64,str) {
+    let own=p.clone()
+    fms_lives(m,mut own,mut events,mut bars,top)
+}
+/// Places every event below `top`, and each lifeline's ends in the plan.
+/// Returns the end of the lifelines, or an error.
+priv fn fms_lives(m:FmsModel,mut p:FmsPlan,mut events:Vec<FmsEvent>,mut bars:Vec<FmsBar>,top:f64)->(f64,str) {
+    let y=top+16.0
+    // Where a bar starts or stops: on the arrow that caused it.
+    let mark=top+8.0
+    let open:Vec<u64>=[]
+    p.starts=[]
+    p.stops=[]
+    p.births=[]
+    for _ in p.xs { p.starts.push(top); p.stops.push(-1.0); p.births.push(-1.0) }
+    for i in 0..events.len() {
+        let e=events[i].clone()
+        let stuck=""
+        match e.kind {
+            .Message => {
+                let from=fms_level(bars,e.a)
+                let extra=if e.plus { 1u64 } else { 0 }
+                // `activate B` straight after the arrow means the same as `+`.
+                let j=i+1
+                while j<events.len() && events[j].kind is .Activate { if events[j].a==e.b { extra+=1 }; j+=1 }
+                let to=fms_level(bars,e.b)+extra
+                if e.a==e.b {
+                    events[i].y=y+10.0
+                    events[i].h=std.num.max(26.0,fms_rows(e.text)*FMS_LEAD)
+                    fms_leave(mut events[i],p.xs[e.a],from,1.0)
+                    events[i].ring_bx=fms_ring(p.xs[e.a],to)
+                    events[i].x2=if e.ring_b { events[i].ring_bx+7.0 } else { p.xs[e.a]+fms_reach(to,true)+2.0 }
+                    mark=events[i].y+events[i].h
+                    y=mark+16.0
+                } else {
+                    let right=p.xs[e.b]>p.xs[e.a]
+                    let way=if right { 1.0 } else { -1.0 }
+                    events[i].h=fms_rows(e.text)*FMS_LEAD
+                    let figure=fms_figure(fms_look(m.people[e.b]))
+                    let above=if !e.born { 0.0 } else if figure { 20.0 } else { p.tall*0.5+8.0 }
+                    events[i].y=y+std.num.max(std.num.max(12.0,above),events[i].h+7.0)
+                    fms_leave(mut events[i],p.xs[e.a],from,way)
+                    events[i].ring_bx=fms_ring(p.xs[e.b],to)
+                    events[i].x2=if e.ring_b { events[i].ring_bx-way*7.0 } else { p.xs[e.b]-way*(fms_reach(to,!right)+2.0) }
+                    mark=events[i].y
+                    y=mark+16.0
+                    if e.born {
+                        let half=fms_half(p,m.people,e.b)-(if right && !figure && m.people[e.b].shape is .Collections { 5.0 } else { 0.0 })
+                        events[i].x2=p.xs[e.b]-way*(half+(if e.ring_b { 13.0 } else { 2.0 }))
+                        events[i].ring_bx=events[i].x2+way*7.0
+                        p.births[e.b]=mark
+                        p.starts[e.b]=mark+(if figure { 15.0+p.tall } else { p.tall*0.5 })
+                        y=p.starts[e.b]+16.0
+                        for k in 0..bars.len() { if bars[k].who==e.b { bars[k].y1=p.starts[e.b] } }
+                    }
+                }
+                if e.minus && !fms_close(mut bars,e.a,mark) { stuck=m.people[e.a].id.clone() }
+                if e.plus { bars.push(FmsBar { who:e.b,level:fms_level(bars,e.b),y1:std.num.max(mark,p.starts[e.b]) }) }
+                if e.dies_a { p.stops[e.a]=mark+14.0; y=std.num.max(y,mark+30.0) }
+                if e.dies_b {
+                    // An arrow that ends in a cross is the end itself.
+                    let struck=e.head is .Cross && !e.born && !e.ring_b && e.a!=e.b
+                    if struck { events[i].x2=p.xs[e.b] }
+                    p.stops[e.b]=if struck { mark } else { std.num.max(mark,p.starts[e.b])+14.0 }
+                    y=std.num.max(y,p.stops[e.b]+16.0)
+                }
+            }
+            .Note => {
+                events[i].y=y+4.0
+                events[i].h=fms_rows(e.text)*FMS_LEAD+14.0
+                mark=events[i].y+events[i].h
+                y=mark+12.0
+            }
+            .Activate => { bars.push(FmsBar { who:e.a,level:fms_level(bars,e.a),y1:std.num.max(mark,p.starts[e.a]) }) }
+            .Deactivate => { if !fms_close(mut bars,e.a,mark) { stuck=m.people[e.a].id.clone() } }
+            .Begin => {
+                open.push(i)
+                events[i].y=y+4.0
+                if e.word=="rect" { y+=10.0; continue }
+                let room=e.right-e.left-fms_tag(e.word)-22.0
+                events[i].text=fms_wrap(e.text,FMS_TEXT,room)
+                y+=4.0+std.num.max(28.0,fms_rows(events[i].text)*FMS_LEAD+10.0)
+            }
+            .Section => {
+                let owner=open[open.len()-1]
+                events[i].left=events[owner].left
+                events[i].right=events[owner].right
+                events[i].text=fms_wrap(e.text,FMS_TEXT,events[i].right-events[i].left-24.0)
+                events[i].y=y+2.0
+                y+=2.0+std.num.max(10.0,fms_rows(events[i].text)*FMS_LEAD+10.0)
+            }
+            .End => {
+                let k=open.len()-1
+                let owner=open[k]
+                open.truncate(k)
+                events[owner].h=y-events[owner].y
+                mark=std.num.max(mark,y-8.0)
+                y+=12.0
+            }
+        }
+        if !stuck.is_empty() { return (y,"Line ${e.line}: \"${fms_clip(stuck)}\" isn't active here, so it can't be deactivated.") }
+    }
+    let end=y+8.0
+    for i in 0..bars.len() { if bars[i].y2<0.0 { bars[i].y2=std.num.max(bars[i].y1+14.0,end-8.0) } }
+    // Nothing stands on a lifeline after its cross.
+    let kept:Vec<FmsBar>=[]
+    for bar in bars {
+        let b=bar
+        let stop=p.stops[b.who]
+        if stop>=0.0 && b.y1>=stop-4.0 { continue }
+        if stop>=0.0 { b.y2=std.num.min(b.y2,stop) }
+        end=std.num.max(end,b.y2+8.0)
+        kept.push(b)
+    }
+    bars=kept
+    (end,"")
+}
+
+// ---- Drawing ----
+
+/// The symbol above a name. `base` is where it stands.
+priv fn fms_symbol(mut ui:FolioComponent,shape:FmsShape,x:f64,base:f64) {
+    let ink="fill=paper stroke=accent thick=1.6"
+    let line="stroke=accent thick=1.6"
+    match shape {
+        .Actor => {
+            fm_draw(mut ui,"circle","x=$x y=${base-21.0} r=6 $ink","")
+            fm_draw(mut ui,"path","d=M,${x-11.0},$base,C,${x-11.0},${base-15.0},${x+11.0},${base-15.0},${x+11.0},$base,Z $ink","")
+        }
+        .Boundary => {
+            fm_draw(mut ui,"path","d=M,${x-15.0},${base-22.0},L,${x-15.0},${base-2.0},M,${x-15.0},${base-12.0},L,${x-6.0},${base-12.0} $line","")
+            fm_draw(mut ui,"circle","x=${x+4.0} y=${base-12.0} r=10 $ink","")
+        }
+        .Control => {
+            fm_draw(mut ui,"circle","x=$x y=${base-11.0} r=10 $ink","")
+            fm_draw(mut ui,"path","points=${x+4.0},${base-25.5},${x-1.0},${base-21.0},${x+4.0},${base-16.5} $line","")
+        }
+        .Entity => {
+            fm_draw(mut ui,"circle","x=$x y=${base-14.0} r=10 $ink","")
+            fm_line(mut ui,x-10.0,base-1.0,x+10.0,base-1.0,line)
+        }
+        .Database => {
+            let l=x-12.0
+            let r=x+12.0
+            let y=base-20.0
+            fm_draw(mut ui,"path","d=M,$l,$y,C,$l,${y-6.0},$r,${y-6.0},$r,$y,L,$r,${base-5.0},C,$r,${base+1.0},$l,${base+1.0},$l,${base-5.0},Z $ink","")
+            fm_draw(mut ui,"path","d=M,$l,$y,C,$l,${y+6.0},$r,${y+6.0},$r,$y $line","")
+        }
+        .Plain | .Collections | .Queue => {}
+    }
+}
+/// One participant's name, in its own shape. `y` is the top of the name.
+priv fn fms_name(mut ui:FolioComponent,m:FmsModel,p:FmsPlan,i:u64,y:f64,symbol:bool) {
+    let x=p.xs[i]
+    let w=p.widths[i]
+    let h=p.tall
+    let left=x-w*0.5
+    let shape=fms_look(m.people[i])
+    let ink="fill=paper stroke=accent/60 thick=1.3"
+    let mid=x
+    if fms_figure(shape) { if symbol { fms_symbol(mut ui,shape,x,y-1.0) } }
+    else if shape is .Queue {
+        let l=left+7.0
+        let r=left+w-7.0
+        let low=y+h
+        fm_draw(mut ui,"path","d=M,$l,$y,L,$r,$y,C,${r+9.0},$y,${r+9.0},$low,$r,$low,L,$l,$low,C,${l-9.0},$low,${l-9.0},$y,$l,$y,Z $ink","")
+        fm_draw(mut ui,"path","d=M,$r,$y,C,${r-9.0},$y,${r-9.0},$low,$r,$low stroke=accent/60 thick=1.3","")
+        mid=x-4.0
+    } else {
+        if shape is .Collections { fm_rect(mut ui,left+5.0,y-5.0,w,h,"radius=9 $ink") }
+        fm_rect(mut ui,left,y,w,h,"radius=9 $ink")
+    }
+    fm_label(mut ui,mid,y+h*0.5,p.names[i],"size=14 weight=semibold color=text")
+}
+
+/// A row of names, `h` tall, with or without the symbols above them.
+priv fn fms_names(mut ui:FolioComponent,m:FmsModel,p:FmsPlan,y:f64,h:f64,figures:bool) {
+    let row=p.clone()
+    row.tall=h
+    for i in 0..row.xs.len() { fms_name(mut ui,m,row,i,y,figures) }
+}
+
+/// Boxes behind everything, with their labels in the band above the names.
+priv fn fms_boxes(mut ui:FolioComponent,boxes:Vec<FmsBox>,h:f64) {
+    for b in boxes {
+        let fill=if b.tint.is_empty() || b.tint=="none" { "" } else { " fill=${b.tint}" }
+        fm_rect(mut ui,b.left,FMS_EDGE,b.right-b.left,h,"radius=12 stroke=muted/45 thick=1$fill")
+        if !b.label.is_empty() { fm_label(mut ui,(b.left+b.right)*0.5,FMS_EDGE+8.0+fms_rows(b.label)*FMS_LEAD*0.5,b.label,"size=13 weight=semibold color=text") }
+    }
+}
+
+priv fn fms_frames(mut ui:FolioComponent,events:Vec<FmsEvent>) {
+    for e in events {
+        if !(e.kind is .Begin) { continue }
+        if e.tint=="none" { continue }
+        let look=if e.word!="rect" { "fill=accent/3 stroke=muted/55 thick=1" } else if e.tint.is_empty() { "fill=accent/9" } else { "fill=${e.tint}" }
+        fm_rect(mut ui,e.left,e.y,e.right-e.left,e.h,"radius=9 $look")
+    }
+}
+/// A block's condition. It gets its own ground where a lifeline or bar passes.
+priv fn fms_caption(mut ui:FolioComponent,p:FmsPlan,x:f64,y:f64,text:str) {
+    if text.is_empty() { return }
+    let w=fms_width(text,FMS_TEXT)
+    let h=fms_rows(text)*FMS_LEAD
+    for at in p.xs {
+        if at+8.0>x && at-8.0<x+w { fm_rect(mut ui,x-5.0,y,w+10.0,h+2.0,"radius=5 fill=paper"); break }
+    }
+    fm_label(mut ui,x,y+1.0+h*0.5,text,"size=13 weight=medium color=muted anchor=left")
+}
+priv fn fms_captions(mut ui:FolioComponent,p:FmsPlan,events:Vec<FmsEvent>) {
+    for e in events {
+        if e.kind is .Begin && e.word!="rect" {
+            let w=fms_tag(e.word)
+            fm_rect(mut ui,e.left,e.y,w,24.0,"radius=9 fill=paper stroke=muted/55 thick=1")
+            fm_label(mut ui,e.left+w*0.5,e.y+12.0,e.word,"size=13 weight=semibold color=accent")
+            fms_caption(mut ui,p,e.left+w+9.0,e.y+2.0,e.text)
+        } else if e.kind is .Section {
+            fm_line(mut ui,e.left,e.y,e.right,e.y,"stroke=muted/55 thick=1 dash=5,4")
+            fms_caption(mut ui,p,e.left+11.0,e.y+5.0,e.text)
+        }
+    }
+}
+
+/// Heads the built-in arrow doesn't have. `way` points along the arrow. A half
+/// head's top is always the upper side, whichever way the arrow runs.
+priv fn fms_head(mut ui:FolioComponent,head:FmsHead,x:f64,y:f64,way:f64,color:str) {
+    let back=x-way*8.0
+    let ink="stroke=$color thick=1.5"
+    let far=x-way*11.0
+    match head {
+        .Open => { fm_draw(mut ui,"path","points=$back,${y-5.0},$x,$y,$back,${y+5.0} $ink","") }
+        .Cross => { fm_draw(mut ui,"path","d=M,$back,${y-4.0},L,$x,${y+4.0},M,$x,${y-4.0},L,$back,${y+4.0} $ink","") }
+        .HalfTop => { fm_draw(mut ui,"path","d=M,$x,${y+0.75},L,$far,${y-6.0},L,$far,${y+0.75},Z fill=$color","") }
+        .HalfBottom => { fm_draw(mut ui,"path","d=M,$x,${y-0.75},L,$far,${y+6.0},L,$far,${y-0.75},Z fill=$color","") }
+        .StickTop => { fm_draw(mut ui,"path","points=$far,${y-7.0},$x,$y $ink","") }
+        .StickBottom => { fm_draw(mut ui,"path","points=$far,${y+7.0},$x,$y $ink","") }
+        .None | .Filled => {}
+    }
+}
+priv fn fms_end_mark(mut ui:FolioComponent,x:f64,y:f64) {
+    fm_draw(mut ui,"path","d=M,${x-7.0},${y-7.0},L,${x+7.0},${y+7.0},M,${x+7.0},${y-7.0},L,${x-7.0},${y+7.0} stroke=text thick=2","")
+}
+
+/// Whether a lifeline or a box's edge runs behind words centered at `mid`.
+priv fn fms_crossed(p:FmsPlan,boxes:Vec<FmsBox>,mid:f64,text:str)->bool {
+    let half=fms_width(text,FMS_TEXT)*0.5+3.0
+    for x in p.xs { if std.f64.abs(x-mid)<half { return true } }
+    for b in boxes { if std.f64.abs(b.left-mid)<half || std.f64.abs(b.right-mid)<half { return true } }
+    false
+}
+
+priv fn fms_arrow(mut ui:FolioComponent,p:FmsPlan,e:FmsEvent) { fms_message_line(mut ui,[],p,e) }
+priv fn fms_message_line(mut ui:FolioComponent,boxes:Vec<FmsBox>,p:FmsPlan,e:FmsEvent) {
+    let color=if e.dashed { "muted" } else { "text" }
+    let line=if e.dashed { "stroke=muted thick=1.5 dash=5,4" } else { "stroke=text thick=1.5" }
+    if e.head is .Filled { line=if e.both { "$line arrow=both" } else { "$line arrow=end" } }
+    let words="size=13 weight=medium color=text"
+    // The lifeline's own cross stands in for the arrow's.
+    let head:FmsHead=if e.dies_b && e.x2==p.xs[e.b] { .None } else { e.head }
+    // The line stops short of a solid half head's tip.
+    let short:f64=if head is .HalfTop | .HalfBottom { 2.0 } else { 0.0 }
+    let low=e.y
+    if e.a==e.b {
+        let start=e.x1+(if e.back { short } else { 0.0 })
+        let stop=e.x2+(if e.back { 0.0 } else { short })
+        let far=p.xs[e.a]+FMS_LOOP+(if e.ring_a && !e.number.is_empty() { 16.0 } else { 0.0 })
+        low=e.y+e.h
+        fm_draw(mut ui,"path","d=M,$start,${e.y},L,${far-8.0},${e.y},Q,$far,${e.y},$far,${e.y+8.0},L,$far,${low-8.0},Q,$far,$low,${far-8.0},$low,L,$stop,$low $line","")
+        if e.back { fms_head(mut ui,head,e.x1,e.y,-1.0,color) } else { fms_head(mut ui,head,e.x2,low,-1.0,color) }
+        if !e.text.is_empty() { fm_label(mut ui,far+9.0,e.y+e.h*0.5,e.text,"$words anchor=left") }
+    } else {
+        let way=if e.x2>e.x1 { 1.0 } else { -1.0 }
+        fm_line(mut ui,e.x1+way*(if e.back { short } else { 0.0 }),e.y,e.x2-way*(if e.back { 0.0 } else { short }),e.y,line)
+        if e.back { fms_head(mut ui,head,e.x1,e.y,-way,color) } else { fms_head(mut ui,head,e.x2,e.y,way,color) }
+        let mid=(e.x1+e.x2)*0.5
+        if !e.text.is_empty() { fm_label(mut ui,mid,e.y-5.0-e.h*0.5,e.text,if fms_crossed(p,boxes,mid,e.text) { "$words halo=true" } else { words }) }
+    }
+    if e.ring_a { fm_draw(mut ui,"circle","x=${e.ring_ax} y=${e.y} r=5 fill=paper stroke=$color thick=1.5","") }
+    if e.ring_b { fm_draw(mut ui,"circle","x=${e.ring_bx} y=$low r=5 fill=paper stroke=$color thick=1.5","") }
+    if !e.number.is_empty() {
+        let w=fms_badge(e.number)
+        fm_rect(mut ui,e.number_x-w*0.5,e.y-10.0,w,20.0,"radius=10 fill=paper stroke=accent thick=1.2")
+        fm_label(mut ui,e.number_x,e.y,e.number,"size=11 weight=semibold color=accent")
+    }
+}
+
+/// `source` is the whole diagram, trimmed, starting with `sequenceDiagram`.
+/// The title is returned, not drawn, with any description after it.
+priv fn fm_sequence(source:str)->FmResult {
+    let m=fms_parse(source)
+    if !m.error.is_empty() { return fm_fail(m.error) }
+    let events=m.events.clone()
+    let boxes=m.boxes.clone()
+    let p=fms_boxed_columns(m.people,mut events,mut boxes,220.0)
+    // Wrap tighter before growing past a page column.
+    for wrap in [170.0f64,125.0] {
+        if p.right-p.left+FMS_EDGE*2.0<=FMS_WIDE { break }
+        events=m.events.clone()
+        boxes=m.boxes.clone()
+        p=fms_boxed_columns(m.people,mut events,mut boxes,wrap)
+    }
+    let content=(p.right-p.left).ceil()+FMS_EDGE*2.0
+    let w=std.num.max(FMS_LEAST,content)
+    let shift=((w-(p.right-p.left))*0.5-p.left).floor()
+    for i in 0..p.xs.len() { p.xs[i]+=shift }
+    for i in 0..events.len() { events[i].left+=shift; events[i].right+=shift }
+    let band=0.0
+    for i in 0..boxes.len() {
+        boxes[i].left+=shift
+        boxes[i].right+=shift
+        band=std.num.max(band,16.0+fms_rows(boxes[i].label)*FMS_LEAD)
+    }
+    let created:Vec<bool>=[]
+    for _ in p.xs { created.push(false) }
+    for e in events { if e.born { created[e.b]=true } }
+    let rows=1.0
+    let figures=false
+    for i in 0..p.names.len() {
+        rows=std.num.max(rows,fms_rows(p.names[i]))
+        if fms_figure(fms_look(m.people[i])) && !created[i] { figures=true }
+    }
+    p.tall=rows*FMS_NAME_LEAD+17.0
+    let top=band+(if figures { 44.0 } else { FMS_EDGE })
+    let foot=top+p.tall
+    let bars:Vec<FmsBar>=[]
+    let (end,wrong)=fms_lives(m,mut p,mut events,mut bars,foot)
+    if !wrong.is_empty() { return fm_fail(wrong) }
+    let repeat=end>FMS_TALL
+    let bottom=(if repeat { end+p.tall } else { end })+(if boxes.is_empty() { 0.0 } else { 8.0 })
+    let h=bottom+FMS_EDGE
+    if h>FUD_MAX_HEIGHT || w*h>FUD_MAX_AREA { return fm_fail("Diagram too large. Split it into smaller diagrams.") }
+    let ui=fm_canvas(w,h)
+    fms_boxes(mut ui,boxes,bottom-FMS_EDGE)
+    fms_frames(mut ui,events)
+    for i in 0..p.xs.len() { fm_line(mut ui,p.xs[i],p.starts[i],p.xs[i],if p.stops[i]<0.0 { end } else { p.stops[i] },"stroke=muted/60 thick=1 dash=3,4") }
+    for b in bars { fm_rect(mut ui,p.xs[b.who]-5.0+b.level.to_f64()*5.0,b.y1,10.0,b.y2-b.y1,"radius=3 fill=surface stroke=accent/75 thick=1.2") }
+    fms_captions(mut ui,p,events)
+    for e in events { if e.kind is .Message { fms_message_line(mut ui,boxes,p,e) } }
+    for e in events {
+        if !(e.kind is .Note) { continue }
+        fm_rect(mut ui,e.left,e.y,e.right-e.left,e.h,"radius=7 fill=surface stroke=muted/45 thick=1")
+        fm_label(mut ui,(e.left+e.right)*0.5,e.y+e.h*0.5,e.text,"size=13 weight=regular color=text")
+    }
+    for i in 0..p.xs.len() {
+        if p.stops[i]>=0.0 { fms_end_mark(mut ui,p.xs[i],p.stops[i]) }
+        let symbol=fms_figure(fms_look(m.people[i]))
+        fms_name(mut ui,m,p,i,if p.births[i]<0.0 { top } else if symbol { p.births[i]+15.0 } else { p.births[i]-p.tall*0.5 },true)
+        if repeat && p.stops[i]<0.0 { fms_name(mut ui,m,p,i,end,false) }
+    }
+    if !ui.diagnostics.is_empty() { return fm_fail(ui.diagnostics[0]) }
+    let title=m.title.clone()
+    if !m.about.is_empty() {
+        let about=m.about.replace("\n"," ")
+        title=if title.is_empty() { "Sequence diagram: $about" } else { "$title: $about" }
+    }
+    FmResult { ui:ui,title:title }
+}

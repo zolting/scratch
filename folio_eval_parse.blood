@@ -1,0 +1,306 @@
+namespace scratch
+
+// Tokens and syntax tree for one Folio expression.
+
+const FE_MAX_EXPR_BYTES: u64 = 8192
+const FE_MAX_TOKENS: u64 = 512
+const FE_MAX_NESTING: u64 = 48
+
+@derive(Copy, Eq)
+priv enum FeTokenKind { Number, Text, Name, Block, Slug, Mark, End }
+
+priv struct FeToken {
+    kind: FeTokenKind = .End
+    text: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum FeNodeKind { Number, Text, Flag, Unknown, Name, Source, Field, Filter, Negate, Math, Compare, Call, With, Usd }
+
+priv struct FeNode {
+    kind: FeNodeKind = .Unknown
+    text: str = ""
+    slug: str = ""
+    num: FeDec = FeDec {}
+    names: Vec<str> = []
+    kids: Vec<FeNode> = []
+}
+
+priv struct FeParser {
+    tokens: Vec<FeToken>
+    pos: u64 = 0
+    depth: u64 = 0
+}
+
+priv fn fe_slug_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }
+
+priv fn fe_tokens(src: str) -> Vec<FeToken> fails { FeFail } {
+    if src.len() > FE_MAX_EXPR_BYTES { fail fe_error("This expression is too long. Split it into named values.") }
+    let out: Vec<FeToken> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        if out.len() >= FE_MAX_TOKENS { fail fe_error("This expression is too long. Split it into named values.") }
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { i += 1; continue }
+        let start = i
+        if b >= '0' && b <= '9' {
+            while i < n && src.byte(i) >= '0' && src.byte(i) <= '9' { i += 1 }
+            if i + 1 < n && src.byte(i) == '.' && src.byte(i + 1) >= '0' && src.byte(i + 1) <= '9' {
+                i += 1
+                while i < n && src.byte(i) >= '0' && src.byte(i) <= '9' { i += 1 }
+            }
+            if i < n && linked_is_ident_start(src.byte(i)) {
+                fail fe_error("Names can’t start with a digit, and numbers can’t carry a unit: ‘${src[start..i + 1]}’.")
+            }
+            out.push(FeToken { kind: .Number, text: src[start..i].clone() })
+            continue
+        }
+        if linked_is_ident_start(b) {
+            while i < n && linked_is_ident_part(src.byte(i)) { i += 1 }
+            if i - start > LINKED_MAX_NAME_BYTES { fail fe_error("Names can be at most 64 characters.") }
+            out.push(FeToken { kind: .Name, text: src[start..i].clone() })
+            continue
+        }
+        if b == '@' {
+            i += 1
+            while i < n && linked_is_ident_part(src.byte(i)) { i += 1 }
+            let name = src[start + 1..i].clone()
+            if !linked_valid_alias(name) { fail fe_error("Expected a block name after @.") }
+            out.push(FeToken { kind: .Block, text: move name })
+            continue
+        }
+        if b == '#' {
+            i += 1
+            while i < n && (fe_slug_byte(src.byte(i)) || (src.byte(i) == '-' && i > start + 1 && i + 1 < n && fe_slug_byte(src.byte(i + 1)))) { i += 1 }
+            if i == start + 1 || (i < n && linked_is_ident_part(src.byte(i))) {
+                fail fe_error("Expected a heading after #, in lowercase with hyphens, such as #load-in.")
+            }
+            out.push(FeToken { kind: .Slug, text: src[start + 1..i].clone() })
+            continue
+        }
+        if b == '"' {
+            i += 1
+            while i < n && src.byte(i) != '"' { i += if src.byte(i) == '\\' { 2 } else { 1 } }
+            if i >= n { fail fe_error("This text is missing its closing quote.") }
+            i += 1
+            let text = std.json.decode<str>(src[start..i]) catch {
+                std.json.Bad { .. } => fail fe_error("This quoted text has an invalid escape.")
+            }
+            out.push(FeToken { kind: .Text, text: move text })
+            continue
+        }
+        if i + 1 < n {
+            let pair = "${src[i..src.floor_char_boundary(i + 2)]}"
+            if pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == ".." {
+                out.push(FeToken { kind: .Mark, text: move pair })
+                i += 2
+                continue
+            }
+        }
+        if "()[],.+-*/<>=|?".contains(src[i..i + linked_utf8_step(src, i)]) {
+            out.push(FeToken { kind: .Mark, text: src[i..i + 1].clone() })
+            i += 1
+            continue
+        }
+        let mark = src[i..std.num.min(n, i + linked_utf8_step(src, i))].clone()
+        if mark == "“" || mark == "”" || mark == "'" || mark == "‘" || mark == "’" {
+            fail fe_error("Use straight double quotes around text, such as \"M\".")
+        }
+        fail fe_error("Unexpected character ‘$mark’.")
+    }
+    out.push(FeToken {})
+    out
+}
+
+priv fn FeParser.is_mark(p: FeParser, text: str) -> bool {
+    p.tokens[p.pos].kind == .Mark && p.tokens[p.pos].text == text
+}
+
+priv fn FeParser.take_mark(mut p: FeParser, text: str) -> bool {
+    if !p.is_mark(text) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn FeParser.found(p: FeParser) -> str {
+    let t = p.tokens[p.pos]
+    match t.kind {
+        .End => "the end of the expression",
+        .Text => "the text \"${t.text}\"",
+        .Block => "‘@${t.text}’",
+        .Slug => "‘#${t.text}’",
+        _ => "‘${t.text}’",
+    }
+}
+
+priv fn FeParser.need_mark(mut p: FeParser, text: str) fails { FeFail } {
+    if !p.take_mark(text) { fail fe_error("Expected ‘$text’ but found ${p.found()}.") }
+}
+
+priv fn FeParser.need_name(mut p: FeParser, what: str) -> str fails { FeFail } {
+    if p.tokens[p.pos].kind != .Name { fail fe_error("Expected $what but found ${p.found()}.") }
+    p.pos += 1
+    p.tokens[p.pos - 1].text.clone()
+}
+
+/// Column names with spaces may be quoted.
+priv fn FeParser.need_column(mut p: FeParser) -> str fails { FeFail } {
+    if p.tokens[p.pos].kind == .Text {
+        p.pos += 1
+        return p.tokens[p.pos - 1].text.clone()
+    }
+    p.need_name("a column name")?
+}
+
+priv fn FeParser.at_with(p: FeParser) -> bool {
+    p.tokens[p.pos].kind == .Name && p.tokens[p.pos].text == "with"
+}
+
+priv fn FeParser.at_override(p: FeParser) -> bool {
+    p.is_mark(",") && p.pos + 2 < p.tokens.len() && p.tokens[p.pos + 1].kind == .Name &&
+        p.tokens[p.pos + 2].kind == .Mark && p.tokens[p.pos + 2].text == "="
+}
+
+priv fn fe_parse(src: str) -> FeNode fails { FeFail } {
+    let p = FeParser { tokens: fe_tokens(src)? }
+    if p.tokens.len() == 1 { fail fe_error("Enter a value or a calculation.") }
+    let node = fe_parse_with(mut p)?
+    if p.take_mark("|") {
+        let format = p.need_name("a format after |")?
+        if format != "usd" { fail fe_error("Unknown format ‘$format’. Use usd.") }
+        node = FeNode { kind: .Usd, kids: [move node] }
+    }
+    if p.tokens[p.pos].kind != .End {
+        if p.is_mark("=") { fail fe_error("Use == to compare two values.") }
+        fail fe_error("Unexpected ${p.found()} after the expression.")
+    }
+    node
+}
+
+priv fn fe_parse_with(mut p: FeParser) -> FeNode fails { FeFail } {
+    p.depth += 1
+    if p.depth > FE_MAX_NESTING { fail fe_error("This expression is nested too deeply.") }
+    let node = fe_parse_compare(mut p)?
+    if p.at_with() {
+        let names: Vec<str> = []
+        let kids: Vec<FeNode> = []
+        kids.push(move node)
+        loop {
+            p.pos += 1
+            let name = p.need_name("a value to change after ‘with’")?
+            if names.contains(name) { fail fe_error("‘$name’ is changed twice after ‘with’.") }
+            p.need_mark("=")?
+            names.push(move name)
+            kids.push(fe_parse_compare(mut p)?)
+            if !p.at_override() { break }
+        }
+        node = FeNode { kind: .With, names: move names, kids: move kids }
+    }
+    p.depth -= 1
+    node
+}
+
+priv fn FeParser.at_compare(p: FeParser) -> bool {
+    p.is_mark("==") || p.is_mark("!=") || p.is_mark("<") || p.is_mark("<=") || p.is_mark(">") || p.is_mark(">=")
+}
+
+priv fn fe_parse_compare(mut p: FeParser) -> FeNode fails { FeFail } {
+    let left = fe_parse_sum(mut p)?
+    if !p.at_compare() { return left }
+    let op = p.tokens[p.pos].text.clone()
+    p.pos += 1
+    let right = fe_parse_sum(mut p)?
+    if p.at_compare() { fail fe_error("Compare two values at a time. Use parentheses to combine comparisons.") }
+    FeNode { kind: .Compare, text: move op, kids: [move left, move right] }
+}
+
+priv fn fe_parse_sum(mut p: FeParser) -> FeNode fails { FeFail } {
+    let left = fe_parse_product(mut p)?
+    while p.is_mark("+") || p.is_mark("-") {
+        let op = p.tokens[p.pos].text.clone()
+        p.pos += 1
+        let right = fe_parse_product(mut p)?
+        left = FeNode { kind: .Math, text: move op, kids: [move left, move right] }
+    }
+    left
+}
+
+priv fn fe_parse_product(mut p: FeParser) -> FeNode fails { FeFail } {
+    let left = fe_parse_unary(mut p)?
+    while p.is_mark("*") || p.is_mark("/") {
+        let op = p.tokens[p.pos].text.clone()
+        p.pos += 1
+        let right = fe_parse_unary(mut p)?
+        left = FeNode { kind: .Math, text: move op, kids: [move left, move right] }
+    }
+    left
+}
+
+priv fn fe_parse_unary(mut p: FeParser) -> FeNode fails { FeFail } {
+    if p.take_mark("-") {
+        p.depth += 1
+        if p.depth > FE_MAX_NESTING { fail fe_error("This expression is nested too deeply.") }
+        let inner = fe_parse_unary(mut p)?
+        p.depth -= 1
+        return FeNode { kind: .Negate, kids: [move inner] }
+    }
+    let node = fe_parse_primary(mut p)?
+    loop {
+        if p.take_mark(".") {
+            let name = p.need_column()?
+            node = FeNode { kind: .Field, text: move name, kids: [move node] }
+        } else if p.take_mark("[") {
+            let name = p.need_column()?
+            if p.is_mark("==") { fail fe_error("Use a single = inside a filter, such as [$name=27].") }
+            p.need_mark("=")?
+            let kids: Vec<FeNode> = []
+            kids.push(move node)
+            kids.push(fe_parse_sum(mut p)?)
+            if p.take_mark("..") { kids.push(fe_parse_sum(mut p)?) }
+            p.need_mark("]")?
+            node = FeNode { kind: .Filter, text: move name, kids: move kids }
+        } else { break }
+    }
+    node
+}
+
+priv fn fe_parse_primary(mut p: FeParser) -> FeNode fails { FeFail } {
+    let kind = p.tokens[p.pos].kind
+    let text = p.tokens[p.pos].text.clone()
+    if kind == .End { fail fe_error("Expected a value at the end of the expression.") }
+    if kind == .Mark && text != "(" && text != "?" { fail fe_error("Expected a value but found ‘$text’.") }
+    p.pos += 1
+    if kind == .Number {
+        let .Some(num) = fe_dec_parse(text) else { fail fe_error("‘$text’ is too large.") }
+        return FeNode { kind: .Number, num: move num }
+    }
+    if kind == .Text { return FeNode { kind: .Text, text: move text } }
+    if kind == .Slug { return FeNode { kind: .Source, slug: move text } }
+    if kind == .Block {
+        let slug = ""
+        if p.tokens[p.pos].kind == .Slug {
+            slug = p.tokens[p.pos].text.clone()
+            p.pos += 1
+        }
+        return FeNode { kind: .Source, text: move text, slug: move slug }
+    }
+    if text == "?" { return FeNode {} }
+    if text == "(" {
+        let inner = fe_parse_with(mut p)?
+        p.need_mark(")")?
+        return inner
+    }
+    if text == "true" || text == "false" { return FeNode { kind: .Flag, text: move text } }
+    if text == "with" { fail fe_error("Expected a value before ‘with’.") }
+    if !p.take_mark("(") { return FeNode { kind: .Name, text: move text } }
+    let kids: Vec<FeNode> = []
+    if !p.take_mark(")") {
+        loop {
+            kids.push(fe_parse_with(mut p)?)
+            if !p.take_mark(",") { break }
+        }
+        p.need_mark(")")?
+    }
+    FeNode { kind: .Call, text: move text, kids: move kids }
+}

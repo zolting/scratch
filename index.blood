@@ -1,0 +1,725 @@
+namespace scratch
+
+/// Parsed library-search query. Plain terms and quoted phrases are ANDed,
+/// `-term` excludes a line, and the small filter vocabulary narrows buffers,
+/// blocks and lines before Foundation confirms any text match.
+pub struct SearchTerm {
+    pub text: str = ""
+    pub quoted: bool = false
+}
+
+pub struct SearchQuery {
+    pub terms: Vec<SearchTerm> = []
+    pub negatives: Vec<SearchTerm> = []
+    pub lang: str = ""
+    pub project: str = ""
+    pub kind: str = ""
+    pub app: str = ""
+    pub modified: str = ""
+    pub has_todo: bool = false
+    pub has_done: bool = false
+    pub filter_count: u64 = 0
+}
+
+/// A cached parsed buffer. The key is the library base/name plus the file
+/// lstat stamp; unchanged files are reused without reading or decoding JSON.
+pub struct IndexedBuffer {
+    pub base: str = ""
+    pub name: str = ""
+    pub path: str = ""
+    pub stamp: Option<std.sys.Stat> = .None
+    pub doc: Document = Document { blocks: [] }
+}
+
+@derive(std.Json)
+pub struct StoredBlockFilter {
+    pub ascii: bool = false
+    pub bits: Vec<u64> = []
+}
+
+@derive(std.Json)
+pub struct StoredBufferIndex {
+    pub name: str = ""
+    pub path: str = ""
+    pub stamp: str = ""
+    pub truncated: bool = false
+    pub blocks: Vec<StoredBlockFilter> = []
+}
+
+@derive(std.Json)
+pub struct StoredSearchIndex {
+    pub version: u64 = 0
+    pub entries: Vec<StoredBufferIndex> = []
+}
+
+pub struct TrigramNeed {
+    pub terms: Vec<Vec<u16>> = []
+}
+
+pub struct SearchCache {
+    pub entries: Vec<IndexedBuffer> = []
+    pub by_key: Map<str,u64> = Map.new()
+    pub loads: u64 = 0
+    pub reuses: u64 = 0
+    pub persistent_loaded: bool = false
+    pub persistent_active: bool = false
+    pub persistent_path: str = ""
+    pub persistent: StoredSearchIndex = StoredSearchIndex {}
+    pub persistent_map: Map<str,u64> = Map.new()
+    pub persistent_skips: u64 = 0
+}
+
+/// Continuation for incremental paging. The cursor lives by value in
+/// SearchResults so the rest of the app keeps its existing API.
+pub struct SearchCursor {
+    pub active: bool = false
+    pub finished: bool = true
+    pub had_issue: bool = false
+    pub query_key: str = ""
+    pub base: str = ""
+    pub names_len: u64 = 0
+    pub buffer_index: u64 = 0
+    pub block_index: u64 = 0
+    pub line_pos: u64 = 0
+    pub line_no: u64 = 1
+    pub line_abs: u64 = 0
+    pub group_index: u64 = std.u64.MAX
+    pub in_buffer: bool = false
+    pub page_hits: u64 = 0
+    pub page_groups: u64 = 0
+    pub page_bytes: u64 = 0
+    pub page_lines: u64 = 0
+    pub page_buffers: u64 = 0
+}
+
+priv fn index_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn index_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+pub fn search_parse_query(query: str) -> SearchQuery {
+    let out = SearchQuery {}
+    let n = query.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && index_space(query.byte(i)) { i += 1 }
+        if i >= n { break }
+        let buf = std.text.with_capacity(32)
+        let have = false
+        let starts_quoted = query.byte(i) == 34
+        let in_quote = false
+        let any_quote = false
+        while i < n {
+            let b = query.byte(i)
+            if !in_quote && index_space(b) { break }
+            if b == 34 {
+                any_quote = true
+                in_quote = !in_quote
+                i += 1
+                continue
+            }
+            if in_quote && b == 92 && i + 1 < n {
+                let nb = query.byte(i + 1)
+                if nb == 34 || nb == 92 {
+                    buf.push(query[i + 1..i + 2])
+                    have = true
+                    i += 2
+                    continue
+                }
+            }
+            let start = i
+            while i < n {
+                let c = query.byte(i)
+                if c == 34 { break }
+                if !in_quote && index_space(c) { break }
+                if in_quote && c == 92 && i + 1 < n {
+                    let nc = query.byte(i + 1)
+                    if nc == 34 || nc == 92 { break }
+                }
+                i += 1
+            }
+            if i > start {
+                buf.push(query[start..i])
+                have = true
+            } else if i < n && !(in_quote && query.byte(i) == 92) && !index_space(query.byte(i)) && query.byte(i) != 34 {
+                buf.push(query[i..i + 1])
+                have = true
+                i += 1
+            } else if i < n && query.byte(i) == 92 {
+                buf.push(query[i..i + 1])
+                have = true
+                i += 1
+            } else {
+                break
+            }
+        }
+        if !have { continue }
+        let token = buf
+        let colon = token.find(":") ?? token.len()
+        if !starts_quoted && colon < token.len() {
+            let prefix = token[0..colon]
+            let value = std.text.trim(token[colon + 1..token.len()])
+            if std.text.eq_ignore_ascii_case(prefix, "lang") && !value.is_empty() {
+                out.lang = value.clone()
+                out.filter_count += 1
+                continue
+            }
+            if std.text.eq_ignore_ascii_case(prefix, "project") && !value.is_empty() {
+                out.project = value.clone()
+                out.filter_count += 1
+                continue
+            }
+            if std.text.eq_ignore_ascii_case(prefix, "kind") && !value.is_empty() {
+                out.kind = std.text.ascii_lower_str(value)
+                out.filter_count += 1
+                continue
+            }
+            if std.text.eq_ignore_ascii_case(prefix, "app") && !value.is_empty() {
+                out.app = value.clone()
+                out.filter_count += 1
+                continue
+            }
+            if std.text.eq_ignore_ascii_case(prefix, "modified") && !value.is_empty() {
+                out.modified = std.text.ascii_lower_str(value)
+                out.filter_count += 1
+                continue
+            }
+            if std.text.eq_ignore_ascii_case(prefix, "has") && !value.is_empty() {
+                if std.text.eq_ignore_ascii_case(value, "todo") {
+                    out.has_todo = true
+                    out.filter_count += 1
+                    continue
+                }
+                if std.text.eq_ignore_ascii_case(value, "done") || std.text.eq_ignore_ascii_case(value, "checked") {
+                    out.has_done = true
+                    out.filter_count += 1
+                    continue
+                }
+                if std.text.eq_ignore_ascii_case(value, "image") || std.text.eq_ignore_ascii_case(value, "images") {
+                    out.kind = "image"
+                    out.filter_count += 1
+                    continue
+                }
+            }
+        }
+        if !starts_quoted && token.len() > 1 && token.byte(0) == 45 {
+            out.negatives.push(SearchTerm {
+                text: token[1..token.len()].clone(),
+                quoted: any_quote,
+            })
+            continue
+        }
+        out.terms.push(SearchTerm {
+            text: token,
+            quoted: any_quote || starts_quoted,
+        })
+    }
+    out
+}
+
+priv fn search_lang_eq(filter: str, lang: str) -> bool {
+    if filter.is_empty() { return true }
+    if std.text.eq_ignore_ascii_case(filter, lang) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "js") || std.text.eq_ignore_ascii_case(filter, "javascript")) && std.text.eq_ignore_ascii_case(lang, "JavaScript") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "ts") || std.text.eq_ignore_ascii_case(filter, "typescript")) && std.text.eq_ignore_ascii_case(lang, "TypeScript") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "py") || std.text.eq_ignore_ascii_case(filter, "python")) && std.text.eq_ignore_ascii_case(lang, "Python") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "md") || std.text.eq_ignore_ascii_case(filter, "markdown")) && std.text.eq_ignore_ascii_case(lang, "Markdown") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "rb") || std.text.eq_ignore_ascii_case(filter, "ruby")) && std.text.eq_ignore_ascii_case(lang, "Ruby") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "rs") || std.text.eq_ignore_ascii_case(filter, "rust")) && std.text.eq_ignore_ascii_case(lang, "Rust") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "sh") || std.text.eq_ignore_ascii_case(filter, "shell") || std.text.eq_ignore_ascii_case(filter, "bash")) && std.text.eq_ignore_ascii_case(lang, "Shell") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "yml") || std.text.eq_ignore_ascii_case(filter, "yaml")) && std.text.eq_ignore_ascii_case(lang, "YAML") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "cpp") || std.text.eq_ignore_ascii_case(filter, "c++")) && std.text.eq_ignore_ascii_case(lang, "C++") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "cs") || std.text.eq_ignore_ascii_case(filter, "csharp") || std.text.eq_ignore_ascii_case(filter, "c#")) && std.text.eq_ignore_ascii_case(lang, "C#") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "txt") || std.text.eq_ignore_ascii_case(filter, "plain") || std.text.eq_ignore_ascii_case(filter, "plaintext")) && std.text.eq_ignore_ascii_case(lang, "Text") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "html") || std.text.eq_ignore_ascii_case(filter, "htm")) && std.text.eq_ignore_ascii_case(lang, "HTML") { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "css") && std.text.eq_ignore_ascii_case(lang, "CSS")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "json") && std.text.eq_ignore_ascii_case(lang, "JSON")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "sql") && std.text.eq_ignore_ascii_case(lang, "SQL")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "xml") && std.text.eq_ignore_ascii_case(lang, "XML")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "toml") && std.text.eq_ignore_ascii_case(lang, "TOML")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "php") && std.text.eq_ignore_ascii_case(lang, "PHP")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "java") && std.text.eq_ignore_ascii_case(lang, "Java")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "go") && std.text.eq_ignore_ascii_case(lang, "Go")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "kotlin") && std.text.eq_ignore_ascii_case(lang, "Kotlin")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "swift") && std.text.eq_ignore_ascii_case(lang, "Swift")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "diff") && std.text.eq_ignore_ascii_case(lang, "Diff")) { return true }
+    if (std.text.eq_ignore_ascii_case(filter, "blood") && std.text.eq_ignore_ascii_case(lang, "Blood")) { return true }
+    false
+}
+
+priv fn search_project_parts_match(filter: str, dir: str) -> bool {
+    if dir.is_empty() { return false }
+    if std.text.eq_ignore_ascii_case(dir, filter) { return true }
+    let has_slash = filter.contains("/")
+    if has_slash {
+        if dir.len() >= filter.len() && std.text.eq_ignore_ascii_case(dir[0..filter.len()], filter) {
+            if dir.len() == filter.len() || dir.byte(filter.len()) == 47 { return true }
+        }
+        return false
+    }
+    let parts = dir.split("/")
+    for part in parts {
+        if std.text.eq_ignore_ascii_case(part, filter) { return true }
+    }
+    false
+}
+
+pub fn search_buffer_matches(q: SearchQuery, name: str) -> bool {
+    if q.project.is_empty() { return true }
+    let slash = name.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return false }
+    let last = name.rfind("/") ?? 0
+    let dir = name[0..last]
+    search_project_parts_match(q.project, dir)
+}
+
+pub fn search_block_matches(q: SearchQuery, block: Block) -> bool {
+    if !q.app.is_empty() {
+        if block.origin is .Some(origin) {
+            if !std.text.eq_ignore_ascii_case(origin, q.app) { return false }
+        } else {
+            return false
+        }
+    }
+    let image = block.lang == "Image"
+    if q.kind == "image" {
+        if !image { return false }
+    } else if q.kind == "text" {
+        if !std.text.eq_ignore_ascii_case(block.lang, "Text") { return false }
+    } else if q.kind == "math" {
+        if !std.text.eq_ignore_ascii_case(block.lang, "Math") { return false }
+    } else if q.kind == "code" {
+        if image || std.text.eq_ignore_ascii_case(block.lang, "Text") || std.text.eq_ignore_ascii_case(block.lang, "Math") || std.text.eq_ignore_ascii_case(block.lang, "Markdown") || std.text.eq_ignore_ascii_case(block.lang, "Folio") { return false }
+    } else if !q.kind.is_empty() {
+        if image || !search_lang_eq(q.kind, block.lang) { return false }
+    } else if image {
+        return false
+    }
+    if !q.lang.is_empty() && !search_lang_eq(q.lang, block.lang) { return false }
+    true
+}
+
+priv fn search_trimmed_starts(line: str, prefix: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && index_space(line.byte(i)) { i += 1 }
+    i + prefix.len() <= line.len() && std.text.eq_ignore_ascii_case(line[i..i + prefix.len()], prefix)
+}
+
+priv fn search_has_word(line: str, word: str) -> bool {
+    let w = word.len()
+    if w == 0 || line.len() < w { return false }
+    let i: u64 = 0
+    while i + w <= line.len() {
+        let ok = for k in 0..w {
+            if std.text.ascii_lower(line.byte(i + k)) != std.text.ascii_lower(word.byte(k)) { break false }
+        } else { true }
+        if ok {
+            let before = i == 0 || !index_word_byte(line.byte(i - 1))
+            let after = i + w >= line.len() || !index_word_byte(line.byte(i + w))
+            if before && after { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn search_line_has_todo(line: str) -> bool {
+    if search_trimmed_starts(line, "- [ ]") || search_trimmed_starts(line, "* [ ]") || search_trimmed_starts(line, "+ [ ]") || search_trimmed_starts(line, "[ ]") { return true }
+    search_has_word(line, "todo")
+}
+
+pub fn search_line_has_done(line: str) -> bool {
+    if search_trimmed_starts(line, "- [x]") || search_trimmed_starts(line, "* [x]") || search_trimmed_starts(line, "+ [x]") || search_trimmed_starts(line, "[x]") { return true }
+    search_has_word(line, "done")
+}
+
+pub fn search_line_filters(q: SearchQuery, line: str) -> bool {
+    if q.has_todo && !search_line_has_todo(line) { return false }
+    if q.has_done && !search_line_has_done(line) { return false }
+    true
+}
+
+pub fn search_cache_reset_stats(mut cache: SearchCache) {
+    cache.loads = 0
+    cache.reuses = 0
+    cache.persistent_skips = 0
+}
+
+priv fn search_cache_key(base: str, name: str) -> str {
+    let key = std.text.with_capacity(base.len() + name.len() + 24)
+    std.text.push_u64(mut key, base.len())
+    key.push(":")
+    key.push(base)
+    key.push("|")
+    key.push(name)
+    key
+}
+
+priv fn search_cache_load(path: str) -> Option<(Document, Option<std.sys.Stat>)> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let session = Session { path: path.clone(), doc: blank() }
+    let loaded = read_snapshot(mut session)
+    if !loaded.ok || session.disk.is_none() { return .None }
+    let stamp = session.disk
+    let doc = session.doc
+    .Some((doc, stamp))
+}
+
+pub fn search_cache_resolve(
+    mut cache: SearchCache,
+    base: str,
+    name: str,
+    path: str,
+    stamp: Option<std.sys.Stat>,
+) -> Option<u64> needs { std.sys.Fs } {
+    let key = search_cache_key(base, name)
+    let existing = cache.by_key.lookup(key)
+    if existing is .Some(idx) {
+        if idx >= cache.entries.len() {
+            let _ = cache.by_key.remove(key)
+        } else {
+            let entry = cache.entries[idx]
+            let same_path = entry.path == path
+            let same_stamp = match (entry.stamp, stamp) {
+                (.Some(old), .Some(now)) => old == now,
+                _ => false,
+            }
+            if same_path && same_stamp {
+                cache.reuses += 1
+                return .Some(idx)
+            }
+            let loaded = search_cache_load(path)
+            let .Some((doc, new_stamp)) = loaded else { return .None }
+            cache.entries[idx].path = path.clone()
+            cache.entries[idx].stamp = new_stamp
+            cache.entries[idx].doc = doc
+            cache.loads += 1
+            return .Some(idx)
+        }
+    }
+    let loaded = search_cache_load(path)
+    let .Some((doc, new_stamp)) = loaded else { return .None }
+    let idx = cache.entries.len()
+    cache.entries.push(IndexedBuffer {
+        base: base.clone(),
+        name: name.clone(),
+        path: path.clone(),
+        stamp: new_stamp,
+        doc: doc,
+    })
+    cache.by_key.insert(key, idx)
+    cache.loads += 1
+    .Some(idx)
+}
+
+priv fn search_cache_entry_name(cache: SearchCache, idx: u64) -> str {
+    if idx < cache.entries.len() { cache.entries[idx].name.clone() } else { "" }
+}
+
+priv fn search_cache_entry_doc(cache: SearchCache, idx: u64) -> Document {
+    if idx < cache.entries.len() { cache.entries[idx].doc.clone() } else { Document { blocks: [] } }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded opt-in persistent index (stamps + ASCII trigram filters only).
+
+pub const SEARCH_INDEX_VERSION: u64 = 1
+pub const SEARCH_INDEX_MAX_BYTES: u64 = 1048576
+pub const SEARCH_INDEX_MAX_ENTRIES: u64 = 128
+pub const SEARCH_INDEX_MAX_BLOCKS_PER_BUFFER: u64 = 128
+pub const SEARCH_INDEX_MAX_TOTAL_BLOCKS: u64 = 1024
+pub const SEARCH_INDEX_BITS: u64 = 512
+pub const SEARCH_INDEX_WORDS: u64 = 8
+pub const SEARCH_INDEX_FILTER_BLOCK_BYTES: u64 = 262144
+
+pub fn search_index_path(base: str) -> str {
+    if base.is_empty() || has_nul(base) { return "" }
+    let path = base.clone()
+    path.push(".search-index")
+    path
+}
+
+pub fn search_index_enabled(base: str) -> bool needs { std.sys.Fs } {
+    let path = search_index_path(base)
+    if path.is_empty() { return false }
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn search_stamp_key(stamp: std.sys.Stat) -> str {
+    let out = std.text.with_capacity(160)
+    std.Show.show(stamp, mut out)
+    out
+}
+
+priv fn search_format_day(date: u64) -> str needs { Mac } {
+    if date == 0 { return "" }
+    let formatter = make(c"NSDateFormatter")
+    set(formatter, c"setDateFormat:", ns("yyyy-MM-dd"))
+    let locale = Mac.one(Mac.cls(c"NSLocale"), Mac.sel(c"localeWithLocaleIdentifier:"), ns("en_US_POSIX"))
+    if locale != 0 { set(formatter, c"setLocale:", locale) }
+    let text = Mac.one(formatter, Mac.sel(c"stringFromDate:"), date)
+    if text == 0 { return "" }
+    read_string(text)
+}
+
+pub fn search_today_day() -> str needs { Mac } {
+    let date = get(Mac.cls(c"NSDate"), c"date")
+    search_format_day(date)
+}
+
+pub fn search_stamp_day(stamp: std.sys.Stat) -> str needs { Mac } {
+    let nanos: i64 = stamp.modified.ns
+    if nanos <= 0 { return "" }
+    let seconds = nanos.to_f64() / 1000000000.0
+    let date = Mac.number(Mac.cls(c"NSDate"), Mac.sel(c"dateWithTimeIntervalSince1970:"), seconds)
+    search_format_day(date)
+}
+
+pub fn search_file_day(path: str) -> str needs { Mac, std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "" }
+    search_stamp_day(st)
+}
+
+pub fn search_block_modified_matches(q: SearchQuery, block: Block, file_day: str, today: str) -> bool {
+    if q.modified.is_empty() { return true }
+    let target = if q.modified == "today" { today } else { q.modified }
+    if target.is_empty() { return true }
+    if !file_day.is_empty() && std.text.eq_ignore_ascii_case(file_day, target) { return true }
+    if block.created is .Some(stamp) {
+        if stamp.len() >= target.len() && std.text.eq_ignore_ascii_case(stamp[0..target.len()], target) { return true }
+    }
+    false
+}
+
+priv fn search_trigram_index(a: u8, b: u8, c: u8) -> u64 {
+    let l0 = std.text.ascii_lower(a).to_u64()
+    let l1 = std.text.ascii_lower(b).to_u64()
+    let l2 = std.text.ascii_lower(c).to_u64()
+    let mixed = (l0 * 73856093u64) ^ (l1 * 19349663u64) ^ (l2 * 83492791u64)
+    mixed & (SEARCH_INDEX_BITS - 1)
+}
+
+priv fn search_trigram_set(mut bits: Vec<u64>, a: u8, b: u8, c: u8) {
+    let idx = search_trigram_index(a, b, c)
+    let word = idx / 64
+    let bit = idx % 64
+    if word < bits.len() {
+        bits[word] = bits[word] | (1u64 << bit)
+    }
+}
+
+pub fn search_build_block_filter(block: Block) -> StoredBlockFilter {
+    let ascii = for i in 0..block.text.len() {
+        if block.text.byte(i) >= 128 { break false }
+    } else { true }
+    if !ascii || block.text.len() > SEARCH_INDEX_FILTER_BLOCK_BYTES {
+        return StoredBlockFilter { ascii: false, bits: [] }
+    }
+    let bits = Vec.filled(SEARCH_INDEX_WORDS, 0u64)
+    let n = block.text.len()
+    if n >= 3 {
+        let i: u64 = 0
+        while i + 3 <= n {
+            search_trigram_set(mut bits, block.text.byte(i), block.text.byte(i + 1), block.text.byte(i + 2))
+            i += 1
+        }
+    }
+    StoredBlockFilter { ascii: true, bits: bits }
+}
+
+pub fn search_trigram_need(q: SearchQuery, regex: bool) -> TrigramNeed {
+    let terms: Vec<Vec<u16>> = []
+    for term in q.terms {
+        if regex && !term.quoted { continue }
+        if term.text.len() < 3 { continue }
+        let ascii = for i in 0..term.text.len() {
+            if term.text.byte(i) >= 128 { break false }
+        } else { true }
+        if !ascii { continue }
+        let bits: Vec<u16> = []
+        let n = term.text.len()
+        let i: u64 = 0
+        while i + 3 <= n {
+            let idx = search_trigram_index(term.text.byte(i), term.text.byte(i + 1), term.text.byte(i + 2))
+            bits.push(idx.to_u16())
+            i += 1
+        }
+        if !bits.is_empty() { terms.push(move bits) }
+    }
+    TrigramNeed { terms: move terms }
+}
+
+pub fn search_filter_may_match(need: TrigramNeed, filter: StoredBlockFilter) -> bool {
+    if need.terms.is_empty() { return true }
+    if !filter.ascii || filter.bits.len() != SEARCH_INDEX_WORDS { return true }
+    for term_bits in need.terms {
+        for idx in term_bits {
+            let word = idx.to_u64() / 64
+            let bit = idx.to_u64() % 64
+            if word >= filter.bits.len() { return true }
+            if (filter.bits[word] & (1u64 << bit)) == 0 { return false }
+        }
+    }
+    true
+}
+
+pub fn search_persistent_buffer_may_match(entry: StoredBufferIndex, need: TrigramNeed) -> bool {
+    if need.terms.is_empty() { return true }
+    if entry.truncated || entry.blocks.is_empty() { return true }
+    for block in entry.blocks {
+        if search_filter_may_match(need, block) { return true }
+    }
+    false
+}
+
+priv fn search_cache_rebuild_persistent_map(mut cache: SearchCache) {
+    cache.persistent_map = Map.new()
+    for i in 0..cache.persistent.entries.len() {
+        let name = cache.persistent.entries[i].name.clone()
+        cache.persistent_map.insert(name, i)
+    }
+}
+
+priv fn search_cache_forget_persistent(mut cache: SearchCache) {
+    cache.persistent_loaded = false
+    cache.persistent_active = false
+    cache.persistent_path = ""
+    cache.persistent = StoredSearchIndex {}
+    cache.persistent_map = Map.new()
+}
+
+priv fn search_cache_set_persistent(mut cache: SearchCache, path: str, index: StoredSearchIndex) {
+    cache.persistent = index.clone()
+    cache.persistent_loaded = true
+    cache.persistent_active = true
+    cache.persistent_path = path.clone()
+    search_cache_rebuild_persistent_map(mut cache)
+}
+
+pub fn search_persistent_lookup(
+    cache: SearchCache,
+    name: str,
+    path: str,
+    stamp: std.sys.Stat,
+) -> Option<u64> {
+    if !cache.persistent_active || !cache.persistent_loaded { return .None }
+    let found = cache.persistent_map.lookup(name)
+    let .Some(idx) = found else { return .None }
+    if idx >= cache.persistent.entries.len() { return .None }
+    let entry = cache.persistent.entries[idx]
+    if entry.path != path { return .None }
+    if entry.stamp != search_stamp_key(stamp) { return .None }
+    .Some(idx)
+}
+
+pub fn search_persistent_skip_buffer(cache: SearchCache, need: TrigramNeed, name: str, path: str, stamp: std.sys.Stat) -> bool {
+    if need.terms.is_empty() { return false }
+    let idx_opt = search_persistent_lookup(cache, name, path, stamp)
+    let .Some(idx) = idx_opt else { return false }
+    let entry = cache.persistent.entries[idx]
+    if entry.truncated { return false }
+    !search_persistent_buffer_may_match(entry, need)
+}
+
+priv fn search_index_load(base: str) -> Option<StoredSearchIndex> needs { std.sys.Fs } {
+    let path = search_index_path(base)
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) || st.len > SEARCH_INDEX_MAX_BYTES { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let decoded: StoredSearchIndex = std.json.decode(raw) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if decoded.version != SEARCH_INDEX_VERSION { return .None }
+    .Some(decoded)
+}
+
+pub fn search_cache_ensure_persistent(mut cache: SearchCache, base: str) needs { std.sys.Fs } {
+    let path = search_index_path(base)
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {
+        cache.persistent_active = false
+        return
+    }
+    if !cache.persistent_loaded || cache.persistent_path != path {
+        let loaded = search_index_load(base)
+        if loaded is .Some(index) {
+            search_cache_set_persistent(mut cache, path, index)
+            return
+        }
+        cache.persistent_loaded = true
+        cache.persistent_active = false
+        cache.persistent_path = path.clone()
+        cache.persistent = StoredSearchIndex {}
+        cache.persistent_map = Map.new()
+        return
+    }
+    cache.persistent_active = cache.persistent_loaded && cache.persistent.version == SEARCH_INDEX_VERSION
+}
+
+priv fn search_index_build(base: str, names: Vec<str>) -> StoredSearchIndex needs { std.sys.Fs } {
+    let entries: Vec<StoredBufferIndex> = []
+    let blocks_used: u64 = 0
+    for name in names {
+        if entries.len() >= SEARCH_INDEX_MAX_ENTRIES || blocks_used >= SEARCH_INDEX_MAX_TOTAL_BLOCKS { break }
+        let path = buffer_path(base, name)
+        if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { continue }
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) { continue }
+        let loaded = search_cache_load(path)
+        let .Some((doc, _)) = loaded else { continue }
+        let remaining = SEARCH_INDEX_MAX_TOTAL_BLOCKS - blocks_used
+        let want = std.num.min(std.num.min(doc.blocks.len(), SEARCH_INDEX_MAX_BLOCKS_PER_BUFFER), remaining)
+        if want == 0 { break }
+        let truncated = want < doc.blocks.len()
+        let filters: Vec<StoredBlockFilter> = []
+        for bi in 0..want {
+            filters.push(search_build_block_filter(doc.blocks[bi]))
+            blocks_used += 1
+        }
+        entries.push(StoredBufferIndex {
+            name: name.clone(),
+            path: path.clone(),
+            stamp: search_stamp_key(st),
+            truncated: truncated,
+            blocks: filters,
+        })
+    }
+    StoredSearchIndex { version: SEARCH_INDEX_VERSION, entries: entries }
+}
+
+/// Toggle the opt-in persistent library index beside the library. Enabling
+/// builds a bounded stamp + trigram-filter file atomically; disabling removes
+/// it. Malformed or oversized files are ignored by searches and rebuilt here.
+pub fn search_index_toggle(mut d: Desk) needs { Mac, std.sys.Fs } {
+    let base = d.base.clone()
+    let path = search_index_path(base)
+    if path.is_empty() { return }
+    if search_index_enabled(base) {
+        let removed = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if removed { search_cache_forget_persistent(mut d.results.cache) }
+        return
+    }
+    let index = search_index_build(base, d.names)
+    let encoded = std.json.encode(index)
+    if encoded.len() > SEARCH_INDEX_MAX_BYTES { return }
+    let wrote = try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote { return }
+    search_cache_set_persistent(mut d.results.cache, path, index)
+}

@@ -1,0 +1,395 @@
+namespace scratch
+
+// The organize panel: projects, folders, notes and what was deleted. Drawing
+// is pure and reads only `Bui`. bui_organize_on.blood does the work.
+//
+// Anything that takes something away is asked first. A row's button only fills
+// in `ask`. "organize-yes" acts on that question and nothing else, so there is
+// no message that archives, deletes or renames on its own.
+
+/// Rows listed at once. The field narrows a longer list.
+const BORG_ROWS:u64 = 200
+
+const BORG_ROW:f32 = 36.0
+
+const BORG_PROJECT:u8 = 0
+const BORG_LOST:u8 = 1
+const BORG_ARCHIVED:u8 = 2
+const BORG_FOLDER:u8 = 3
+const BORG_NOTE:u8 = 4
+const BORG_DELETED:u8 = 5
+const BORG_NEW:u8 = 6
+
+/// A question waiting for an answer. `id` is a project ID, a path or a
+/// recovery number. `name` is what the user was shown, and is checked again.
+priv struct BOrgAsk {
+    kind:str = ""
+    id:str = ""
+    name:str = ""
+    text:str = ""
+}
+priv struct BOrgFolder { path:str, notes:u64 = 0, bare:bool = true }
+priv struct BOrgFound { path:str, exact:u64 = 0, total:u64 = 0 }
+
+priv struct BOrganize {
+    view:str = "projects"
+    ask:BOrgAsk = BOrgAsk {}
+    folders:Vec<BOrgFolder> = []
+    deleted:Vec<LibraryTrashEntry> = []
+    /// Where a missing project may be now, best first, out of `known` notes.
+    found:Vec<BOrgFound> = []
+    known:u64 = 0
+    /// How far the list is scrolled.
+    at:f32 = 0.0
+}
+
+priv struct BOrgRow { kind:u8, id:str, name:str, note:str = "", open:bool = false }
+
+// ---- Rows ------------------------------------------------------------------
+
+priv fn bui_org_folder(b:Bui,path:str)->Option<u64> {
+    for i in 0..b.organize.folders.len() { if b.organize.folders[i].path==path { return .Some(i) } }
+    .None
+}
+
+/// A folder can become a project if it isn't in one and doesn't hold one.
+priv fn bui_org_free(book:ProjectBook,folder:str)->bool {
+    if !proj_path_ok(folder) { return false }
+    let path=std.text.ascii_lower_str(folder)
+    for p in book.items {
+        let taken=std.text.ascii_lower_str(p.folder)
+        if path==taken || proj_contains(taken,path) || proj_contains(path,taken) { return false }
+    }
+    true
+}
+
+priv fn bui_org_count(n:u64)->str { if n==0 { "No notes" } else if n==1 { "1 note" } else { "$n notes" } }
+
+/// The rows that match the field, and how many more there are past the limit.
+priv fn bui_org_rows(b:Bui)->(Vec<BOrgRow>,u64) {
+    let typed=b.query.trim().clone()
+    let want=std.text.lower(typed)
+    let all:Vec<BOrgRow> = []
+    let more=0u64
+    let exact=typed.is_empty()
+    match b.organize.view {
+        "folders" => {
+            for f in b.organize.folders {
+                let path=std.text.lower(f.path)
+                if path==want { exact=true }
+                if !path.contains(want) { continue }
+                if all.len()>=BORG_ROWS { more+=1; continue }
+                let note=if f.notes==0 && f.bare { "Empty" } else { bui_org_count(f.notes) }
+                for p in b.book.items { if p.folder==f.path { note=if p.archived { "Archived project" } else { "Project" } } }
+                all.push(BOrgRow {kind:BORG_FOLDER,id:f.path.clone(),name:f.path.clone(),note:move note})
+            }
+            if !exact && library_valid_folder_path(typed) { all.push(BOrgRow {kind:BORG_NEW,id:typed.clone(),name:typed.clone(),note:"New folder"}) }
+        }
+        "notes" => {
+            for name in b.names {
+                if name=="Scratchpad" || !tree_visible_name(name) || !std.text.lower(name).contains(want) { continue }
+                if all.len()>=BORG_ROWS { more+=1; continue }
+                all.push(BOrgRow {kind:BORG_NOTE,id:name.clone(),name:tree_leaf(name),note:tree_parent(name),open:name==b.name})
+            }
+        }
+        "deleted" => {
+            for e in b.organize.deleted {
+                if !std.text.lower(e.name).contains(want) { continue }
+                if all.len()>=BORG_ROWS { more+=1; continue }
+                all.push(BOrgRow {kind:BORG_DELETED,id:"${e.id}",name:tree_leaf(e.name),note:tree_parent(e.name)})
+            }
+        }
+        _ => {
+            let there:Set<str> = Set.new()
+            for f in b.organize.folders { let _=there.insert(f.path.clone()) }
+            for archived in [false,true] {
+                for p in b.book.items {
+                    if p.archived!=archived { continue }
+                    let path=std.text.lower(p.folder)
+                    if path==want { exact=true }
+                    if !path.contains(want) { continue }
+                    if all.len()>=BORG_ROWS { more+=1; continue }
+                    let lost=!archived && !there.contains(p.folder)
+                    all.push(BOrgRow {
+                        kind:if archived { BORG_ARCHIVED } else if lost { BORG_LOST } else { BORG_PROJECT }
+                        id:p.id.clone(),name:tree_leaf(p.folder),open:p.id==b.book.active
+                        note:if archived { "Archived" } else if lost { "Folder missing" } else { tree_parent(p.folder) }
+                    })
+                }
+            }
+            if !exact && bui_org_free(b.book,typed) {
+                all.push(BOrgRow {kind:BORG_NEW,id:typed.clone(),name:typed.clone(),note:if there.contains(typed) { "Make this folder a project" } else { "New project" }})
+            }
+        }
+    }
+    (move all,more)
+}
+
+/// What Return does with a row. Nothing here removes anything.
+priv fn bui_org_default(b:Bui,r:BOrgRow)->BMsg {
+    match r.kind {
+        BORG_PROJECT => BMsg {op:"organize-open",text:r.id.clone()}
+        BORG_LOST => BMsg {op:"organize-ask",text:"locate",value:r.id.clone()}
+        BORG_ARCHIVED => BMsg {op:"organize-restore",text:r.id.clone()}
+        BORG_NOTE => BMsg {op:"open",text:r.id.clone()}
+        BORG_DELETED => BMsg {op:"organize-recover",text:r.id.clone(),value:bui_org_deleted(b,r.id)}
+        BORG_NEW => BMsg {op:if b.organize.view=="folders" { "organize-folder" } else { "organize-create" },text:r.id.clone()}
+        _ => BMsg {op:"organize-focus"}
+    }
+}
+
+/// The full name a deleted note goes back to.
+priv fn bui_org_deleted(b:Bui,id:str)->str {
+    for e in b.organize.deleted { if "${e.id}"==id { return e.name.clone() } }
+    ""
+}
+
+/// Agents that lose access when this project closes to them.
+priv fn bui_org_access(b:Bui,id:str)->str {
+    let agents:Vec<str> = []
+    for g in b.agent.a.grants { if g.scope=="project" && g.project==id && !agents.contains(g.label) { agents.push(g.label.clone()) } }
+    let n=agents.len()
+    if n==0 { return "" }
+    if n==1 { " ${agents[0]} loses access to it." } else { " $n agents lose access to it." }
+}
+
+/// The question, and the word on the button that says yes.
+priv fn bui_org_question(b:Bui)->(str,str) {
+    let ask=b.organize.ask
+    let leaf=tree_leaf(ask.name)
+    match ask.kind {
+        "archive" => ("Archive “$leaf”? It leaves the project list. Its folder, notes and tabs are kept.${bui_org_access(b,ask.id)}","Archive")
+        "detach" => ("Turn “$leaf” back into a plain folder? Its notes stay where they are. Its saved tabs and references are removed.${bui_org_access(b,ask.id)}","Remove from Projects")
+        "use" => ("“${ask.name}” already has notes in it. Make it a project? They stay where they are.","Make Project")
+        "delete" => ("Move “$leaf” to Deleted? You can put it back from there.","Move to Deleted")
+        "unfolder" => ("Delete the empty folder “${ask.name}”?","Delete Folder")
+        _ => ("","")
+    }
+}
+
+// ---- Drawing ---------------------------------------------------------------
+
+priv fn bui_org_body()->ui.Id { ui.key("root").child("bui-organize").child("body") }
+priv fn bui_org_query()->ui.Id { bui_org_body().child("query") }
+
+priv fn bui_org_field(mut v:ui.View<BMsg>,t:ui.Theme,empty:bool)->ui.FieldSpec {
+    let box=v.style(ui.Style {
+        bg:.Some(t.surface),border_w:1.0,border:.Some(t.border),pressed_border:.Some(t.subtle)
+        radius:8.0,pad:ui.Insets.xy(10.0,8.0),color:.Some(if empty { t.muted } else { t.text }),font:ui.Font.sized(13.0,0)
+    })
+    ui.FieldSpec {h:.Fixed(34.0),style:box}
+}
+
+/// Room for the list. An estimate on the small side, so that the arrow keys
+/// never leave the selected row under the buttons.
+priv fn bui_org_view(b:Bui)->f32 {
+    let used:f32=154.0
+    if !b.error.is_empty() || !b.notice.is_empty() { used+=44.0 }
+    if b.store.book_broken || b.store.book_conflict { used+=44.0 }
+    if !b.organize.ask.kind.is_empty() { used+=44.0 }
+    std.num.max<f32>(b.height-used,BORG_ROW)
+}
+/// Rows in the list, with one for the line that says there are more.
+priv fn bui_org_length(b:Bui)->u64 {
+    if b.organize.ask.kind=="locate" { return b.organize.found.len() }
+    let (rows,more)=bui_org_rows(b)
+    rows.len()+if more>0 { 1 } else { 0 }
+}
+
+priv fn bui_org_tab(b:Bui,mut v:ui.View<BMsg>,key:str,label:str) {
+    let on=b.organize.view==key
+    let st=bui_lib_surface(mut v,b.t,on,ui.Insets.xy(10.0,0.0),6.0)
+    v.row(key,ui.Box {style:st,w:.Hug,h:.Fixed(26.0),align:.Center}) { mut v =>
+        v.on_click(BMsg {op:"organize-view",text:key.clone()})
+        v.describe(if on { ui.SELECTABLE|ui.SELECTED } else { ui.SELECTABLE },label)
+        bui_lib_hug(mut v,"text",label,if on { b.t.text } else { b.t.muted },12.0,1)
+    }
+}
+
+priv fn bui_org_icon(kind:u8)->str {
+    match kind {
+        BORG_LOST => "questionmark.folder"
+        BORG_ARCHIVED => "archivebox"
+        BORG_NOTE => "doc.text"
+        BORG_DELETED => "trash"
+        BORG_NEW => "plus"
+        _ => "folder"
+    }
+}
+
+priv fn bui_org_row(b:Bui,mut v:ui.View<BMsg>,i:u64,r:BOrgRow,on:bool) {
+    let t=b.t
+    let st=bui_lib_surface(mut v,t,on,ui.Insets.xy(10.0,0.0),8.0)
+    v.row_ix(i,ui.Box {style:st,h:.Fixed(BORG_ROW),gap:10.0,align:.Center}) { mut v =>
+        v.on_click(BMsg {op:"organize-pick",i})
+        v.describe(if on { ui.SELECTABLE|ui.SELECTED } else { ui.SELECTABLE },if r.note.is_empty() { r.name } else { "${r.name}, ${r.note}" })
+        let ink=v.style(ui.Style {color:.Some(if on || r.open { t.text } else { t.subtle })})
+        v.system_symbol_styled("icon",bui_org_icon(r.kind),16.0,13.0,0,.StyleInk,ink)
+        v.decorative()
+        bui_lib_text(mut v,"name",r.name,if r.kind==BORG_ARCHIVED || r.kind==BORG_LOST { t.muted } else { t.text },13.0,if r.open { 1 } else { 0 })
+        if !r.note.is_empty() { bui_lib_hug(mut v,"note",r.note,t.subtle,12.0,0) }
+        if r.open {
+            v.system_symbol_styled("check","checkmark",12.0,11.0,1,.StyleInk,ink)
+            v.decorative()
+        }
+    }
+}
+
+priv fn bui_org_asks(r:BOrgRow,kind:str)->BMsg { BMsg {op:"organize-ask",text:kind.clone(),value:r.id.clone()} }
+
+/// What the selected row can do.
+priv fn bui_org_actions(b:Bui,mut v:ui.View<BMsg>,r:BOrgRow) {
+    let t=b.t
+    match r.kind {
+        BORG_PROJECT => {
+            bui_button(mut v,"go",if r.open { "Back to Project" } else { "Open" },bui_org_default(b,r),t,true)
+            bui_button(mut v,"rename","Rename",bui_org_asks(r,"rename"),t,false)
+            bui_button(mut v,"archive","Archive",bui_org_asks(r,"archive"),t,false)
+            bui_button(mut v,"detach","Remove",bui_org_asks(r,"detach"),t,false)
+        }
+        BORG_LOST => {
+            bui_button(mut v,"go","Find Folder",bui_org_default(b,r),t,true)
+            bui_button(mut v,"archive","Archive",bui_org_asks(r,"archive"),t,false)
+            bui_button(mut v,"detach","Remove",bui_org_asks(r,"detach"),t,false)
+        }
+        BORG_ARCHIVED => {
+            bui_button(mut v,"go","Restore",bui_org_default(b,r),t,true)
+            bui_button(mut v,"detach","Remove",bui_org_asks(r,"detach"),t,false)
+        }
+        BORG_NOTE => {
+            bui_button(mut v,"go","Open",bui_org_default(b,r),t,true)
+            bui_button(mut v,"delete","Move to Deleted",bui_org_asks(r,"delete"),t,false)
+        }
+        BORG_DELETED => bui_button(mut v,"go","Put Back",bui_org_default(b,r),t,true)
+        BORG_NEW => bui_button(mut v,"go",if r.note.starts_with("Make") { "Make Project" } else { "Create" },bui_org_default(b,r),t,true)
+        _ => {
+            let empty=if bui_org_folder(b,r.id) is .Some(i) { b.organize.folders[i].notes==0 && b.organize.folders[i].bare } else { false }
+            if bui_org_free(b.book,r.id) { bui_button(mut v,"promote","Make Project",BMsg {op:"organize-create",text:r.id.clone(),value:"use"},t,true) }
+            if empty && r.note=="Empty" { bui_button(mut v,"unfolder","Delete Folder",bui_org_asks(r,"unfolder"),t,false) }
+        }
+    }
+}
+
+/// The part under the list: a question, a rename, or what the row can do.
+priv fn bui_org_detail(b:Bui,mut v:ui.View<BMsg>,rows:Vec<BOrgRow>,chosen:u64) {
+    let t=b.t
+    let ask=b.organize.ask
+    let text=v.style(ui.Style {color:.Some(t.text),font:ui.Font.sized(13.0,0)})
+    if ask.kind=="rename" {
+        let spec=bui_org_field(mut v,t,ask.text.is_empty())
+        v.field("rename","Project name",ask.text,spec,|move text| BMsg {op:"organize-text",text:move text})
+        v.on_key(.Enter,ui.Mods {},BMsg {op:"organize-yes"})
+        v.on_key(.Escape,ui.Mods {},BMsg {op:"organize-no"})
+        v.row("answer",ui.Box {gap:8.0,align:.Center}) { mut v =>
+            bui_button(mut v,"no","Cancel",BMsg {op:"organize-no"},t,false)
+            bui_button(mut v,"yes","Rename",BMsg {op:"organize-yes"},t,true)
+        }
+        return
+    }
+    if ask.kind=="locate" {
+        let leaf=tree_leaf(ask.name)
+        v.text_box("say",if b.organize.known==0 { "Scratch has no record of the notes in “$leaf”, so check the folder yourself. No files move." }
+            else { "Choose the folder “$leaf” uses now. No files move." },.Fill,.Hug,text)
+        v.row("answer",ui.Box {gap:8.0,align:.Center}) { mut v => bui_button(mut v,"no","Cancel",BMsg {op:"organize-no"},t,false) }
+        return
+    }
+    if !ask.kind.is_empty() {
+        let (say,yes)=bui_org_question(b)
+        v.text_box("say",say,.Fill,.Hug,text)
+        v.row("answer",ui.Box {gap:8.0,align:.Center}) { mut v =>
+            bui_button(mut v,"no","Cancel",BMsg {op:"organize-no"},t,false)
+            bui_button(mut v,"yes",yes,BMsg {op:"organize-yes"},t,true)
+        }
+        return
+    }
+    if chosen<rows.len() { v.row("actions",ui.Box {gap:8.0,align:.Center}) { mut v => bui_org_actions(b,mut v,rows[chosen]) } }
+}
+
+/// A folder that holds the missing project's notes. Choosing it is the answer.
+priv fn bui_org_place(b:Bui,mut v:ui.View<BMsg>,i:u64) {
+    let t=b.t
+    let f=b.organize.found[i]
+    let st=bui_lib_surface(mut v,t,false,ui.Insets.xy(10.0,0.0),8.0)
+    v.row_ix(i,ui.Box {style:st,h:.Fixed(BORG_ROW),gap:10.0,align:.Center}) { mut v =>
+        v.on_click(BMsg {op:"organize-use",text:f.path.clone()})
+        v.describe(0,"Use ${f.path}")
+        let ink=v.style(ui.Style {color:.Some(t.subtle)})
+        v.system_symbol_styled("icon","folder",16.0,13.0,0,.StyleInk,ink)
+        v.decorative()
+        bui_lib_text(mut v,"name",f.path,t.text,13.0,0)
+        if b.organize.known>0 { bui_lib_hug(mut v,"note","${f.total} of ${b.organize.known} known notes",t.subtle,12.0,0) }
+    }
+}
+
+/// Only the rows in view are declared. The library panel's helpers do the sums.
+priv fn bui_org_list(b:Bui,mut v:ui.View<BMsg>,rows:Vec<BOrgRow>,more:u64,chosen:u64) {
+    let count=if b.organize.ask.kind=="locate" { b.organize.found.len() } else { rows.len()+if more>0 { 1 } else { 0 } }
+    let view=bui_org_view(b)
+    let at=bui_lib_window(bui_lib_clamp(b.organize.at,count,BORG_ROW,view),count,BORG_ROW,view)
+    let list=v.open_list("rows",ui.Box {h:.Fill},at)
+    for i in at.first..at.end {
+        if b.organize.ask.kind=="locate" { bui_org_place(b,mut v,i) }
+        else if i<rows.len() { bui_org_row(b,mut v,i,rows[i],i==chosen) }
+        else {
+            v.row_ix(i,ui.Box {h:.Fixed(BORG_ROW),align:.Center,pad:ui.Insets.xy(10.0,0.0)}) { mut v =>
+                bui_lib_text(mut v,"more","$more more. Type to narrow the list.",b.t.subtle,12.0,0)
+            }
+        }
+    }
+    v.end(move list)
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, .. } => .Send(BMsg {op:"organize-scroll",i:bui_lib_pack(dy)})
+        _ => .Pass
+    })
+}
+
+priv fn bui_organize(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let (rows,more)=bui_org_rows(b)
+    let count=rows.len()
+    let chosen=std.num.min(b.selected,if count==0 { 0 } else { count-1 })
+    let asking=!b.organize.ask.kind.is_empty()
+    let back=v.style(ui.Style {bg:.Some(t.bg)})
+    v.row("bui-organize",ui.Box {style:back,h:.Fill,justify:.Center,pad:ui.Insets.xy(16.0,0.0)}) { mut v =>
+        v.col("body",ui.Box {h:.Fill,max_w:560.0}) { mut v =>
+            v.row("title",ui.Box {h:.Fixed(48.0),gap:2.0,align:.Center}) { mut v =>
+                bui_org_tab(b,mut v,"projects","Projects")
+                bui_org_tab(b,mut v,"folders","Folders")
+                bui_org_tab(b,mut v,"notes","Notes")
+                bui_org_tab(b,mut v,"deleted","Deleted")
+                v.space()
+                bui_lib_icon(mut v,"close","xmark","Close",t,BMsg {op:"panel"})
+            }
+            let hint=match b.organize.view {
+                "folders" => "Find or create a folder"
+                "notes" => "Find a note"
+                "deleted" => "Find a deleted note"
+                _ => "Find or create a project"
+            }
+            let spec=bui_org_field(mut v,t,b.query.is_empty())
+            v.field("query",hint,b.query,spec,|move text| BMsg {op:"organize-query",text:move text})
+            // While something is asked, Return in this field must not act.
+            v.on_key(.Escape,ui.Mods {},if asking { BMsg {op:"organize-no"} } else { BMsg {op:"panel"} })
+            if count>0 && !asking {
+                v.on_key(.Up,ui.Mods {},BMsg {op:"organize-pick",i:if chosen==0 { count-1 } else { chosen-1 }})
+                v.on_key(.Down,ui.Mods {},BMsg {op:"organize-pick",i:(chosen+1)%count})
+                v.on_key(.Enter,ui.Mods {},bui_org_default(b,rows[chosen]))
+            }
+            if b.store.book_broken || b.store.book_conflict {
+                v.row("stale",ui.Box {h:.Fixed(44.0),gap:8.0,align:.Center}) { mut v =>
+                    bui_lib_text(mut v,"say",if b.store.book_broken { "The project list can’t be read. It was left alone." } else { "The project list changed outside Scratch." },t.muted,13.0,0)
+                    bui_button(mut v,"reload","Reload",BMsg {op:"organize-reload"},t,false)
+                }
+            }
+            v.spacer("gap",.Fill,.Fixed(8.0))
+            v.stack("list",ui.Box {h:.Fill}) { mut v =>
+                if count>0 || b.organize.ask.kind=="locate" { bui_org_list(b,mut v,rows,more,chosen) }
+                else {
+                    bui_lib_text(mut v,"none",if !b.query.trim().is_empty() { "Nothing matches" } else if b.organize.view=="deleted" { "No deleted notes" }
+                        else if b.organize.view=="projects" { "Type a name to create your first project" } else { "Nothing here yet" },t.subtle,13.0,0)
+                }
+            }
+            v.col("detail",ui.Box {gap:10.0,pad:ui.Insets {top:10.0,bottom:16.0}}) { mut v => bui_org_detail(b,mut v,rows,chosen) }
+        }
+    }
+}

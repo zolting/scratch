@@ -1,0 +1,483 @@
+namespace scratch
+
+// Folio drawings as Blood UI geometry. Fills become triangles, outlines become
+// strokes, and circles, dots and upright rectangles use the exact rounded quad.
+
+const BFO_MAX_CROSS:u64 = 400
+const BFO_MAX_TRIS:u64 = 24000
+
+@derive(Copy)
+priv struct BFoEdge { x0:f64,y0:f64,x1:f64,y1:f64,up:bool }
+priv fn BFoEdge.at(e:BFoEdge,y:f64)->f64 { if e.y1<=e.y0 { e.x0 } else { e.x0+(e.x1-e.x0)*(y-e.y0)/(e.y1-e.y0) } }
+
+/// Colour along one axis. Points outside the stops keep the end colours.
+priv struct BFoInk {
+    // Scan axis turned to page space: page = (x*c - y*s, x*s + y*c).
+    c:f64 = 1.0
+    s:f64 = 0.0
+    from:f64 = 0.0
+    span:f64 = 1.0
+    stops:Vec<(u64,f64,f64)> = []
+    radial:bool = false
+    cx:f64 = 0.0
+    cy:f64 = 0.0
+    fade:f64 = 1.0
+}
+
+priv fn bui_fo_stop(ink:BFoInk,raw:f64)->ui.Color {
+    let n=ink.stops.len()
+    if n==0 { return ui.Color.clear() }
+    let at=std.num.clamp(raw,0.0,1.0)
+    let i=0u64
+    while i+1<n && ink.stops[i+1].2<at { i+=1 }
+    let a=ink.stops[i]
+    if i+1>=n || at<=a.2 { return bui_fo_color(a.0,a.1*ink.fade) }
+    let b=ink.stops[i+1]
+    let part=(at-a.2)/std.num.max(0.000001,b.2-a.2)
+    bui_fo_color(fud_mix(a.0,b.0,part),(a.1+(b.1-a.1)*part)*ink.fade)
+}
+priv fn bui_fo_tint(ink:BFoInk,x:f64,y:f64)->ui.Color {
+    if ink.stops.len()==1 { return bui_fo_color(ink.stops[0].0,ink.stops[0].1*ink.fade) }
+    if ink.radial { return bui_fo_stop(ink,std.f64.hypot(x*ink.c-y*ink.s-ink.cx,x*ink.s+y*ink.c-ink.cy)/ink.span) }
+    bui_fo_stop(ink,(y-ink.from)/ink.span)
+}
+
+/// Edges in scan space, each running down.
+priv fn bui_fo_edges(runs:Vec<FgRun>,c:f64,s:f64)->Vec<BFoEdge> {
+    let out:Vec<BFoEdge>=[]
+    for run in runs {
+        let n=run.pts.len()/2
+        if n<3 { continue }
+        for i in 0..n {
+            let j=(i+1)%n
+            let ax=run.pts[i*2]*c+run.pts[i*2+1]*s
+            let ay=run.pts[i*2+1]*c-run.pts[i*2]*s
+            let bx=run.pts[j*2]*c+run.pts[j*2+1]*s
+            let by=run.pts[j*2+1]*c-run.pts[j*2]*s
+            if !(std.f64.is_finite(ax) && std.f64.is_finite(ay) && std.f64.is_finite(bx) && std.f64.is_finite(by)) { continue }
+            if ay==by { continue }
+            if ay<by { out.push(BFoEdge { x0:ax,y0:ay,x1:bx,y1:by,up:false }) }
+            else { out.push(BFoEdge { x0:bx,y0:by,x1:ax,y1:ay,up:true }) }
+        }
+    }
+    out
+}
+
+priv fn bui_fo_order(a:f64,b:f64)->Ordering { if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+
+/// Where the outline has to be cut so every slab holds straight, uncrossed edges.
+priv fn bui_fo_cuts(edges:Vec<BFoEdge>,more:Vec<f64>)->Vec<f64> {
+    let ys:Vec<f64>=[]
+    let low=0.0
+    let high=0.0
+    for i in 0..edges.len() {
+        let e=edges[i]
+        if i==0 { low=e.y0; high=e.y1 }
+        low=std.num.min(low,e.y0)
+        high=std.num.max(high,e.y1)
+        ys.push(e.y0)
+        ys.push(e.y1)
+    }
+    if edges.len()<=BFO_MAX_CROSS {
+        for i in 0..edges.len() {
+            for j in i+1..edges.len() {
+                let a=edges[i]
+                let b=edges[j]
+                let top=std.num.max(a.y0,b.y0)
+                let end=std.num.min(a.y1,b.y1)
+                if end-top<=0.0001 { continue }
+                let d0=a.at(top)-b.at(top)
+                let d1=a.at(end)-b.at(end)
+                if d0*d1<0.0 && std.f64.abs(d0)>0.001 && std.f64.abs(d1)>0.001 { ys.push(top+(end-top)*d0/(d0-d1)) }
+            }
+        }
+    }
+    for y in more { if y>low && y<high { ys.push(y) } }
+    ys.sort_by(|a,b| bui_fo_order(a,b))
+    let out:Vec<f64>=[]
+    for y in ys { if out.is_empty() || y-out[out.len()-1]>0.0001 { out.push(y) } }
+    out
+}
+
+/// Nonzero fill of an outline. `cells` splits spans across for radial colour.
+priv fn bui_fo_fill(runs:Vec<FgRun>,ink:BFoInk,more:Vec<f64>,cells:u64,mut out:Vec<ui.engine.TriInst>) {
+    let edges=bui_fo_edges(runs,ink.c,ink.s)
+    if edges.is_empty() { return }
+    edges.sort_by(|a,b| bui_fo_order(a.y0,b.y0))
+    let ys=bui_fo_cuts(edges,more)
+    let first=0u64
+    let live:Vec<u64>=[]
+    for k in 1..ys.len() {
+        let top=ys[k-1]
+        let end=ys[k]
+        let mid=(top+end)*0.5
+        while first<edges.len() && edges[first].y0<mid { live.push(first); first+=1 }
+        let at:Vec<(f64,u64)>=[]
+        let kept:Vec<u64>=[]
+        for e in live { if edges[e].y1>mid { kept.push(e); at.push((edges[e].at(mid),e)) } }
+        live=move kept
+        at.sort_by(|a,b| bui_fo_order(a.0,b.0))
+        let wind=0i64
+        for n in 0..at.len() {
+            let before=wind
+            wind+=if edges[at[n].1].up { 1 } else { -1 }
+            if before!=0 || wind==0 { continue }
+            let from=at[n].1
+            let to=from
+            let m=n+1
+            let deep=wind
+            while m<at.len() && deep!=0 { deep+=if edges[at[m].1].up { 1 } else { -1 }; to=at[m].1; m+=1 }
+            if to==from { continue }
+            let a0=edges[from].at(top)
+            let a1=edges[from].at(end)
+            let b0=edges[to].at(top)
+            let b1=edges[to].at(end)
+            for cell in 0..cells {
+                if out.len()+2>BFO_MAX_TRIS { return }
+                let u=cell.to_f64()/cells.to_f64()
+                let w=(cell+1).to_f64()/cells.to_f64()
+                bui_fo_quad(ink,a0+(b0-a0)*u,a0+(b0-a0)*w,a1+(b1-a1)*u,a1+(b1-a1)*w,top,end,cell>0,cell+1<cells,mut out)
+            }
+        }
+    }
+}
+/// One slab piece. Shared edges are sharp so neighbours never leave a seam.
+priv fn bui_fo_quad(ink:BFoInk,ax:f64,bx:f64,cx:f64,dx:f64,top:f64,end:f64,left:bool,right:bool,mut out:Vec<ui.engine.TriInst>) {
+    let ca=bui_fo_tint(ink,ax,top)
+    let cb=bui_fo_tint(ink,bx,top)
+    let cc=bui_fo_tint(ink,cx,end)
+    let cd=bui_fo_tint(ink,dx,end)
+    let (ax0,ay0)=bui_fo_turn(ink,ax,top)
+    let (bx0,by0)=bui_fo_turn(ink,bx,top)
+    let (cx0,cy0)=bui_fo_turn(ink,cx,end)
+    let (dx0,dy0)=bui_fo_turn(ink,dx,end)
+    let ab=ui.engine.TRI_SHARP_AB
+    let bc=ui.engine.TRI_SHARP_BC
+    let ac=ui.engine.TRI_SHARP_CA
+    out.push(ui.engine.tri_inst(ax0,ay0,bx0,by0,dx0,dy0,ca,cb,cd,1.0,ui.engine.NO_CLIP,ab | ac | (if right { bc } else { 0 })))
+    out.push(ui.engine.tri_inst(ax0,ay0,dx0,dy0,cx0,cy0,ca,cd,cc,1.0,ui.engine.NO_CLIP,ab | bc | (if left { ac } else { 0 })))
+}
+/// Scan space back to page space.
+priv fn bui_fo_turn(ink:BFoInk,x:f64,y:f64)->(f32,f32) { ((x*ink.c-y*ink.s).to_f32(),(x*ink.s+y*ink.c).to_f32()) }
+
+priv fn bui_fo_flat(rgb:u64,alpha:f64)->BFoInk { BFoInk { stops:[(rgb,alpha,0.0)] } }
+
+/// Fill with one colour, scanning along whichever axis needs fewer pieces.
+priv fn bui_fo_fill_flat(runs:Vec<FgRun>,rgb:u64,alpha:f64,mut out:Vec<ui.engine.TriInst>) {
+    let ink=bui_fo_flat(rgb,alpha)
+    let b=fg_bounds(runs)
+    // An outline's total travel along an axis says how often a scan meets it.
+    let across=0.0
+    let down=0.0
+    for run in runs {
+        let n=run.pts.len()/2
+        for i in 0..n {
+            let j=(i+1)%n
+            across+=std.f64.abs(run.pts[j*2]-run.pts[i*2])
+            down+=std.f64.abs(run.pts[j*2+1]-run.pts[i*2+1])
+        }
+    }
+    if across*std.num.max(1.0,b.h)<down*std.num.max(1.0,b.w) { ink.c=0.0; ink.s= -1.0 }
+    bui_fo_fill(runs,ink,[],1,mut out)
+}
+
+/// Fill with a gradient across `box`. `round` ends a radial one at a circle's edge.
+priv fn bui_fo_fill_gradient(runs:Vec<FgRun>,g:FgGradient,box:Rect,t:FudTheme,ground:u64,fade:f64,round:bool,mut out:Vec<ui.engine.TriInst>) {
+    let ink=BFoInk { stops:fgd_stops(g,t,ground),fade:fade,radial:g.radial }
+    if ink.stops.is_empty() { return }
+    let cuts:Vec<f64>=[]
+    if g.radial {
+        ink.cx=box.x+box.w*g.fx
+        ink.cy=box.y+box.h*g.fy
+        let far=std.f64.hypot(std.num.max(g.fx,1.0-g.fx)*box.w,std.num.max(g.fy,1.0-g.fy)*box.h)
+        ink.span=std.num.max(0.001,if round { std.num.max(box.w,box.h)*0.5 } else { far })
+        for k in 1..24 { cuts.push(box.y+box.h*k.to_f64()/24.0) }
+        bui_fo_fill(runs,ink,cuts,20,mut out)
+        return
+    }
+    // CSS angles: 0 runs up, 90 runs right. Scan y follows the gradient.
+    let rad=fg_rad(g.angle)
+    let dx=std.f64.sin(rad)
+    let dy= -std.f64.cos(rad)
+    ink.c=dy
+    ink.s= -dx
+    let half=(std.f64.abs(box.w*dx)+std.f64.abs(box.h*dy))*0.5
+    let mid=(box.x+box.w*0.5)*dx+(box.y+box.h*0.5)*dy
+    ink.from=mid-half
+    ink.span=std.num.max(0.001,half*2.0)
+    for stop in ink.stops { cuts.push(ink.from+ink.span*stop.2) }
+    bui_fo_fill(runs,ink,cuts,1,mut out)
+}
+
+priv fn bui_fo_round(x:f64,y:f64,w:f64,h:f64,radius:f64)->Vec<FgRun> {
+    let p=FgPen { m:FgMat {} }
+    let r=std.num.clamp(radius,0.0,std.num.min(w,h)*0.5)
+    let q=std.f64.HALF_PI
+    if r<=0.0 { fg_move(mut p,x,y); fg_to(mut p,x+w,y); fg_to(mut p,x+w,y+h); fg_to(mut p,x,y+h) }
+    else {
+        fg_move(mut p,x+r,y)
+        fg_sweep(mut p,x+w-r,y+r,r,r,0.0,-q,q)
+        fg_sweep(mut p,x+w-r,y+h-r,r,r,0.0,0.0,q)
+        fg_sweep(mut p,x+r,y+h-r,r,r,0.0,q,q)
+        fg_sweep(mut p,x+r,y+r,r,r,0.0,2.0*q,q)
+    }
+    fg_close(mut p)
+    move p.runs
+}
+
+/// Split outlines into dashes measured along each piece.
+priv fn bui_fo_dash(runs:Vec<FgRun>,dash:Vec<f64>)->Vec<FgRun> {
+    let sum=0.0
+    for d in dash { sum+=d }
+    let whole=fg_length(runs)
+    if sum<=0.0 || whole/sum*dash.len().to_f64()>4000.0 { return runs.clone() }
+    let out:Vec<FgRun>=[]
+    for run in runs {
+        let n=run.pts.len()/2
+        if n<2 { continue }
+        let k=0u64
+        let left=dash[0]
+        let on=true
+        let now=FgRun { pts:[run.pts[0],run.pts[1]] }
+        for i in 0..(if run.closed { n } else { n-1 }) {
+            let j=(i+1)%n
+            let ax=run.pts[i*2]
+            let ay=run.pts[i*2+1]
+            let bx=run.pts[j*2]
+            let by=run.pts[j*2+1]
+            let long=std.f64.hypot(bx-ax,by-ay)
+            let at=0.0
+            while long-at>left {
+                at+=left
+                let x=ax+(bx-ax)*at/long
+                let y=ay+(by-ay)*at/long
+                if on { now.pts.push(x); now.pts.push(y); out.push(std.mem.replace(mut now,FgRun {})) }
+                else { now=FgRun { pts:[x,y] } }
+                on= !on
+                k=(k+1)%dash.len()
+                left=std.num.max(0.0001,dash[k])
+            }
+            left-=long-at
+            if on { now.pts.push(bx); now.pts.push(by) }
+        }
+        if on && now.pts.len()>=4 { out.push(move now) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct BFoSeg { x0:f64,y0:f64,x1:f64,y1:f64 }
+
+/// Lines and arrowheads for a stroked outline.
+priv fn bui_fo_stroke(runs:Vec<FgRun>,s:FgSpec,thick:f64,ink:ui.Color,mut segs:Vec<BFoSeg>,mut tris:Vec<ui.engine.TriInst>) {
+    let line=runs.clone()
+    let whole=if s.arrow_start || s.arrow_end { fg_length(runs) } else { 0.0 }
+    let head=std.num.min(whole*0.5,std.num.max(7.0,thick*3.6))
+    if whole>0.0 {
+        line=fg_cut(runs,if s.arrow_start { head*0.9 } else { 0.0 },if s.arrow_end { whole-head*0.9 } else { whole })
+        if s.arrow_end { bui_fo_head(runs,whole,whole-head,head,ink,mut tris) }
+        if s.arrow_start { bui_fo_head(runs,0.0,head,head,ink,mut tris) }
+    }
+    if !s.dash.is_empty() { line=bui_fo_dash(line,s.dash) }
+    for run in line {
+        let n=run.pts.len()/2
+        if n<2 { continue }
+        for i in 0..(if run.closed { n } else { n-1 }) {
+            let j=(i+1)%n
+            segs.push(BFoSeg { x0:run.pts[i*2],y0:run.pts[i*2+1],x1:run.pts[j*2],y1:run.pts[j*2+1] })
+        }
+    }
+}
+priv fn bui_fo_head(runs:Vec<FgRun>,tip:f64,tail:f64,size:f64,ink:ui.Color,mut tris:Vec<ui.engine.TriInst>) {
+    let whole=std.num.max(0.0001,fg_length(runs))
+    let .Some((x,y,_))=fg_along(runs,tip/whole) else { return }
+    let .Some((bx,by,_))=fg_along(runs,tail/whole) else { return }
+    let long=std.f64.hypot(x-bx,y-by)
+    if long<=0.0 { return }
+    let ux=(x-bx)/long
+    let uy=(y-by)/long
+    let wing=size*0.42
+    let cx=x-ux*size
+    let cy=y-uy*size
+    tris.push(ui.engine.tri_solid(x.to_f32(),y.to_f32(),(cx-uy*wing).to_f32(),(cy+ux*wing).to_f32(),(cx+uy*wing).to_f32(),(cy-ux*wing).to_f32(),ink,1.0,ui.engine.NO_CLIP,0))
+}
+
+/// One drawn layer in a box of its own, so it stays in document order.
+priv fn bui_fo_tris(mut v:ui.View<BMsg>,name:str,ix:u64,w:f64,h:f64,tris:Vec<ui.engine.TriInst>) {
+    if tris.is_empty() { return }
+    v.stack_at(name,ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| { v.tris(tris.view_of()) })
+}
+priv fn bui_fo_segs(mut v:ui.View<BMsg>,name:str,ix:u64,w:f64,h:f64,segs:Vec<BFoSeg>,style:ui.canvas.StrokeStyle) {
+    if segs.is_empty() { return }
+    v.stack_at(name,ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+        let from=0u64
+        while from<segs.len() {
+            let to=std.num.min(segs.len(),from+ui.canvas.CTX_STROKES)
+            v.canvas_static("s$from",ui.Size { w:w.to_f32(),h:h.to_f32() },|mut c| {
+                for k in from..to {
+                    let s=segs[k]
+                    c.line(ui.canvas.Pt.new(s.x0.to_f32(),s.y0.to_f32()),ui.canvas.Pt.new(s.x1.to_f32(),s.y1.to_f32()),style)
+                }
+            })
+            from=to
+        }
+    })
+}
+
+/// Soft edge built from a few wider, fainter copies. Used where the toolkit's
+/// own shadow has no offset or colour to match.
+priv fn bui_fo_glow(mut v:ui.View<BMsg>,b:Rect,radius:f64,s:FgShadow,t:FudTheme,ground:u64,fade:f64) {
+    if s.ink is .Clear { return }
+    let ink=fgd_tone(t,s.ink,ground)
+    let a=s.a*fade
+    let n=if s.blur<=0.5 { 1u64 } else { 8 }
+    for k in 0..n {
+        let part=if n==1 { 0.0 } else { 1.0-2.0*k.to_f64()/(n-1).to_f64() }
+        let grow=s.blur*0.5*part
+        let w=b.w+grow*2.0
+        let h=b.h+grow*2.0
+        if w<=0.0 || h<=0.0 { continue }
+        let _=v.paint_rect(ui.PaintRect {
+            at:ui.Rect.new((b.x+s.x-grow).to_f32(),(b.y+s.y-grow).to_f32(),w.to_f32(),h.to_f32()),
+            fill:bui_fo_color(ink,a/n.to_f64()),radius:std.num.max(0.0f64,radius+grow).to_f32(),
+        })
+    }
+}
+
+/// A shape in the coordinates of a clip box whose corner is at (ox, oy).
+priv fn bui_fo_shape(mut v:ui.View<BMsg>,b:FudBox,ix:u64,ox:f64,oy:f64,w:f64,h:f64) {
+    let s=b.spec
+    let fade=b.type.fade
+    if b.shape.line.is_empty() { return }
+    let bare=s.fill is .Unset && s.stroke is .Unset && b.gradient.is_none()
+    let solid=b.shape.closed || !b.shape.area.is_empty()
+    let fill=s.fill
+    let fill_a=s.fill_a
+    let stroke=s.stroke
+    let stroke_a=s.stroke_a
+    if bare {
+        if solid { fill=.Accent } else { stroke=.Text }
+        if !b.shape.area.is_empty() { fill_a=0.22; stroke=.Accent }
+    }
+    let painted=!(fill is .Unset | .Clear) || b.gradient.is_some()
+    let lined=!(stroke is .Unset | .Clear)
+    let thick=if s.thick>=0.0 { s.thick } else { 1.5 }
+    let line_ink=fgd_tone(b.t,stroke,b.ground)
+    let fill_ink=fgd_tone(b.t,fill,b.ground)
+    let box=fg_bounds(b.shape.line)
+    let at=Rect { x:box.x-ox,y:box.y-oy,w:box.w,h:box.h }
+    let upright=b.m.b==0.0 && b.m.c==0.0 && s.rotate==0.0
+    let circle=s.kind is .Circle | .Dot && std.f64.abs(box.w-box.h)<0.02
+    let quad=(circle || s.kind is .Rect && upright) && b.shape.area.is_empty()
+    let plain=quad && b.gradient.is_none() && s.dash.is_empty() && !s.arrow_start && !s.arrow_end && s.trim_a==0.0 && s.trim_b==1.0
+    let radius=if circle { box.w*0.5 } else { std.num.min(s.radius,std.num.min(box.w,box.h)*0.5) }
+    if plain {
+        v.stack_at("q",ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+            if b.shadow is .Some(drop) { bui_fo_glow(mut v,at,radius,drop,b.t,b.ground,fade) }
+            if painted {
+                let _=v.paint_rect(ui.PaintRect { at:bui_fo_rect(at),fill:bui_fo_color(fill_ink,fill_a*fade),radius:radius.to_f32() })
+            }
+            if lined && thick>0.0 {
+                let e=thick*0.5
+                let _=v.paint_rect(ui.PaintRect {
+                    at:ui.Rect.new((at.x-e).to_f32(),(at.y-e).to_f32(),(at.w+thick).to_f32(),(at.h+thick).to_f32()),
+                    fill:ui.Color.clear(),radius:(if radius>0.0 { radius+e } else { 0.0 }).to_f32(),
+                    border_w:thick.to_f32(),border_color:bui_fo_color(line_ink,stroke_a*fade),
+                })
+            }
+        })
+        return
+    }
+    if painted {
+        let tris:Vec<ui.engine.TriInst>=[]
+        let area=bui_fo_moved(if b.shape.area.is_empty() { b.shape.line } else { b.shape.area },-ox,-oy)
+        if quad && b.shadow is .Some(drop) {
+            v.stack_at("d",ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| bui_fo_glow(mut v,at,radius,drop,b.t,b.ground,fade))
+        }
+        if b.gradient is .Some(g) { bui_fo_fill_gradient(area,g,fg_bounds(area),b.t,b.ground,fade,s.kind is .Circle | .Dot | .Arc,mut tris) }
+        else { bui_fo_fill_flat(area,fill_ink,fill_a*fade,mut tris) }
+        bui_fo_tris(mut v,"f",ix,w,h,tris)
+    }
+    if !lined || thick<=0.0 { return }
+    let line=if s.trim_a!=0.0 || s.trim_b!=1.0 { fg_trim(b.shape.line,s.trim_a,s.trim_b) } else { b.shape.line.clone() }
+    line=bui_fo_moved(line,-ox,-oy)
+    let segs:Vec<BFoSeg>=[]
+    let heads:Vec<ui.engine.TriInst>=[]
+    let alpha=stroke_a*fade
+    bui_fo_stroke(line,s,thick,bui_fo_color(line_ink,alpha),mut segs,mut heads)
+    let round=if s.cap!=9 { s.cap==1 } else { s.dash.is_empty() }
+    // Round joints overlap, which shows through a faint line.
+    let caps:u32=if round && (alpha>=0.999 || segs.len()==1) || segs.len()>1 && alpha>=0.999 && s.dash.is_empty() { ui.CAP_ROUND } else { 0 }
+    if b.shadow is .Some(drop) {
+        if !painted && !(drop.ink is .Clear) {
+            let tone=fgd_tone(b.t,drop.ink,b.ground)
+            for k in 0..4 {
+                let wide=thick+drop.blur*(4-k).to_f64()*0.25
+                bui_fo_segs(mut v,"g",ix*4+k,w,h,segs,ui.canvas.StrokeStyle { width:wide.to_f32(),ink:bui_fo_color(tone,drop.a*fade*0.16) })
+            }
+        }
+    }
+    bui_fo_segs(mut v,"l",ix,w,h,segs,ui.canvas.StrokeStyle { width:thick.to_f32(),ink:bui_fo_color(line_ink,alpha),caps:caps })
+    bui_fo_tris(mut v,"a",ix,w,h,heads)
+}
+priv fn bui_fo_rect(r:Rect)->ui.Rect { ui.Rect.new(r.x.to_f32(),r.y.to_f32(),r.w.to_f32(),r.h.to_f32()) }
+priv fn bui_fo_moved(runs:Vec<FgRun>,dx:f64,dy:f64)->Vec<FgRun> {
+    let out=runs.clone()
+    for run in mut out { for k in 0..run.pts.len() { run.pts[k]+=if k%2==0 { dx } else { dy } } }
+    out
+}
+
+/// Grid, numbers and title of one axis, painted on the open box.
+priv fn bui_fo_axis(mut v:ui.View<BMsg>,b:FudBox,texts:Vec<BFoText>,plot:FudBox) {
+    let s=b.spec
+    let c=plot.clip
+    let ox=plot.x
+    let oy=plot.y
+    let across=s.side==0 || s.side==2
+    let range=if across { plot.spec.xrange.clone() } else { plot.spec.yrange.clone() }
+    if range.len()!=2 { return }
+    let fade=b.type.fade
+    let ink=fud_ink_on(b.t,b.ground)
+    let thin=bui_fo_color(fud_mix(b.ground,ink,0.13),fade)
+    let firm=bui_fo_color(fud_mix(b.ground,ink,0.32),fade)
+    let words=bui_fo_color(b.fg,fade)
+    let font=bui_fo_axis_font(b)
+    let high=bui_fo_line(font.size_pt.to_f64())
+    let edge=if s.side==0 { c.y+c.h } else if s.side==2 { c.y } else if s.side==1 { c.x } else { c.x+c.w }
+    let done= -100000.0
+    let ticks=fgd_ticks(s,range[0],range[1])
+    if across && range[0]>range[1] { ticks.reverse() }
+    // Lines first, so a number never sits under one.
+    if s.grid {
+        for tick in ticks {
+            let part=(tick.0-range[0])/(range[1]-range[0])
+            let at=if across { c.x+c.w*part } else { c.y+c.h*(1.0-part) }
+            let _=v.paint_rect(ui.PaintRect { at:if across { ui.Rect.new((at-ox).floor().to_f32(),(c.y-oy).to_f32(),1.0,c.h.to_f32()) } else { ui.Rect.new((c.x-ox).to_f32(),(at-oy).floor().to_f32(),c.w.to_f32(),1.0) },fill:thin })
+        }
+    }
+    if across { let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new((c.x-ox).to_f32(),(edge-oy).floor().to_f32(),c.w.to_f32(),1.0),fill:firm }) }
+    for tick in ticks {
+        let part=(tick.0-range[0])/(range[1]-range[0])
+        let at=if across { c.x+c.w*part } else { c.y+c.h*(1.0-part) }
+        let wide=bui_fo_wide(mut v,tick.1,font).ceil()+1.0
+        let x=0.0
+        let y=0.0
+        if across {
+            x=std.num.max(plot.x+1.0,std.num.min(plot.x+plot.w-wide-1.0,at-wide*0.5))
+            if x<done+6.0 { continue }
+            done=x+wide
+            y=if s.side==0 { edge+5.0 } else { edge-5.0-high }
+        } else {
+            x=if s.side==1 { edge-wide-6.0 } else { edge+6.0 }
+            y=at-high*0.5
+        }
+        let _=v.paint_text(tick.1,ui.PaintText { at:ui.Rect.new((x-ox).to_f32(),(y-oy).to_f32(),(wide+2.0).to_f32(),high.to_f32()),color:words,font:font })
+    }
+    if b.label==0 { return }
+    let title=texts[b.label]
+    let tall=bui_fo_line(title.size)
+    let wide=std.num.min(title.natural.ceil()+2.0,plot.w)
+    let x=if across { c.x+(c.w-wide)*0.5 } else if s.side==1 { plot.x+plot.px } else { plot.x+plot.w-plot.px-wide }
+    let y=if across && s.side==0 { plot.y+plot.h-plot.py-tall } else { plot.y+plot.py }
+    let _=v.paint_text(title.text,ui.PaintText { at:ui.Rect.new((x-ox).to_f32(),(y-oy).to_f32(),wide.to_f32(),tall.to_f32()),color:words,font:ui.Font.sized(title.size.to_f32(),bui_fo_face(title.weight,title.mono)) })
+}

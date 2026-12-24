@@ -1,0 +1,393 @@
+namespace scratch
+
+const BUI_BLOCKS_GRIP:f32 = 8.0
+const BUI_BLOCKS_MANY:u64 = 48
+const BUI_BLOCKS_EASE:u64 = 600000000
+const BUI_BLOCKS_NONE:u64 = std.u64.MAX
+
+/// The space between two halves of a split. `size` is what the first half gets
+/// out of `span` now, and `low` to `high` is what it can get.
+@derive(Copy)
+priv struct BBlockCut {
+    j:u64 = 0
+    right:bool = false
+    x:f32 = 0.0
+    y:f32 = 0.0
+    w:f32 = 0.0
+    h:f32 = 0.0
+    size:f64 = 0.0
+    span:f64 = 0.0
+    low:f64 = 0.0
+    high:f64 = 0.0
+}
+
+/// A divider being dragged. `now` is the layout this drag last wrote, so a
+/// change from anywhere else ends the drag instead of being overwritten.
+priv struct BBlockHold {
+    on:bool = false
+    even:bool = false
+    at:f32 = 0.0
+    cut:BBlockCut = BBlockCut {}
+    was:Option<Vec<str>> = .None
+    now:Vec<str> = []
+}
+
+/// A block being dragged by its header. `to` and `edge` are where it would
+/// land, and `mark` shows that place, relative to the block area.
+priv struct BBlockLift {
+    key:str = ""
+    x:f32 = 0.0
+    y:f32 = 0.0
+    from_x:f32 = 0.0
+    from_y:f32 = 0.0
+    moving:bool = false
+    drop:bool = false
+    live:bool = false
+    to:u64 = std.u64.MAX
+    edge:str = ""
+    mark:ui.Rect = ui.Rect.zero()
+    tick:u64 = 0
+}
+
+/// Window coordinates can be negative while the pointer is captured.
+priv fn bui_blocks_pin(x:f32,y:f32)->u64 {
+    let a=((std.num.clamp(x,-9999.0,99999.0)+10000.0)*16.0).to_u64()
+    let b=((std.num.clamp(y,-9999.0,99999.0)+10000.0)*16.0).to_u64()
+    a*0x100000000+b
+}
+priv fn bui_blocks_unpin(p:u64)->(f32,f32) {
+    ((p/0x100000000).to_f32()/16.0-10000.0,(p%0x100000000).to_f32()/16.0-10000.0)
+}
+
+/// Every divider with somewhere to go. Narrow windows stack their columns, and
+/// those have no divider to move.
+priv fn bui_blocks_cuts(tokens:Vec<str>,place:TilePlan)->Vec<BBlockCut> {
+    let out:Vec<BBlockCut> = []
+    let .Some(nodes)=tile_nodes(tokens) else { return out }
+    if place.movable.len()!=nodes.len() { return out }
+    let need:Vec<f64> = []
+    for j in 0..nodes.len() {
+        let n=nodes[j]
+        let right=place.axes[j]=="right"
+        need.push(if n.kind==0 {TILE_MIN_H} else if right {std.num.max(need[n.left],need[n.right])} else {need[n.left]+need[n.right]})
+        if n.kind==0 || !place.movable[j] { continue }
+        let all=place.boxes[j]
+        let first=place.boxes[n.left]
+        let half=BUI_BLOCKS_GRIP*0.5
+        if right {
+            out.push(BBlockCut {j,right,x:(first.x+first.w).to_f32()-half,y:all.y.to_f32(),w:BUI_BLOCKS_GRIP,h:all.h.to_f32()
+                size:first.w,span:all.w,low:TILE_MIN_W,high:all.w-TILE_MIN_W})
+        } else {
+            out.push(BBlockCut {j,right,x:all.x.to_f32(),y:(first.y+first.h).to_f32()-half,w:all.w.to_f32(),h:BUI_BLOCKS_GRIP
+                size:first.h,span:all.h,low:need[n.left],high:all.h-need[n.right]})
+        }
+    }
+    out
+}
+
+/// The first half's new share of the split, in thousandths.
+priv fn bui_blocks_share(cut:BBlockCut,by:f64)->u64 {
+    let size=std.num.clamp(cut.size+by,cut.low,std.num.max(cut.low,cut.high))
+    std.num.clamp(std.f64.round(size*1000.0/std.num.max(1.0,cut.span)).to_u64(),TILE_CUT_MIN,TILE_CUT_MAX)
+}
+
+/// An invisible strip over each divider. Only the pointer's shape shows it.
+priv fn bui_blocks_grips(mut v:ui.View<BMsg>,cuts:Vec<BBlockCut>) {
+    for c in cuts {
+        let x=std.num.max(0.0,c.x)
+        let y=std.num.max(0.0,c.y)
+        v.col("cut-${c.j}",ui.Box {w:.Fixed {pt:x+c.w},h:.Fixed {pt:y+c.h},pad:ui.Insets {left:x,top:y,right:0.0,bottom:0.0}}) { mut v =>
+            v.rect("grip",ui.Box {h:.Fill})
+            v.on_input(|move e| bui_blocks_pull(c.j,c.right,move e))
+        }
+    }
+}
+priv fn bui_blocks_grip_id(j:u64)->ui.Id { bui_blocks_root().child("scroll").child("blocks").child("cut-$j").child("grip") }
+
+priv fn bui_blocks_pull(j:u64,right:bool,move e:ui.InputEvent)->ui.Reply<BMsg> {
+    let at=bui_blocks_pin(if right {e.rect.x+e.x} else {e.rect.y+e.y},0.0)
+    match move e.kind {
+        .Down {button:.Left,clicks} => .Send(BMsg {op:"blocks-cut",i:j,j:at,text:if clicks==2 {"even"} else {"start"}})
+        .Move => .Send(BMsg {op:"blocks-cut",i:j,j:at,text:"move"})
+        .Up {button:_} => .Send(BMsg {op:"blocks-cut",i:j,j:at,text:"end"})
+        .Cancel => .Send(BMsg {op:"blocks-cut",i:j,text:"cancel"})
+        .Key {key:.Escape,repeat:_} => .Send(BMsg {op:"blocks-cut",i:j,text:"cancel"})
+        _ => .Pass
+    }
+}
+
+priv fn bui_blocks_cut(mut b:Bui,m:BMsg) {
+    let (at,_)=bui_blocks_unpin(m.j)
+    if m.text=="start" || m.text=="even" {
+        b.blocks.cut=BBlockHold {}
+        if !tile_enabled(b.s.doc) { return }
+        let was=b.s.doc.tiles.clone()
+        let tokens=tile_tokens(b.s.doc,tile_ids(b.s.doc))
+        let plan=bui_blocks_tiles(b,b.width,b.height)
+        for c in plan.cuts {
+            if c.j!=m.i { continue }
+            let even=m.text=="even"
+            if even {
+                tokens[c.j]=if c.right {"right:500"} else {"below:500"}
+                b.s.doc.tiles=.Some(tokens.clone())
+            }
+            b.blocks.ease=0
+            b.blocks.cut=BBlockHold {on:true,even,at,cut:c,was:move was,now:move tokens}
+            return
+        }
+        return
+    }
+    if !b.blocks.cut.on { return }
+    let mine=tile_enabled(b.s.doc) && tile_tokens(b.s.doc,tile_ids(b.s.doc))==b.blocks.cut.now
+    if m.text=="move" && mine {
+        if b.blocks.cut.even { return }
+        let c=b.blocks.cut.cut
+        let share=bui_blocks_share(c,(at-b.blocks.cut.at).to_f64())
+        if at==b.blocks.cut.at { b.s.doc.tiles=b.blocks.cut.was.clone(); b.blocks.cut.now=tile_tokens(b.s.doc,tile_ids(b.s.doc)); return }
+        b.blocks.cut.now[c.j]=if c.right {"right:$share"} else {"below:$share"}
+        b.s.doc.tiles=.Some(b.blocks.cut.now.clone())
+        return
+    }
+    let hold=std.mem.replace(mut b.blocks.cut,BBlockHold {})
+    if m.text!="end" && mine { b.s.doc.tiles=move hold.was }
+    else if mine && b.s.doc.tiles!=hold.was {
+        // Saved once, when the drag ends.
+        b.s.dirty=true
+        b.generation+=1
+    }
+    b.pending.push(BMsg {op:"block",i:b.active})
+}
+
+priv fn bui_blocks_drag(i:u64,e:ui.DragEvent)->Option<BMsg> {
+    let phase=match e.kind { .Start => "start", .Move => "move", .End => "end", .Cancel => "cancel" }
+    .Some(BMsg {op:"blocks-lift",i,j:bui_blocks_pin(e.x,e.y),text:phase})
+}
+
+priv fn bui_blocks_lift(mut b:Bui,m:BMsg) {
+    let (x,y)=bui_blocks_unpin(m.j)
+    if m.text=="start" {
+        b.blocks.lift=BBlockLift {}
+        if m.i<b.s.doc.blocks.len() {
+            b.blocks.lift=BBlockLift {key:tile_ids(b.s.doc)[m.i].clone(),x,y,from_x:x,from_y:y}
+        }
+        return
+    }
+    // Escape ends a drag before the button comes up.
+    if b.blocks.lift.key.is_empty() { return }
+    if m.text=="cancel" {
+        b.blocks.lift=BBlockLift {}
+        b.pending.push(BMsg {op:"block",i:b.active})
+        return
+    }
+    b.blocks.lift.x=x
+    b.blocks.lift.y=y
+    if (x-b.blocks.lift.from_x).abs()+(y-b.blocks.lift.from_y).abs()>=5.0 { b.blocks.lift.moving=true }
+    if m.text!="end" { return }
+    if b.blocks.lift.moving { b.blocks.lift.drop=true; return }
+    b.blocks.lift=BBlockLift {}
+    b.pending.push(BMsg {op:"block",i:m.i})
+}
+
+/// Move one tile next to another, or swap the two when no edge is given. The
+/// new pair shares the space the target had.
+priv fn bui_blocks_place(tokens:Vec<str>,from:str,to:str,edge:str)->Vec<str> {
+    let same=tokens.clone()
+    if from==to || !tokens.contains(from) || !tokens.contains(to) { return same }
+    if edge.is_empty() {
+        let out:Vec<str> = []
+        for t in tokens { out.push(if t==from {to.clone()} else if t==to {from.clone()} else {t.clone()}) }
+        return out
+    }
+    let rest:Vec<str> = []
+    for t in tokens { if tile_leaf_valid(t) && t!=from { rest.push(t.clone()) } }
+    let out:Vec<str> = []
+    for t in tile_reconcile(tokens,rest) {
+        if t!=to { out.push(t.clone()); continue }
+        let before=edge=="left" || edge=="above"
+        out.push(if before {from.clone()} else {to.clone()})
+        out.push(if before {to.clone()} else {from.clone()})
+        out.push(if edge=="left" || edge=="right" {"right:500"} else {"below:500"})
+    }
+    if tile_nodes(out) is .None { return same }
+    out
+}
+
+priv fn bui_blocks_drop(mut b:Bui,m:BMsg) {
+    let keys=tile_ids(b.s.doc)
+    if m.i>=keys.len() || m.j>=keys.len() || !tile_enabled(b.s.doc) { return }
+    let tokens=tile_tokens(b.s.doc,keys)
+    let next=bui_blocks_place(tokens,keys[m.i],keys[m.j],m.text)
+    if next!=tokens {
+        b.s.doc.tiles=.Some(move next)
+        b.blocks.ease=1
+        b.s.dirty=true
+        b.generation+=1
+    }
+    b.pending.push(BMsg {op:"block",i:m.i})
+}
+
+priv fn bui_blocks_card_id(b:Bui,i:u64)->ui.Id {
+    let key=b.s.doc.blocks[i].uid.clone() ?? "b_pending_$i"
+    bui_blocks_root().child("scroll").child("blocks").child(key).child("card")
+}
+
+/// Blocks run down the page in order, so the first one past a line is a search.
+/// None if a block is not on screen yet.
+priv fn bui_blocks_past(b:Bui,w:ui.Scene<BMsg>,line:f32,part:f32)->Option<u64> {
+    let lo:u64=0
+    let hi=b.s.doc.blocks.len()
+    while lo<hi {
+        let mid=(lo+hi)/2
+        let r=w.rect_of(bui_blocks_card_id(b,mid))?
+        if r.y+r.h*part>line { hi=mid } else { lo=mid+1 }
+    }
+    .Some(lo)
+}
+
+/// Long notes draw header controls only near the view. Every block keeps its
+/// header, body and editor either way, so nothing moves or loses its place.
+priv fn bui_blocks_near(mut b:Bui,mut w:ui.Scene<BMsg>) {
+    let id=bui_blocks_root().child("scroll")
+    let n=b.s.doc.blocks.len()
+    let at=w.scroll_of(id)
+    // Positions are from the last frame. Anything scrolled since is still to come.
+    let ahead=at-b.blocks.scroll
+    b.blocks.scroll=at
+    let lo:u64=0
+    let hi=BUI_BLOCKS_NONE
+    if n>BUI_BLOCKS_MANY && !tile_enabled(b.s.doc) && w.rect_of(id) is .Some(view) {
+        let top=view.y+ahead
+        let foot=top+view.h
+        let a=bui_blocks_past(b,w,top-view.h*0.5,1.0) ?? 0
+        let z=bui_blocks_past(b,w,foot+view.h*0.5,0.0) ?? BUI_BLOCKS_NONE
+        if a>=b.blocks.lo && z<=b.blocks.hi && b.blocks.hi!=BUI_BLOCKS_NONE { return }
+        lo=bui_blocks_past(b,w,top-view.h*2.0,1.0) ?? 0
+        hi=if z==BUI_BLOCKS_NONE {z} else {bui_blocks_past(b,w,foot+view.h*2.0,0.0) ?? BUI_BLOCKS_NONE}
+        // A header control with the keyboard stays, wherever the page goes.
+        b.blocks.keep=""
+        if w.rect_of(w.focused()) is .Some(r) && bui_blocks_past(b,w,r.y+r.h*0.5,1.0) is .Some(i) && i<n {
+            b.blocks.keep=b.s.doc.blocks[i].uid.clone() ?? ""
+        }
+    }
+    if lo!=b.blocks.lo || hi!=b.blocks.hi { b.blocks.lo=lo; b.blocks.hi=hi; w.invalidate() }
+}
+
+/// Where the held block would land in the list.
+priv fn bui_blocks_aim_list(b:Bui,w:ui.Scene<BMsg>,from:u64,view:ui.Rect,mut lift:BBlockLift) {
+    let n=b.s.doc.blocks.len()
+    let y=std.num.clamp(lift.y,view.y,view.y+view.h)
+    let .Some(g)=bui_blocks_past(b,w,y,0.5) else { return }
+    let to=if g>from {g-1} else {g}
+    if to==from || to>=n { return }
+    let .Some(r)=w.rect_of(bui_blocks_card_id(b,std.num.min(g,n-1))) else { return }
+    let half:f32=if b.prefs.compact {2.0} else {4.0}
+    let line=if g<n {r.y-half} else {r.y+r.h+half}
+    lift.to=to
+    lift.mark=ui.Rect {x:r.x,y:std.num.clamp(line-1.0,view.y,view.y+view.h-2.0),w:r.w,h:2.0}
+}
+
+/// Where the held tile would land: over the middle of another it swaps, and
+/// near an edge it takes that half.
+priv fn bui_blocks_aim_tile(b:Bui,w:ui.Scene<BMsg>,from:u64,mut lift:BBlockLift) {
+    for i in 0..b.s.doc.blocks.len() {
+        if i==from { continue }
+        let .Some(r)=w.rect_of(bui_blocks_card_id(b,i)) else { continue }
+        if lift.x<r.x || lift.x>=r.x+r.w || lift.y<r.y || lift.y>=r.y+r.h { continue }
+        lift.to=i
+        lift.mark=r
+        // The shared helper measures up from the bottom.
+        lift.edge=tile_drop_edge(Rect {x:0.0,y:0.0,w:r.w.to_f64(),h:r.h.to_f64()},(lift.x-r.x).to_f64(),(r.y+r.h-lift.y).to_f64())
+        match lift.edge {
+            "left" => lift.mark.w=r.w*0.5
+            "right" => { lift.mark.x=r.x+r.w*0.5; lift.mark.w=r.w*0.5 }
+            "above" => lift.mark.h=r.h*0.5
+            "below" => { lift.mark.y=r.y+r.h*0.5; lift.mark.h=r.h*0.5 }
+            _ => ()
+        }
+        return
+    }
+}
+
+/// Follow the page and a held block. Call right before each frame is presented.
+/// Drawing cannot measure, so this is where positions on screen are read. True
+/// while a held block scrolls the page and needs steady frames.
+priv fn bui_blocks_track(mut b:Bui,mut w:ui.Scene<BMsg>,now:u64)->bool {
+    if b.blocks.ease==1 { b.blocks.ease=now+BUI_BLOCKS_EASE }
+    else if b.blocks.ease>1 && now>=b.blocks.ease { b.blocks.ease=0; w.invalidate() }
+    bui_blocks_near(mut b,mut w)
+    if !b.blocks.lift.moving { return false }
+    let scroll=bui_blocks_root().child("scroll")
+    let from=bui_blocks_find(tile_ids(b.s.doc),b.blocks.lift.key) ?? BUI_BLOCKS_NONE
+    let root=w.rect_of(bui_blocks_root()) ?? ui.Rect.zero()
+    let view=w.rect_of(scroll) ?? ui.Rect.zero()
+    if from==BUI_BLOCKS_NONE || view.h<=0.0 { b.blocks.lift=BBlockLift {}; w.invalidate(); return false }
+    let lift=std.mem.replace(mut b.blocks.lift,BBlockLift {})
+    let before=(lift.live,lift.mark)
+    lift.live=true
+    lift.to=BUI_BLOCKS_NONE
+    lift.edge=""
+    lift.mark=ui.Rect.zero()
+    let over=lift.x>=root.x && lift.x<root.x+root.w && lift.y>=view.y-40.0 && lift.y<view.y+view.h+40.0
+    if over {
+        if tile_enabled(b.s.doc) { bui_blocks_aim_tile(b,w,from,mut lift) }
+        else { bui_blocks_aim_list(b,w,from,view,mut lift) }
+    }
+    if lift.drop {
+        // The change itself runs with the other actions, where it is saved.
+        if lift.to==BUI_BLOCKS_NONE { b.pending.push(BMsg {op:"block",i:b.active}) }
+        else if tile_enabled(b.s.doc) { b.pending.push(BMsg {op:"blocks-place",i:from,j:lift.to,text:lift.edge.clone()}) }
+        else { b.blocks.ease=1; b.pending.push(BMsg {op:"move",i:from,j:lift.to}) }
+        w.invalidate()
+        return false
+    }
+    lift.mark.x-=root.x
+    lift.mark.y-=root.y
+    if before!=(true,lift.mark) { w.invalidate() }
+    // Near the top or bottom the page moves, faster towards the edge.
+    let past=if !over {0.0} else if lift.y<view.y+40.0 {lift.y-view.y-40.0} else {std.num.max(0.0,lift.y-view.y-view.h+40.0)}
+    let took=if lift.tick==0 || now<lift.tick {0} else {std.num.min(now-lift.tick,40000000)}
+    lift.tick=now
+    let most:f32=0.0
+    for s in w.routing.displayed.scrolls { if s.key==scroll.bits { most=s.most } }
+    let moving=false
+    if past!=0.0 && most>0.0 {
+        let at=w.scroll_of(scroll)
+        moving=if past<0.0 {at>0.0} else {at<most}
+        let by=std.num.clamp(past/40.0,-1.0,1.0)*900.0*(took/1000).to_f32()/1000000.0
+        if by!=0.0 && w.eph.scroll_by(scroll,by,most,w.now_ns) { w.invalidate() }
+    }
+    b.blocks.lift=move lift
+    moving
+}
+
+/// The pointer's shape for what it is over or holding. Call after routing input.
+priv fn bui_blocks_cursor(b:Bui,w:ui.Scene<BMsg>)->ui.PointerCursor {
+    if b.blocks.cut.on { return if b.blocks.cut.cut.right {.ResizeEW} else {.ResizeNS} }
+    let over=w.hovered()
+    if over.is_none() || !b.panel.is_empty() || !tile_enabled(b.s.doc) { return .Default }
+    for c in bui_blocks_tiles(b,b.width,b.height).cuts {
+        if over==bui_blocks_grip_id(c.j) { return if c.right {.ResizeEW} else {.ResizeNS} }
+    }
+    .Default
+}
+
+/// Where the held block will land.
+priv fn bui_blocks_mark(b:Bui,mut v:ui.View<BMsg>) {
+    let lift=b.blocks.lift
+    if !lift.live { return }
+    v.key(.Escape,ui.Mods {},BMsg {op:"blocks-lift",text:"cancel"})
+    if lift.to==BUI_BLOCKS_NONE { return }
+    let r=lift.mark
+    let tiled=tile_enabled(b.s.doc)
+    let x=std.num.max(0.0,r.x)
+    let y=std.num.max(0.0,r.y)
+    v.col("land",ui.Box {w:.Fixed {pt:x+r.w},h:.Fixed {pt:y+r.h},pad:ui.Insets {left:x,top:y,right:0.0,bottom:0.0}}) { mut v =>
+        let face=v.style(ui.Style {
+            bg:.Some(if tiled {b.t.accent.scale_alpha(0.08)} else {b.t.accent})
+            border:if tiled {.Some(b.t.accent.scale_alpha(0.6))} else {.None},border_w:if tiled {1.0} else {0.0}
+            radius:if tiled {std.num.min(b.prefs.radius,20).to_f32()} else {1.0}
+        })
+        v.rect("mark",ui.Box {h:.Fill,style:face})
+        v.decorative()
+    }
+}

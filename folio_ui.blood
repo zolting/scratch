@@ -1,0 +1,186 @@
+namespace scratch
+
+// Flattened preorder tree. Parent indexes precede children. Root parent is MAX.
+@derive(std.Json)
+priv struct FolioNode {
+    source_line:u64 = 0
+    parent:u64 = std.u64.MAX
+    kind:str
+    text:str = ""
+    style:str = ""
+    action:Option<FolioAction> = .None
+}
+@derive(std.Json)
+priv struct FolioComponent {
+    row:u64 = 0
+    nodes:Vec<FolioNode> = []
+    diagnostics:Vec<str> = []
+}
+
+// Native controls keep their drag action. Page consumers only count an
+// input as unanswered when the declaration actually contains a placeholder.
+priv fn folio_ui_action(mut d:FolioDraft,row:u64,a:FolioAction) {
+    let act=FolioAction {row,..a.clone()}
+    if act.kind=="input" && fp_def(act.before,act.line).kind!=5 { act.kind="field" }
+    fp_act(mut d,move act)
+}
+
+// Keep a Markdown representation for offline clients, copy and export. A
+// reader replaces only that paragraph with the responsive native figure.
+priv fn folio_emit_ui(doc:Document,scope:FolioScope,row:u64,mut d:FolioDraft) {
+    let panels=0u64
+    for f in d.figures { if f.ui.is_some() { panels+=1 } }
+    if panels>=4+d.diagrams || d.figures.len()>=24 { fp_verbatim(doc,scope,row,"Too many figures on this page",mut d); return }
+    let ui=fc_compile(doc,scope,scope.bindings,row)
+    fp_break(mut d)
+    ui.row=fp_row(d)
+    for error in ui.diagnostics { if d.diagnostics.len()<FOLIO_MAX_DIAGNOSTICS { d.diagnostics.push(error.clone()) } }
+    let text=""
+    for n in ui.nodes {
+        if !n.text.is_empty() {
+            if !text.is_empty() { text.push(" · ") }
+            text.push(fv_plain(n.text))
+        }
+        if n.action is .Some(a) { folio_ui_action(mut d,ui.row,a) }
+    }
+    if text.is_empty() { text="Component" }
+    if !ui.nodes.is_empty() {
+        d.figures.push(FolioFigure {row:ui.row,caption:text.clone(),ui:.Some(move ui)})
+    }
+    fp_push(mut d,fv_escape(text))
+    d.gap=true
+}
+
+// Geometry travels with the attachment, so hit testing always uses the
+// layout that was actually painted even mid-resize.
+priv fn folio_ui_image(ui:FolioComponent,width:f64,night:bool)->u64 needs { Mac } {
+    let (image,rects)=folio_ui_draw(ui,width,night)
+    if image==0 { return 0 }
+    let data=make(c"NSMutableArray")
+    for r in rects {
+        let v=Mac.rgba(Mac.cls(c"NSValue"),Mac.sel(c"valueWithRect:"),r.x,r.y,r.w,r.h)
+        if v!=0 { set(data,c"addObject:",v) }
+    }
+    Mac.assoc_set(image,Mac.sel(c"scratchFolioLayout"),data,1)
+    image
+}
+
+priv struct FolioControlTarget {
+    action:FolioAction
+    left:f64 = 0.0
+    span:f64 = 0.0
+    vertical:bool = false
+    // A draggable point uses relative motion in the original data space.
+    units:f64 = 0.0
+    press:f64 = 0.0
+}
+priv struct FolioDrag { target:FolioControlTarget,reader:u64,index:u64,uid:str,path:str,last:str }
+
+priv fn folio_ui_target(p:Pane,wx:f64,wy:f64)->Option<FolioControlTarget> needs { Mac } {
+    let e=p.reader
+    let point=Mac.local(e,Mac.sel(c"convertRect:fromView:"),wx,wy,0.0,0.0,0)
+    let clip=Mac.rect(e,Mac.sel(c"visibleRect"))
+    if clip.w>0.0 && clip.h>0.0 && (point.x<clip.x || point.y<clip.y || point.x>=clip.x+clip.w || point.y>=clip.y+clip.h) { return .None }
+    for photo in p.reader_photos {
+        let .Some(ui)=photo.ui else { continue }
+        let rect=inline_bounds(e,photo.at)
+        let x=point.x-rect.x
+        let y=point.y-rect.y
+        if x<0.0 || y<0.0 || x>rect.w || y>rect.h { continue }
+        let hits=Mac.assoc_get(inline_image(e,photo.at),Mac.sel(c"scratchFolioLayout"))
+        let n=std.num.min(get(hits,c"count"),ui.nodes.len())
+        while n>0 {
+            n-=1
+            let .Some(a)=ui.nodes[n].action else { continue }
+            let box=Mac.rect(Mac.one(hits,Mac.sel(c"objectAtIndex:"),n),Mac.sel(c"rectValue"))
+            if x<box.x || x>=box.x+box.w || y<box.y || y>=box.y+box.h { continue }
+            if ui.nodes[n].kind=="dot" {
+                let handles=Mac.assoc_get(inline_image(e,photo.at),Mac.sel(c"scratchFolioHandles"))
+                let value=Mac.one(handles,Mac.sel(c"objectForKey:"),ns("$n"))
+                if value==0 { continue }
+                let map=Mac.rect(value,Mac.sel(c"rectValue"))
+                let vertical=ui.nodes[n].style.contains("drag=y")
+                let scale=if vertical { map.y } else { map.x }
+                if !std.f64.is_finite(scale) || scale.abs()<0.000000001 { continue }
+                let at=if vertical { map.h } else { map.w }
+                let def=fp_def(a.before,a.line)
+                if def.kind!=4 || def.high<=def.low { continue }
+                let span=(def.high-def.low).to_f64()
+                return .Some(FolioControlTarget {action:a.clone(),vertical,press:if vertical { wy } else { wx },units:1.0/scale,left:def.low.to_f64()-at,span})
+            }
+            if a.kind=="input" && ui.nodes[n].kind!="slider" && ui.nodes[n].kind!="input" && box.w>1.0 {
+                return .Some(FolioControlTarget {action:a.clone(),left:wx-x+box.x,span:box.w})
+            }
+            if ui.nodes[n].kind=="slider" {
+                let handles=Mac.assoc_get(inline_image(e,photo.at),Mac.sel(c"scratchFolioHandles"))
+                let factor=Mac.one(handles,Mac.sel(c"objectForKey:"),ns("$n"))
+                let scale=if factor==0 { 1.0 } else { Mac.float_value(factor,Mac.sel(c"doubleValue")) }
+                let inset=scale*(9.0+std.num.max(0.0,fud_style(ui.nodes[n].style).pad))
+                if box.w<=2.0*inset { continue }
+                return .Some(FolioControlTarget {action:a.clone(),left:wx-x+box.x+inset,span:box.w-2.0*inset})
+            }
+            if a.kind=="input" && fp_def(a.before,a.line).kind!=5 {
+                return .Some(FolioControlTarget {action:FolioAction {kind:"field",..a.clone()}})
+            }
+            return .Some(FolioControlTarget {action:a.clone()})
+        }
+        // Keep clicks within the card, including the selected segment.
+        return .Some(FolioControlTarget {action:FolioAction {kind:"inactive",line:0,row:0,block:0}})
+    }
+    .None
+}
+
+priv fn folio_control_value(t:FolioControlTarget,x:f64)->Option<FolioAction> {
+    if t.span>0.0 {
+        let pos=if t.units==0.0 { x } else { (x-t.press)*t.units }
+        return folio_component_slide(t.action,(pos-t.left)/t.span)
+    }
+    .Some(t.action.clone())
+}
+
+// Keep the drag's coordinate system stable even if a conditional changes
+// layout. Only expose a single guarded source edit on mouse-up. A provisional
+// value must never enter autosave, history or an agent snapshot.
+priv fn folio_slide(mut d:Desk,mut s:Session,x:f64,finish:bool,cancel:bool) needs { Mac } {
+    let .Some(state)=d.folio_drag.clone() else { return }
+    let i=state.index
+    if i>=d.panes.len() || i>=s.doc.blocks.len() || state.reader!=d.panes[i].reader ||
+        s.path!=state.path || ag_uid(s.doc.blocks[i])!=state.uid || s.doc.blocks[i].lang!="Folio" {
+        d.folio_drag=.None
+        return
+    }
+    // A drag scrubs a timeline by taking its value over. A press that never
+    // moved must not save the value it happened to land on.
+    let fresh=folio_time_yield(mut d,s,state.reader,mut state.target)
+    let a=folio_control_value(state.target,x) ?? state.target.action.clone()
+    if finish || cancel {
+        d.folio_drag=.None
+        let moved=state.target.units==0.0 || (x-state.target.press).abs()>=0.5
+        if moved && !cancel && !fresh && a.kind=="replace" && a.before!=a.after && folio_commit(mut d,mut s,a) { return }
+        reader_render(mut d.panes[i],s.doc,i,d.night,d.base)
+        return
+    }
+    if a.after==state.last && !fresh { return }
+    if a.before==a.after { reader_render(mut d.panes[i],s.doc,i,d.night,d.base) }
+    else if folio_replacement(s.doc,a) is .Some(next) {
+        let original=std.mem.replace(mut s.doc.blocks[i].text,next.clone())
+        reader_render(mut d.panes[i],s.doc,i,d.night,d.base)
+        s.doc.blocks[i].text=move original
+    } else {
+        d.folio_drag=.None
+        reader_render(mut d.panes[i],s.doc,i,d.night,d.base)
+        return
+    }
+    d.folio_drag=.Some(FolioDrag {last:a.after.clone(),..state})
+}
+
+priv fn folio_drag_event(mut d:Desk,mut s:Session,ev:u64,kind:u64)->bool needs { Mac } {
+    let pointer=kind==6 || kind==2
+    if !pointer && kind!=1 && kind!=10 && kind!=22 { return false }
+    let cancel= !pointer || get(ev,c"window")!=d.window
+    let .Some(state)=d.folio_drag else { return false }
+    let pt=Mac.measure(ev,Mac.sel(c"locationInWindow"))
+    let x=if cancel {0.0} else if state.target.vertical {pt.h} else {pt.w}
+    folio_slide(mut d,mut s,x,kind==2,cancel)
+    pointer || (kind==10 && get(ev,c"keyCode")==53)
+}

@@ -1,0 +1,534 @@
+namespace scratch
+
+extern service FindTestInput {
+    fn key(cls: u64, sel: u64, kind: u64, x: f64, y: f64, mods: u64, time: f64, window: u64, context: u64,
+           chars: u64, plain: u64, repeat: bool, code: u16) -> u64 = "objc_msgSend"
+    fn compose(obj: u64, sel: u64, text: u64, start: u64, length: u64, from: u64, count: u64) = "objc_msgSend"
+}
+
+priv fn ft_key(d: Desk, code: u64, chars: str, mods: u64) -> u64 needs { Mac, FindTestInput } {
+    FindTestInput.key(Mac.cls(c"NSEvent"), Mac.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+        10, 0.0, 0.0, mods, 0.0, get(d.window, c"windowNumber"), 0, ns(chars), ns(chars), false, code.to_u16())
+}
+
+priv fn ft_desk(blocks: Vec<Block>) -> (Desk, Session) needs { Mac, std.sys.Fs } {
+    let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let d = build_desk()
+    d.base = "pad"
+    let s = Session { path: "pad", loaded: true, doc: Document { blocks: clone_blocks(blocks) } }
+    reset_views(mut d, s.doc, 0, 0)
+    (d, s)
+}
+
+priv fn ft_done(d: Desk) needs { Mac } {
+    call(d.window, c"close")
+    call(d.window, c"release")
+}
+
+/// Type a query, then let the typing pause elapse.
+priv fn ft_type(mut d: Desk, mut s: Session, text: str) needs { Mac } {
+    set(d.search, c"setStringValue:", ns(text))
+    find_tick(mut d, mut s, 1000)
+    find_tick(mut d, mut s, 1000 + FIND_PAUSE_REGEX)
+}
+
+priv fn ft_count(d: Desk) -> str needs { Mac } { read_string(get(d.find.count, c"stringValue")) }
+priv fn ft_note(d: Desk) -> str needs { Mac } { read_string(get(d.find.note, c"stringValue")) }
+
+/// The match lies inside the part of its editor that is on screen, within
+/// the scroll area rather than underneath the bar.
+priv fn ft_shown(d: Desk) -> bool needs { Mac } {
+    let .Some(hit) = d.find.hit else { return false }
+    let editor = d.panes[hit.block].editor
+    if editor == 0 || flag(d.find.mark, c"isHidden") || get(d.find.mark, c"superview") != editor { return false }
+    let r = find_rect(editor, hit.start, hit.length)
+    let v = Mac.rect(editor, Mac.sel(c"visibleRect"))
+    let mark = Mac.rect(d.find.mark, Mac.sel(c"frame"))
+    let sel = selected(editor)
+    sel.start == hit.start && sel.length == hit.length && r.y >= v.y - 0.5 && r.y + r.h <= v.y + v.h + 0.5 &&
+        mark.x <= r.x && mark.y <= r.y && mark.x + mark.w >= r.x + r.w
+}
+
+priv fn ft_baseline(view: u64) -> f64 needs { Mac } {
+    Mac.rect(view, Mac.sel(c"frame")).y + find_insets(view).w + Mac.float_value(view, Mac.sel(c"baselineOffsetFromBottom"))
+}
+
+/// Alignment rectangle, which excludes shadows and focus-ring padding.
+priv fn ft_box(view: u64) -> Rect needs { Mac } {
+    let r = Mac.rect(view, Mac.sel(c"frame"))
+    let pad = find_insets(view)
+    Rect { x: r.x + pad.y, y: r.y + pad.w, w: r.w - pad.y - pad.h, h: r.h - pad.x - pad.w }
+}
+
+test "find bar shares baselines, never overlaps and stays inside every width" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: std.text.repeat("invoice ", 40) }, Block { lang: "Text", text: "invoice" }])
+        d.workspace.loaded = true
+        for mode in [WS_NONE, WS_RIGHT, WS_BELOW] {
+            d.workspace.mode = mode
+            for w in [620.0f64, 700.0, 849.0, 850.0, 1000.0, 1440.0] {
+                let step = Mac.pool()
+                defer Mac.drain(step)
+                Mac.size(d.window, Mac.sel(c"setContentSize:"), w, 620.0)
+                d.width = 0.0
+                resize_layout(mut d, s.doc)
+                let before = Mac.rect(d.scroll, Mac.sel(c"frame"))
+                let side = if d.workspace.side == 0 { before } else { Mac.rect(d.workspace.side, Mac.sel(c"frame")) }
+                for replacing in [false, true] {
+                    find_open(mut d, replacing)
+                    ft_type(mut d, mut s, "invoice")
+                    let area = bounds(d.find.root)
+                    let bar = Mac.rect(d.find.root, Mac.sel(c"frame"))
+                    let scroll = Mac.rect(d.scroll, Mac.sel(c"frame"))
+                    // The bar takes its height from the editable pane only.
+                    assert bar.h == find_height(before.w, replacing)
+                    assert scroll.y == before.y && scroll.h + bar.h == before.h && bar.y == scroll.y + scroll.h
+                    assert bar.x == before.x && bar.w == before.w
+                    if d.workspace.side != 0 {
+                        let now = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+                        assert now.x == side.x && now.y == side.y && now.w == side.w && now.h == side.h
+                    }
+                    let shown: Vec<u64> = []
+                    for view in [d.find.expand, d.search, d.find.previous, d.next, d.find.count, d.find.scope, d.find.match_case, d.find.words, d.find.regex,
+                                 d.find.close, d.find.field, d.find.one, d.find.all, d.find.note, d.find.spots] {
+                        if !flag(view, c"isHidden") { shown.push(view) }
+                    }
+                    assert shown.len() >= if replacing { 13 } else { 10 }
+                    for i in 0..shown.len() {
+                        let a = ft_box(shown[i])
+                        assert a.w > 0.0 && a.h > 0.0
+                        assert a.x >= 8.0 && a.x + a.w <= area.w - 8.0
+                        assert a.y >= 4.0 && a.y + a.h <= area.h - 4.0
+                        for j in i + 1..shown.len() {
+                            let b = ft_box(shown[j])
+                            assert a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+                        }
+                    }
+                    assert (ft_baseline(d.search) - ft_baseline(d.find.count)).abs() < 0.01
+                    let line = ft_baseline(d.find.scope)
+                    for view in [d.find.match_case, d.find.words, d.find.regex] { assert (ft_baseline(view) - line).abs() < 0.01 }
+                    if area.w >= FIND_WIDE { assert (ft_baseline(d.search) - line).abs() < 0.01 }
+                    if replacing {
+                        let row = ft_baseline(d.find.field)
+                        for view in [d.find.one, d.find.all] { assert (ft_baseline(view) - row).abs() < 0.01 }
+                        assert (ft_baseline(d.find.spots) - if area.w >= FIND_WIDE { row } else { line }).abs() < 0.01
+                        assert ft_box(d.find.field).x == ft_box(d.search).x
+                        if area.w >= FIND_WIDE { assert ft_box(d.find.field).w == ft_box(d.search).w }
+                    }
+                    assert ft_box(d.search).w >= 90.0
+                }
+                find_close(mut d)
+                assert flag(d.find.root, c"isHidden") && Mac.rect(d.scroll, Mac.sel(c"frame")).h == before.h
+            }
+        }
+        ft_done(d)
+    }
+}
+
+test "typing searches from the caret, keeps the field focused and Escape returns to the editor" {
+    provide { Mac, FindTestInput, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([
+            Block { lang: "Text", text: "note one, notable two" }, Block { lang: "Text", text: "nothing" }, Block { lang: "Text", text: "note three" }
+        ])
+        select_range(d.panes[0].editor, 3, 0)
+        assert shortcut(mut d, mut s, ft_key(d, 3, "f", MOD_CMD))
+        assert d.finding && find_typing(d) == d.search
+        // One character at a time: the search refines from the same place.
+        ft_type(mut d, mut s, "n")
+        assert selected(d.panes[0].editor).start == 6
+        ft_type(mut d, mut s, "not")
+        assert d.active == 0 && selected(d.panes[0].editor).start == 10
+        assert ft_count(d) == "2 of 4"
+        ft_type(mut d, mut s, "note")
+        assert d.active == 2 && ft_count(d) == "2 of 2" && ft_shown(d)
+        assert find_typing(d) == d.search
+        // The block left behind keeps no second highlight.
+        assert selected(d.panes[0].editor).length == 0
+        assert shortcut(mut d, mut s, ft_key(d, 36, "\r", 0))
+        assert d.active == 0 && ft_count(d) == "1 of 2" && find_typing(d) == d.search
+        assert shortcut(mut d, mut s, ft_key(d, 36, "\r", MOD_SHIFT))
+        assert d.active == 2 && ft_count(d) == "2 of 2"
+        ft_type(mut d, mut s, "notes")
+        assert ft_count(d) == "No matches" && !flag(d.next, c"isEnabled") && flag(d.find.mark, c"isHidden")
+        ft_type(mut d, mut s, "note")
+        assert ft_count(d) == "2 of 2"
+        assert shortcut(mut d, mut s, ft_key(d, 53, "\u{1B}", 0))
+        assert !d.finding && get(d.window, c"firstResponder") == d.panes[2].editor
+        assert selected(d.panes[2].editor).length == 4
+        assert get(d.find.mark, c"superview") == d.find.root
+        // Return pressed before the pause goes to the first match, not the second.
+        focus(mut d, 0, 0, 0)
+        show_find(mut d, true)
+        set(d.search, c"setStringValue:", ns("t"))
+        find_tick(mut d, mut s, 1000)
+        assert d.find.due != 0 && find_delay(d, 1.0) < 0.05
+        assert shortcut(mut d, mut s, ft_key(d, 36, "\r", 0))
+        assert selected(d.panes[0].editor).start == 2 && ft_count(d) != ""
+        assert !s.dirty && s.history.undo.is_empty()
+        ft_done(d)
+    }
+}
+
+test "unrelated events never recount and an edit recounts one block" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk(Vec.filled(400, Block { lang: "Text", text: "alpha beta alpha" }))
+        show_find(mut d, true)
+        ft_type(mut d, mut s, "alpha")
+        assert ft_count(d) == "1 of 800" && d.find.visits == 400
+        for i in 0..200 { find_tick(mut d, mut s, 1000000000 + i) }
+        find_next(mut d, mut s, false)
+        find_next(mut d, mut s, true)
+        find_next(mut d, mut s, true)
+        assert ft_count(d) == "800 of 800" && d.active == 399
+        Mac.size(d.window, Mac.sel(c"setContentSize:"), 700.0, 500.0)
+        resize_layout(mut d, s.doc)
+        find_tick(mut d, mut s, 2000000000)
+        // Changing scope reuses the same tallies.
+        find_option(mut d, mut s, 173)
+        assert ft_count(d) == "2 of 2"
+        find_option(mut d, mut s, 173)
+        assert ft_count(d) == "800 of 800"
+        assert d.find.visits == 400
+        // A plain click clears the position but not the total.
+        select_range(d.panes[399].editor, 7, 0)
+        find_tick(mut d, mut s, 3000000000)
+        assert ft_count(d) == "800 matches" && flag(d.find.mark, c"isHidden")
+        // Selecting a match by hand restores it.
+        select_range(d.panes[399].editor, 11, 5)
+        find_tick(mut d, mut s, 3000000001)
+        assert ft_count(d) == "800 of 800" && d.find.visits == 400
+        let editor = d.panes[399].editor
+        select_range(editor, 0, 0)
+        set(editor, c"insertText:", ns("alpha "))
+        changed(mut d, mut s)
+        find_tick(mut d, mut s, 3000000002)
+        assert d.find.visits == 400
+        sync_edit(mut d, mut s)
+        find_tick(mut d, mut s, 3000000003)
+        assert ft_count(d) == "801 matches" && d.find.visits == 401
+        assert Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), editor) & 1 == 1
+        undo(mut d, mut s, false)
+        find_tick(mut d, mut s, 3000000004)
+        assert ft_count(d) == "800 matches" && d.find.visits == 402
+        // Moving rows invalidates block numbers, so start over.
+        command(mut d, mut s, "delete", 399, "")
+        find_tick(mut d, mut s, 3000000005)
+        assert ft_count(d).contains("798") && d.find.visits == 801
+        ft_done(d)
+    }
+}
+
+test "replace expands captures, steps forward and undoes each operation from the field" {
+    provide { Mac, FindTestInput, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([
+            Block { lang: "Text", text: "id-7 and id-8" }, Block { lang: "Image", text: "id-1.png" }, Block { lang: "Text", text: "id-9" }
+        ])
+        set(d.search, c"setStringValue:", ns(r"id-(\d)"))
+        d.find_options.regex = true
+        menu_action(mut d, mut s, 124)
+        assert d.finding && d.find.replacing && find_typing(d) == d.find.field
+        set(d.find.field, c"setStringValue:", ns("no. $1"))
+        find_tick(mut d, mut s, 1000)
+        // Nothing has been shown yet, so the first Return only reveals.
+        assert shortcut(mut d, mut s, ft_key(d, 36, "\r", 0))
+        assert s.doc.blocks[0].text == "id-7 and id-8" && ft_count(d) == "1 of 3"
+        find_tick(mut d, mut s, 1001)
+        assert ft_note(d) == "“id-7” → “no. 7”"
+        assert read_string(get(d.find.spots, c"title")).contains("2 blocks")
+        assert shortcut(mut d, mut s, ft_key(d, 36, "\r", 0))
+        assert s.doc.blocks[0].text == "no. 7 and id-8" && s.history.undo.len() == 1
+        assert ft_count(d) == "1 of 2" && ft_shown(d) && selected(d.panes[0].editor).start == 10
+        assert find_typing(d) == d.find.field && s.dirty
+        assert shortcut(mut d, mut s, ft_key(d, 36, "\r", MOD_CMD))
+        assert s.doc.blocks[0].text == "no. 7 and no. 8" && s.doc.blocks[2].text == "no. 9"
+        assert s.doc.blocks[1].text == "id-1.png"
+        assert s.history.undo.len() == 2 && ft_count(d) == "No matches"
+        assert ft_note(d) == "Replaced 2 in 2 blocks" && find_typing(d) == d.find.field
+        assert read_string(get(d.panes[2].editor, c"string")) == "no. 9"
+        // Each ⌘Z in the field takes back one operation and stays there.
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "no. 7 and id-8" && s.doc.blocks[2].text == "id-9"
+        assert find_typing(d) == d.find.field
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "id-7 and id-8"
+        undo(mut d, mut s, false)
+        assert s.history.undo.is_empty() && s.history.redo.len() == 2
+        undo(mut d, mut s, true)
+        undo(mut d, mut s, true)
+        assert s.doc.blocks[0].text == "no. 7 and no. 8" && s.doc.blocks[2].text == "no. 9"
+        find_tick(mut d, mut s, 1002)
+        assert ft_count(d) == "No matches"
+        ft_done(d)
+    }
+}
+
+test "scope is explicit, limits replacing and leaves other blocks alone" {
+    provide { Mac, FindTestInput, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: "cat cat" }, Block { lang: "Text", text: "cat Cat concat" }])
+        focus(mut d, 1, 0, 0)
+        find_open(mut d, true)
+        ft_type(mut d, mut s, "cat")
+        assert ft_count(d) == "3 of 5" && get(d.find.scope, c"selectedSegment") == 1
+        set(d.find.scope, c"setSelectedSegment:", 0)
+        find_action(mut d, mut s, FIND_SCOPE)
+        assert d.find_options.in_block && ft_count(d) == "1 of 3"
+        assert read_string(get(d.search, c"placeholderString")) == "Find in block"
+        // Bar shortcuts, menu items and buttons share one set of options.
+        assert shortcut(mut d, mut s, ft_key(d, 13, "w", MOD_CMD | MOD_OPT))
+        assert ft_count(d) == "1 of 2" && get(d.find.words, c"state") == 1
+        menu_action(mut d, mut s, 174)
+        assert ft_count(d) == "1 of 1" && get(d.find.match_case, c"state") == 1
+        set(d.find.field, c"setStringValue:", ns("dog"))
+        menu_action(mut d, mut s, FIND_ALL)
+        assert s.doc.blocks[0].text == "cat cat" && s.doc.blocks[1].text == "dog Cat concat"
+        assert shortcut(mut d, mut s, ft_key(d, 11, "b", MOD_CMD | MOD_OPT))
+        assert !d.find_options.in_block && get(d.find.scope, c"selectedSegment") == 1
+        assert ft_count(d) == "2 matches"
+        // Moving to another block retargets a block search.
+        find_option(mut d, mut s, 173)
+        assert ft_count(d) == "No matches"
+        focus(mut d, 0, 0, 0)
+        find_tick(mut d, mut s, 5000000000)
+        assert ft_count(d) == "2 matches"
+        ft_done(d)
+    }
+}
+
+test "the current match stays on screen in long lists, tiles and a zoomed tile" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let long = std.text.repeat("A line of ordinary text to scroll past.\n", 300)
+        let (d, s) = ft_desk([
+            Block { lang: "Text", text: "${long}needle one\n$long" }, Block { lang: "Text", text: long.clone(), folded: .Some(true) },
+            Block { lang: "Text", text: "${long}needle two" }, Block { lang: "Text", text: "needle three\n$long" }
+        ])
+        Mac.size(d.window, Mac.sel(c"setContentSize:"), 1100.0, 560.0)
+        resize_layout(mut d, s.doc)
+        find_open(mut d, true)
+        ft_type(mut d, mut s, "needle")
+        for tiled in [false, true] {
+            if tiled {
+                assert tile_change(mut d, mut s, "grid", 0, "", 0, 500).is_empty()
+                find_open(mut d, true)
+            }
+            for backwards in [false, false, false, false, true, true] {
+                find_next(mut d, mut s, backwards)
+                find_tick(mut d, mut s, 9000000000)
+                assert ft_shown(d)
+                assert find_typing(d) != 0
+            }
+        }
+        tile_nav_action(mut d, mut s, TILE_ZOOM)
+        let zoomed = d.active
+        find_open(mut d, true)
+        find_next(mut d, mut s, false)
+        assert d.active != zoomed && ft_shown(d)
+        // Resizing and closing keep the outline on the text.
+        Mac.size(d.window, Mac.sel(c"setContentSize:"), 700.0, 560.0)
+        resize_layout(mut d, s.doc)
+        find_next(mut d, mut s, false)
+        assert ft_shown(d)
+        ft_done(d)
+    }
+}
+
+test "a folded block opens to show its match without taking focus" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: "first" }, Block { lang: "Text", text: "second target", folded: .Some(true) }])
+        show_find(mut d, true)
+        ft_type(mut d, mut s, "target")
+        assert !d.panes[1].folded && ft_shown(d) && find_typing(d) == d.search
+        ft_done(d)
+    }
+}
+
+test "input methods own Return and Escape until text is committed" {
+    provide { Mac, FindTestInput, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: "日本語 に" }])
+        show_find(mut d, true)
+        let editor = get(d.search, c"currentEditor")
+        FindTestInput.compose(editor, Mac.sel(c"setMarkedText:selectedRange:replacementRange:"), ns("に"), 1, 0, std.u64.MAX / 2, 0)
+        assert find_composing(d)
+        assert !shortcut(mut d, mut s, ft_key(d, 36, "\r", 0))
+        assert !shortcut(mut d, mut s, ft_key(d, 53, "\u{1B}", 0))
+        assert d.finding
+        find_tick(mut d, mut s, 1000)
+        find_tick(mut d, mut s, 9000000000)
+        assert d.find.query == "" && ft_count(d) == ""
+        assert find_composing(d)
+        call(editor, c"unmarkText")
+        find_tick(mut d, mut s, 9000000001)
+        find_tick(mut d, mut s, 18000000000)
+        assert d.find.query == "に" && ft_count(d) == "1 of 1"
+        assert shortcut(mut d, mut s, ft_key(d, 53, "\u{1B}", 0)) && !d.finding
+        ft_done(d)
+    }
+}
+
+test "preview lists affected blocks with a sample and jumps to the chosen one" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let blocks: Vec<Block> = [Block { lang: "Text", text: "none here" }, Block { lang: "Markdown", text: "# cost\ncost", alias: .Some("Budget") }]
+        for _ in 0..60 { blocks.push(Block { lang: "Text", text: "cost" }) }
+        let (d, s) = ft_desk(blocks)
+        find_open(mut d, true)
+        ft_type(mut d, mut s, "cost")
+        set(d.find.field, c"setStringValue:", ns("price\nnet"))
+        let menu = find_spots_menu(mut d, mut s)
+        let at = Mac.sel(c"itemAtIndex:")
+        assert read_string(get(Mac.one(menu, at, 0), c"title")) == "62 replacements in 61 blocks"
+        let first = Mac.one(menu, at, 2)
+        assert read_string(get(first, c"title")).starts_with("@Budget  ·  Markdown  ·  2")
+        let sample = if Mac.one(first, Mac.sel(c"respondsToSelector:"), Mac.sel(c"subtitle")) & 1 == 1 { read_string(get(first, c"subtitle")) } else { read_string(get(first, c"title")) }
+        assert sample.contains("“cost” → “price↵net”")
+        assert d.find.targets.len() == 40 && get(first, c"tag") == FIND_JUMP
+        assert read_string(get(get(get(menu, c"itemArray"), c"lastObject"), c"title")) == "…and 21 more blocks"
+        assert dispatch_tag(FIND_CLOSE) && dispatch_tag(FIND_JUMP + 39) && !find_tag(FIND_CLOSE - 1) && !find_tag(FIND_LAST + 1)
+        for tag in FIND_CLOSE..=FIND_LAST { assert !workspace_tag(tag) && !tile_nav_tag(tag) && !ag_menu_tag(tag) }
+        menu_action(mut d, mut s, FIND_JUMP + 39)
+        assert d.active == 40 && ft_shown(d) && ft_count(d) == "41 of 62"
+        assert !s.dirty
+        ft_done(d)
+    }
+}
+
+test "changes from elsewhere during a search update the count and drop a stale match" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: "red blue" }, Block { lang: "Text", text: "red" }])
+        find_open(mut d, true)
+        ft_type(mut d, mut s, "red")
+        assert ft_count(d) == "1 of 2"
+        // An agent edit rewrites the current match.
+        let before = s.doc.blocks[0].text.clone()
+        s.doc.blocks[0].text = "green blue"
+        record_edit(mut s.history, 0, before, s.doc.blocks[0].text)
+        refresh_edits(mut d, s.doc, s.history.undo, 0, 0, false)
+        find_tick(mut d, mut s, 9000000000)
+        assert ft_count(d) == "1 match" && d.find.hit.is_none()
+        // Replacing now shows the next match instead of changing unseen text.
+        set(d.find.field, c"setStringValue:", ns("grey"))
+        find_replace_one(mut d, mut s)
+        assert s.doc.blocks[1].text == "red" && d.active == 1
+        find_replace_one(mut d, mut s)
+        assert s.doc.blocks[1].text == "grey" && ft_note(d) == "Replaced the last match"
+        assert d.find.steps == 1
+        // Another buffer is counted afresh without moving its caret.
+        ft_type(mut d, mut s, "e")
+        let next = Session { path: "other", doc: note("one e"), loaded: true }
+        activate_tab(mut d, mut s, move next, "Other")
+        find_tick(mut d, mut s, 9000000002)
+        assert ft_count(d) == "2 matches" && selected(d.panes[0].editor).length == 0
+        // Its history is not the bar's to undo.
+        s.history.generation = d.find.stamp
+        undo(mut d, mut s, false)
+        assert d.find.steps == 0 && s.doc.blocks[0].text == "one e"
+        ft_done(d)
+    }
+}
+
+test "a file reloaded at the same history position is counted again" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: "red red" }, Block { lang: "Text", text: "blue" }])
+        find_open(mut d, true)
+        ft_type(mut d, mut s, "red")
+        assert ft_count(d) == "1 of 2"
+        let next = Session { path: s.path.clone(), loaded: true, doc: Document { blocks: [Block { lang: "Text", text: "blue" }, Block { lang: "Text", text: "red red red" }] } }
+        s = move next
+        reset_views(mut d, s.doc, 0, 0)
+        find_tick(mut d, mut s, 9000000000)
+        assert ft_count(d) == "3 matches" && d.find.hit.is_none()
+        // An edit too large to undo still counts as a change.
+        let was = s.history.generation
+        clear_history(mut s.history)
+        assert s.history.generation == was + 1
+        ft_done(d)
+    }
+}
+
+test "large buffers count in slices and stay responsive between them" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk(Vec.filled(3000, Block { lang: "Text", text: std.text.repeat("needle in hay ", 40) }))
+        show_find(mut d, true)
+        ft_type(mut d, mut s, "needle")
+        assert d.find.scanning && ft_count(d).ends_with("+") && d.find.visits < 3000
+        assert ft_shown(d) && find_delay(d, 1.0) <= 0.002
+        for _ in 0..8 { find_tick(mut d, mut s, 9000000000) }
+        assert !d.find.scanning && d.find.visits == 3000 && ft_count(d) == "1 of 120,000"
+        ft_done(d)
+    }
+}
+
+test "counting, stepping and replacing agree on empty matches and composed letters" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: "cafe\u{301} café a1b22" }])
+        find_open(mut d, true)
+        ft_type(mut d, mut s, "café")
+        assert ft_count(d) == "1 of 2"
+        find_next(mut d, mut s, false)
+        assert selected(d.panes[0].editor).length == 4
+        set(d.find.field, c"setStringValue:", ns("tea"))
+        find_replace_all(mut d, mut s)
+        assert s.doc.blocks[0].text == "tea tea a1b22"
+        find_option(mut d, mut s, 176)
+        ft_type(mut d, mut s, r"\d*")
+        // Empty matches cannot be selected, but Replace All still visits them.
+        assert find_totals(d).hits == 2 && find_totals(d).edits > 2
+        assert ft_count(d) == "1 of 2"
+        ft_type(mut d, mut s, "[")
+        assert ft_count(d) == "Invalid pattern" && !flag(d.find.all, c"isEnabled")
+        find_replace_all(mut d, mut s)
+        assert s.history.undo.len() == 1 && ft_note(d) == "Invalid regular expression"
+        ft_done(d)
+    }
+    assert may_match_empty(r"\d*") && may_match_empty(r"\bcat") && !may_match_empty(r"cat\d+")
+    let plain = FindOptions {}
+    assert find_windowed("needle", plain) && !find_windowed("aa", plain) && !find_windowed("abcab", plain)
+    assert find_windowed("aa", FindOptions { words: true }) && !find_windowed("needle", FindOptions { regex: true })
+    assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(1234567) == "1,234,567"
+    assert find_excerpt("a\tb\r\nc🌍d", 6) == "a⇥b↵c🌍…"
+    assert find_change_text("x", "", 10) == "Delete “x”"
+}
+
+test "find keys leave library search and editor shortcuts alone" {
+    provide { Mac, FindTestInput, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = ft_desk([Block { lang: "Text", text: "alpha" }])
+        reload_buffers(mut d)
+        find_open(mut d, true)
+        assert find_key(mut d, mut s, ft_key(d, 3, "f", MOD_CMD | MOD_SHIFT)).is_none()
+        assert find_key(mut d, mut s, ft_key(d, 5, "g", MOD_CMD | MOD_OPT)).is_none()
+        assert find_key(mut d, mut s, ft_key(d, 0, "a", 0)).is_none()
+        assert shortcut(mut d, mut s, ft_key(d, 3, "f", MOD_CMD | MOD_SHIFT))
+        assert d.panel.root != 0
+        close_library_search(mut d)
+        // With the editor focused, Return belongs to the text.
+        assert find_key(mut d, mut s, ft_key(d, 36, "\r", 0)).is_none()
+        assert s.doc.blocks.len() == 1
+        ft_done(d)
+    }
+}

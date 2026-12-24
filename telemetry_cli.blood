@@ -1,0 +1,153 @@
+namespace scratch
+
+// `scratch telemetry stream` and `follow`. Single calls use the method catalog
+// like every other command.
+
+const TM_WAIT:f64 = 0.25
+const TM_TRIES:u64 = 120 // 30 seconds.
+
+priv fn tm_pause() needs { Mac } { Mac.scalar(Mac.cls(c"NSThread"),Mac.sel(c"sleepForTimeInterval:"),TM_WAIT) }
+/// Someone is typing in a search field, dragging a block and so on. The event
+/// was not applied, so the same request can be sent again.
+priv fn tm_busy(reply:str)->bool { !ag_good(reply) && reply.contains("\"Editor busy") }
+
+priv fn tm_args(table:str,run:str,target:str,events:Vec<std.json.Value>)->std.json.Value {
+    let out=std.json.object()
+    out.push("table",.Str {value:table.clone()})
+    if !run.is_empty() { out.push("run",.Str {value:run.clone()}) }
+    if !target.is_empty() { out.push("target",.Str {value:target.clone()}) }
+    if !events.is_empty() {
+        let list:buf<std.json.Value> = std.buf.new()
+        for e in events { std.buf.push(mut list,e.clone()) }
+        out.push("events",.List {items:move list})
+    }
+    out.finish()
+}
+priv fn tm_send(table:str,run:str,target:str,events:Vec<std.json.Value>)->str needs { Mac,std.sys.Env,std.sys.Fs } {
+    let args=tm_args(table,run,target,events)
+    let reply=ag_client("telemetry.report",args)
+    let tries=0u64
+    while tm_busy(reply) && tries<TM_TRIES { tm_pause(); reply=ag_client("telemetry.report",args); tries+=1 }
+    reply
+}
+
+/// One JSON event per line. Lines that arrive together go in one request, so a
+/// fast producer costs fewer updates instead of falling behind.
+priv fn tm_stream(sc:CliScan)->u8 needs { Mac,std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    if sc.words.len()!=4 { return agc_usage_fail(sc,"Usage: scratch telemetry stream TABLE RUN [--target BUFFER] < events.ndjson") }
+    let target=agc_opt(sc,"target") ?? ""
+    let rest=std.bytes.Bytes.new()
+    let last=""
+    let line=0u64
+    let more=true
+    while more {
+        let start=rest.len()
+        let n=std.sys.Stdio.read_in(mut rest) ?? return agc_fail(sc,"Could not read events")
+        if rest.len()>AG_MAX { return agc_fail(sc,"An event line is too long") }
+        if n==0 { more=false; if !rest.is_empty() { rest.push_byte(10) } }
+        let events:Vec<std.json.Value> = []
+        let from=0u64
+        for i in start..rest.len() {
+            if rest.view_of()[i]!=10 { continue }
+            line+=1
+            let text=std.text.from_utf8_slice(rest.view_of()[from..i]) catch { std.Malformed {..} => return agc_fail(sc,"Line $line is not UTF-8") }
+            from=i+1
+            if text.trim().is_empty() { continue }
+            let e=std.json.Value.parse(text) catch { std.json.Bad {..} => return agc_fail(sc,"Line $line is not JSON") }
+            let read=tm_event(e,[])
+            if !read.bad.is_empty() { return agc_fail(sc,"Line $line ${read.bad}") }
+            events.push(move e)
+            if events.len()==TM_EVENTS {
+                last=tm_send(sc.words[2],sc.words[3],target,events)
+                if !ag_good(last) { return agc_print_reply(last,sc.json) }
+                events.clear()
+            }
+        }
+        rest.consume(from)
+        if !events.is_empty() {
+            last=tm_send(sc.words[2],sc.words[3],target,events)
+            if !ag_good(last) { return agc_print_reply(last,sc.json) }
+        }
+    }
+    if last.is_empty() { return agc_fail(sc,"No events on stdin") }
+    agc_print_reply(last,sc.json)
+}
+
+/// Print rows that differ from the last read, one JSON object per line.
+/// Returns 0 to go on, 1 when the run has ended, 2 on a problem.
+priv fn tm_print_new(reply:str,mut seen:Vec<str>)->u8 needs { std.sys.Stdio } {
+    let v=std.json.Value.parse(reply) catch { std.json.Bad {..} => return 2 }
+    let result=ag_get(v,"result")
+    let now:Vec<str> = []
+    if ag_get(result,"rows") is .List {items} {
+        for i in 0..items.len() {
+            let row=std.json.Value.encode(items[i])
+            if !seen.contains(row) && !ag_out(row) { return 2 }
+            now.push(move row)
+        }
+    }
+    seen=move now
+    if ag_get(result,"ended") is .Bool {value} && value { 1 } else { 0 }
+}
+priv fn tm_read_now(args:std.json.Value)->str needs { Mac,std.sys.Env,std.sys.Fs } {
+    let reply=ag_client("telemetry.read",args)
+    let tries=0u64
+    while tm_busy(reply) && tries<TM_TRIES { tm_pause(); reply=ag_client("telemetry.read",args); tries+=1 }
+    reply
+}
+/// Wait on the event subscription and read only when the buffer changed, so an
+/// idle follower does not keep its access alive.
+priv fn tm_follow(sc:CliScan)->u8 needs { Mac,std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    if sc.words.len()<3 || sc.words.len()>4 { return agc_usage_fail(sc,"Usage: scratch telemetry follow TABLE [RUN] [--until-ended] [--target BUFFER]") }
+    let until=agc_has(sc,"until-ended")
+    let none:Vec<std.json.Value> = []
+    let args=tm_args(sc.words[2],if sc.words.len()==4 { sc.words[3] } else { "" },agc_opt(sc,"target") ?? "",none)
+    // Subscribe before the first read, so nothing falls in between.
+    let fd=ag_dial(file_path(),true)
+    if fd<0 { return agc_fail(sc,"Enable connections in Scratch first.") }
+    defer { let _=Mac.ag_close(fd) }
+    if !ag_send_all(fd,ag_packet("events.subscribe",std.json.object().finish())) { return agc_fail(sc,"Could not send request") }
+    let seen:Vec<str> = []
+    let first=tm_read_now(args)
+    if !ag_good(first) { return agc_print_reply(first,sc.json) }
+    let state=tm_print_new(first,mut seen)
+    if state==2 { return 1 }
+    if state==1 && until { return 0 }
+    let buffer=ag_str(ag_get(std.json.Value.parse(first) ?? return 1,"result"),"buffer")
+    let buf=std.bytes.Bytes.zeroed(65536)
+    let partial=std.bytes.Bytes.new()
+    loop {
+        let n=Mac.ag_recv(fd,mut buf.slice_mut(0,65536),0)
+        if n<=0 { return agc_fail(sc,"Scratch closed the connection") }
+        let changed=false
+        for j in 0..n.to_u64() {
+            let ch=buf.view_of()[j]
+            if ch!=10 {
+                if partial.len()>=AG_MAX { return 1 }
+                partial.push_byte(ch)
+                continue
+            }
+            let line=partial.to_str() ?? return 1
+            partial.clear()
+            if line.is_empty() { continue }
+            if !ag_good(line) { return agc_print_reply(line,sc.json) }
+            if tm_touches(line,buffer) { changed=true }
+        }
+        if !changed { continue }
+        let reply=tm_read_now(args)
+        if !ag_good(reply) { return agc_print_reply(reply,sc.json) }
+        let next=tm_print_new(reply,mut seen)
+        if next==2 { return 1 }
+        if next==1 && until { return 0 }
+    }
+}
+priv fn tm_touches(line:str,buffer:str)->bool {
+    let v=std.json.Value.parse(line) catch { std.json.Bad {..} => return false }
+    let result=ag_get(v,"result")
+    if ag_get(result,"gap") is .Bool {value} && value { return true }
+    let .List {items}=ag_get(result,"events") else { return false }
+    for i in 0..items.len() {
+        if ag_str(items[i],"buffer")==buffer && !ag_str(items[i],"method").starts_with("editor.") { return true }
+    }
+    false
+}

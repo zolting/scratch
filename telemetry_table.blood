@@ -1,0 +1,277 @@
+namespace scratch
+
+// Live run status kept in a named JSON block. One row per step, one run per
+// table. A Folio page draws the same rows with `::mermaid from @trace workflow`.
+// Everything here is data: no value from an event is evaluated, opened or
+// fetched, and nothing is recorded that the caller did not send.
+
+const TM_ROWS:u64 = 96             // What a workflow diagram can draw.
+const TM_EVENTS:u64 = 128
+const TM_ID:u64 = 64
+const TM_LABEL:u64 = 120
+const TM_AFTER:u64 = 512
+const TM_ERROR:u64 = 240
+const TM_NUMBER:u64 = 9007199254740991 // Exact in every JSON reader.
+const TM_AMOUNT:u64 = 1000000000000    // What a workflow diagram accepts.
+
+priv struct TmRow { keys:Vec<str> = [], values:Vec<std.json.Value> = [] }
+priv struct TmTable { rows:Vec<TmRow> = [], run:str = "", seq:u64 = 0, error:str = "" }
+priv struct TmEvent {
+    step:str = ""
+    status:str = ""
+    label:Option<str> = .None
+    after:Option<str> = .None
+    tool:Option<str> = .None
+    latency:Option<u64> = .None
+    tokens:Option<u64> = .None
+    error:Option<str> = .None
+    seq:Option<u64> = .None
+    bad:str = ""
+}
+priv struct TmTally { applied:u64 = 0, stale:u64 = 0, unchanged:u64 = 0 }
+
+priv fn tm_methods()->Vec<AgentMethod> {
+    [
+        ag_method("telemetry.start","table! run! steps","Begin a run in a named JSON block, creating the block if needed. steps is an optional plan: [{\"step\":\"fetch\",\"label\":\"Fetch data\",\"after\":\"plan\"}]. Replaces the previous run's rows, or resets them if steps is omitted. One undo step.","write"),
+        ag_method("telemetry.report","table! run! step status label after tool latency_ms tokens error seq events","Update one step, or up to 128 ordered events with the same fields. Only the fields you send change. status is pending, running, done, failed, blocked, skipped or cancelled. latency_ms and tokens are totals. Unknown steps are added. Needs no revision and adds no undo step. Never send secrets in error.","write"),
+        ag_method("telemetry.read","table! run","Read a run's rows, counts, last seq and whether every step has ended.","read")
+    ]
+}
+priv fn tm_numeric(key:str)->bool { key=="latency_ms" || key=="tokens" || key=="seq" }
+
+// ---- Values ----------------------------------------------------------------
+
+/// One line of visible text. Marks that hide or reorder text are dropped.
+priv fn tm_text(raw:str,most:u64)->str {
+    let out=""
+    let space=false
+    for c in fv_plain(raw).chars() {
+        if c==0x200B || c==0xFEFF || (c>=0x202A && c<=0x202E) || (c>=0x2066 && c<=0x2069) { continue }
+        if c==32 || (c>=0x80 && c<=0x9F) || c==0x2028 || c==0x2029 { space=true; continue }
+        if space && !out.is_empty() { out.push(" ") }
+        space=false
+        std.text.push_scalar(mut out,c)
+    }
+    if out.len()<=most { return out }
+    "${out[0..out.floor_char_boundary(most-3)].trim()}…"
+}
+/// An ID is matched exactly, so it is refused rather than cleaned up. The
+/// renderer splits `after` on commas and semicolons.
+priv fn tm_id_ok(id:str)->bool {
+    !id.is_empty() && id.len()<=TM_ID && !id.contains(",") && fmd_words(id)==id && tm_text(id,TM_ID+8)==id
+}
+priv fn tm_status(raw:str)->str {
+    match std.text.ascii_lower_str(raw.trim()).replace(" ","_").replace("-","_") {
+        "pending" | "queued" | "waiting" | "todo" => "pending"
+        "running" | "started" | "active" | "in_progress" => "running"
+        "done" | "ok" | "success" | "succeeded" | "complete" | "completed" | "finished" => "done"
+        "failed" | "failure" | "error" => "failed"
+        "blocked" => "blocked"
+        "skipped" => "skipped"
+        "cancelled" | "canceled" => "cancelled"
+        _ => ""
+    }
+}
+priv fn tm_ended(status:str)->bool { status=="done" || status=="failed" || status=="skipped" || status=="cancelled" }
+priv fn tm_number(v:std.json.Value)->Option<u64> {
+    let text=if v is .Number { value } { value.text.clone() } else if v is .Str { value } { value.trim().clone() } else { "" }
+    let whole=std.num.parse_u64(text) ?? std.u64.MAX
+    if whole<=TM_NUMBER { return .Some(whole) }
+    // Timers often report fractions of a millisecond.
+    if !text.contains(".") { return .None }
+    let part=std.num.parse_f64(text) ?? return .None
+    if !(part>=0.0 && part<=9007199254740000.0) { return .None }
+    .Some((part+0.5).to_u64())
+}
+priv fn tm_after(raw:str)->Option<str> {
+    let ids:Vec<str> = []
+    for part in raw.replace(";",",").split(",") {
+        let id=part.trim().clone()
+        if id.is_empty() || ids.contains(id) { continue }
+        if !tm_id_ok(id) { return .None }
+        ids.push(move id)
+    }
+    let out=std.text.join(ids,", ")
+    if out.len()>TM_AFTER { .None } else { .Some(out) }
+}
+
+/// Read one event. `skip` names arguments that belong to the call around it.
+/// Null means the field was not sent.
+priv fn tm_event(v:std.json.Value,skip:Vec<str>)->TmEvent {
+    let e=TmEvent {}
+    let .Object {keys,values}=v else { e.bad="needs an object"; return e }
+    let seen:Vec<str> = []
+    for i in 0..keys.len() {
+        let key=keys[i].clone()
+        if skip.contains(key) || values[i] is .Null { continue }
+        if seen.contains(key) { e.bad="repeats $key"; return e }
+        seen.push(key.clone())
+        if tm_numeric(key) {
+            let .Some(n)=tm_number(values[i]) else { e.bad="needs a whole number for $key"; return e }
+            if key!="seq" && n>TM_AMOUNT { e.bad="needs $key of 1 trillion or less"; return e }
+            if key=="latency_ms" { e.latency=.Some(n) } else if key=="tokens" { e.tokens=.Some(n) } else {
+                if n==0 { e.bad="needs a seq of 1 or more"; return e }
+                e.seq=.Some(n)
+            }
+            continue
+        }
+        let .Str {value}=values[i] else { e.bad="needs text for $key"; return e }
+        if key=="step" { e.step=value.clone() }
+        else if key=="status" {
+            e.status=tm_status(value)
+            if e.status.is_empty() { e.bad="needs a status of pending, running, done, failed, blocked, skipped or cancelled"; return e }
+        }
+        else if key=="label" { e.label=.Some(tm_text(value,TM_LABEL)) }
+        else if key=="tool" { e.tool=.Some(tm_text(value,TM_ID)) }
+        else if key=="error" { e.error=.Some(tm_text(value,TM_ERROR)) }
+        else if key=="after" {
+            let .Some(ids)=tm_after(value) else { e.bad="needs step IDs separated by commas for after, up to $TM_AFTER bytes"; return e }
+            e.after=.Some(ids)
+        }
+        else { e.bad="has an unknown field ${fmd_short(tm_text(key,TM_ID),40)}"; return e }
+    }
+    if e.step.is_empty() { e.bad="needs a step" }
+    e
+}
+
+// ---- Rows ------------------------------------------------------------------
+
+priv fn tm_at(row:TmRow,key:str)->Option<u64> {
+    for i in 0..row.keys.len() { if row.keys[i]==key { return .Some(i) } }
+    .None
+}
+priv fn tm_cell(row:TmRow,key:str)->str {
+    let .Some(i)=tm_at(row,key) else { return "" }
+    if row.values[i] is .Str {value} { value.clone() } else { "" }
+}
+priv fn tm_row_seq(row:TmRow)->u64 {
+    let .Some(i)=tm_at(row,"seq") else { return 0 }
+    tm_number(row.values[i]) ?? 0
+}
+priv fn tm_put(mut row:TmRow,key:str,move value:std.json.Value) {
+    if tm_at(row,key) is .Some(i) { row.values[i]=move value }
+    else { row.keys.push(key.clone()); row.values.push(move value) }
+}
+priv fn tm_put_text(mut row:TmRow,key:str,text:str) { tm_put(mut row,key,.Str {value:text.clone()}) }
+priv fn tm_put_number(mut row:TmRow,key:str,n:u64) { tm_put(mut row,key,std.json.Value.from_u64(n)) }
+/// Every telemetry row has the same columns in the same order. A row someone
+/// wrote by hand keeps its own order, values and extra columns.
+priv fn tm_fill(mut row:TmRow) {
+    for key in ["id","status","label","after","tool"] { if tm_at(row,key).is_none() { tm_put_text(mut row,key,"") } }
+    for key in ["latency_ms","tokens"] { if tm_at(row,key).is_none() { tm_put(mut row,key,.Null) } }
+    for key in ["error","run"] { if tm_at(row,key).is_none() { tm_put_text(mut row,key,"") } }
+    if tm_at(row,"seq").is_none() { tm_put_number(mut row,"seq",0) }
+}
+priv fn tm_encode_row(row:TmRow)->str {
+    let cells:Vec<str> = []
+    for i in 0..row.keys.len() { cells.push("${std.json.encode(row.keys[i])}:${std.json.Value.encode(row.values[i])}") }
+    "{${std.text.join(cells,",")}}"
+}
+/// One row per line, so an update changes one line.
+priv fn tm_encode(rows:Vec<TmRow>)->str {
+    if rows.is_empty() { return "[]" }
+    let lines:Vec<str> = []
+    for row in rows { lines.push("  ${tm_encode_row(row)}") }
+    "[\n${std.text.join(lines,",\n")}\n]"
+}
+priv fn tm_table(text:str)->TmTable {
+    let t=TmTable {}
+    if text.trim().is_empty() { return t }
+    if text.len()>LINKED_MAX_JSON_BYTES { t.error="is larger than 256 KB"; return t }
+    let value=std.json.Value.parse(text) catch { std.json.Bad {..} => { t.error="isn’t valid JSON, so it was left alone"; return t } }
+    let .List {items}=value else { t.error="needs to be a JSON array of objects"; return t }
+    let ids:Set<str> = Set.new()
+    for i in 0..items.len() {
+        let .Object {keys,values}=items[i] else { t.error="needs an object in row ${i+1}"; return t }
+        let row=TmRow {}
+        for k in 0..keys.len() {
+            if row.keys.contains(keys[k]) { t.error="has ${fmd_say(keys[k])} twice in row ${i+1}"; return t }
+            let text_only=keys[k]=="id" || keys[k]=="run"
+            if text_only && !(values[k] is .Str {..}) && !(values[k] is .Null) { t.error="needs text for ${keys[k]} in row ${i+1}"; return t }
+            if keys[k]=="seq" && !(values[k] is .Null) && tm_number(values[k]).is_none() { t.error="needs a whole number for seq in row ${i+1}"; return t }
+            row.keys.push(keys[k].clone())
+            row.values.push(values[k].clone())
+        }
+        let id=tm_cell(row,"id")
+        if !id.is_empty() && !ids.insert(id.clone()) { t.error="repeats ${fmd_say(id)}"; return t }
+        let run=tm_cell(row,"run")
+        if !run.is_empty() {
+            if t.run.is_empty() { t.run=run.clone() }
+            else if t.run!=run { t.error="holds rows from more than one run. Begin again with telemetry.start"; t.rows.push(move row); continue }
+        }
+        t.seq=std.num.max(t.seq,tm_row_seq(row))
+        t.rows.push(move row)
+    }
+    t
+}
+
+/// Merge one event by step. Returns a problem, or nothing.
+priv fn tm_merge(mut t:TmTable,run:str,e:TmEvent,mut tally:TmTally)->str {
+    let at=for i in 0..t.rows.len() { if tm_cell(t.rows[i],"id")==e.step { break i } } else { t.rows.len() }
+    let fresh=at==t.rows.len()
+    if fresh {
+        if !tm_id_ok(e.step) { return "needs a step ID of 1–$TM_ID bytes without commas, quotes or control characters" }
+        if at>=TM_ROWS { return "would pass the limit of $TM_ROWS steps" }
+        let row=TmRow {}
+        tm_put_text(mut row,"id",e.step)
+        tm_put_text(mut row,"status","pending")
+        t.rows.push(move row)
+    }
+    let mine=tm_cell(t.rows[at],"run")==run
+    // The caller's own numbers decide order, step by step. A late or repeated
+    // event never replaces a newer one.
+    if e.seq is .Some(n) && mine && n<=tm_row_seq(t.rows[at]) { tally.stale+=1; return "" }
+    let row=t.rows[at].clone()
+    let before=if fresh || !mine { "" } else { tm_encode_row(row) }
+    tm_fill(mut row)
+    tm_put_text(mut row,"run",run)
+    if !e.status.is_empty() {
+        // An old failure would read as current once the step moves on.
+        if e.status!=tm_cell(row,"status") && e.status!="failed" && e.status!="blocked" && e.error.is_none() { tm_put_text(mut row,"error","") }
+        tm_put_text(mut row,"status",e.status)
+    }
+    if e.label is .Some(v) { tm_put_text(mut row,"label",v) }
+    if e.after is .Some(v) { tm_put_text(mut row,"after",v) }
+    if e.tool is .Some(v) { tm_put_text(mut row,"tool",v) }
+    if e.latency is .Some(n) { tm_put_number(mut row,"latency_ms",n) }
+    if e.tokens is .Some(n) { tm_put_number(mut row,"tokens",n) }
+    if e.error is .Some(v) { tm_put_text(mut row,"error",v) }
+    if e.seq.is_none() && tm_encode_row(row)==before { tally.unchanged+=1; return "" }
+    let seq=if e.seq is .Some(n) { n } else { t.seq+1 }
+    if seq>TM_NUMBER { return "cannot be numbered after seq ${t.seq}" }
+    tm_put_number(mut row,"seq",seq)
+    t.seq=std.num.max(t.seq,seq)
+    t.rows[at]=move row
+    tally.applied+=1
+    ""
+}
+
+/// Rows for a new run. A plan replaces what the last run left. Without one,
+/// the same steps start over. Rows no run has touched stay as they are.
+priv fn tm_begin(old:TmTable,run:str,plan:Vec<TmEvent>)->TmTable {
+    let tagged=false
+    for row in old.rows { if !tm_cell(row,"run").is_empty() { tagged=true } }
+    let t=TmTable {run:run.clone()}
+    for item in old.rows {
+        let row=item.clone()
+        let ours=!tm_cell(row,"run").is_empty()
+        if ours && !plan.is_empty() { continue }
+        if plan.is_empty() && (ours || !tagged) && !tm_cell(row,"id").is_empty() {
+            tm_fill(mut row)
+            tm_put_text(mut row,"status","pending")
+            for key in ["tool","error"] { tm_put_text(mut row,key,"") }
+            for key in ["latency_ms","tokens"] { tm_put(mut row,key,.Null) }
+            tm_put_text(mut row,"run",run)
+        }
+        t.rows.push(move row)
+    }
+    let tally=TmTally {}
+    for i in 0..plan.len() {
+        let issue=tm_merge(mut t,run,plan[i],mut tally)
+        if !issue.is_empty() { t.error="Step ${i+1} $issue"; return t }
+    }
+    // The run's own numbering starts at 1.
+    for i in 0..t.rows.len() { if tm_cell(t.rows[i],"run")==run { tm_put_number(mut t.rows[i],"seq",0) } }
+    t.seq=0
+    t
+}

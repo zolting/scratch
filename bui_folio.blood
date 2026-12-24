@@ -1,0 +1,520 @@
+namespace scratch
+
+// Folio pages in Blood UI. `bui_folio_sync` projects every visible page with
+// the same pure engine as the reader, then drawing only lays it out. Controls
+// send one checked source edit back through the shared "replace" action, so
+// undo, saving and agents see ordinary note edits. Values shown while a slider
+// is held or a timeline plays live here and never enter the document.
+
+const BFO_MAX_WIDTH:f64 = 1600.0
+const BFO_FRAME:u64 = 33000000
+
+/// A choice, a stepper or an answer written by one directive.
+priv struct BFoControl {
+    // 1 choices, 2 ranged number, 3 unanswered
+    kind:u8 = 0
+    prompt:str = ""
+    // Label and action. MAX is the current choice.
+    options:Vec<(str,u64)> = []
+    act:u64 = std.u64.MAX
+    less:u64 = std.u64.MAX
+    more:u64 = std.u64.MAX
+}
+
+priv struct BFoPart {
+    // 0 prose, 1 table, 2 component, 3 Mermaid, 4 plot, 5 control
+    kind:u8 = 0
+    row:u64 = 0
+    md:Option<PgMdBlock> = .None
+    fig:u64 = std.u64.MAX
+    head:Vec<Vec<PgMdRun>> = []
+    cells:Vec<Vec<Vec<PgMdRun>>> = []
+    right:Vec<bool> = []
+    // Actions of the part, by index into the page. A component lists one per
+    // node; a table lists the row they came from beside them.
+    acts:Vec<u64> = []
+    rows:Vec<u64> = []
+    control:BFoControl = BFoControl {}
+    tight:bool = false
+}
+
+priv struct BFoPage {
+    index:u64 = 0
+    uid:str = ""
+    // Hash of the saved source and everything it reads, then of what is shown.
+    base:u64 = 0
+    stamp:u64 = 0
+    figures:Vec<FolioFigure> = []
+    acts:Vec<FolioAction> = []
+    parts:Vec<BFoPart> = []
+    notes:Vec<str> = []
+}
+
+priv struct BFoDrag { index:u64,action:FolioAction,last:str }
+priv struct BFoDraft { uid:str,line:u64,text:str,problem:str = "" }
+priv struct BFoPeek { index:u64 = 0,part:u64 = 0,act:u64 = 0,title:str = "",text:str = "",action:Option<FolioAction> = .None }
+
+priv struct BFolio {
+    pages:Vec<BFoPage> = []
+    // Points available to a page. Zero asks the block layout.
+    width:f32 = 0.0
+    drag:Option<BFoDrag> = .None
+    time:Option<FolioTime> = .None
+    drafts:Vec<BFoDraft> = []
+    peek:Option<BFoPeek> = .None
+}
+
+// ---- Projection ----
+
+priv fn bui_fo_mix(h:u64,text:str)->u64 {
+    let out=h ^ text.len()
+    for i in 0..text.len() { out=(out ^ text.byte(i).to_u64()).wrapping_mul(0x100000001B3) }
+    out.wrapping_mul(0x9E3779B97F4A7C15)
+}
+
+/// Changes whenever the page or a block it can read changes or moves.
+priv fn bui_fo_base(mut names:FrNames,doc:Document,i:u64)->u64 {
+    let h=bui_fo_mix(0xCBF29CE484222325 ^ i,doc.blocks[i].text)
+    let reach=fr_reach(mut names,doc,i)
+    if names.full {
+        for k in 0..doc.blocks.len() { if k!=i { h=bui_fo_mix(bui_fo_mix(h ^ k,doc.blocks[k].alias ?? ""),doc.blocks[k].text) } }
+        return h
+    }
+    for name in reach {
+        h=bui_fo_mix(h,name)
+        let .Some(k)=names.owner.lookup(name) else { continue }
+        if k!=i { h=bui_fo_mix(bui_fo_mix(h ^ k,doc.blocks[k].lang),doc.blocks[k].text) }
+    }
+    h
+}
+
+priv fn bui_fo_plain(runs:Vec<PgMdRun>)->str {
+    let out=""
+    for r in runs { out.push(r.text) }
+    out
+}
+priv fn bui_fo_runs(text:str)->Vec<PgMdRun> {
+    if text.is_empty() { return [] }
+    let doc=pg_md_parse(text)
+    if doc.blocks.is_empty() { [] } else { doc.blocks[0].runs.clone() }
+}
+
+/// Read a directive row such as `Print run: ○ 50 · ● 100 · ○ 200` back into choices.
+priv fn bui_fo_control(text:str,acts:Vec<FolioAction>,mine:Vec<u64>)->Option<BFoControl> {
+    if mine.is_empty() { return .None }
+    let first=acts[mine[0]]
+    let c=BFoControl { act:mine[0] }
+    if first.kind=="input" && first.label=="Add answer" {
+        c.kind=3
+        c.prompt=fp_prompt(fp_def(first.before,first.line))
+        return .Some(move c)
+    }
+    if first.kind!="replace" { return .None }
+    if first.label=="−" || first.label=="+" {
+        let def=fp_def(first.before,first.line)
+        if def.kind!=4 { return .None }
+        c.kind=2
+        c.prompt=fp_prompt(def)
+        for k in mine { if acts[k].label=="−" { c.less=k } else if acts[k].label=="+" { c.more=k } }
+        return .Some(move c)
+    }
+    if !first.label.starts_with("○ ") { return .None }
+    let at=std.num.min(text.find("○ ") ?? text.len(),text.find("● ") ?? text.len())
+    c.kind=1
+    c.prompt=text[0..at].trim().clone()
+    if c.prompt.ends_with(":") { c.prompt=c.prompt[0..c.prompt.len()-1].clone() }
+    let from=at
+    for k in mine {
+        let label=acts[k].label
+        let to=text.find_from(label,from) ?? continue
+        bui_fo_chosen(text[from..to],mut c)
+        let word=label[4..].clone()
+        let tidy=word.replace("\u{a0}","").clone()
+        c.options.push((tidy.trim().clone(),k))
+        from=to+label.len()
+    }
+    bui_fo_chosen(text[from..],mut c)
+    .Some(move c)
+}
+/// The current choice sits between two others and has no action.
+priv fn bui_fo_chosen(between:str,mut c:BFoControl) {
+    let at=between.find("● ") ?? return
+    let word=between[at+4..].clone()
+    if word.ends_with(" · ") { word=word[0..word.len()-4].clone() }
+    let cut=word.find(" (not in the list)") ?? word.len()
+    let name=word[0..cut].clone()
+    let tidy=name.replace("\u{a0}","").clone()
+    c.options.push((tidy.trim().clone(),std.u64.MAX))
+}
+
+priv fn bui_fo_numeric(text:str)->bool {
+    let t=text.trim()
+    if t.is_empty() { return false }
+    let digits=0u64
+    let other=0u64
+    for i in 0..t.len() { let b=t.byte(i); if fp_digit(b) { digits+=1 } else if linked_is_ident_start(b) { other+=1 } }
+    digits>0 && other==0
+}
+
+priv fn bui_fo_table(lines:Vec<str>,from:u64,to:u64)->BFoPart {
+    let p=BFoPart { kind:1,row:from+1 }
+    for cell in fe_pipe_cells(lines[from]) { p.head.push(bui_fo_runs(cell)) }
+    let rule=fe_pipe_cells(lines[from+1])
+    for r in from+2..to {
+        let row:Vec<Vec<PgMdRun>>=[]
+        for cell in fe_pipe_cells(lines[r]) { if row.len()<p.head.len() { row.push(bui_fo_runs(cell)) } }
+        while row.len()<p.head.len() { row.push([]) }
+        p.cells.push(move row)
+        p.rows.push(r+1)
+    }
+    for c in 0..p.head.len() {
+        let side=c<rule.len() && rule[c].ends_with(":") && !rule[c].starts_with(":")
+        let figures=!p.cells.is_empty()
+        for row in p.cells { let t=bui_fo_plain(row[c]); if !t.is_empty() && !bui_fo_numeric(t) { figures=false } }
+        p.right.push(side || figures)
+    }
+    p
+}
+
+/// Prose between tables and figures.
+priv fn bui_fo_prose(lines:Vec<str>,from:u64,to:u64,mut parts:Vec<BFoPart>) {
+    if from>=to { return }
+    let doc=md_image_parse(std.text.join(lines.slice(from,to),"\n"))
+    let list=false
+    for block in doc.blocks {
+        let md=block.clone()
+        md.row+=from
+        md.last_row=std.num.max(md.last_row+from,md.row)
+        let item=md.kind>=4 && md.kind<=6
+        parts.push(BFoPart { row:md.row,tight:item && list,md:.Some(move md) })
+        list=item
+    }
+}
+
+/// Project one page. Pure, so tests and a first draw may call it directly.
+priv fn bui_fo_project(doc:Document,i:u64)->BFoPage {
+    let page=folio_page(doc,i)
+    let out=BFoPage { index:i,uid:ag_uid(doc.blocks[i]),notes:move page.diagnostics,figures:move page.figures,acts:move page.actions }
+    let lines=std.text.lines(page.text)
+    let at_row=folio_row_actions(out.acts)
+    let figure_at=Map.new<u64,u64>()
+    for k in 0..out.figures.len() { if out.figures[k].xs.is_empty() { figure_at.insert(out.figures[k].row,k) } }
+    let fence=MdFence {}
+    let from=0u64
+    let r=0u64
+    while r<lines.len() {
+        let line=lines[r]
+        if figure_at.lookup(r+1) is .Some(k) && fence.ch==0 {
+            bui_fo_prose(lines,from,r,mut out.parts)
+            let kind:u8=if out.figures[k].ui.is_none() { 4 } else if !out.figures[k].mermaid.is_empty() && !bui_fo_live(out.figures[k]) { 3 } else { 2 }
+            out.parts.push(BFoPart { kind:kind,row:r+1,fig:k })
+            r+=1
+            from=r
+            continue
+        }
+        if md_fence_line(line,mut fence) || fence.ch!=0 { r+=1; continue }
+        if line.trim().starts_with("|") && r+1<lines.len() && fe_pipe_rule(lines[r+1]) {
+            bui_fo_prose(lines,from,r,mut out.parts)
+            let end=r+2
+            while end<lines.len() && lines[end].trim().starts_with("|") { end+=1 }
+            out.parts.push(bui_fo_table(lines,r,end))
+            r=end
+            from=end
+            continue
+        }
+        r+=1
+    }
+    bui_fo_prose(lines,from,lines.len(),mut out.parts)
+    for q in 0..out.parts.len() {
+        let mine:Vec<u64>=[]
+        if out.parts[q].kind==2 {
+            let .Some(tree)=out.figures[out.parts[q].fig].ui else { continue }
+            for n in tree.nodes {
+                if n.action is .Some(a) { mine.push(out.acts.len()); out.acts.push(a.clone()) } else { mine.push(std.u64.MAX) }
+            }
+            out.parts[q].acts=move mine
+            continue
+        }
+        let last=out.parts[q].row
+        let words=""
+        if out.parts[q].md is .Some(md) { last=md.last_row; if md.kind==1 { words=bui_fo_plain(md.runs).clone() } }
+        else if !out.parts[q].rows.is_empty() { last=out.parts[q].rows[out.parts[q].rows.len()-1] }
+        for row in out.parts[q].row..last+1 { if row<at_row.len() { for k in at_row[row] { mine.push(k) } } }
+        if !words.is_empty() { if bui_fo_control(words,out.acts,mine) is .Some(c) { out.parts[q].kind=5; out.parts[q].control=move c } }
+        out.parts[q].acts=move mine
+    }
+    out
+}
+/// A diagram whose nodes carry actions, panels or live sizes needs our renderer.
+priv fn bui_fo_live(f:FolioFigure)->bool {
+    let .Some(ui)=f.ui else { return false }
+    for n in ui.nodes { if n.action.is_some() || n.style.contains(" fmpanels=") || n.style.contains(" fmembed=") { return true } }
+    false
+}
+
+priv fn bui_fo_shown(doc:Document,i:u64)->bool { i<doc.blocks.len() && doc.blocks[i].lang=="Folio" && (doc.blocks[i].preview ?? false) }
+
+/// Prepare every visible page. Call after a load and after any edit; pages
+/// whose sources did not change are kept as they are.
+priv fn bui_folio_sync(mut b:Bui) {
+    let names=fr_names(b.s.doc)
+    let old=std.mem.replace(mut b.folio.pages,[])
+    let pages:Vec<BFoPage>=[]
+    for i in 0..b.s.doc.blocks.len() {
+        if !bui_fo_shown(b.s.doc,i) { continue }
+        let base=bui_fo_base(mut names,b.s.doc,i)
+        let uid=ag_uid(b.s.doc.blocks[i])
+        let had=std.u64.MAX
+        for k in 0..old.len() { if old[k].base==base && old[k].uid==uid && old[k].index==i { had=k } }
+        if had!=std.u64.MAX { pages.push(std.mem.replace(mut old[had],BFoPage {})); continue }
+        let page=bui_fo_project(b.s.doc,i)
+        page.base=base
+        page.stamp=base
+        pages.push(move page)
+        bui_fo_forget(mut b,i)
+    }
+    b.folio.pages=move pages
+    // Something only a hidden or replaced page showed goes with it.
+    if b.folio.drag is .Some(d) { if bui_fo_find(b,d.index).is_none() { b.folio.drag=.None } }
+    if b.folio.time is .Some(t) { if bui_fo_find(b,t.pane).is_none() { b.folio.time=.None } }
+    if b.folio.peek is .Some(p) { if bui_fo_find(b,p.index).is_none() { b.folio.peek=.None } }
+}
+priv fn bui_fo_forget(mut b:Bui,i:u64) {
+    if b.folio.drag is .Some(d) { if d.index==i { b.folio.drag=.None } }
+    if b.folio.time is .Some(t) { if t.pane==i { b.folio.time=.None } }
+    if b.folio.peek is .Some(p) { if p.index==i { b.folio.peek=.None } }
+}
+priv fn bui_fo_find(b:Bui,i:u64)->Option<u64> {
+    for k in 0..b.folio.pages.len() { if b.folio.pages[k].index==i { return .Some(k) } }
+    .None
+}
+
+/// Show page `i` with other source in place, or the saved page for `.None`.
+priv fn bui_fo_preview(mut b:Bui,i:u64,source:Option<str>) {
+    let .Some(k)=bui_fo_find(b,i) else { return }
+    let base=b.folio.pages[k].base
+    let page=if source is .Some(text) {
+        let saved=std.mem.replace(mut b.s.doc.blocks[i].text,text.clone())
+        let made=bui_fo_project(b.s.doc,i)
+        b.s.doc.blocks[i].text=move saved
+        made.stamp=bui_fo_mix(base,text)
+        made
+    } else { let made=bui_fo_project(b.s.doc,i); made.stamp=base; made }
+    page.base=base
+    b.folio.pages[k]=move page
+}
+
+// ---- Actions ----
+
+priv fn bui_fo_stale(mut b:Bui,i:u64) {
+    b.folio.drag=.None
+    b.folio.time=.None
+    bui_fo_preview(mut b,i,.None)
+    b.pending.push(BMsg { op:"notice",text:"The source changed. Try again." })
+}
+
+/// Queue one checked edit. The parent records it and refreshes the page.
+priv fn bui_fo_commit(mut b:Bui,page:u64,a:FolioAction) {
+    b.folio.time=.None
+    b.folio.drag=.None
+    if a.kind=="replace" && a.before==a.after { bui_fo_preview(mut b,page,.None); return }
+    let .Some(next)=folio_replacement(b.s.doc,a) else { bui_fo_stale(mut b,page); return }
+    b.pending.push(BMsg { op:"replace",i:a.block,text:next })
+}
+
+/// The action a message names, if the page is still the one that drew it.
+priv fn bui_fo_act(b:Bui,m:BMsg)->Option<FolioAction> {
+    let .Some(k)=bui_fo_find(b,m.i) else { return .None }
+    let cut=m.text.find(" ") ?? m.text.len()
+    if m.text[0..cut]!="${b.folio.pages[k].stamp}" || m.j>=b.folio.pages[k].acts.len() { return .None }
+    .Some(b.folio.pages[k].acts[m.j].clone())
+}
+
+/// Go to the source: the block's editor for this page, or another block.
+priv fn bui_fo_jump(mut b:Bui,a:FolioAction) {
+    if a.block>=b.s.doc.blocks.len() { return }
+    let block=b.s.doc.blocks[a.block]
+    if block.folded ?? false { b.pending.push(BMsg { op:"fold",i:a.block }) }
+    if block.preview ?? false { b.pending.push(BMsg { op:"preview",i:a.block }) }
+    // `j` is the one-based source line, for an editor that can go there.
+    b.pending.push(BMsg { op:"block",i:a.block,j:a.line })
+}
+
+priv fn bui_fo_perform(mut b:Bui,m:BMsg,a:FolioAction) needs { std.sys.Clock } {
+    if a.kind=="replace" || a.kind=="plan" { bui_fo_commit(mut b,m.i,a); return }
+    if a.kind=="timeline" { bui_fo_play(mut b,m.i,a,std.sys.Clock.now()); return }
+    if a.kind=="jump" { bui_fo_jump(mut b,a); return }
+    // Values, checks and hidden answers open in place, under what was pressed.
+    let part=std.num.parse_u64(m.value) ?? 0
+    if b.folio.peek is .Some(p) { if p.index==m.i && p.part==part && p.act==m.j { b.folio.peek=.None; return } }
+    let text=if a.kind=="trace" { folio_inspect_value(b.s.doc,a).replace("\n\n","\n") } else { a.detail.clone() }
+    if text.is_empty() { bui_fo_jump(mut b,a); return }
+    let title=if a.kind=="reveal" { "Answer" } else if a.kind=="check" { "Check" } else { "Value" }
+    b.folio.peek=.Some(BFoPeek { index:m.i,part:part,act:m.j,title:title.clone(),text:text,action:if a.kind=="reveal" { Option<FolioAction>.None } else { .Some(a.clone()) } })
+}
+
+/// `text` is "stamp position moved"; `value` is start, move, end or cancel.
+priv fn bui_fo_slide(mut b:Bui,m:BMsg) {
+    let words=m.text.split(" ")
+    if words.len()!=3 { return }
+    if m.value=="start" {
+        let .Some(a)=bui_fo_act(b,m) else { return }
+        // The held value takes over from a playing timeline.
+        b.folio.time=.None
+        b.folio.peek=.None
+        b.folio.drag=.Some(BFoDrag { index:m.i,last:"",action:a })
+    }
+    let .Some(d)=b.folio.drag.clone() else { return }
+    if d.index!=m.i || !bui_fo_shown(b.s.doc,d.index) { b.folio.drag=.None; return }
+    let next=folio_component_slide(d.action,std.num.parse_f64(words[1]) ?? 0.0)
+    if m.value=="end" || m.value=="cancel" {
+        b.folio.drag=.None
+        if m.value=="end" && words[2]=="1" { if next is .Some(a) { bui_fo_commit(mut b,m.i,a); return } }
+        bui_fo_preview(mut b,m.i,.None)
+        return
+    }
+    let .Some(a)=next else { return }
+    if a.after==d.last { return }
+    if a.before==a.after { bui_fo_preview(mut b,m.i,.None) }
+    else if folio_replacement(b.s.doc,a) is .Some(text) { bui_fo_preview(mut b,m.i,.Some(text)) }
+    else { bui_fo_stale(mut b,m.i); return }
+    b.folio.drag=.Some(BFoDrag { last:a.after.clone(),..d })
+}
+
+priv fn bui_fo_draft(b:Bui,i:u64,line:u64)->Option<u64> {
+    if i>=b.s.doc.blocks.len() { return .None }
+    let uid=ag_uid(b.s.doc.blocks[i])
+    for k in 0..b.folio.drafts.len() { if b.folio.drafts[k].uid==uid && b.folio.drafts[k].line==line { return .Some(k) } }
+    .None
+}
+
+priv fn bui_fo_drop(mut drafts:Vec<BFoDraft>,k:u64) {
+    let kept:Vec<BFoDraft>=[]
+    for n in 0..drafts.len() { if n!=k { kept.push(drafts[n].clone()) } }
+    drafts=move kept
+}
+
+priv fn bui_fo_answer(mut b:Bui,m:BMsg) {
+    let .Some(a)=bui_fo_act(b,m) else { return }
+    let .Some(k)=bui_fo_draft(b,m.i,a.line) else { return }
+    let edit=if a.kind=="input" || a.kind=="field" { folio_component_answer(a,b.folio.drafts[k].text) } else { Option<FolioAction>.None }
+    if edit is .Some(done) {
+        bui_fo_drop(mut b.folio.drafts,k)
+        bui_fo_commit(mut b,m.i,done)
+        return
+    }
+    let def=fp_def(a.before,a.line)
+    b.folio.drafts[k].problem=if def.kind==4 { "Enter a whole number from ${def.low} to ${def.high}." }
+        else if fc_holds(def)==1 { "Enter a number." } else { "Enter a value that fits this question." }
+}
+
+/// Handles every "folio-" action.
+priv fn bui_folio_on(mut b:Bui,move m:BMsg) needs { std.sys.Clock,Mac } {
+    match m.op {
+        "folio-act" => {
+            if bui_fo_act(b,m) is .Some(a) { bui_fo_perform(mut b,m,a) }
+        }
+        "folio-drag" => bui_fo_slide(mut b,m)
+        "folio-step" => {
+            let .Some(a)=bui_fo_act(b,m) else { return }
+            let def=fp_def(a.before,a.line)
+            if def.kind!=4 || !def.error.is_empty() { return }
+            let now=fp_whole(def.expr) ?? def.low
+            let big=std.num.max(1i64,(def.high-def.low)/10)
+            let to=match m.value { "-1" => now-1,"1" => now+1,"-10" => now-big,"10" => now+big,"min" => def.low,"max" => def.high,_ => now }
+            if fc_edit(a,"${std.num.clamp(to,def.low,def.high)}") is .Some(edit) { bui_fo_commit(mut b,m.i,edit) }
+        }
+        "folio-text" => {
+            if m.i>=b.s.doc.blocks.len() { return }
+            if bui_fo_draft(b,m.i,m.j) is .Some(k) { b.folio.drafts[k].text=m.text.clone(); b.folio.drafts[k].problem=""; return }
+            if b.folio.drafts.len()>=64 { bui_fo_drop(mut b.folio.drafts,0) }
+            b.folio.drafts.push(BFoDraft { uid:ag_uid(b.s.doc.blocks[m.i]),line:m.j,text:m.text.clone() })
+        }
+        "folio-commit" => bui_fo_answer(mut b,m)
+        "folio-revert" => { if bui_fo_draft(b,m.i,m.j) is .Some(k) { bui_fo_drop(mut b.folio.drafts,k) } }
+        "folio-source" => {
+            let .Some(p)=b.folio.peek.clone() else { return }
+            b.folio.peek=.None
+            if p.action is .Some(a) { bui_fo_jump(mut b,a) }
+        }
+        "folio-close" => b.folio.peek=.None
+        "folio-url" => { if m.text.starts_with("https://") || m.text.starts_with("http://") { md_open_url(m.text) } }
+        _ => {}
+    }
+}
+
+// ---- Timelines ----
+
+priv fn bui_fo_seconds(ns:u64)->f64 { ns.to_f64()/1000000000.0 }
+
+priv fn bui_fo_play(mut b:Bui,i:u64,a:FolioAction,ns:u64) {
+    let now=bui_fo_seconds(ns)
+    if b.folio.time.clone() is .Some(st) {
+        if a.after!=FT_RESET && st.pane==i && st.row==a.line {
+            let next=st.clone()
+            next.pos=ft_position(st,now)
+            next.playing= !st.playing
+            if next.playing {
+                if next.pos>=1.0 { next.pos=0.0 }
+                next.origin=now-next.pos*next.t.duration
+            }
+            bui_fo_show(mut b,move next,now)
+            return
+        }
+        b.folio.time=.None
+        bui_fo_preview(mut b,st.pane,.None)
+    }
+    if a.after==FT_RESET || a.block>=b.s.doc.blocks.len() { return }
+    let source=b.s.doc.blocks[a.block].text.clone()
+    let .Some((start,tail))=folio_line_span(source,a.line) else { bui_fo_stale(mut b,i); return }
+    if source[start..tail]!=a.before { bui_fo_stale(mut b,i); return }
+    let (t,bad)=folio_timeline(fp_scope(b.s.doc,a.block),a.line)
+    if !bad.is_empty() { return }
+    let .Some((at,_))=folio_line_span(source,t.line) else { return }
+    let p=(t.now-t.low).to_f64()/(t.high-t.low).to_f64()
+    if p>=1.0 { p=0.0 }
+    bui_fo_show(mut b,FolioTime {
+        pane:i,reader:0,path:b.name.clone(),block:a.block,row:a.line,source:source,
+        from:at+t.start,to:at+t.end,tail:tail,origin:now-p*t.duration,t:move t,
+    },now)
+}
+
+/// Show the value due now and note when the next one is.
+priv fn bui_fo_show(mut b:Bui,move st:FolioTime,now:f64) {
+    let p=ft_position(st,now)
+    if st.playing && p>=1.0 { st.playing=false; st.pos=1.0 }
+    let value=ft_value(st.t,p)
+    bui_fo_preview(mut b,st.pane,.Some(ft_source(st,value)))
+    // Controls on the provisional page still edit the saved source.
+    if folio_line_span(st.source,st.t.line) is .Some((lo,hi)) {
+        let line=st.source[lo..hi].clone()
+        if bui_fo_find(b,st.pane) is .Some(k) { for a in mut b.folio.pages[k].acts { ft_rebase(st,line,mut a) } }
+    }
+    st.shown=value
+    st.next=now+std.num.max(ft_until(st.t,p),bui_fo_seconds(BFO_FRAME))
+    b.folio.time=.Some(move st)
+}
+
+/// True while a timeline needs `bui_folio_tick` about thirty times a second.
+priv fn bui_folio_playing(b:Bui)->bool {
+    let .Some(st)=b.folio.time else { return false }
+    st.playing && b.folio.drag.is_none()
+}
+
+/// Advance a playing timeline. Returns true when the page has to be redrawn.
+priv fn bui_folio_tick(mut b:Bui,ns:u64)->bool {
+    let .Some(st)=b.folio.time.clone() else { return false }
+    if !st.playing || b.folio.drag.is_some() { return false }
+    if !bui_fo_shown(b.s.doc,st.pane) || b.name!=st.path || b.s.doc.blocks[st.block].text!=st.source {
+        b.folio.time=.None
+        bui_folio_sync(mut b)
+        return true
+    }
+    let now=bui_fo_seconds(ns)
+    if now<st.next { return false }
+    // A wait elsewhere is not play. Carry on from the same place.
+    let late=now-st.next
+    if late>FT_LATE { st.origin+=late }
+    bui_fo_show(mut b,move st,now)
+    true
+}

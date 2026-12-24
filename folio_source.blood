@@ -1,0 +1,211 @@
+namespace scratch
+
+// Local companion data for Folio, saved as an ordinary file next to a small
+// provenance record. The record describes where data came from. It is never a
+// permission: refresh follows a recorded origin outside the snapshot's folder,
+// a database, a repository or a URL only when the command line says so.
+// Nothing here is reachable from a document.
+
+const FSRC_FORMAT:str = "scratch-folio-source/1"
+const FSRC_SUFFIX:str = ".source.json"
+const FSRC_MAX_INPUT:u64 = 4194304
+const FSRC_MAX_OUTPUT:u64 = 524288   // The block limit of folio render.
+const FSRC_MAX_RECORD:u64 = 65536
+
+priv struct FsrcError { message:str }
+priv fn fsrc_err(message:str)->FsrcError { FsrcError {message:message.clone()} }
+
+@derive(std.Json)
+priv struct FsrcMeta {
+    format:str = ""
+    kind:str = ""               // file, sqlite, git, http or stdin
+    origin:str = ""             // Relative to this record when inside its folder.
+    query:str = ""              // SQL for sqlite
+    git_view:str = ""           // log, files or file
+    git_rev:str = ""
+    git_path:str = ""
+    git_commit:str = ""
+    limit:u64 = 0
+    input:str = ""              // json, jsonl, csv or text
+    select:str = ""
+    mcp:bool = false
+    retrieved_at:str = ""       // Last successful read of the origin.
+    changed_at:str = ""         // Last read that produced different bytes.
+    origin_modified_at:str = ""
+    max_age_seconds:u64 = 0     // Zero means no freshness limit.
+    sha256:str = ""
+    bytes:u64 = 0
+    rows:u64 = 0
+    columns:Vec<str> = []
+}
+
+priv struct FsrcStatus {
+    state:str = ""              // fresh, recorded, stale, modified, untracked, missing or invalid
+    age_seconds:u64 = 0
+    meta:FsrcMeta = FsrcMeta {}
+    note:str = ""
+}
+
+priv fn fsrc_hash(text:str)->str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+priv fn fsrc_two(n:u64)->str { if n<10 { "0$n" } else { "$n" } }
+/// RFC 3339 in UTC with whole seconds.
+priv fn fsrc_time(t:std.time.Timestamp)->str {
+    let d=std.time.utc(t)
+    "${d.date.year}-${fsrc_two(d.date.month.to_u64())}-${fsrc_two(d.date.day.to_u64())}T${fsrc_two(d.time.hour.to_u64())}:${fsrc_two(d.time.minute.to_u64())}:${fsrc_two(d.time.second.to_u64())}Z"
+}
+
+/// 90s, 30m, 12h or 7d as seconds.
+priv fn fsrc_age(text:str)->Option<u64> {
+    if text.len()<2 || text.len()>8 { return .None }
+    let unit:u64=match text.byte(text.len()-1) { 's'=>1, 'm'=>60, 'h'=>3600, 'd'=>86400, _=>return .None }
+    let n=std.num.parse_u64(text[0..text.len()-1]) ?? return .None
+    if n==0 { return .None }
+    .Some(n*unit)
+}
+priv fn fsrc_age_text(seconds:u64)->str {
+    if seconds<60 { "${seconds}s" } else if seconds<3600 { "${seconds/60}m" }
+    else if seconds<172800 { "${seconds/3600}h" } else { "${seconds/86400}d" }
+}
+
+priv fn fsrc_control(text:str)->bool {
+    for i in 0..text.len() { if text.byte(i)<32 || text.byte(i)==127 { return true } }
+    false
+}
+/// Text from another program or file, safe to print on one terminal line.
+priv fn fsrc_clean(text:str,limit:u64)->str {
+    let out=""
+    for ch in text.trim().chars() {
+        if out.len()>=limit { out.push("..."); break }
+        if ch<32 || (ch>=127 && ch<160) { out.push(" ") } else { std.text.push_scalar(mut out,ch) }
+    }
+    out
+}
+
+priv fn fsrc_folder(path:str)->str {
+    let parent=std.path.parent(path) ?? "."
+    if parent.is_empty() { "." } else { parent }
+}
+priv fn fsrc_resolve(path:str)->str needs { std.sys.Fs } fails { FsrcError } {
+    std.path.resolve(path) catch { std.sys.IoError { .. } => fail fsrc_err("Cannot find $path") }
+}
+priv fn fsrc_inside(path:str,folder:str)->bool { std.path.is_under_in(.Posix,path,folder) }
+
+/// Store a relative origin when it lives beside the snapshot, so the folder
+/// can move and the record does not disclose where it was.
+priv fn fsrc_origin(path:str,out:str)->str needs { std.sys.Fs } fails { FsrcError } {
+    let real=fsrc_resolve(path)?
+    let folder=fsrc_resolve(fsrc_folder(out))?
+    if real==folder { return "." }
+    if fsrc_inside(real,folder) { return std.path.relative(folder,real) }
+    real
+}
+priv fn fsrc_origin_path(origin:str,out:str)->str needs { std.sys.Fs } fails { FsrcError } {
+    if origin.is_empty() || fsrc_control(origin) { fail fsrc_err("The recorded origin is not usable") }
+    let folder=fsrc_resolve(fsrc_folder(out))?
+    fsrc_resolve(if origin.starts_with("/") { origin.clone() } else { std.path.join(folder,origin) })?
+}
+
+/// A bounded read of a regular file. Devices and pipes could block or never end.
+priv fn fsrc_read(path:str,limit:u64)->str needs { std.sys.Fs } fails { FsrcError } {
+    let real=fsrc_resolve(path)?
+    let stat=std.sys.Fs.lstat(real) catch { std.sys.IoError { .. } => fail fsrc_err("Cannot read $path") }
+    if !(stat.kind is .File) { fail fsrc_err("$path is not a regular file") }
+    if stat.len>limit { fail fsrc_err("$path is larger than ${limit/1024} KiB") }
+    let text=std.sys.Fs.read_text(real) catch {
+        std.sys.IoError { .. } => fail fsrc_err("Cannot read $path")
+        std.Malformed { .. } => fail fsrc_err("$path is not UTF-8")
+    }
+    if text.len()>limit { fail fsrc_err("$path is larger than ${limit/1024} KiB") }
+    text
+}
+
+priv fn fsrc_record(out:str)->str { "$out$FSRC_SUFFIX" }
+
+/// One row in a list, so a page can bind the record and cite its fields.
+priv fn fsrc_encode(meta:FsrcMeta)->str {
+    let list:Vec<FsrcMeta>=[meta.clone()]
+    "${std.json.encode_pretty(list)}\n"
+}
+priv fn fsrc_load(out:str)->FsrcMeta needs { std.sys.Fs } fails { FsrcError } {
+    let path=fsrc_record(out)
+    let raw=fsrc_read(path,FSRC_MAX_RECORD)?
+    let list:Vec<FsrcMeta>=std.json.decode(raw) catch { std.json.Bad { .. } => fail fsrc_err("$path is not a valid source record") }
+    if list.len()!=1 { fail fsrc_err("$path is not a valid source record") }
+    let meta=list[0].clone()
+    if meta.format!=FSRC_FORMAT { fail fsrc_err("$path has an unsupported format") }
+    std.time.parse_rfc3339(meta.retrieved_at) catch { std.Malformed { .. } => fail fsrc_err("$path has no valid retrieved_at time") }
+    meta
+}
+
+priv fn fsrc_kind(path:str)->str needs { std.sys.Fs } fails { FsrcError } {
+    let stat=std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind,.. } => {
+            if kind is .NotFound { return "" }
+            fail fsrc_err("Cannot inspect $path")
+        }
+    }
+    if !(stat.kind is .File) { fail fsrc_err("$path exists and is not a regular file") }
+    "file"
+}
+
+/// Outputs are only ever the named path and its record. Links are refused so
+/// a snapshot cannot be redirected to another file.
+priv fn fsrc_check_output(out:str,replace:bool) needs { std.sys.Fs } fails { FsrcError } {
+    if out.is_empty() || out.starts_with("-") || fsrc_control(out) { fail fsrc_err("Name an output file") }
+    if out.ends_with(FSRC_SUFFIX) { fail fsrc_err("Names ending in $FSRC_SUFFIX are reserved for source records") }
+    fsrc_resolve(fsrc_folder(out))?
+    let taken=!fsrc_kind(out)?.is_empty()
+    if !fsrc_kind(fsrc_record(out))?.is_empty() { taken=true }
+    if taken && !replace { fail fsrc_err("$out already exists. Use refresh to update it, or --replace to start over") }
+}
+
+priv fn fsrc_save(out:str,text:str) needs { std.sys.Fs } fails { FsrcError } {
+    std.sys.Fs.write_atomic(out,std.bytes.of_str(text)) catch { std.sys.IoError { .. } => fail fsrc_err("Cannot write $out") }
+}
+
+/// Data first, then its record. A stop in between reads as modified, never as
+/// verified data with the wrong provenance.
+priv fn fsrc_commit(out:str,text:str,meta:FsrcMeta,write_data:bool) needs { std.sys.Fs } fails { FsrcError } {
+    if write_data { fsrc_save(out,text)? }
+    fsrc_save(fsrc_record(out),fsrc_encode(meta))?
+}
+
+/// Inspect a snapshot without contacting its origin. `limit` overrides the
+/// recorded freshness limit when nonzero.
+priv fn fsrc_status_text(path:str,text:str,now:std.time.Timestamp,limit:u64)->FsrcStatus needs { std.sys.Fs } {
+    let present=std.sys.Fs.exists(fsrc_record(path)) ?? true
+    if !present { return FsrcStatus {state:"untracked",note:"No source record"} }
+    let meta=try { fsrc_load(path)? } catch { FsrcError { message } => return FsrcStatus {state:"invalid",note:message.clone()} }
+    let then=std.time.parse_rfc3339(meta.retrieved_at) ?? std.time.Timestamp {ns:0}
+    let max=if limit>0 { limit } else { meta.max_age_seconds }
+    let st=FsrcStatus {meta:move meta}
+    if fsrc_hash(text)!=st.meta.sha256 { st.state="modified"; st.note="Content differs from its source record"; return st }
+    if then.ns>now.ns {
+        // Allow for the whole-second record. Anything later is not evidence of freshness.
+        if (then.ns-now.ns)/1000000000>60 { st.state="invalid"; st.note="Retrieved time is in the future"; return st }
+        st.state=if max>0 { "fresh" } else { "recorded" }
+        return st
+    }
+    st.age_seconds=((now.ns-then.ns)/1000000000).to_u64()
+    if max==0 { st.state="recorded" }
+    else if st.age_seconds>max { st.state="stale"; st.note="Older than ${fsrc_age_text(max)}" }
+    else { st.state="fresh" }
+    st
+}
+priv fn fsrc_status(path:str,now:std.time.Timestamp,limit:u64)->FsrcStatus needs { std.sys.Fs } {
+    let present=std.sys.Fs.exists(path) ?? true
+    if !present { return FsrcStatus {state:"missing",note:"File not found"} }
+    let text=try { fsrc_read(path,FSRC_MAX_OUTPUT)? } catch { FsrcError { message } => return FsrcStatus {state:"invalid",note:message.clone()} }
+    fsrc_status_text(path,text,now,limit)
+}
+priv fn fsrc_status_ok(st:FsrcStatus)->bool { st.state=="fresh" || st.state=="recorded" }
+
+priv fn fsrc_status_json(name:str,path:str,st:FsrcStatus)->str {
+    let out="{\"path\":${std.json.encode(path)},\"state\":${std.json.encode(st.state)}"
+    if !name.is_empty() { out.push(",\"name\":${std.json.encode(name)}") }
+    if !st.note.is_empty() { out.push(",\"note\":${std.json.encode(st.note)}") }
+    if !st.meta.format.is_empty() { out.push(",\"age_seconds\":${st.age_seconds},\"source\":${std.json.encode(st.meta)}") }
+    out.push("}")
+    out
+}

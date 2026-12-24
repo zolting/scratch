@@ -1,0 +1,310 @@
+namespace scratch
+
+// Tables behind @block and #heading references.
+
+priv enum FeCell {
+    Num { value: FeDec }
+    Text { value: str }
+    Flag { value: bool }
+    // A diagnostic that matters only if this cell is used.
+    Bad { message: str }
+}
+
+priv struct FeTable {
+    // Block and first line identify the same rows through any reference.
+    id: str = ""
+    label: str = ""
+    fields: Vec<str> = []
+    columns: Vec<Vec<FeCell>> = []
+    raw: Vec<Vec<str>> = []
+}
+
+priv fn fe_cell_text(c: FeCell) -> str {
+    match c {
+        .Num { value } => fe_dec_text(value),
+        .Text { value } => value.clone(),
+        .Flag { value } => if value { "true" } else { "false" },
+        .Bad { .. } => "",
+    }
+}
+
+priv fn fe_cell_type(c: FeCell) -> str {
+    match c { .Num { .. } => "a number", .Text { .. } => "text", .Flag { .. } => "true or false", .Bad { .. } => "" }
+}
+
+/// Numbers in text tables. Leading zeros and very long digits are identifiers.
+priv fn fe_table_number(text: str) -> Option<FeDec> {
+    let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+    if text.len() > start + 1 && text.byte(start) == '0' && text.byte(start + 1) != '.' { return .None }
+    if text.len() > start + FE_DIGITS + 1 { return .None }
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if b != '.' && (b < '0' || b > '9') { return .None }
+    }
+    let .Some(n) = fe_dec_parse(text) else { return .None }
+    if n.digits.len() > FE_DIGITS { return .None }
+    .Some(move n)
+}
+
+/// Give a text column one type. Blank cells in numeric columns stay missing.
+priv fn fe_type_columns(mut t: FeTable) {
+    for c in 0..t.fields.len() {
+        let numbers = true
+        let flags = true
+        let filled = false
+        for row in t.raw {
+            let text = row[c].trim()
+            if text.is_empty() { continue }
+            filled = true
+            if fe_table_number(text).is_none() { numbers = false }
+            if text != "true" && text != "false" { flags = false }
+        }
+        let cells: Vec<FeCell> = []
+        for r in 0..t.raw.len() {
+            let text = t.raw[r][c].trim().clone()
+            if !filled || (!numbers && !flags) { cells.push(FeCell.Text { value: t.raw[r][c].clone() }) }
+            else if text.is_empty() { cells.push(FeCell.Bad { message: "Row ${r + 1} of ${t.label} has no ${t.fields[c]}." }) }
+            else if flags { cells.push(FeCell.Flag { value: text == "true" }) }
+            else { cells.push(FeCell.Num { value: fe_table_number(text) ?? FeDec {} }) }
+        }
+        t.columns.push(move cells)
+    }
+}
+
+priv fn fe_check_fields(label: str, fields: Vec<str>) fails { FeFail } {
+    for i in 0..fields.len() {
+        if fields[i].is_empty() { fail fe_error("Column ${i + 1} of $label needs a name.") }
+        for j in 0..i {
+            if fields[i] == fields[j] { fail fe_error("$label has two columns named ‘${fields[i]}’. Rename one.") }
+        }
+    }
+}
+
+priv fn fe_check_rows(label: str, count: u64) fails { FeFail } {
+    if count > LINKED_MAX_VALUES { fail fe_error("$label has $count rows. Calculations support up to $LINKED_MAX_VALUES.") }
+}
+
+priv fn fe_json_table(label: str, text: str) -> FeTable fails { FeFail } {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail fe_error("$label isn’t valid JSON.") }
+    let t = FeTable { label: label.clone() }
+    let .List { items } = value else { fail fe_error("$label needs to be a JSON array of objects.") }
+    fe_check_rows(label, items.len())?
+    for r in 0..items.len() {
+        let .Object { keys, .. } = items[r] else { fail fe_error("Row ${r + 1} of $label isn’t a JSON object.") }
+        for i in 0..keys.len() {
+            for j in 0..i {
+                if keys[i] == keys[j] { fail fe_error("Row ${r + 1} of $label has ‘${keys[i]}’ twice.") }
+            }
+            if !t.fields.contains(keys[i]) { t.fields.push(keys[i].clone()) }
+        }
+        if t.fields.len() > IC_MAX_COLS { fail fe_error("$label has more than $IC_MAX_COLS columns.") }
+    }
+    for r in 0..items.len() { t.raw.push(Vec.new<str>()) }
+    for c in 0..t.fields.len() {
+        let field = t.fields[c].clone()
+        let cells: Vec<FeCell> = []
+        for r in 0..items.len() {
+            let shown = ""
+            let cell = FeCell.Bad { message: "Row ${r + 1} of $label has no $field." }
+            if items[r].get_view(field) is .Some(v) {
+                match v {
+                    .Null => {},
+                    .Bool { value: b } => { cell = FeCell.Flag { value: b } },
+                    .Str { value: s } => { cell = FeCell.Text { value: s.clone() } },
+                    .Number { value: n } => {
+                        if fe_dec_parse(n.text) is .Some(d) { cell = FeCell.Num { value: d.clone() } }
+                        else { cell = FeCell.Bad { message: "Row ${r + 1} of $label has a number that is too large in $field." } }
+                    },
+                    _ => {
+                        shown = v.encode()
+                        cell = FeCell.Bad { message: "Row ${r + 1} of $label has nested data in $field. Use text, a number, true or false." }
+                    },
+                }
+            }
+            if shown.is_empty() { shown = fe_cell_text(cell) }
+            t.raw[r].push(move shown)
+            cells.push(move cell)
+        }
+        t.columns.push(move cells)
+    }
+    t
+}
+
+priv fn fe_csv_table(label: str, text: str) -> FeTable fails { FeFail } {
+    let parsed = ic_parse(text)
+    if parsed.empty { fail fe_error("$label is empty.") }
+    if !parsed.ok { fail fe_error("$label, line ${parsed.error_line}: ${parsed.error}.") }
+    let t = FeTable { label: label.clone() }
+    for f in parsed.table.rows[0] { t.fields.push(f.trim().clone()) }
+    fe_check_fields(label, t.fields)?
+    fe_check_rows(label, parsed.table.rows.len() - 1)?
+    for r in 1..parsed.table.rows.len() {
+        let row = parsed.table.rows[r]
+        if row.len() != t.fields.len() {
+            fail fe_error("Row $r of $label has ${row.len()} values, but there are ${t.fields.len()} columns.")
+        }
+        t.raw.push(row.clone())
+    }
+    fe_type_columns(mut t)
+    t
+}
+
+/// Split a Markdown table row on pipes that are not escaped.
+priv fn fe_pipe_cells(line: str) -> Vec<str> {
+    let s = line.trim().clone()
+    let out: Vec<str> = []
+    let cell = ""
+    let i: u64 = if s.starts_with("|") { 1 } else { 0 }
+    let open = true
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() && s.byte(i + 1) == '|' {
+            cell.push("|")
+            open = true
+            i += 2
+        } else if s.byte(i) == '|' {
+            out.push(cell.trim().clone())
+            cell = ""
+            open = false
+            i += 1
+        } else {
+            open = true
+            i = linked_copy_char(mut cell, s, i)
+        }
+    }
+    if open { out.push(cell.trim().clone()) }
+    out
+}
+
+priv fn fe_pipe_rule(line: str) -> bool {
+    if !line.contains("|") { return false }
+    let cells = fe_pipe_cells(line)
+    for cell in cells {
+        let core = cell.clone()
+        if core.starts_with(":") { core = core[1..].clone() }
+        if core.ends_with(":") { core = core[..core.len() - 1].clone() }
+        if core.is_empty() { return false }
+        for i in 0..core.len() { if core.byte(i) != '-' { return false } }
+    }
+    !cells.is_empty()
+}
+
+priv fn fe_slug(text: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' { b += 32 }
+        if fe_slug_byte(b) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            if b<128 { std.text.push_byte(mut out,b) }
+        } else { gap = true }
+    }
+    out
+}
+
+/// ATX heading level, or zero.
+priv fn fe_heading(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '#' { n += 1 }
+    if n == 0 || n > 6 || (n < line.len() && line.byte(n) != ' ' && line.byte(n) != '\t' && line.byte(n) != '\r') { return 0 }
+    n
+}
+
+/// Fence state per line: true when the line is code or a fence marker.
+priv fn fe_code_lines(lines: Vec<str>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let mark: u8 = 0
+    let size: u64 = 0
+    for line in lines {
+        let (b, count, plain) = linked_md_scan_fence(line)
+        if mark == 0 {
+            if count >= 3 { mark = b; size = count; out.push(true) } else { out.push(false) }
+        } else {
+            out.push(true)
+            if b == mark && count >= size && plain { mark = 0 }
+        }
+    }
+    out
+}
+
+priv fn fe_markdown_table(label: str, text: str, slug: str) -> Option<FeTable> fails { FeFail } {
+    let lines = text.lines()
+    let code = fe_code_lines(lines)
+    let from: u64 = 0
+    let to = lines.len()
+    if !slug.is_empty() {
+        let level: u64 = 0
+        let ended = false
+        for i in 0..lines.len() {
+            if code[i] { continue }
+            let h = fe_heading(lines[i])
+            if h == 0 { continue }
+            if fe_slug(lines[i][h..]) == slug {
+                if level > 0 { fail fe_error("More than one heading matches $label. Rename one.") }
+                level = h
+                from = i + 1
+            } else if level > 0 && !ended && h <= level { to = i; ended = true }
+        }
+        if level == 0 { fail fe_error("There’s no heading that matches $label.") }
+        if to < from { to = lines.len() }
+    }
+    let found: Option<FeTable> = .None
+    let i = from
+    while i + 1 < to {
+        if code[i] || code[i + 1] || !lines[i].contains("|") || !fe_pipe_rule(lines[i + 1]) { i += 1; continue }
+        let fields = fe_pipe_cells(lines[i])
+        if fields.len() != fe_pipe_cells(lines[i + 1]).len() { i += 1; continue }
+        if found.is_some() { fail fe_error("$label has more than one table. Put each under its own heading.") }
+        fe_check_fields(label, fields)?
+        let t = FeTable { id: "$i", label: label.clone(), fields: move fields }
+        i += 2
+        while i < to && !code[i] && lines[i].contains("|") {
+            let row = fe_pipe_cells(lines[i])
+            if row.len() != t.fields.len() {
+                fail fe_error("Row ${t.raw.len() + 1} of $label has ${row.len()} cells, but there are ${t.fields.len()} columns.")
+            }
+            t.raw.push(move row)
+            i += 1
+        }
+        if t.fields.len() > IC_MAX_COLS { fail fe_error("$label has more than $IC_MAX_COLS columns.") }
+        fe_check_rows(label, t.raw.len())?
+        fe_type_columns(mut t)
+        found = .Some(move t)
+    }
+    found
+}
+
+/// Load literal rows. Empty `alias` means a heading in the current block.
+priv fn fe_load_table(doc: Document, index: u64, alias: str, slug: str) -> FeTable fails { FeFail } {
+    let label = if alias.is_empty() { "" } else { "@$alias" }
+    if !slug.is_empty() { label.push("#"); label.push(slug) }
+    let at = index
+    if !alias.is_empty() {
+        let .Some(i) = linked_block_by_alias(doc, alias) else { fail fe_error("There’s no block named @$alias in this buffer.") }
+        at = i
+    }
+    if at >= doc.blocks.len() { fail fe_error("This block is no longer available.") }
+    let block = doc.blocks[at]
+    if block.text.len() > LINKED_MAX_JSON_BYTES { fail fe_error("$label is larger than 256 KB.") }
+    let lang = block.lang.clone()
+    if slug.is_empty() && lang == "Image" { fail fe_error("$label is an image, so it has no rows.") }
+    let prose = lang == "Markdown" || lang == "Folio"
+    let start = block.text.trim()
+    let t = FeTable {}
+    if slug.is_empty() && (lang == "JSON" || (!prose && lang != "CSV" && (start.starts_with("[") || start.starts_with("{")))) {
+        t = fe_json_table(label, block.text)?
+    } else if slug.is_empty() && lang == "CSV" {
+        t = fe_csv_table(label, block.text)?
+    } else {
+        match move fe_markdown_table(label, block.text, slug)? {
+            .Some(table) => { t = move table },
+            .None => {
+                if !slug.is_empty() || prose || !block.text.contains(",") { fail fe_error("There’s no table in $label.") }
+                t = fe_csv_table(label, block.text)?
+            },
+        }
+    }
+    t.id = "$at:${t.id}"
+    t
+}

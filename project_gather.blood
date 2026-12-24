@@ -1,0 +1,1184 @@
+namespace scratch
+
+// Start a project from blocks in the open note. A move touches two files, so a
+// record beside the library says what is under way before either one changes.
+// Every step adds what the target lacks, saves it, reads it back, and only then
+// removes identical copies from the other side. Repeating a step is harmless,
+// which is all recovery does.
+//
+// Finished moves stay on record so each can be undone, up to PGA_KEEP. The undo
+// entry in the original note carries the ID of its move. Local history must never
+// step over such an entry alone, as that leaves the blocks in two notes.
+
+const PGA_OWNER:u64 = 0x4741544800000000 // The low half says which move.
+const PGA_KEEP:u64 = 32
+const PGA_ROW:f64 = 26.0
+const PGA_LINE:f64 = 17.0
+const PGA_SHOWN:u64 = 4
+const PGA_MOVE:u64 = 1000
+const PGA_LINK:u64 = 18446744073709550616 // NSModalResponseStop, -1000.
+const PGA_LIMIT:u64 = 134217728
+
+@derive(std.Json)
+priv struct GatherSeen { uid:str = "", sig:str = "" }
+
+@derive(std.Json)
+priv struct GatherJournal {
+    version:u64 = 1
+    stage:str = ""               // moving, moved or undoing
+    project:str = ""
+    origin:str = ""
+    origin_uid:str = ""
+    note:str = ""
+    note_uid:str = ""
+    order:Vec<str> = []          // Block IDs of the original note before the move.
+    tiles:Option<Vec<str>> = .None
+    arranged:Option<Vec<str>> = .None
+    spare:str = ""               // The blank block left when every block moved.
+    blocks:Vec<Block> = []       // Kept only while a step is under way.
+    seen:Vec<GatherSeen> = []    // The blocks as they were moved.
+}
+
+/// Oldest first. At most one is unfinished, and only that one holds text.
+@derive(std.Json)
+priv struct GatherBook { version:u64 = 0, items:Vec<GatherJournal> = [] }
+
+priv struct GatherBack {
+    blocks:Vec<Block> = []
+    edited:u64 = 0
+    missing:u64 = 0
+}
+
+// ---- Record ---------------------------------------------------------------
+
+priv fn pga_path(base:str)->str { "$base.gather" }
+
+priv fn pga_name_ok(name:str)->bool { name=="Scratchpad" || safe_name(name) }
+
+priv fn pga_journal_ok(j:GatherJournal)->bool {
+    if j.version!=1 || j.origin_uid.is_empty() || j.note_uid.is_empty() || j.origin_uid==j.note_uid { return false }
+    if !pga_name_ok(j.origin) || !safe_name(j.note) { return false }
+    if j.stage=="moved" { return !j.seen.is_empty() }
+    if (j.stage!="moving" && j.stage!="undoing") || j.blocks.is_empty() { return false }
+    for b in j.blocks { if (b.uid ?? "").is_empty() { return false } }
+    valid(Document {blocks:j.blocks.clone()})
+}
+
+/// 0 no record, 1 readable, 2 present but not usable by this version.
+priv fn pga_load(base:str)->(u8,Vec<GatherJournal>) needs { std.sys.Fs } {
+    if !library_base_ok(base) { return (0,[]) }
+    let path=pga_path(base)
+    if !(std.sys.Fs.exists(path) ?? return (2,[])) { return (0,[]) }
+    let st=std.sys.Fs.lstat(path) ?? return (2,[])
+    if !(st.kind is .File) || st.len>PGA_LIMIT { return (2,[]) }
+    let raw=std.sys.Fs.read_text(path) ?? return (2,[])
+    let book:GatherBook=std.json.decode(raw) ?? return (2,[])
+    if book.version==1 {
+        // Earlier versions kept a single move and nothing around it.
+        let j:GatherJournal=std.json.decode(raw) ?? return (2,[])
+        book.items=[move j]
+    } else if book.version!=2 { return (2,[]) }
+    if book.items.is_empty() { return (2,[]) }
+    for j in book.items { if !pga_journal_ok(j) { return (2,[]) } }
+    (1,move book.items)
+}
+
+/// The unfinished move if there is one, otherwise the latest.
+priv fn pga_read(base:str)->(u8,GatherJournal) needs { std.sys.Fs } {
+    let (state,items)=pga_load(base)
+    if state!=1 { return (state,GatherJournal {}) }
+    for j in items { if j.stage!="moved" { return (1,j.clone()) } }
+    (1,items[items.len()-1].clone())
+}
+
+priv fn pga_store(base:str,move items:Vec<GatherJournal>)->bool needs { std.sys.Fs } {
+    if items.is_empty() {
+        std.sys.Fs.remove(pga_path(base)) ?? return false
+        return true
+    }
+    let raw=std.json.encode(GatherBook {version:2,items:move items})
+    if raw.len()>PGA_LIMIT { return false }
+    std.sys.Fs.write_atomic(pga_path(base),raw) ?? return false
+    pga_sync(pga_path(base))
+}
+
+/// Add a move or replace what is known about it. The oldest finished ones go
+/// first when there are too many. An unreadable record is never replaced.
+priv fn pga_write(base:str,j:GatherJournal)->bool needs { std.sys.Fs } {
+    if !pga_journal_ok(j) { return false }
+    let (state,items)=pga_load(base)
+    if state==2 { return false }
+    let at=for i in 0..items.len() { if items[i].note_uid==j.note_uid { break i } } else { items.len() }
+    if at<items.len() { items[at]=j.clone() } else { items.push(j.clone()) }
+    while items.len()>PGA_KEEP {
+        let old=for i in 0..items.len() { if items[i].stage=="moved" && items[i].note_uid!=j.note_uid { break i } } else { items.len() }
+        if items.try_remove(old) is .None { return false }
+    }
+    pga_store(base,move items)
+}
+
+priv fn pga_drop(base:str,note_uid:str)->bool needs { std.sys.Fs } {
+    let (state,items)=pga_load(base)
+    if state!=1 { return state==0 }
+    let kept:Vec<GatherJournal> = []
+    for j in items { if j.note_uid!=note_uid { kept.push(j.clone()) } }
+    if kept.len()==items.len() { return true }
+    pga_store(base,move kept)
+}
+
+/// The record and the target have to reach the disk before anything is removed.
+priv fn pga_sync(path:str)->bool needs { std.sys.Fs } {
+    let fd=std.sys.Fs.open(path,std.sys.OpenHow.ReadWriteNoFollow) ?? return false
+    let ok=try { std.sys.Fs.sync(fd,.Stable)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move fd) ?? return false
+    ok
+}
+
+/// Whether Undo Project Move has something to work with. Cheap enough for a menu.
+priv fn proj_can_undo_move(d:Desk)->bool needs { std.sys.Fs } {
+    library_base_ok(d.base) && library_file_status(pga_path(d.base))==1
+}
+
+// ---- History --------------------------------------------------------------
+
+priv fn pga_owner(note_uid:str)->u64 {
+    let h=7u64
+    for i in 0..note_uid.len() { h=(h*131+note_uid.byte(i).to_u64())%4294967291 }
+    PGA_OWNER+h
+}
+
+priv fn pga_owned(owner:u64)->bool { owner>=PGA_OWNER && owner-PGA_OWNER<4294967296 }
+
+priv fn pga_ids(j:GatherJournal)->Vec<str> {
+    let out:Vec<str> = []
+    for item in j.seen { out.push(item.uid.clone()) }
+    if out.is_empty() { for b in j.blocks { out.push(b.uid.clone() ?? "") } }
+    move out
+}
+
+/// Blocks that one step of a whole note adds or takes away, if that is all it
+/// does. This is how a move looks once saved history has lost its owner.
+priv fn pga_shed(c:Change)->Vec<str> {
+    let out:Vec<str> = []
+    if c.kind!=1 || c.index!=0 || c.after.is_empty() || c.before.is_empty() { return out }
+    let k=0u64
+    for b in c.before {
+        if k<c.after.len() && c.after[k].uid==b.uid && same_block(c.after[k],b) { k+=1; continue }
+        if b.uid is .Some(id) { out.push(id.clone()) }
+    }
+    // Everything left, so a blank block was put in its place.
+    let blank=k==0 && c.after.len()==1 && c.after[0].text.is_empty()
+    if k!=c.after.len() && !blank { out.clear() }
+    move out
+}
+
+/// Without an owner a step has to take exactly these blocks out of exactly
+/// this note, in the order it had then.
+priv fn pga_same(j:GatherJournal,c:Change)->bool {
+    if c.before.len()!=j.order.len() { return false }
+    for i in 0..j.order.len() { if c.before[i].uid!=.Some(j.order[i].clone()) { return false } }
+    let left=pga_shed(c)
+    let ids=pga_ids(j)
+    if left.is_empty() || left.len()!=ids.len() { return false }
+    for id in ids { if !left.contains(id) { return false } }
+    true
+}
+
+priv fn pga_made(j:GatherJournal,c:Change)->bool {
+    if c.project_move is .Some(id) { return !id.is_empty() && id==j.note_uid && pga_same(j,c) }
+    if c.owner==0 { pga_same(j,c) } else { c.owner==pga_owner(j.note_uid) }
+}
+
+/// The blocks are back, so the step that took them out must not stay behind.
+/// Edits made since become one step together with it. Undoing that step returns
+/// to the note as it was before the move, with every block in it.
+priv fn pga_unwind(mut h:History,j:GatherJournal,doc:Document,added:bool) {
+    discard_redo(mut h)
+    let at=h.undo.len()
+    while at>0 && !pga_made(j,h.undo[at-1]) { at-=1 }
+    if at==0 { if added { clear_history(mut h) }; return }
+    at-=1
+    let before=doc.clone()
+    before.blocks=h.undo[at].before.clone()
+    let alone=true
+    while h.undo.len()>at {
+        let .Some(c)=h.undo.try_pop() else { break }
+        h.bytes-=c.bytes
+        if h.undo.len()>at && (pga_tracked(c) || (c.project_move.is_none() && c.owner==0 && !pga_shed(c).is_empty())) { alone=false }
+    }
+    h.generation+=1
+    // Another move in between has its own blocks elsewhere.
+    if !alone { clear_history(mut h); return }
+    let _=record_document(mut h,before,doc)
+}
+
+// ---- Blocks ---------------------------------------------------------------
+
+/// Folding and preview are how a block is shown, not an edit to it.
+priv fn pga_sig(b:Block)->str {
+    let c=b.clone()
+    c.folded=.None
+    c.preview=.None
+    revision_doc_signature(Document {blocks:[move c]})
+}
+
+/// Equal apart from a name that had to change to stay unique.
+priv fn pga_alike(a:Block,b:Block)->bool {
+    let x=a.clone()
+    x.alias=b.alias.clone()
+    same_block(x,b)
+}
+
+priv fn pga_retile(mut doc:Document) {
+    let .Some(saved)=doc.tiles else { return }
+    if saved.is_empty() || doc.blocks.len()>TILE_MAX { return }
+    let listed=saved[0]=="list"
+    let next=tile_reconcile(if listed { saved.slice(1,saved.len()) } else { saved.clone() },tile_ids(doc))
+    if listed { next.insert(0,"list") ?? return }
+    doc.tiles=.Some(move next)
+}
+
+/// Put one block back where it was, after the nearest earlier block that is
+/// still there. If its ID is taken by a different version, keep both.
+priv fn pga_put(mut doc:Document,order:Vec<str>,b:Block) needs { Mac } {
+    let id=b.uid.clone() ?? ""
+    let item=b.clone()
+    let at=0u64
+    if ag_index(doc,id) is .Some(old) {
+        for x in doc.blocks { if pga_alike(x,b) { return } }
+        item.uid=.Some("b_${ag_uuid()}")
+        at=old+1
+    } else {
+        let k=for i in 0..order.len() { if order[i]==id { break i } } else { std.u64.MAX }
+        if k==std.u64.MAX { at=doc.blocks.len() }
+        else {
+            while k>0 {
+                k-=1
+                if ag_index(doc,order[k]) is .Some(p) { at=p+1; break }
+            }
+        }
+    }
+    if item.alias is .Some(name) && linked_alias_owner(doc,name,std.u64.MAX).is_some() {
+        let free=linked_unique_name(doc,std.u64.MAX,name)
+        item.alias=if free.is_empty() { .None } else { .Some(move free) }
+    }
+    doc.blocks.insert(at,move item) ?? ()
+}
+
+/// Blocks that stay once the moved ones are gone, and how many were edited
+/// since and so are left where they are.
+priv fn pga_remaining(doc:Document,blocks:Vec<Block>)->(Vec<Block>,u64) {
+    let known:Map<str,u64> = Map.new()
+    for i in 0..blocks.len() { known.insert(blocks[i].uid.clone() ?? "",i) }
+    let kept:Vec<Block> = []
+    let left=0u64
+    for x in doc.blocks {
+        if x.uid is .Some(id) && known.lookup(id) is .Some(i) {
+            if same_block(x,blocks[i]) { continue }
+            left+=1
+        }
+        kept.push(x.clone())
+    }
+    (move kept,left)
+}
+
+/// The moved blocks as they are now.
+priv fn pga_back(doc:Document,j:GatherJournal)->GatherBack {
+    let out=GatherBack {}
+    for item in j.seen {
+        let .Some(i)=ag_index(doc,item.uid) else { out.missing+=1; continue }
+        if pga_sig(doc.blocks[i])!=item.sig { out.edited+=1 }
+        out.blocks.push(doc.blocks[i].clone())
+    }
+    move out
+}
+
+/// What a reader would call a page: its title, else the first heading, else the
+/// first sentence. Directives, data and diagrams are not names.
+priv fn pga_page_title(text:str,folio:bool)->str {
+    let shown=text[0..text.floor_char_boundary(std.num.min(text.len(),16384))].clone()
+    let heading=""
+    let prose=""
+    let part=""
+    let fenced=false
+    for raw in shown.lines() {
+        let line=raw.trim()
+        if line.starts_with("```") || line.starts_with("~~~") { fenced=!fenced; continue }
+        if fenced || line.is_empty() { continue }
+        if folio && line.starts_with("::") {
+            let word=line[2..(line.find(" ") ?? line.len())].clone()
+            if word=="end" { part="" }
+            else if word=="data" || word=="ui" || word=="component" || word=="mermaid" {
+                // A diagram drawn from another block has no body of its own.
+                part=if word=="mermaid" && line.starts_with("::mermaid from ") { "" } else { word }
+            }
+            continue
+        }
+        if part=="ui" {
+            let cut=line.find(" | ") ?? continue
+            let value=line[cut+3..].trim()
+            if value.is_empty() || value.contains("{{") { continue }
+            if line.starts_with("title ") { return value.clone() }
+            if prose.is_empty() && (line.starts_with("text ") || line.starts_with("caption ")) { prose=value.clone() }
+            continue
+        }
+        if !part.is_empty() || line.contains("{{") { continue }
+        let level=0u64
+        while level<line.len() && level<6 && line.byte(level)=='#' { level+=1 }
+        if level>0 && level<line.len() && line.byte(level)==' ' {
+            let value=line[level+1..].trim()
+            if value.is_empty() { continue }
+            if level==1 { return value.clone() }
+            if heading.is_empty() { heading=value.clone() }
+            continue
+        }
+        if !prose.is_empty() || line.starts_with("|") || line.starts_with("![") || line.starts_with("---") { continue }
+        for i in 0..line.len() { if word_byte(line.byte(i)) { prose=outline_title(line); break } }
+    }
+    if heading.is_empty() { prose } else { heading }
+}
+
+priv fn pga_label(b:Block)->str {
+    if b.alias is .Some(name) { return "@$name" }
+    if b.lang=="Image" { return "Image" }
+    pga_content_title(b)
+}
+
+priv fn pga_content_title(b:Block)->str {
+    let title=""
+    if b.lang=="Folio" || b.lang=="Markdown" {
+        title=pga_page_title(b.text,b.lang=="Folio").replace("**","").replace("`","")
+        if title.is_empty() && b.lang=="Folio" { return "Untitled page" }
+    }
+    if title.is_empty() { title=choice_block_title(b.text) }
+    if title.is_empty() { "Untitled" } else { lens_clip(title,72) }
+}
+
+priv fn pga_count(n:u64)->str { if n==1 { "1 block" } else { "$n blocks" } }
+
+// ---- References -----------------------------------------------------------
+
+/// Blocks of the same note that this one reads by name.
+priv fn pga_uses(doc:Document,index:u64)->Vec<u64> {
+    let out=linked_dependencies(doc,index)
+    let b=doc.blocks[index]
+    if b.lang!="Folio" && b.lang!="SQL" { return out }
+    let i=0u64
+    while i<b.text.len() {
+        if b.text.byte(i)!='@' || (i>0 && linked_is_ident_part(b.text.byte(i-1))) { i+=1; continue }
+        let from=i+1
+        let to=from
+        while to<b.text.len() && linked_is_ident_part(b.text.byte(to)) { to+=1 }
+        i=std.num.max(to,from)
+        if to==from { continue }
+        let name=b.text[from..to].clone()
+        let hit=linked_block_by_alias(doc,name)
+        if hit is .None { hit=linked_math_variable_block(doc,name) }
+        if hit is .Some(k) && !out.contains(k) { out.push(k) }
+    }
+    out
+}
+
+/// Formulas and links that would stop resolving if only `picked` moved.
+priv fn pga_breaks(doc:Document,picked:Vec<u64>)->Vec<str> {
+    let inside:Set<u64> = Set.new()
+    for i in picked { inside.insert(i) }
+    let out:Vec<str> = []
+    for i in 0..doc.blocks.len() {
+        for k in pga_uses(doc,i) {
+            if inside.contains(i)==inside.contains(k) { continue }
+            out.push("“${pga_label(doc.blocks[i])}” uses ${linked_block_name(doc,k)}, which would ${if inside.contains(k) { "move" } else { "stay" }}.")
+        }
+    }
+    move out
+}
+
+// ---- Files ----------------------------------------------------------------
+
+priv fn pga_open(base:str,name:str)->Option<Session> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    let s=Session {path:buffer_path(base,name),doc:blank()}
+    if !load(mut s).ok || s.disk.is_none() { return .None }
+    .Some(move s)
+}
+
+/// Follow a renamed note by its ID. The remembered name is tried first.
+priv fn pga_find(base:str,name:str,uid:str)->str needs { std.sys.Fs } {
+    let names:Vec<str> = [name.clone()]
+    for other in buffer_names(base) { if other!=name { names.push(other.clone()) } }
+    for item in names {
+        let path=buffer_path(base,item)
+        let raw=std.sys.Fs.read_text(path) ?? continue
+        if !raw.contains(uid) { continue }
+        let s=Session {path:move path,doc:blank()}
+        if read_snapshot(mut s).ok && s.doc.uid==.Some(uid.clone()) { return item.clone() }
+    }
+    ""
+}
+
+priv fn pga_free(base:str,wanted:str)->str needs { std.sys.Fs } {
+    if library_destination_problem(base,wanted).is_empty() { return wanted.clone() }
+    for i in 2..1000 {
+        let name="$wanted $i"
+        if library_destination_problem(base,name).is_empty() { return name }
+    }
+    ""
+}
+
+/// Save a changed document, or put everything back. `step` is what this note
+/// does for the move: 0 lets blocks go, 1 takes them back, 2 is the other note.
+/// The other note can't step back alone without making or losing copies, so its
+/// history starts over.
+priv fn pga_commit(mut x:Session,before:Document,j:GatherJournal,step:u8)->str needs { std.sys.Fs } {
+    let past=x.history.clone()
+    let dirty=x.dirty
+    if step==0 {
+        let _=record_document(mut x.history,before,x.doc)
+        if claim_change(mut x.history,past.generation,pga_owner(j.note_uid)) {
+            let last=x.history.undo.len()-1
+            x.history.undo[last].project_move=.Some(j.note_uid.clone())
+        }
+    } else if step==1 { pga_unwind(mut x.history,j,x.doc,true) }
+    else { clear_history(mut x.history) }
+    x.dirty=true
+    let r=save(mut x)
+    if r.ok { return "" }
+    let next=x.history.generation+1
+    x.doc=before.clone()
+    x.history=move past
+    x.history.generation=next
+    x.dirty=dirty
+    if r.error.is_empty() { "The note could not be saved." } else { r.error }
+}
+
+/// Add what the target lacks. Nothing already there is replaced.
+priv fn pga_add(mut to:Session,j:GatherJournal,undoing:bool)->str needs { Mac,std.sys.Fs } {
+    let before=to.doc.clone()
+    for b in j.blocks { pga_put(mut to.doc,j.order,b) }
+    if undoing && !j.spare.is_empty() && to.doc.blocks.len()>1 && ag_index(to.doc,j.spare) is .Some(i) {
+        if to.doc.blocks[i].text.is_empty() && to.doc.blocks[i].alias.is_none() { let _=to.doc.blocks.try_remove(i) }
+    }
+    if to.doc.blocks.len()==before.blocks.len() && same_blocks(to.doc.blocks,before.blocks) {
+        if undoing { pga_unwind(mut to.history,j,to.doc,false) }
+        return ""
+    }
+    // Bring the old arrangement back unless it was changed since.
+    if undoing && j.tiles.is_some() && to.doc.tiles==j.arranged { to.doc.tiles=j.tiles.clone() }
+    pga_retile(mut to.doc)
+    pga_commit(mut to,before,j,if undoing { 1 } else { 2 })
+}
+
+/// Read the file again. Copies are only removed once these are on disk.
+priv fn pga_landed(base:str,name:str,blocks:Vec<Block>)->bool needs { std.sys.Fs } {
+    let path=buffer_path(base,name)
+    if !pga_sync(path) { return false }
+    let s=Session {path:move path,doc:blank()}
+    if !read_snapshot(mut s).ok || s.disk.is_none() { return false }
+    for b in blocks {
+        if ag_index(s.doc,b.uid ?? "") is .Some(i) && pga_alike(s.doc.blocks[i],b) { continue }
+        let found=for x in s.doc.blocks { if pga_alike(x,b) { break true } } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// A new move knows its note doesn't exist yet, so nothing is searched.
+priv fn pga_make(base:str,mut j:GatherJournal)->str needs { Mac,std.sys.Fs } {
+    let name=pga_free(base,j.note)
+    if name.is_empty() { return "There is no free name for the new note." }
+    if name!=j.note {
+        j.note=move name
+        if !pga_write(base,j) { return "The recovery record could not be written." }
+    }
+    let error=create_buffer(base,j.note,Document {uid:.Some(j.note_uid.clone()),blocks:j.blocks.clone()})
+    if !error.is_empty() { return error }
+    if pga_landed(base,j.note,j.blocks) { "" } else { "The new note could not be checked." }
+}
+
+/// First half of a move, whether or not an earlier try already got there.
+priv fn pga_deliver(base:str,mut j:GatherJournal)->str needs { Mac,std.sys.Fs } {
+    let at=pga_find(base,j.note,j.note_uid)
+    if at.is_empty() { return pga_make(base,mut j) }
+    j.note=move at
+    let .Some(to)=pga_open(base,j.note) else { return "${j.note} could not be opened." }
+    let error=pga_add(mut to,j,false)
+    if !error.is_empty() { return error }
+    if pga_landed(base,j.note,j.blocks) { "" } else { "The new note could not be checked." }
+}
+
+/// Second half: the original lets go of identical copies. `left` counts blocks
+/// that were edited in the meantime and stay in both notes.
+priv fn pga_take(mut from:Session,mut j:GatherJournal,mut left:u64)->str needs { std.sys.Fs } {
+    let (kept,edited)=pga_remaining(from.doc,j.blocks)
+    left=edited
+    if kept.len()==from.doc.blocks.len() { return "" }
+    if kept.is_empty() { kept.push(Block {uid:.Some(j.spare.clone()),lang:"Text",text:""}) }
+    let before=from.doc.clone()
+    from.doc.blocks=move kept
+    pga_retile(mut from.doc)
+    j.arranged=from.doc.tiles.clone()
+    pga_commit(mut from,before,j,0)
+}
+
+/// Forget the text once it is safely in one place. Only signatures remain.
+priv fn pga_seal(base:str,mut j:GatherJournal) needs { std.sys.Fs } {
+    j.stage="moved"
+    j.seen=[]
+    for b in j.blocks { j.seen.push(GatherSeen {uid:b.uid.clone() ?? "",sig:pga_sig(b)}) }
+    j.blocks=[]
+    if !pga_write(base,j) { let _=pga_drop(base,j.note_uid) }
+}
+
+/// Nothing left the original, so an untouched new note is only a spare copy.
+priv fn pga_rollback(base:str,j:GatherJournal)->bool needs { std.sys.Fs } {
+    let from=Session {path:buffer_path(base,j.origin),doc:blank()}
+    if !read_snapshot(mut from).ok || from.disk.is_none() { return false }
+    for b in j.blocks {
+        let .Some(i)=ag_index(from.doc,b.uid ?? "") else { return false }
+        if !same_block(from.doc.blocks[i],b) { return false }
+    }
+    let at=pga_find(base,j.note,j.note_uid)
+    if !at.is_empty() {
+        let to=Session {path:buffer_path(base,at),doc:blank()}
+        if !read_snapshot(mut to).ok || !same_blocks(to.doc.blocks,j.blocks) { return false }
+        std.sys.Fs.remove(to.path) ?? return false
+    }
+    pga_drop(base,j.note_uid)
+}
+
+/// Last half of an undo. A note left with nothing in it goes to Recently
+/// Deleted, and its name comes back so its tab can be closed.
+priv fn pga_empty(base:str,j:GatherJournal,mut gone:str)->str needs { std.sys.Fs } {
+    let at=pga_find(base,j.note,j.note_uid)
+    if at.is_empty() { return "" }
+    let .Some(from)=pga_open(base,at) else { return "$at could not be opened." }
+    let (kept,_)=pga_remaining(from.doc,j.blocks)
+    if kept.len()==from.doc.blocks.len() { return "" }
+    if kept.is_empty() {
+        let error=library_move_to_recovery(base,at)
+        if error.is_empty() { gone=move at }
+        return error
+    }
+    let before=from.doc.clone()
+    from.doc.blocks=move kept
+    pga_retile(mut from.doc)
+    pga_commit(mut from,before,j,2)
+}
+
+// ---- Project list ---------------------------------------------------------
+
+priv fn pga_refs(mut d:Desk,id:str,note:str,uid:str,blocks:Vec<Block>)->bool needs { std.sys.Fs } {
+    let .Some(p)=proj_index(d,id) else { return false }
+    for b in blocks {
+        let key=b.uid.clone() ?? ""
+        let known=for r in d.projects.book.items[p].refs { if r.uid==uid && r.block==key { break true } } else { false }
+        if !known { d.projects.book.items[p].refs.push(ProjectRef {note:note.clone(),uid:uid.clone(),block:move key,label:pga_label(b)}) }
+    }
+    if proj_write(mut d) { return true }
+    d.projects.dirty=true
+    false
+}
+
+priv fn pga_unref(mut d:Desk,j:GatherJournal) needs { std.sys.Fs } {
+    let .Some(p)=proj_index(d,j.project) else { return }
+    let kept:Vec<ProjectRef> = []
+    for r in d.projects.book.items[p].refs {
+        let moved=r.uid==j.note_uid && for b in j.blocks { if b.uid==.Some(r.block.clone()) { break true } } else { false }
+        if !moved { kept.push(r.clone()) }
+    }
+    if kept.len()==d.projects.book.items[p].refs.len() { return }
+    d.projects.book.items[p].refs=move kept
+    if !proj_write(mut d) { d.projects.dirty=true }
+}
+
+/// Take back a project that was made for a move that did not happen.
+priv fn pga_unmake(mut d:Desk,id:str,made:bool) needs { std.sys.Fs } {
+    let .Some(i)=proj_index(d,id) else { return }
+    let .Some(p)=d.projects.book.items.try_remove(i) else { return }
+    if !proj_write(mut d) { d.projects.dirty=true }
+    if made { let _=library_delete_folder(d.base,p.folder) }
+    proj_invalidate(mut d)
+}
+
+// ---- Actions without dialogs ----------------------------------------------
+
+/// Give the chosen blocks stable IDs and get them on disk.
+priv fn pga_ready(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    if !flush(mut d,mut s) { return false }
+    if ag_assign(mut s.doc) || s.disk.is_none() { s.dirty=true }
+    flush(mut d,mut s) && s.disk.is_some()
+}
+
+priv fn pga_blocks(doc:Document,picked:Vec<u64>)->Vec<Block> {
+    let out:Vec<Block> = []
+    for i in 0..doc.blocks.len() { if picked.contains(i) { out.push(doc.blocks[i].clone()) } }
+    move out
+}
+
+/// Returns an explanation, or nothing after success. `id` is the new project.
+priv fn pga_link(mut d:Desk,mut s:Session,folder:str,picked:Vec<u64>,mut id:str)->str needs { Mac,std.sys.Fs } {
+    if !pga_ready(mut d,mut s) { return "Save ${d.name} first. Nothing was linked." }
+    let blocks=pga_blocks(s.doc,picked)
+    if blocks.is_empty() { return "Choose at least one block." }
+    let made=!library_folder_occupied(d.base,folder)
+    id=proj_create(mut d,mut s,folder)
+    if id.is_empty() { return "The project could not be created. Nothing was linked." }
+    let name=d.name.clone()
+    if !pga_refs(mut d,id,name,s.doc.uid.clone() ?? "",blocks) {
+        pga_unmake(mut d,id,made)
+        id=""
+        return "The project list could not be saved. Nothing was linked."
+    }
+    reload_buffers(mut d)
+    ""
+}
+
+priv fn pga_move(mut d:Desk,mut s:Session,folder:str,picked:Vec<u64>,mut id:str)->str needs { Mac,std.sys.Fs } {
+    if !pga_ready(mut d,mut s) { return "Save ${d.name} first. Nothing was moved." }
+    // One move at a time. An unfinished one still holds someone's blocks.
+    let (state,old)=pga_read(d.base)
+    if state==2 { return "The record of an earlier move can’t be read, so nothing was moved. It is kept at\n${pga_path(d.base)}" }
+    if state==1 && old.stage!="moved" { return "An earlier move isn’t finished. Reopen Scratch to finish it, then try again." }
+    let j=GatherJournal {stage:"moving",origin:d.name.clone(),origin_uid:s.doc.uid.clone() ?? "",note_uid:"d_${ag_uuid()}",
+        spare:"b_${ag_uuid()}",tiles:s.doc.tiles.clone(),blocks:pga_blocks(s.doc,picked)}
+    if j.blocks.is_empty() { return "Choose at least one block." }
+    for b in s.doc.blocks { j.order.push(b.uid.clone() ?? "") }
+    let made=!library_folder_occupied(d.base,folder)
+    id=proj_create(mut d,mut s,folder)
+    if id.is_empty() { return "The project could not be created. Nothing was moved." }
+    j.project=id.clone()
+    j.note=pga_free(d.base,"$folder/Notes")
+    if j.note.is_empty() || !pga_write(d.base,j) {
+        // A record without its move would block the next one.
+        let _=pga_drop(d.base,j.note_uid)
+        pga_unmake(mut d,id,made)
+        id=""
+        return "The recovery record could not be written. Nothing was moved."
+    }
+    let left=0u64
+    let error=pga_make(d.base,mut j)
+    if error.is_empty() { error=pga_take(mut s,mut j,mut left) }
+    if !error.is_empty() {
+        if pga_rollback(d.base,j) {
+            pga_unmake(mut d,id,made)
+            id=""
+            reload_buffers(mut d)
+            return "$error Nothing was moved."
+        }
+        reload_buffers(mut d)
+        return "$error Your blocks are safe. Scratch will finish the move the next time it opens."
+    }
+    let listed=pga_refs(mut d,id,j.note,j.note_uid,j.blocks)
+    pga_seal(d.base,mut j)
+    reload_buffers(mut d)
+    reset_views(mut d,s.doc,std.num.min(d.active,s.doc.blocks.len()-1),0)
+    position(d)
+    if !listed { status(d,"Moved, but the project list could not be saved") }
+    ""
+}
+
+/// Finish whatever was under way when Scratch last stopped. Safe to repeat.
+priv fn proj_recover(mut d:Desk) needs { Mac,std.sys.Fs } {
+    let (state,j)=pga_read(d.base)
+    if state==2 { status(d,"The record of an earlier project move can’t be read. Your notes are unchanged."); return }
+    if state==0 || j.stage=="moved" { return }
+    if !d.projects.loaded { proj_load(mut d) }
+    let origin=pga_find(d.base,j.origin,j.origin_uid)
+    if !origin.is_empty() { j.origin=origin.clone() }
+    let count=pga_count(j.blocks.len())
+    if j.stage=="moving" {
+        let error=pga_deliver(d.base,mut j)
+        let left=0u64
+        if error.is_empty() && !origin.is_empty() {
+            if pga_open(d.base,origin) is .Some(from) {
+                let held=move from
+                error=pga_take(mut held,mut j,mut left)
+            } else { error="$origin could not be opened." }
+        }
+        if !error.is_empty() { reload_buffers(mut d); status(d,"A project move is unfinished · $error"); return }
+        let _=pga_refs(mut d,j.project,j.note,j.note_uid,j.blocks)
+        pga_seal(d.base,mut j)
+        reload_buffers(mut d)
+        status(d,if left>0 { "Finished moving to ${j.note} · ${pga_count(left)} edited since, kept in both notes" } else { "Finished moving $count to ${j.note}" })
+        return
+    }
+    let error=if origin.is_empty() { "The original note is missing." } else { "" }
+    let gone=""
+    if error.is_empty() {
+        if pga_open(d.base,origin) is .Some(to) {
+            let held=move to
+            error=pga_reverse(d.base,mut held,j,mut gone)
+        } else { error="$origin could not be opened." }
+    }
+    if !error.is_empty() { status(d,"Undoing a project move is unfinished · $error"); return }
+    pga_unref(mut d,j)
+    let _=pga_drop(d.base,j.note_uid)
+    reload_buffers(mut d)
+    status(d,"Finished moving $count back to $origin")
+}
+
+/// Recover at startup. The Scratchpad is already loaded by then, so read it
+/// again if finishing a move changed its file.
+priv fn proj_recover_start(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    proj_recover(mut d)
+    if s.dirty || !disk_changed(s) { return }
+    let next=Session {path:s.path.clone(),doc:blank()}
+    if load(mut next).ok && next.disk.is_some() { s=move next }
+}
+
+/// The note a project lists for one of these blocks, if it still has it. Other
+/// commands, such as archiving, copy blocks on purpose and undo normally.
+priv fn pga_holder(d:Desk,here:str,ids:Vec<str>)->str needs { std.sys.Fs } {
+    for p in d.projects.book.items {
+        for r in p.refs {
+            if r.uid==here || !ids.contains(r.block) { continue }
+            let at=pga_find(d.base,r.note,r.uid)
+            if pga_open(d.base,at) is .Some(x) && ag_index(x.doc,r.block).is_some() { return at }
+        }
+    }
+    ""
+}
+
+priv fn pga_tracked(c:Change)->bool {
+    pga_owned(c.owner) || (c.project_move is .Some(id) && !id.is_empty())
+}
+
+/// Undo the next step if it is a move. 0 it isn't, so local history can go on.
+/// 1 the blocks are back. 2 nothing changed and the status says why. Without
+/// `ask` nothing waits for an answer.
+priv fn pga_step_back(mut d:Desk,mut s:Session,ask:bool)->u8 needs { Mac,std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    let n=s.history.undo.len()
+    if n==0 { return 0 }
+    let owned=pga_tracked(s.history.undo[n-1])
+    if !owned && (s.history.undo[n-1].project_move.is_some() || s.history.undo[n-1].owner!=0) { return 0 }
+    let ids=pga_shed(s.history.undo[n-1])
+    if !owned && ids.is_empty() { return 0 }
+    let (state,items)=pga_load(d.base)
+    let uid=""
+    for j in items {
+        if s.doc.uid==.Some(j.origin_uid.clone()) && pga_made(j,s.history.undo[n-1]) { uid=j.note_uid.clone() }
+    }
+    if !uid.is_empty() { return if pga_undo_move(mut d,mut s,uid,ask) { 1 } else { 2 } }
+    if !owned {
+        let at=if library_base_ok(d.base) { pga_holder(d,s.doc.uid ?? "",ids) } else { "" }
+        if at.is_empty() { return 0 }
+        status(d,"Undo stopped · these blocks are in $at and the record of that move is gone")
+        return 2
+    }
+    status(d,if state==2 { "Undo stopped · the record of this project move can’t be read" } else { "Undo stopped · the record of this project move is gone. Copy the blocks back from the project." })
+    2
+}
+
+/// Redo never takes blocks out of this note unless the other one has them all.
+/// True means it stopped and the status says why.
+priv fn pga_step_forward(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    let n=s.history.redo.len()
+    if n==0 || !pga_tracked(s.history.redo[n-1]) { return false }
+    let (_,items)=pga_load(d.base)
+    for j in items {
+        if s.doc.uid!=.Some(j.origin_uid.clone()) || j.stage!="moved" || !pga_made(j,s.history.redo[n-1]) { continue }
+        let at=pga_find(d.base,j.note,j.note_uid)
+        if pga_open(d.base,at) is .Some(to) {
+            let back=pga_back(to.doc,j)
+            if back.edited==0 && back.missing==0 { return false }
+        }
+    }
+    status(d,"Redo stopped · the project no longer has the blocks from this move")
+    true
+}
+
+/// Undo right after a move takes the blocks back out of the project too. Text
+/// history alone would leave a second copy there. False means it wasn't a move.
+priv fn proj_undo_key(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    if get(d.search,c"currentEditor")!=0 || find_typing(d)!=0 { return false }
+    pga_step_back(mut d,mut s,true)!=0
+}
+
+/// The same for Redo. False lets the caller redo as usual.
+priv fn proj_redo_key(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    if get(d.search,c"currentEditor")!=0 || find_typing(d)!=0 { return false }
+    pga_step_forward(mut d,mut s)
+}
+
+priv fn pga_reverse(base:str,mut to:Session,j:GatherJournal,mut gone:str)->str needs { Mac,std.sys.Fs } {
+    let error=pga_add(mut to,j,true)
+    if !error.is_empty() { return error }
+    if !pga_landed(base,j.origin,j.blocks) { return "${j.origin} could not be checked." }
+    pga_empty(base,j,mut gone)
+}
+
+/// A step that failed while Scratch was open gets another try first.
+priv fn pga_settle(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    let (state,j)=pga_read(d.base)
+    if state!=1 || j.stage=="moved" { return state!=2 }
+    if !flush(mut d,mut s) { return false }
+    if s.doc.uid==.Some(j.note_uid.clone()) && !switch_to(mut d,mut s,"Scratchpad") { return false }
+    proj_recover(mut d)
+    check_external(mut d,mut s)
+    let (after,now)=pga_read(d.base)
+    // Reloading recorded the returned blocks as a step of their own.
+    let undone=j.stage=="undoing" && after!=2 && !(after==1 && now.note_uid==j.note_uid)
+    if undone && s.doc.uid==.Some(j.origin_uid.clone()) && !disk_changed(s) { pga_unwind(mut s.history,j,s.doc,true) }
+    after==0 || (after==1 && now.stage=="moved")
+}
+
+priv fn pga_review(back:GatherBack,j:GatherJournal,origin:str)->bool needs { Mac } {
+    let parts:Vec<str> = []
+    if back.edited>0 { parts.push("${pga_count(back.edited)} changed since the move. The current version goes back, with your edits.") }
+    if back.missing>0 { parts.push("${pga_count(back.missing)} ${if back.missing==1 { "is" } else { "are" }} no longer in ${j.note} and won’t be restored.") }
+    get(workspace_alert("Move ${pga_count(back.blocks.len())} back to $origin?",std.text.join(parts,"\n\n"),["Move Back","Cancel"]),c"runModal")==1000
+}
+
+priv fn proj_undo_move(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    pga_undo(mut d,mut s,true)
+}
+
+/// Without `ask`, a move whose blocks were edited since is left alone.
+priv fn pga_undo(mut d:Desk,mut s:Session,ask:bool)->bool needs { Mac,std.sys.Fs } {
+    pga_undo_move(mut d,mut s,"",ask)
+}
+
+/// `uid` is the note a move made. Empty means the latest move.
+priv fn pga_undo_move(mut d:Desk,mut s:Session,uid:str,ask:bool)->bool needs { Mac,std.sys.Fs } {
+    let (_,open)=pga_read(d.base)
+    if !pga_settle(mut d,mut s) { status(d,"The last project move could not be read or finished. Your notes are unchanged."); return false }
+    let (state,items)=pga_load(d.base)
+    // An undo that had stopped halfway was finished just now.
+    if open.stage=="undoing" && (uid.is_empty() || uid==open.note_uid) { return true }
+    if state==0 { status(d,"No project move to undo"); return false }
+    let k=for i in 0..items.len() { if items[i].note_uid==uid { break i } } else { items.len() }
+    if uid.is_empty() { k=items.len()-1 }
+    if k>=items.len() { status(d,"The record of this project move is gone. Your notes are unchanged."); return false }
+    let j=items[k].clone()
+    for i in k+1..items.len() {
+        if items[i].origin_uid==j.note_uid { status(d,"Blocks moved on from ${j.note} to ${items[i].note}. Choose Undo Project Move for that first."); return false }
+    }
+    if !flush(mut d,mut s) { return false }
+    let note=pga_find(d.base,j.note,j.note_uid)
+    let origin=pga_find(d.base,j.origin,j.origin_uid)
+    if note.is_empty() || origin.is_empty() {
+        status(d,if note.is_empty() { "${j.note} is no longer in the library" } else { "${j.origin} is no longer in the library" })
+        return false
+    }
+    j.note=note.clone()
+    j.origin=origin.clone()
+    let .Some(seen)=pga_open(d.base,note) else { status(d,"$note could not be opened"); return false }
+    let back=pga_back(seen.doc,j)
+    if back.blocks.is_empty() { status(d,"The moved blocks are no longer in $note"); return false }
+    if back.edited>0 || back.missing>0 {
+        if !ask { status(d,"The moved blocks changed since. Choose Undo Project Move in Scratch to review them."); return false }
+        if !pga_review(back,j,origin) { return false }
+        if !flush(mut d,mut s) { return false }
+    }
+    // The emptied note may be the open one. Leave it first.
+    if d.name==note && !proj_visit(mut d,mut s,origin) { return false }
+    let .Some(now)=pga_open(d.base,note) else { status(d,"$note could not be opened"); return false }
+    if ag_revision(now.doc)!=ag_revision(seen.doc) { status(d,"$note changed in the meantime. Try again."); return false }
+    let keep=j.clone()
+    j.stage="undoing"
+    j.blocks=back.blocks.clone()
+    if !pga_write(d.base,j) {
+        let _=pga_write(d.base,keep)
+        status(d,"The recovery record could not be written. Nothing was moved.")
+        return false
+    }
+    let gone=""
+    let error=""
+    if d.name==origin { error=pga_reverse(d.base,mut s,j,mut gone) }
+    else if pga_open(d.base,origin) is .Some(to) {
+        let held=move to
+        error=pga_reverse(d.base,mut held,j,mut gone)
+    } else { error="$origin could not be opened." }
+    if !error.is_empty() {
+        if d.name==origin { reset_views(mut d,s.doc,std.num.min(d.active,s.doc.blocks.len()-1),0) }
+        status(d,"$error Your blocks are safe. Choose Undo Project Move to try again.")
+        return false
+    }
+    proj_activity_saw(mut d,origin)
+    if gone.is_empty() { proj_activity_saw(mut d,note) }
+    pga_unref(mut d,j)
+    let _=pga_drop(d.base,j.note_uid)
+    if !gone.is_empty() {
+        if tab_index(d,gone) is .Some(i) { let _=remove_tab(mut d,i,false) }
+        change_bookmark(mut d.outline,gone,"")
+        tree_save(d)
+    }
+    reload_buffers(mut d)
+    proj_invalidate(mut d)
+    if d.name==origin {
+        let at=ag_index(s.doc,j.blocks[0].uid ?? "") ?? 0
+        reset_views(mut d,s.doc,at,0)
+        position(d)
+    }
+    status(d,"Moved ${pga_count(j.blocks.len())} back to $origin")
+    true
+}
+
+// ---- Dialog ---------------------------------------------------------------
+
+priv struct GatherPanel {
+    panel:u64
+    field:u64
+    table:u64
+    rows:u64            // NSArrayController behind the table.
+    detail:u64
+    link:u64
+    accept:u64
+    about:str = ""
+}
+
+/// Blocks touched by the selection, or the one with the cursor.
+priv fn pga_picked(d:Desk,doc:Document)->Vec<u64> {
+    let out:Vec<u64> = []
+    if d.multi.active {
+        for r in d.multi.ranges { if r.block<doc.blocks.len() && !out.contains(r.block) { out.push(r.block) } }
+    }
+    if out.is_empty() && d.active<doc.blocks.len() { out.push(d.active) }
+    out.sort()
+    out
+}
+
+priv fn pga_bind(view:u64,name:str,to:u64,path:str) needs { Mac } {
+    Mac.observe(view,Mac.sel(c"bind:toObject:withKeyPath:options:"),ns(name),to,ns(path),0)
+}
+
+priv fn pga_column(table:u64,rows:u64,key:str,width:f64,cell:u64) needs { Mac } {
+    let column=Mac.one(get(Mac.cls(c"NSTableColumn"),c"alloc"),Mac.sel(c"initWithIdentifier:"),ns(key))
+    Mac.scalar(column,Mac.sel(c"setWidth:"),width)
+    set(column,c"setEditable:",0)
+    set(column,c"setDataCell:",cell)
+    set(table,c"addTableColumn:",column)
+    pga_bind(column,"value",rows,"arrangedObjects.$key")
+    call(column,c"release")
+}
+
+/// Bindings give a real table without a data source: arrows, Shift and Command
+/// clicks, Select All and VoiceOver work as they do everywhere else.
+priv fn pga_table(root:u64,doc:Document,picked:Vec<u64>,name:str,y:f64,w:f64,h:f64)->(u64,u64) needs { Mac } {
+    let list=make(c"NSMutableArray")
+    let icons:Map<str,u64> = Map.new()
+    for b in doc.blocks {
+        let row=make(c"NSMutableDictionary")
+        if !icons.contains(b.lang) { icons.insert(b.lang.clone(),symbol(lang_icon(b.lang),b.lang)) }
+        Mac.two(row,Mac.sel(c"setObject:forKey:"),icons.lookup(b.lang) ?? 0,ns("icon"))
+        Mac.two(row,Mac.sel(c"setObject:forKey:"),ns(pga_label(b)),ns("title"))
+        Mac.two(row,Mac.sel(c"setObject:forKey:"),ns(b.lang),ns("language"))
+        set(list,c"addObject:",row)
+    }
+    let rows=make(c"NSArrayController")
+    set(rows,c"setAvoidsEmptySelection:",0)
+    set(rows,c"setSelectsInsertedObjects:",0)
+    set(rows,c"setContent:",list)
+    let scroll=make(c"NSScrollView")
+    set(scroll,c"setHasVerticalScroller:",1)
+    set(scroll,c"setAutohidesScrollers:",1)
+    set(scroll,c"setBorderType:",0)
+    set(scroll,c"setDrawsBackground:",0)
+    frame(scroll,22.0,y,w,h)
+    attach(root,scroll)
+    let table=make(c"NSTableView")
+    set(table,c"setStyle:",4)
+    set(table,c"setHeaderView:",0)
+    set(table,c"setBackgroundColor:",ink(c"clearColor"))
+    set(table,c"setAllowsMultipleSelection:",1)
+    set(table,c"setAllowsEmptySelection:",1)
+    set(table,c"setAllowsColumnReordering:",0)
+    set(table,c"setAllowsColumnResizing:",0)
+    set(table,c"setFocusRingType:",1)
+    // Text cells draw from the top. Spacing around a line-high row centers them.
+    Mac.scalar(table,Mac.sel(c"setRowHeight:"),PGA_LINE)
+    Mac.size(table,Mac.sel(c"setIntercellSpacing:"),8.0,PGA_ROW-PGA_LINE)
+    set(table,c"setAccessibilityLabel:",ns("Blocks in $name"))
+    let glyph=make(c"NSImageCell")
+    set(glyph,c"setImageScaling:",0)
+    let title=make(c"NSTextFieldCell")
+    set(title,c"setFont:",font(13.0,0.0))
+    set(title,c"setTextColor:",ins_text(dark()))
+    set(title,c"setLineBreakMode:",4)
+    let language=make(c"NSTextFieldCell")
+    set(language,c"setFont:",font(13.0,0.0))
+    set(language,c"setTextColor:",ins_muted(dark()))
+    set(language,c"setAlignment:",2)
+    pga_column(table,rows,"icon",20.0,glyph)
+    pga_column(table,rows,"title",w-122.0,title)
+    pga_column(table,rows,"language",76.0,language)
+    set(scroll,c"setDocumentView:",table)
+    let chosen=make(c"NSMutableIndexSet")
+    for i in picked { set(chosen,c"addIndex:",i) }
+    let _=Mac.one(rows,Mac.sel(c"setSelectionIndexes:"),chosen)
+    if !picked.is_empty() { set(table,c"scrollRowToVisible:",picked[0]) }
+    (table,rows)
+}
+
+/// Return moves, Command L links and Escape cancels. Move and Link are only
+/// available while something is chosen.
+priv fn pga_panel(doc:Document,name:str,picked:Vec<u64>)->GatherPanel needs { Mac } {
+    let w=440.0
+    let night=dark()
+    let list_h=std.num.clamp(doc.blocks.len().to_f64()*PGA_ROW,PGA_ROW*3.0,PGA_ROW*9.0)
+    let h=list_h+230.0
+    let panel=Mac.init_window(get(Mac.cls(c"NSPanel"),c"alloc"),Mac.sel(c"initWithContentRect:styleMask:backing:defer:"),0.0,0.0,w,h,32769,2,false)
+    set(panel,c"setReleasedWhenClosed:",0)
+    set(panel,c"setHidesOnDeactivate:",0)
+    set(panel,c"setTitle:",ns("Create Project from Blocks"))
+    set(panel,c"setTitleVisibility:",1)
+    set(panel,c"setTitlebarAppearsTransparent:",1)
+    set(panel,c"setMovableByWindowBackground:",1)
+    set(panel,c"setBackgroundColor:",ins_paper(night))
+    let root=get(panel,c"contentView")
+    background(root,ins_paper(night),0.0)
+    let title=label(root,"Create Project from Blocks")
+    set(title,c"setFont:",page_face())
+    set(title,c"setTextColor:",ins_text(night))
+    frame(title,22.0,h-41.0,w-44.0,22.0)
+    let field=lens_field(root,"","Project name",22.0,h-82.0,w-44.0,28.0,false)
+    set(field,c"setAccessibilityLabel:",ns("Project name"))
+    set(field,c"setBezelStyle:",1)
+    set(field,c"setUsesSingleLineMode:",1)
+    let heading=label(root,"Blocks in $name")
+    set(heading,c"setFont:",section_face())
+    set(heading,c"setTextColor:",ins_text(night))
+    set(heading,c"setLineBreakMode:",5)
+    frame(heading,22.0,h-112.0,w-140.0,17.0)
+    let count=label(root,"")
+    set(count,c"setAlignment:",2)
+    set(count,c"setFont:",caption_face())
+    set(count,c"setTextColor:",ins_muted(night))
+    frame(count,w-112.0,h-112.0,90.0,17.0)
+    let well=flat_box(root)
+    frame(well,14.0,h-124.0-list_h,w-28.0,list_h+8.0)
+    Mac.scalar(well,Mac.sel(c"setCornerRadius:"),8.0)
+    set(well,c"setFillColor:",tint(ins_text(night),0.045))
+    let (table,rows)=pga_table(root,doc,picked,name,h-120.0-list_h,w-44.0,list_h)
+    let options=make(c"NSMutableDictionary")
+    Mac.two(options,Mac.sel(c"setObject:forKey:"),ns("%{value1}@ selected"),ns("NSDisplayPattern"))
+    Mac.observe(count,Mac.sel(c"bind:toObject:withKeyPath:options:"),ns("displayPatternValue1"),rows,ns("selectedObjects.@count"),options)
+    let about="Move puts these blocks in a new note in the project.\nLink leaves them in ${lens_clip(leaf_name(name),28)} and refers to them from the project."
+    let detail=label(root,about)
+    set(detail,c"setUsesSingleLineMode:",0)
+    set(detail,c"setLineBreakMode:",0)
+    set(detail,c"setMaximumNumberOfLines:",2)
+    set(detail,c"setFont:",caption_face())
+    set(detail,c"setTextColor:",ins_muted(night))
+    frame(detail,22.0,62.0,w-44.0,34.0)
+    let app=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+    let cancel=button(root,"Cancel","Cancel  esc")
+    set(cancel,c"setTag:",NAME_CANCEL)
+    set(cancel,c"setKeyEquivalent:",ns("\u{1b}"))
+    frame(cancel,w-322.0,15.0,94.0,32.0)
+    let link=button(root,"Link","Keep the blocks in $name  ⌘L")
+    set(link,c"setTarget:",app)
+    set(link,c"setAction:",Mac.sel(c"stopModal"))
+    set(link,c"setKeyEquivalent:",ns("l"))
+    set(link,c"setKeyEquivalentModifierMask:",MOD_CMD)
+    frame(link,w-220.0,15.0,94.0,32.0)
+    let accept=button(root,"Move","Move the blocks to the project  ↩")
+    set(accept,c"setTag:",NAME_ACCEPT)
+    set(accept,c"setKeyEquivalent:",ns("\r"))
+    frame(accept,w-118.0,15.0,96.0,32.0)
+    for view in [cancel,link] { studio_secondary(view,night) }
+    studio_primary(accept,night)
+    for view in [link,accept] { pga_bind(view,"enabled",rows,"selectedObjects.@count") }
+    set(panel,c"setDefaultButtonCell:",get(accept,c"cell"))
+    set(panel,c"setInitialFirstResponder:",field)
+    set(field,c"setNextKeyView:",table)
+    set(table,c"setNextKeyView:",cancel)
+    set(cancel,c"setNextKeyView:",link)
+    set(link,c"setNextKeyView:",accept)
+    set(accept,c"setNextKeyView:",field)
+    GatherPanel {panel,field,table,rows,detail,link,accept,about}
+}
+
+priv fn pga_checked(p:GatherPanel,total:u64)->Vec<u64> needs { Mac } {
+    let out:Vec<u64> = []
+    let chosen=get(p.rows,c"selectionIndexes")
+    for i in 0..total { if Mac.one(chosen,Mac.sel(c"containsIndex:"),i)&1==1 { out.push(i) } }
+    out
+}
+
+/// Say what to fix in place of the explanation and put the cursor there.
+priv fn pga_tell(p:GatherPanel,problem:str) needs { Mac } {
+    set(p.detail,c"setStringValue:",ns(if problem.is_empty() { p.about.clone() } else { problem.clone() }))
+    set(p.detail,c"setTextColor:",if problem.is_empty() { ins_muted(dark()) } else { ins_text(dark()) })
+}
+
+priv fn pga_close(p:GatherPanel) needs { Mac } {
+    set(p.panel,c"orderOut:",0)
+    call(p.panel,c"close")
+    call(p.panel,c"release")
+}
+
+priv fn pga_problem(d:Desk,folder:str,picked:Vec<u64>)->str {
+    if picked.is_empty() { return "Choose at least one block." }
+    if folder.is_empty() { return "Name the project." }
+    if !proj_path_ok(folder) { return "That name can’t be used for a folder." }
+    let path=std.text.ascii_lower_str(folder)
+    for p in d.projects.book.items {
+        let other=std.text.ascii_lower_str(p.folder)
+        if other==path { return "${p.folder} is already a project${if p.archived { " in the archive" } else { "" }}. Choose another name." }
+        if proj_contains(other,path) || proj_contains(path,other) { return "Projects can’t be nested. ${p.folder} is already a project." }
+    }
+    ""
+}
+
+/// 0 cancel, 1 move, 2 link.
+priv fn pga_broken(list:Vec<str>,name:str)->u64 needs { Mac } {
+    let text=std.text.join(list.slice(0,std.num.min(list.len(),PGA_SHOWN)),"\n")
+    if list.len()>PGA_SHOWN { text.push("\nand ${list.len()-PGA_SHOWN} more.") }
+    text.push("\n\nNames only work inside one note. Link keeps these blocks in $name, so everything still calculates.")
+    let code=get(workspace_alert("Moving these blocks breaks ${if list.len()==1 { "a reference" } else { "${list.len()} references" }}",text,["Link Instead","Move Anyway","Cancel"]),c"runModal")
+    if code==1000 { 2 } else if code==1001 { 1 } else { 0 }
+}
+
+priv fn proj_gather(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    if d.projects.busy { return }
+    if !d.projects.loaded { proj_load(mut d) }
+    if d.projects.broken { alert("Projects unavailable","Check the .projects file beside your Scratchpad. No project settings have been overwritten."); return }
+    if !flush(mut d,mut s) { return }
+    let name=d.name.clone()
+    let seen=ag_revision(s.doc)
+    let folder=""
+    let act=0u64
+    let app=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+    let picked=pga_picked(d,s.doc)
+    let panel=pga_panel(s.doc,name,picked)
+    call(panel.panel,c"center")
+    set(panel.panel,c"makeKeyAndOrderFront:",0)
+    name_focus(panel.panel,panel.field)
+    // One panel throughout, so a correction keeps the list where it was.
+    loop {
+        let code=Mac.one(app,Mac.sel(c"runModalForWindow:"),panel.panel)
+        act=if code==PGA_MOVE { 1 } else if code==PGA_LINK { 2 } else { 0 }
+        if act==0 { break }
+        folder=name_value(panel.field).trim()
+        picked=pga_checked(panel,s.doc.blocks.len())
+        let problem=pga_problem(d,folder,picked)
+        pga_tell(panel,problem)
+        if !problem.is_empty() {
+            if picked.is_empty() { let _=Mac.one(panel.panel,Mac.sel(c"makeFirstResponder:"),panel.table) }
+            else { name_focus(panel.panel,panel.field) }
+            continue
+        }
+        if !library_folder_occupied(d.base,folder) { break }
+        if get(workspace_alert("Use the existing folder?","Everything in $folder stays there and becomes part of the project.",["Use Folder","Cancel"]),c"runModal")==1000 { break }
+        name_focus(panel.panel,panel.field)
+    }
+    pga_close(panel)
+    if act==0 { return }
+    if act==1 {
+        let list=pga_breaks(s.doc,picked)
+        if !list.is_empty() { act=pga_broken(list,name) }
+        if act==0 { return }
+    }
+    // Rows are positions. An agent may have edited the note while this was open.
+    sync_edit(mut d,mut s)
+    if d.name!=name || ag_revision(s.doc)!=seen { status(d,"$name changed while you were choosing. Nothing was moved."); return }
+    if act==1 && !pga_settle(mut d,mut s) { alert("An earlier move isn’t finished","Nothing was moved. The earlier record is kept at\n${pga_path(d.base)}"); return }
+    let id=""
+    let error=if act==1 { pga_move(mut d,mut s,folder,picked,mut id) } else { pga_link(mut d,mut s,folder,picked,mut id) }
+    if !error.is_empty() { alert(if act==1 { "Cannot move blocks" } else { "Cannot link blocks" },error); return }
+    if proj_open(mut d,mut s,id) { proj_sidebar_show(mut d,mut s) }
+    status(d,if act==1 { "Moved ${pga_count(picked.len())} to $folder" } else { "Linked ${pga_count(picked.len())} to $folder" })
+}

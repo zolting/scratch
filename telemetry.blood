@@ -1,0 +1,255 @@
+namespace scratch
+
+// Reporting into the open document. A report is not an edit someone would undo
+// one by one, so it adds no history entry and keeps redo. The entries already
+// there are carried forward, which keeps undo exact for everything else.
+
+/// Where a block sits on the other side of a move.
+priv fn tm_shift(pos:u64,from:u64,to:u64)->u64 {
+    if pos==from { return to }
+    if from<to && pos>from && pos<=to { return pos-1 }
+    if to<from && pos>=to && pos<from { return pos+1 }
+    pos
+}
+/// Carry new text through one entry, from the side that matches the document
+/// to the far side. Returns the block's place there, or MAX once an entry
+/// holds different text or no such block, since older entries follow from that.
+priv fn tm_carry(mut c:Change,pos:u64,uid:str,old:str,new:str,back:bool)->u64 {
+    let stop=std.u64.MAX
+    if c.kind==3 { return if back { tm_shift(pos,c.destination,c.index) } else { tm_shift(pos,c.index,c.destination) } }
+    if c.kind==0 {
+        if c.index!=pos { return pos }
+        let far=if back { replace_middle(old,c.prefix,c.suffix,c.inserted,c.removed) } else { replace_middle(old,c.prefix,c.suffix,c.removed,c.inserted) }
+        let .Some(text)=far else { return stop }
+        let (p,q)=common_affixes(text,new)
+        let theirs:str=text[p..text.len()-q].clone()
+        let ours:str=new[p..new.len()-q].clone()
+        c.prefix=p
+        c.suffix=q
+        c.bytes=HISTORY_ENTRY_OVERHEAD+theirs.len()+ours.len()
+        c.removed=if back { theirs.clone() } else { ours.clone() }
+        c.inserted=if back { move ours } else { move theirs }
+        return stop
+    }
+    if c.kind==2 {
+        for i in 0..c.replacements.len() {
+            if c.replacements[i].index!=pos { continue }
+            let near=if back { c.replacements[i].new.text.clone() } else { c.replacements[i].old.text.clone() }
+            let far=if back { c.replacements[i].old.text.clone() } else { c.replacements[i].new.text.clone() }
+            if near!=old { return stop }
+            let same=far==old
+            if back || same { c.replacements[i].new.text=new.clone(); c.bytes=c.bytes+new.len()-old.len() }
+            if !back || same { c.replacements[i].old.text=new.clone(); c.bytes=c.bytes+new.len()-old.len() }
+            return if same { pos } else { stop }
+        }
+        return pos
+    }
+    let near=if back { c.after.len() } else { c.before.len() }
+    let far=if back { c.before.len() } else { c.after.len() }
+    if pos<c.index { return pos }
+    if pos>=c.index+near { return pos-near+far }
+    let k=pos-c.index
+    if (if back { c.after[k].text!=old } else { c.before[k].text!=old }) { return stop }
+    if back { c.after[k].text=new.clone() } else { c.before[k].text=new.clone() }
+    c.bytes=c.bytes+new.len()-old.len()
+    for j in 0..far {
+        let id=if back { c.before[j].uid.clone() } else { c.after[j].uid.clone() }
+        // Snapshots from before the first agent connected have no IDs.
+        if id!=.Some(uid.clone()) && !(id.is_none() && near==far && j==k) { continue }
+        if (if back { c.before[j].text!=old } else { c.after[j].text!=old }) { return stop }
+        if back { c.before[j].text=new.clone() } else { c.after[j].text=new.clone() }
+        c.bytes=c.bytes+new.len()-old.len()
+        return c.index+j
+    }
+    stop
+}
+/// Replace a block's text as if it had always been there.
+priv fn tm_rebase(mut h:History,index:u64,uid:str,old:str,new:str) {
+    let pos=index
+    let k=h.undo.len()
+    while k>0 && pos!=std.u64.MAX { k-=1; pos=tm_carry(mut h.undo[k],pos,uid,old,new,true) }
+    pos=index
+    k=h.redo.len()
+    while k>0 && pos!=std.u64.MAX { k-=1; pos=tm_carry(mut h.redo[k],pos,uid,old,new,false) }
+    h.bytes=0
+    for c in h.undo { h.bytes+=c.bytes }
+    for c in h.redo { h.bytes+=c.bytes }
+    while h.bytes>HISTORY_MAX_BYTES {
+        let .Some(dropped)=h.undo.try_remove(0) else { break }
+        h.bytes-=dropped.bytes
+    }
+    // Two steps, because one tells caches to read the newest undo entry.
+    h.generation+=2
+}
+priv fn tm_store(mut s:Session,index:u64,text:str) {
+    let old=s.doc.blocks[index].text.clone()
+    let authored=!s.dirty || s.agent_generation==.Some(s.history.generation)
+    tm_rebase(mut s.history,index,s.doc.blocks[index].uid.clone() ?? "",old,text)
+    s.doc.blocks[index].text=text.clone()
+    s.dirty=true
+    // Saved versions group agent writes, but never a person's unsaved edit.
+    if authored { s.agent_generation=.Some(s.history.generation) }
+}
+/// Patch the one editor that changed. Selection, scroll and focus stay put.
+priv fn tm_show(mut d:Desk,s:Session,index:u64,old:str,sel:Range,reading:AgReading) needs { Mac } {
+    let new=s.doc.blocks[index].text
+    let (p,q)=common_affixes(old,new)
+    let change=Change {index,kind:0,prefix:p,suffix:q,removed:old[p..old.len()-q].clone(),inserted:new[p..new.len()-q].clone(),before:[],after:[],bytes:0}
+    let offset=scroll_offset(d)
+    let active=d.active
+    refresh_edits(mut d,s.doc,[move change],active,0,false)
+    if index==active && d.panes[active].editor!=0 {
+        let start=safe_cursor(new,sel.start)
+        let end=if sel.length==0 { start } else { safe_cursor(new,sel.start+sel.length) }
+        let now=selected(d.panes[active].editor)
+        if now.start!=start || now.length!=end-start { Mac.two(d.panes[active].editor,Mac.sel(c"setSelectedRange:"),start,end-start) }
+    }
+    if d.tiling.tokens.is_empty() {
+        let y=if !reading.id.is_empty() && ag_index(s.doc,reading.id) is .Some(row) { d.tops[row]+reading.within } else { offset }
+        if y!=scroll_offset(d) { show_rows(mut d,s.doc,y) }
+    }
+    refresh_reference(d,s.doc)
+    position(d)
+}
+
+/// Keep one log line per burst, so a busy run cannot push out other events.
+priv fn tm_emit(mut a:Agents,label:str,buffer:str,uid:str,id:str) {
+    let n=a.log.len()
+    if n>1 {
+        let last=a.log[n-1]
+        if last.method=="telemetry.report" && last.agent==label && last.uid==uid && last.id==id { let _=a.log.try_remove(n-1) }
+    }
+    ag_emit_for(mut a,"telemetry.report",label,buffer,uid,id)
+}
+/// Keep one activity line per table. It holds a count and a block, no text.
+priv fn tm_note(mut a:Agents,label:str,buffer:str,uid:str,id:str,index:u64,n:u64,at:f64) {
+    let count=n
+    let i=a.acts.len()
+    while i>0 {
+        i-=1
+        let e=a.acts[i]
+        if e.kind=="telemetry.report" && e.agent==label && e.uid==uid && !e.touches.is_empty() && e.touches[0].id==id {
+            count+=e.repeats
+            let _=a.acts.try_remove(i)
+            break
+        }
+    }
+    ag_note(mut a,AgAct {at,agent:label.clone(),buffer:buffer.clone(),uid:uid.clone(),kind:"telemetry.report",
+        touches:[AgTouch {id:id.clone(),verb:1,index,lang:"JSON"}],repeats:count})
+}
+
+priv fn tm_events(list:std.json.Value,what:str)->(Vec<TmEvent>,str) {
+    let out:Vec<TmEvent> = []
+    let .List {items}=list else { return (out,"Expected an array of ${what}s") }
+    if items.len()==0 || items.len()>TM_EVENTS { return (out,"Use 1–$TM_EVENTS ${what}s in one call") }
+    for i in 0..items.len() {
+        let e=tm_event(items[i],[])
+        if !e.bad.is_empty() { return (out,"${ag_sentence(what)} ${i+1} ${e.bad}") }
+        out.push(move e)
+    }
+    (move out,"")
+}
+priv fn tm_reply(t:TmTable,name:str,table:str,id:str,revision:str,rows:bool)->str {
+    let counts:Vec<str> = []
+    let ended=!t.rows.is_empty()
+    let list:Vec<str> = []
+    for row in t.rows { if !tm_ended(tm_status(tm_cell(row,"status"))) { ended=false }; if rows { list.push(tm_encode_row(row)) } }
+    for status in ["pending","running","done","failed","blocked","skipped","cancelled"] {
+        let n=0u64
+        for row in t.rows { if tm_status(tm_cell(row,"status"))==status { n+=1 } }
+        counts.push("\"$status\":$n")
+    }
+    let body="\"buffer\":${std.json.encode(name)},\"table\":${std.json.encode(table)},\"id\":${std.json.encode(id)},\"revision\":${std.json.encode(revision)},\"run\":${std.json.encode(t.run)},\"seq\":${t.seq},\"ended\":$ended,\"counts\":{${std.text.join(counts,",")}}"
+    if rows { body.push(",\"rows\":[${std.text.join(list,",")}]") }
+    body
+}
+
+/// Reached through ag_doc_call, after the grant, target and disk checks.
+priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let table=linked_sanitize_alias(ag_str(a,"table"))
+    if table.is_empty() || !linked_valid_alias(table) { return ag_err("Name the table with letters, digits and _, such as trace") }
+    let run=ag_str(a,"run")
+    if (method!="telemetry.read" || !run.is_empty()) && !tm_id_ok(run) { return ag_err("Use a run ID of 1–$TM_ID bytes without commas, quotes or control characters") }
+    let expected=ag_str(a,"revision")
+    if !expected.is_empty() && expected!=ag_revision(s.doc) { return ag_err("Revision conflict. Read the current buffer before retrying.") }
+    let found=linked_block_by_alias(s.doc,table)
+    if found is .Some(i) && s.doc.blocks[i].lang!="JSON" { return ag_err("@$table is a ${s.doc.blocks[i].lang} block. Use a JSON block.") }
+    if found.is_none() && method!="telemetry.start" { return ag_err("There’s no block named @$table in this buffer. Create it with telemetry.start.") }
+    let t=if found is .Some(i) { tm_table(s.doc.blocks[i].text) } else { TmTable {} }
+    // Mixed runs are the one problem that starting again puts right.
+    let mixed=!t.error.is_empty() && !t.rows.is_empty() && t.error.starts_with("holds rows")
+    if !t.error.is_empty() && !(mixed && method=="telemetry.start") { return ag_err("@$table ${t.error}") }
+    if method=="telemetry.start" { return tm_start(mut d,mut s,g,name,active,table,run,found,t,a) }
+    let .Some(index)=found else { return ag_err("Unknown table") }
+    let id=s.doc.blocks[index].uid.clone() ?? ""
+    if !run.is_empty() && !t.run.is_empty() && run!=t.run { return ag_err("@$table is following run ${std.json.encode(t.run)}. Begin this one with telemetry.start, or use another table.") }
+    if method=="telemetry.read" { return ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),true)}}") }
+
+    let events:Vec<TmEvent> = []
+    if agb_has(a,"events") {
+        for key in ["step","status","label","after","tool","latency_ms","tokens","error","seq"] { if agb_has(a,key) { return ag_err("Put $key inside each event, or leave out events") } }
+        let (list,issue)=tm_events(ag_get(a,"events"),"event")
+        if !issue.is_empty() { return ag_err(issue) }
+        events=move list
+    } else {
+        let e=tm_event(a,["table","run","revision","target","agent"])
+        if !e.bad.is_empty() { return ag_err("This event ${e.bad}") }
+        events.push(move e)
+    }
+    let tally=TmTally {}
+    t.run=run.clone()
+    for i in 0..events.len() {
+        let issue=tm_merge(mut t,run,events[i],mut tally)
+        // All or none, so a retry of the same batch is safe.
+        if !issue.is_empty() { return ag_err(if events.len()==1 { "This event $issue" } else { "Event ${i+1} $issue" }) }
+    }
+    if tally.applied>0 {
+        let text=tm_encode(t.rows)
+        if text.len()>LINKED_MAX_JSON_BYTES { return ag_err("@$table would be larger than 256 KB") }
+        let old=s.doc.blocks[index].text.clone()
+        if text!=old {
+            let sel=if active { selected(d.panes[d.active].editor) } else { Range {start:0,length:0} }
+            let reading=if active { ag_reading(d,s.doc) } else { AgReading {} }
+            tm_store(mut s,index,text)
+            if active { tm_show(mut d,s,index,old,sel,reading) }
+            else {
+                let saved=save(mut s)
+                if !saved.ok { return ag_err(saved.error) }
+            }
+            let uid=s.doc.uid.clone() ?? ""
+            tm_note(mut d.agents,g.label,name,uid,id,index,tally.applied,ag_wall())
+            tm_emit(mut d.agents,g.label,name,uid,id)
+        }
+    }
+    ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),false)},\"applied\":${tally.applied},\"stale\":${tally.stale},\"unchanged\":${tally.unchanged}}")
+}
+
+/// Starting is an ordinary block edit with its own undo step, so the rows of
+/// the previous run can be brought back.
+priv fn tm_start(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,table:str,run:str,found:Option<u64>,old:TmTable,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let plan:Vec<TmEvent> = []
+    if agb_has(a,"steps") {
+        let (list,issue)=tm_events(ag_get(a,"steps"),"step")
+        if !issue.is_empty() { return ag_err(issue) }
+        plan=move list
+        for i in 0..plan.len() { if plan[i].seq.is_some() { return ag_err("Step ${i+1} cannot set seq. Numbering starts with the first report.") } }
+    }
+    let t=tm_begin(old,run,plan)
+    if !t.error.is_empty() { return ag_err(t.error) }
+    let text=tm_encode(t.rows)
+    if text.len()>LINKED_MAX_JSON_BYTES { return ag_err("@$table would be larger than 256 KB") }
+    let id=if found is .Some(i) { s.doc.blocks[i].uid.clone() ?? "" } else { "" }
+    let edit=std.json.object()
+    edit.push("text",.Str {value:move text})
+    if found is .Some(_) {
+        edit.push("id",.Str {value:id.clone()})
+        edit.push("revision",.Str {value:ag_revision(s.doc)})
+    } else {
+        edit.push("lang",.Str {value:"JSON"})
+        edit.push("alias",.Str {value:table.clone()})
+    }
+    let reply=ag_doc_call(mut d,mut s,g,name,active,if found.is_some() { "block.replace" } else { "block.new" },edit.finish())
+    if !ag_good(reply) { return move reply }
+    let .Some(i)=linked_block_by_alias(s.doc,table) else { return ag_err("The table is no longer available") }
+    ag_ok("{${tm_reply(t,name,table,s.doc.blocks[i].uid.clone() ?? "",ag_revision(s.doc),false)}}")
+}

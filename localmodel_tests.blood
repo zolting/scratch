@@ -1,0 +1,173 @@
+namespace scratch
+
+test "local model endpoint and model validation stay loopback and strict" {
+    assert localmodel_endpoint_allowed(LOCALMODEL_ENDPOINT)
+    assert LOCALMODEL_ENDPOINT == "http://127.0.0.1:11434/api/chat"
+    assert !localmodel_endpoint_allowed("https://127.0.0.1:11434/api/chat")
+    assert !localmodel_endpoint_allowed("http://localhost:11434/api/chat")
+    assert !localmodel_endpoint_allowed("http://127.0.0.1:11434/api/generate")
+    assert !localmodel_endpoint_allowed("http://127.0.0.1:11434/api/chat?x=1")
+    assert !localmodel_endpoint_allowed("http://127.0.0.1:11434/api/chat#x")
+    assert !localmodel_endpoint_allowed("http://127.0.0.1:11435/api/chat")
+    assert !localmodel_endpoint_allowed("http://127.0.0.2:11434/api/chat")
+    assert !localmodel_endpoint_allowed("http://127.0.0.1:11434.evil.test/api/chat")
+    assert !localmodel_endpoint_allowed("http://user@127.0.0.1:11434/api/chat")
+    assert !localmodel_endpoint_allowed("https://api.openai.com/v1/chat/completions")
+
+    assert localmodel_model_valid("llama3.2")
+    assert localmodel_model_valid("qwen2.5-coder:7b")
+    assert localmodel_model_valid("library/llama3.2:latest")
+    assert localmodel_model_valid("hf.co/user/repo:Q4_K_M")
+    assert !localmodel_model_valid("")
+    assert !localmodel_model_valid(" ")
+    assert !localmodel_model_valid("model name")
+    assert !localmodel_model_valid("model\nname")
+    assert !localmodel_model_valid("model;rm")
+    assert !localmodel_model_valid("m".repeat(129))
+}
+
+test "local model source selects UTF-16 text or the active block" {
+    let text = "alpha 😀 beta"
+    let from_block = localmodel_source("Text", text, 0, 0)
+    assert from_block.ok && from_block.scope == "Entire block" && from_block.text == text
+
+    let selected = localmodel_source("Text", text, 6, 2)
+    assert selected.ok && selected.scope == "Selection" && selected.text == "😀"
+
+    let tail = localmodel_source("Rust", "fn main() {}\nlet x = 1;", 13, 10)
+    assert tail.ok && tail.scope == "Selection" && tail.text == "let x = 1;"
+
+    assert !localmodel_source("Image", "pic.png", 0, 0).ok
+    assert !localmodel_source("Text", "", 0, 0).ok
+    assert !localmodel_source("Text", "   \n\t", 0, 0).ok
+    assert !localmodel_source("Text", text, 6, 0).text.is_empty()
+    assert localmodel_source("Text", text, 6, 0).scope == "Entire block"
+    assert !localmodel_source("Text", text, 6, 1).ok
+    assert !localmodel_source("Text", text, 0, 99).ok
+    assert !localmodel_source("Text", text, 999, 1).ok
+    assert !localmodel_source("Text", "   ", 0, 3).ok
+    assert !localmodel_source("Text", "x".repeat(24001), 0, 0).ok
+    assert localmodel_source("Text", "x".repeat(24000), 0, 0).ok
+    assert localmodel_source("Text", "é😀", 1, 2).ok
+    assert localmodel_source("Text", "é😀", 1, 2).text == "😀"
+    assert localmodel_source("Text", "é😀", 0, 1).ok
+    assert localmodel_source("Text", "é😀", 0, 1).text == "é"
+    assert !localmodel_source("Text", "é😀", 0, 2).ok
+    assert !localmodel_source("Text", "é😀", 2, 1).ok
+    assert localmodel_source("Text", "é😀", 0, 3).ok
+    assert localmodel_source("Text", "é😀", 0, 3).text == "é😀"
+}
+
+test "local model plans build bounded Ollama chat requests for every action" {
+    let source = "fn add(a: i32, b: i32) -> i32 { a + b }"
+    for action in 0..=6 {
+        let detail = if localmodel_detail_required(action) { "Spanish" } else { "" }
+        let plan = localmodel_plan("  llama3.2  ", action, "Rust", detail, source)
+        assert plan.ok
+        assert plan.model == "llama3.2"
+        assert plan.title == localmodel_action_title(action)
+        assert plan.system == LOCALMODEL_SYSTEM_PROMPT
+        assert plan.user.contains(source)
+        assert plan.user.contains("Block language: Rust")
+        if localmodel_detail_required(action) { assert plan.user.contains("Spanish") }
+        let request: LocalModelRequest = std.json.decode(plan.body) ?? LocalModelRequest { model: "", messages: [], stream: false }
+        assert request.model == "llama3.2"
+        assert request.stream == false
+        assert request.messages.len() == 2
+        assert request.messages[0].role == "system"
+        assert request.messages[0].content == LOCALMODEL_SYSTEM_PROMPT
+        assert request.messages[1].role == "user"
+        assert request.messages[1].content == plan.user
+    }
+    assert localmodel_plan("m", 0, "Text", "", source).user.contains("Summarize")
+    assert localmodel_plan("m", 1, "Text", "", source).user.contains("Explain what the source code does")
+    assert localmodel_plan("m", 2, "Text", "JavaScript", source).user.contains("Convert the source code to JavaScript")
+    assert localmodel_plan("m", 3, "Text", "French", source).user.contains("Translate the source text into French")
+    assert localmodel_plan("m", 4, "Text", "", source).user.contains("Suggest clear, concise names")
+    assert localmodel_plan("m", 4, "Text", "a utility function", source).user.contains("Additional context: a utility function")
+    assert localmodel_plan("m", 5, "Text", "email addresses", source).user.contains("matches: email addresses")
+    let custom = localmodel_plan("m", 6, "Text", "Rewrite this as comments.", source)
+    assert custom.ok && custom.user.contains("Instruction: Rewrite this as comments.")
+}
+
+test "local model plans reject bad actions, models, details and oversized input" {
+    let source = "hello"
+    assert !localmodel_plan("", 0, "Text", "", source).ok
+    assert !localmodel_plan("bad model", 0, "Text", "", source).ok
+    assert !localmodel_plan("m", 7, "Text", "", source).ok
+    assert !localmodel_plan("m", 0, "Text", "", "").ok
+    assert !localmodel_plan("m", 0, "Text", "", "   ").ok
+    assert !localmodel_plan("m", 0, "Text", "", "x".repeat(24001)).ok
+    assert !localmodel_plan("m", 2, "Text", "", source).ok
+    assert !localmodel_plan("m", 3, "Text", "", source).ok
+    assert !localmodel_plan("m", 5, "Text", "", source).ok
+    assert !localmodel_plan("m", 6, "Text", "", source).ok
+    assert !localmodel_plan("m", 0, "Text", "d".repeat(2001), source).ok
+    assert localmodel_plan("m", 0, "Text", "d".repeat(2000), source).ok
+    assert localmodel_plan("m", 0, "Text", "", "hello").error.is_empty()
+}
+
+test "local model preview shows endpoint, model, action and exact data" {
+    let source = "first line\nsecond line 😀"
+    let plan = localmodel_plan("qwen2.5:7b", 3, "Markdown", "German", source)
+    assert plan.ok
+    let preview = localmodel_preview(plan, "Selection", "Markdown")
+    assert preview.contains("Endpoint: http://127.0.0.1:11434/api/chat")
+    assert preview.contains("Model: qwen2.5:7b")
+    assert preview.contains("Action: Translate")
+    assert preview.contains("Source: Selection · Markdown")
+    assert preview.contains("System instruction:")
+    assert preview.contains("Exact message to send:")
+    assert preview.contains("Translate the source text into German")
+    assert preview.contains(source)
+}
+
+test "local model response parsing accepts chat and generate fixtures and rejects errors" {
+    let chat = "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hello there\"},\"done\":true}"
+    let parsed = localmodel_parse_response(chat)
+    assert parsed.ok && parsed.text == "Hello there"
+
+    let generated = "{\"response\":\"Legacy text\",\"done\":true}"
+    assert localmodel_parse_response(generated).ok
+    assert localmodel_parse_response(generated).text == "Legacy text"
+
+    let both = "{\"message\":{\"content\":\"preferred\"},\"response\":\"fallback\"}"
+    assert localmodel_parse_response(both).text == "preferred"
+
+    let err = localmodel_parse_response("{\"error\":\"model 'missing' not found\"}")
+    assert !err.ok && err.error.contains("model 'missing' not found")
+    assert !localmodel_parse_response("").ok
+    assert !localmodel_parse_response("not json").ok
+    assert !localmodel_parse_response("{\"message\":{\"content\":\"   \"}}").ok
+    assert !localmodel_parse_response("{\"done\":true}").ok
+    let huge = "{\"message\":{\"content\":\""
+    huge.push("x".repeat(1048577))
+    huge.push("\"}}")
+    assert !localmodel_parse_response(huge).ok
+}
+
+test "local model evaluation blocks redirects, timeouts, cancel and transport failures" {
+    let chat = "{\"message\":{\"content\":\"done\"}}"
+    let success = localmodel_evaluate(false, false, false, "", true, 200, chat)
+    assert success.ok && success.text == "done"
+
+    assert localmodel_evaluate(true, false, false, "", true, 200, chat).error.contains("cancelled")
+    assert localmodel_evaluate(false, true, false, "", true, 200, chat).error.contains("timed out")
+    assert localmodel_evaluate(false, false, true, "", true, 200, chat).error.contains("redirect")
+    assert localmodel_evaluate(false, false, false, "Could not reach the local model: offline", false, 0, "").error.contains("Could not reach")
+    assert localmodel_evaluate(false, false, false, "", false, 0, "").error.contains("unexpected")
+    assert localmodel_evaluate(false, false, false, "", true, 302, chat).error.contains("redirect")
+    assert localmodel_evaluate(false, false, false, "", true, 307, chat).error.contains("redirect")
+    assert localmodel_evaluate(false, false, false, "", true, 404, "{\"error\":\"model missing\"}").error.contains("model missing")
+    assert localmodel_evaluate(false, false, false, "", true, 500, "").error.contains("HTTP 500")
+    assert !localmodel_evaluate(false, false, false, "", true, 200, "not json").ok
+    assert !localmodel_evaluate(false, false, false, "", true, 200, "").ok
+    assert localmodel_evaluate(false, false, false, "Local model response is too large.", true, 200, chat).error.contains("too large")
+}
+
+test "local model action tags other than 1070 are inert" {
+    assert LOCALMODEL_TAG == 1070
+    assert LOCALMODEL_MENU_TITLE == "Ask Local Model…"
+    assert LOCALMODEL_CANCEL_TAG != LOCALMODEL_TAG
+    assert LOCALMODEL_EVENT_SUBTYPE == 322
+}

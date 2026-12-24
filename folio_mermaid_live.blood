@@ -1,0 +1,208 @@
+namespace scratch
+
+// Folio controls are explicit comments in a live section. Fences, imports,
+// named Mermaid blocks and ordinary Markdown never acquire write actions.
+priv struct FmCue { op:str,id:str,arg:str }
+
+priv fn fm_editable_id(id:str)->bool {
+    if id.is_empty() || id.len()>128 || id.ends_with("-") || id.contains("--") { return false }
+    for i in 0..id.len() { if !mer_ident_char(id.byte(i)) && id.byte(i)!='-' { return false } }
+    true
+}
+
+priv fn fm_cue(line:str)->FmCue {
+    if !line.starts_with("%% folio ") { return FmCue {op:"",id:"",arg:""} }
+    let s=line[9..].trim()
+    let op=mer_first_word(s)
+    let tail=s[op.len()..].trim()
+    let id=mer_first_word(tail)
+    FmCue {op,id:id.clone(),arg:tail[id.len()..].trim().clone()}
+}
+
+priv fn fm_repaint_node(mut n:FolioNode,paint:str) {
+    let geometry=""
+    for token in n.style.split(" ") {
+        if token.starts_with("fill=") || token.starts_with("stroke=") || token.starts_with("thick=") { continue }
+        geometry.push(token)
+        geometry.push(" ")
+    }
+    geometry.push(paint)
+    n.style=move geometry
+}
+
+priv fn fm_control(doc:Document,scope:FolioScope,c:FmCue,label:str,mut n:FolioNode,mut d:FolioDraft)->str {
+    if n.action.is_some() { return "Only one action is allowed on ${c.id}" }
+    if c.op=="jump" {
+        let t=fp_target_body(c.arg,0)
+        if !t.error.is_empty() || t.end!=c.arg.len() { return "Expected a jump target such as @notes#details" }
+        let (block,line,name,error)=fp_locate(doc,scope,t,mut d)
+        if !error.is_empty() { return error.clone() }
+        n.action=.Some(FolioAction {kind:"jump",row:0,block,line,label:label.clone(),detail:name.clone()})
+    } else {
+        let eq=c.arg.find("=") ?? return "Use set ${c.id} name = value"
+        let key=c.arg[0..eq].trim()
+        let .Some(index)=scope.names.lookup(key) else { return "Unknown control $key" }
+        let def=scope.defs[index]
+        let before=scope.lines[def.line-1]
+        let (after,error)=fc_set(before,def,c.arg[eq+1..].trim())
+        if !error.is_empty() { return error.clone() }
+        if before==after && !n.style.contains(" fmstatus=") { fm_repaint_node(mut n,"fill=accent/16 stroke=accent thick=2") }
+        n.action=.Some(FolioAction {kind:"replace",row:0,block:scope.index,line:def.line,before:before.clone(),after,label:label.clone(),detail:key.clone()})
+    }
+    ""
+}
+
+priv fn fm_pulse(f:FmFlow,c:FmCue,idx:u64,mut ui:FolioComponent)->str {
+    let words=fg_words(c.arg)
+    if words.len()!=2 { return "Expected pulse FROM TO fraction" }
+    let .Some(t)=fg_float(words[1]) else { return "Expected numeric pulse progress" }
+    if t<0.0 || t>1.0 { return "Pulse progress must be between 0 and 1" }
+    for i in 0..f.g.edges.len() {
+        let edge=f.g.edges[i]
+        if edge.from!=idx || f.g.nodes[edge.to].id!=words[0] { continue }
+        for k in 2..ui.nodes.len() {
+            if ui.nodes[k].source_line!=1000+i { continue }
+            let shape=fg_shape(fg_spec(ui.nodes[k].kind,ui.nodes[k].style),FgMat {},false)
+            let .Some((x,y,_))=fg_along(shape.line,t) else { break }
+            fm_draw(mut ui,"circle","x=$x y=$y r=8 fill=accent/18","")
+            fm_draw(mut ui,"circle","x=$x y=$y r=4.5 fill=accent stroke=paper thick=1.5","")
+            return ""
+        }
+    }
+    "No route from ${c.id} to ${words[0]}"
+}
+
+priv fn fm_live_flow(doc:Document,scope:FolioScope,row:u64,source:str,caption:str,controls:Vec<str>,mut d:FolioDraft)->str {
+    let cues:Vec<FmCue>=[]
+    let pins=Map.new<str,MerPoint>()
+    for line in controls {
+        let c=fm_cue(line)
+        if c.op=="pin" {
+            let coords=fg_words(c.arg)
+            if coords.len()!=2 || pins.lookup(c.id).is_some() { return "Expected one pin ${c.id} x y" }
+            let .Some(x)=fg_float(coords[0]) else { return "Invalid pin x" }
+            let .Some(y)=fg_float(coords[1]) else { return "Invalid pin y" }
+            if x<0.0 || y<0.0 || x>16384.0 || y>16384.0 { return "Pin coordinates out of range" }
+            pins.insert(c.id.clone(),MerPoint {x,y})
+        }
+        cues.push(move c)
+    }
+    let f=fm_flow_read(source.trim())
+    if !f.g.error.is_empty() { return f.g.error.clone() }
+    let panels:Vec<FmPanel>=[]
+    for c in cues {
+        if c.op!="embed" { continue }
+        let error=fm_panel_prepare(doc,scope,row,c,mut f,mut panels)
+        if !error.is_empty() { return error }
+    }
+    fmf_layout(mut f)
+    if !f.g.ok { return f.g.error.clone() }
+    let r=fm_flow_draw(mut f,pins)
+    if !r.error.is_empty() { return r.error.clone() }
+    if !r.ui.diagnostics.is_empty() { return r.ui.diagnostics[0].clone() }
+    let shapes=Map.new<u64,u64>()
+    for k in 2..r.ui.nodes.len() {
+        let tag=r.ui.nodes[k].source_line
+        if tag==0 || tag>f.g.nodes.len() { continue }
+        let id=f.g.nodes[tag-1].id
+        if !cues.is_empty() { shapes.insert(tag-1,k) }
+        if d.owner==scope.index && d.path.is_empty() && fm_editable_id(id) {
+            r.ui.nodes[k].style.push(" fmnode=$id")
+            r.ui.nodes[k].source_line=row
+        }
+    }
+    let zoom=1.0f64
+    let focused=false
+    for c in cues {
+        if c.op!="zoom" { continue }
+        let .Some(i)=mer_find_node(f.g,c.id) else { return "Unknown focus node '${c.id}'" }
+        let .Some(z)=fg_float(c.arg) else { return "Expected zoom node factor" }
+        if focused || z<1.0 || z>4.0 { return "Choose one focus node and a zoom from 1 to 4" }
+        focused=true
+        zoom=z
+        if z==1.0 { continue }
+        let n=f.g.nodes[i]
+        let w=f.g.width/z
+        let h=f.g.height/z
+        let x=std.num.clamp(n.x+(n.w-w)*0.5,0.0,f.g.width-w)
+        let y=std.num.clamp(n.y+(n.h-h)*0.5,0.0,f.g.height-h)
+        r.ui.nodes[1].style.push(" view=$x,$y,$w,$h")
+    }
+    for c in cues {
+        let .Some(i)=mer_find_node(f.g,c.id) else { return "Unknown flowchart node '${c.id}'" }
+        let .Some(k)=shapes.lookup(i) else { return "Missing shape for ${c.id}" }
+        let n=f.g.nodes[i]
+        if c.op=="pin" || c.op=="zoom" || c.op=="embed" { continue }
+        if c.op=="set" || c.op=="jump" {
+            let err=fm_control(doc,scope,c,n.label,mut r.ui.nodes[k],mut d)
+            if !err.is_empty() { return err.clone() }
+        } else if c.op=="pulse" {
+            let err=fm_pulse(f,c,i,mut r.ui)
+            if !err.is_empty() { return err.clone() }
+        } else if c.op=="status" {
+            let err=fm_show_status(c,k,n.x+n.w-4.0,n.y+4.0,mut r.ui)
+            if !err.is_empty() { return err.clone() }
+        } else if c.op=="detail" {
+            let size=std.num.clamp(11.0*(n.w+18.0)/std.num.max(1.0f64,canvas_text_width(c.arg,11.0)),8.0,11.0)
+            let threshold:u64=if focused { if zoom>=1.25 { 0 } else { 1600 } } else { 480 }
+            fm_label(mut r.ui,n.x+n.w*0.5,n.y+n.h+10.0,c.arg,"size=$size color=muted halo=true above=$threshold")
+        } else { return "Unknown Folio diagram control '${c.op}'" }
+    }
+    for panel in panels {
+        let .Some(k)=shapes.lookup(panel.index) else { return "Missing embedded node" }
+        let error=fm_panel_attach(mut r.ui,f.g.nodes[panel.index],k,panel)
+        if !error.is_empty() { return error }
+    }
+    fm_publish(move r,source,caption,mut d)
+}
+
+priv fn fm_show_status(c:FmCue,k:u64,x:f64,y:f64,mut ui:FolioComponent)->str {
+    let tone=match c.arg {
+        "active" | "running"=>"accent", "done" | "complete"=>"positive",
+        "blocked" | "failed"=>"#dc684e", "idle" | "queued" | "pending"=>"muted",
+        _=>return "Unknown node status '${c.arg}'",
+    }
+    fm_repaint_node(mut ui.nodes[k],"stroke=$tone thick=2 fill=$tone/10 fmstatus=$tone")
+    fm_draw(mut ui,"circle","x=${x} y=${y} r=4.5 fill=$tone stroke=paper thick=1.5","")
+    ""
+}
+
+priv fn fm_live_agents(doc:Document,scope:FolioScope,source:str,caption:str,controls:Vec<str>,mut d:FolioDraft)->str {
+    let model=fmaf_parse(source.trim().clone())
+    let shapes:Vec<u64>=[]
+    let r=fmaf_render(mut model,mut shapes)
+    if !r.error.is_empty() { return r.error.clone() }
+    for line in controls {
+        let c=fm_cue(line)
+        let .Some(i)=model.names.lookup(c.id) else { return "Unknown agentflow node '${c.id}'" }
+        let k=shapes[i]
+        if k>=r.ui.nodes.len() { return "Agentflow node '${c.id}' is hidden" }
+        let n=model.items[i]
+        let err=match c.op {
+            "set" | "jump" => fm_control(doc,scope,c,n.label,mut r.ui.nodes[k],mut d),
+            "status" => fm_show_status(c,k,n.x+n.w-4.0,n.y+4.0,mut r.ui),
+            _ => return "Agentflow supports set, jump and status",
+        }
+        if !err.is_empty() { return err.clone() }
+    }
+    fm_publish(move r,source,caption,mut d)
+}
+
+test "Folio Mermaid agentflow status and controls address separate steps on one line" {
+    let text="::data\n::let done = false\n::end\n::mermaid\nagentflow-beta LR\n  plan --> review\n  %% folio status plan done\n  %% folio set review done = true\n  %% folio status review {{if(done, \"done\", \"running\")}}\n::end"
+    let doc=Document {blocks:[Block {lang:"Folio",text:text.clone()}]}
+    let page=folio_page(doc,0)
+    assert page.diagnostics.is_empty() && page.actions.len()==1
+    let .Some(ui)=page.figures[0].ui else { assert false; return }
+    let seen=false
+    for node in ui.nodes {
+        if node.action is .Some(a) {
+            assert node.style.contains("stroke=accent thick=2")
+            doc.blocks[0].text=folio_replacement(doc,a) ?? ""
+            seen=true
+        }
+    }
+    assert seen && doc.blocks[0].text.contains("done = true")
+    let changed=folio_page(doc,0)
+    assert changed.diagnostics.is_empty() && !std.json.encode(changed.figures).contains("stroke=accent thick=2")
+}

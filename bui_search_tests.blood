@@ -1,0 +1,549 @@
+namespace scratch
+
+/// The shell around a panel, with its own Escape key.
+priv fn bsrt_draw(b:Bui,mut v:ui.View<BMsg>) {
+    v.col("root",ui.Box {h:.Fill}) { mut v =>
+        v.key(.Escape,ui.Mods {},BMsg {op:"panel"})
+        if !b.panel.is_empty() { bui_search(b,mut v) }
+    }
+}
+priv fn bsrt_on(mut b:Bui,move m:BMsg,move cmds:ui.Cmds<BMsg>)->ui.Cmds<BMsg> { b.pending.push(move m); move cmds }
+priv fn bsrt_step(b:Bui,mut w:ui.Scene<BMsg>) {
+    let sh=ui.FakeShell {}
+    // The second pass sees text measured by the first.
+    for _ in 0..2 { w.invalidate(); let _=w.step_with(b,mut sh,ui.OutlineText {},bsrt_draw) }
+}
+
+/// Run queued actions as the host does. Returns what only the host can do.
+priv fn bsrt_drain(mut b:Bui,mut w:ui.Scene<BMsg>)->Vec<BMsg> needs {Mac,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    let kept:Vec<BMsg> = []
+    let rounds=0u64
+    while !b.pending.is_empty() {
+        rounds+=1
+        assert rounds<32
+        for m in move std.mem.replace(mut b.pending,[]) {
+            if m.op=="reveal" || m.op=="quit" { kept.push(move m) } else { bui_handle(mut b,move m) }
+        }
+    }
+    bsrt_step(b,mut w)
+    if !b.focus.is_none() {
+        let id=b.focus
+        b.focus=ui.Id.none()
+        if !b.panel.is_empty() { assert w.rect_of(id).is_some() }
+        w.input_with(mut b,.Focus {id},bsrt_draw,bsrt_on)
+        bsrt_step(b,mut w)
+    }
+    kept
+}
+priv fn bsrt_open(mut b:Bui,panel:str)->ui.Scene<BMsg> needs {Mac,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+    w.prefer(.Instant)
+    b.pending.push(BMsg {op:"panel",text:panel.clone()})
+    let _=bsrt_drain(mut b,mut w)
+    w
+}
+priv fn bsrt_key(mut b:Bui,mut w:ui.Scene<BMsg>,key:ui.KeyIn,mods:ui.Mods)->Vec<BMsg> needs {Mac,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    w.input_with(mut b,.Key {key,mods},bsrt_draw,bsrt_on)
+    bsrt_drain(mut b,mut w)
+}
+priv fn bsrt_type(mut b:Bui,mut w:ui.Scene<BMsg>,text:str) needs {Mac,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    for c in text.chars() {
+        let one=""
+        std.text.push_scalar(mut one,c)
+        w.input_with(mut b,.Commit {text:one},bsrt_draw,bsrt_on)
+        let _=bsrt_drain(mut b,mut w)
+    }
+}
+priv fn bsrt_set(mut b:Bui,mut w:ui.Scene<BMsg>,text:str) { b.search.field.set(text); bsrt_step(b,mut w) }
+priv fn bsrt_click(mut b:Bui,mut w:ui.Scene<BMsg>,id:ui.Id)->Vec<BMsg> needs {Mac,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    let r=w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w>0.0 && r.h>0.0
+    let x=r.x+r.w*0.5
+    let y=r.y+r.h*0.5
+    w.input_with(mut b,.Down {x,y},bsrt_draw,bsrt_on)
+    w.input_with(mut b,.Up {x,y},bsrt_draw,bsrt_on)
+    bsrt_drain(mut b,mut w)
+}
+priv fn bsrt_panel()->ui.Id { ui.key("root").child("search").child("panel") }
+priv fn bsrt_row(i:u64)->ui.Id { bsrt_panel().child("list").child("rows").index(i) }
+
+priv fn bsrt_titles(b:Bui)->Vec<str> {
+    let out:Vec<str> = []
+    for r in b.search.rows { if r.kind!=BSR_HEADING { out.push(bsr_face(b,r).title.clone()) } }
+    out
+}
+priv fn bsrt_find(b:Bui,title:str)->bool { bsrt_titles(b).contains(title) }
+
+/// A small library: a project with an inbox to come, an archived project, and
+/// loose notes. The Scratchpad is open.
+priv fn bsrt_library()->Bui needs {Mac,std.sys.Fs} {
+    for name in ["Nightfall/Brief","Nightfall/Print run","Old/Poem","Recipes","Garden/Seeds"] {
+        let doc=blank()
+        doc.blocks[0].text="$name copies needle"
+        ag_ensure(mut doc)
+        assert create_buffer("pad",name,doc).is_empty()
+    }
+    let b=Bui {base:"pad"}
+    assert bui_store_start(mut b)
+    b.book.items=[Project {id:"p_night",folder:"Nightfall"},Project {id:"p_old",folder:"Old",archived:true}]
+    assert bui_store_book(mut b)
+    ag_ensure(mut b.s.doc)
+    b
+}
+priv fn bsrt_blocks(mut b:Bui,blocks:Vec<(str,str)>) needs {Mac} {
+    b.s.doc.blocks=[]
+    for (lang,text) in blocks { b.s.doc.blocks.push(Block {lang:lang.clone(),text:text.clone()}) }
+    ag_ensure(mut b.s.doc)
+    b.active=0
+    b.generation+=1
+}
+
+test "Go to lists open notes first, filters, and opens with Return" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        b.tabs=["Scratchpad","Recipes"]
+        let w=bsrt_open(mut b,"goto")
+        let titles=bsrt_titles(b)
+        assert titles[0]=="Recipes" && titles.contains("Nightfall") && titles.contains("Seeds")
+        // Archived notes and projects stay out until asked for.
+        assert !titles.contains("Poem") && !titles.contains("Old")
+        assert b.search.rows[0].kind==BSR_HEADING && b.search.row==1
+        bsrt_type(mut b,mut w,"seed")
+        assert bsrt_titles(b)[0]=="Seeds"
+        assert bsrt_find(b,"Find “seed” in all notes") && bsrt_find(b,"New note “seed”")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.name=="Garden/Seeds" && b.panel.is_empty() && b.error.is_empty()
+    }
+}
+
+test "Go to scopes follow Tab, a typed prefix and a click" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        bsrt_blocks(mut b,[("Text","alpha notes"),("JSON","{\"beta\":1}"),("Python","gamma = 1")])
+        b.active=2
+        let w=bsrt_open(mut b,"goto")
+        let _=bsrt_key(mut b,mut w,.Tab,ui.Mods {})
+        assert b.search.pal.shown_scope==SCOPE_BUFFERS && !bsrt_find(b,"Nightfall")
+        let _=bsrt_key(mut b,mut w,.Tab,ui.Mods {})
+        assert b.search.pal.shown_scope==SCOPE_BLOCKS && b.search.rows.len()==3 && b.search.row==2
+        let _=bsrt_key(mut b,mut w,.Tab,ui.Mods {shift:true})
+        assert b.search.pal.shown_scope==SCOPE_BUFFERS
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("filters").child("Archived"))
+        assert b.search.pal.shown_scope==SCOPE_ARCHIVED && bsrt_find(b,"Old") && bsrt_find(b,"Poem")
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("filters").child("All"))
+        // The field has focus again after a click.
+        bsrt_type(mut b,mut w,">fold")
+        assert b.search.pal.shown_scope==SCOPE_COMMANDS && bsrt_titles(b)[0]=="Fold block"
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("filters").child("Blocks"))
+        assert b.search.pal.shown_scope==SCOPE_BLOCKS && b.search.field.value=="fold"
+        bsrt_set(mut b,mut w,"")
+        bsrt_type(mut b,mut w,"beta")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {opt:true})
+        assert b.panel.is_empty() && b.s.doc.blocks.len()==4 && tile_enabled(b.s.doc)
+    }
+}
+
+test "Go to makes a note in the open project, and reports a failure in place" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        b.book.active="p_night"
+        let w=bsrt_open(mut b,"goto")
+        bsrt_type(mut b,mut w,"Paper")
+        assert bsrt_titles(b).contains("New note “Paper”")
+        let made=0u64
+        for t in bsrt_titles(b) { if t.starts_with("New note") { made+=1 } }
+        assert made==1
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.name=="Nightfall/Paper" && b.panel.is_empty()
+        // A note removed by something else since the list was made.
+        let _=bsrt_key(mut b,mut w,.Escape,ui.Mods {})
+        b.pending.push(BMsg {op:"panel",text:"goto"})
+        let _=bsrt_drain(mut b,mut w)
+        bsrt_type(mut b,mut w,"recipes")
+        std.sys.Fs.remove(buffer_path("pad","Recipes")) ?? { assert false }
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel=="goto" && !b.error.is_empty() && b.name=="Nightfall/Paper"
+    }
+}
+
+test "commands match the block, rank by title and run after the panel closes" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        bsrt_blocks(mut b,[("Markdown","# One"),("Text","two")])
+        let w=bsrt_open(mut b,"commands")
+        for want in ["Show preview","Format block","Organize library","Agents","Import file…","Export file…","Insert image…","References","Data Workbench","Draw or annotate image"] { assert bsrt_find(b,want) }
+        assert !bsrt_find(b,"Rename note") && !bsrt_find(b,"Stack blocks") && !bsrt_find(b,"Move block up")
+        bsrt_type(mut b,mut w,"dup")
+        assert bsrt_titles(b)==["Duplicate block"]
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel.is_empty() && b.s.doc.blocks.len()==3 && b.s.doc.blocks[1].text=="# One"
+        b.active=2
+        b.pending.push(BMsg {op:"panel",text:"commands"})
+        let _=bsrt_drain(mut b,mut w)
+        assert !bsrt_find(b,"Show preview") && bsrt_find(b,"Move block up")
+        bsrt_type(mut b,mut w,"csv")
+        assert bsrt_titles(b)==["Data Workbench"]
+        bsrt_set(mut b,mut w,"")
+        bsrt_type(mut b,mut w,"zzz")
+        assert b.search.rows.is_empty() && bsr_empty(b)=="No matching commands"
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel=="commands"
+        let _=bsrt_key(mut b,mut w,.Escape,ui.Mods {})
+        assert b.panel.is_empty()
+    }
+}
+
+/// "⇧⌘J" as a key press.
+priv fn bsrt_shortcut(text:str)->(ui.KeyIn,ui.Mods) {
+    let mods=ui.Mods {}
+    let key:ui.KeyIn=.Enter
+    for c in text.chars() {
+        match c {
+            8984 => mods.cmd=true
+            8679 => mods.shift=true
+            8997 => mods.opt=true
+            8963 => mods.ctrl=true
+            8617 => key=.Enter
+            _ => key=.Char {ch:if c>=65 && c<=90 {c+32} else {c}}
+        }
+    }
+    (key,mods)
+}
+
+test "every shortcut a command shows does that command in the shell" {
+    for rex in [false,true] {
+        let b=Bui {prefs:Settings {rex_layout:rex},tabs:["Scratchpad"]}
+        b.s.doc.blocks[0].lang="Markdown"
+        let seen=0u64
+        for c in bsr_commands(b) {
+            if c.keys.is_empty() { continue }
+            let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+            let sh=ui.FakeShell {}
+            let _=w.step_with(b,mut sh,ui.OutlineText {},bui_draw)
+            let (key,mods)=bsrt_shortcut(c.keys)
+            w.input_with(mut b,.Key {key,mods},bui_draw,bsrt_on)
+            let got=std.mem.replace(mut b.pending,[])
+            dbg("${c.title} ${c.keys} ${got.len()}")
+            assert got.len()==1 && got[0].op==c.msg.op && got[0].i==c.msg.i && got[0].text==c.msg.text
+            seen+=1
+        }
+        assert seen>15
+    }
+}
+
+test "the language list starts at the current one and knows short names" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        bsrt_blocks(mut b,[("Python","x = 1")])
+        let w=bsrt_open(mut b,"language")
+        assert bsrt_titles(b)[0]=="Python" && !bsrt_find(b,"Plain Text") && !bsrt_find(b,"Image")
+        for (typed,want) in [("js","JavaScript"),("yml","YAML"),("bash","Shell"),("c++","C++"),("rs","Rust")] {
+            bsrt_set(mut b,mut w,"")
+            bsrt_type(mut b,mut w,typed)
+            assert bsrt_titles(b)[0]==want
+        }
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.s.doc.blocks[0].lang=="Rust" && b.panel.is_empty()
+        bui_undo(mut b,false)
+        assert b.s.doc.blocks[0].lang=="Python"
+    }
+}
+
+test "find counts every match, steps through them and reveals the exact range" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        bsrt_blocks(mut b,[("Text","needle one"),("Image","needle.png"),("Text","a\n\t🍎 é Needle two needle\nlast"),("JSON","{}")])
+        let w=bsrt_open(mut b,"find")
+        bsrt_type(mut b,mut w,"needle")
+        assert b.search.find.total==3 && bsr_find_count(b)=="1 of 3"
+        let _=bsrt_key(mut b,mut w,.Down,ui.Mods {})
+        assert bsr_find_count(b)=="2 of 3"
+        let hit=b.search.find.hits[1]
+        assert hit.block==2 && hit.line==2 && hit.text[hit.from..hit.to]=="Needle" && hit.text.starts_with("🍎")
+        let kept=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel.is_empty() && kept.len()==1 && kept[0].op=="reveal" && kept[0].value=="Scratchpad"
+        let .Some(span)=bui_search_span(b.s.doc,kept[0]) else { assert false; return }
+        assert span.block==2 && b.s.doc.blocks[2].text[span.from..span.to]=="Needle"
+        // Out of date messages are refused, not clamped.
+        assert bui_search_span(b.s.doc,BMsg {op:"reveal",i:9,text:"1"}).is_none()
+        assert bui_search_span(b.s.doc,BMsg {op:"reveal",i:0,j:500,text:"3"}).is_none()
+        // The query comes back selected, and starts from the caret.
+        b.active=2
+        b.store.cursor=12
+        b.pending.push(BMsg {op:"panel",text:"find"})
+        let _=bsrt_drain(mut b,mut w)
+        assert b.search.field.value=="needle" && b.search.field.selected()=="needle" && bsr_find_count(b)=="3 of 3"
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("top").child("case"))
+        assert b.search.find.total==2
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("filters").child("This block"))
+        assert b.search.find.total==1
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("top").child("regex"))
+        bsrt_set(mut b,mut w,"")
+        bsrt_type(mut b,mut w,"(")
+        assert b.search.find.bad && bsr_find_count(b)=="Invalid pattern" && b.search.rows.is_empty()
+    }
+}
+
+test "replace changes the selected match, moves on, and replace all is one undo" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        bsrt_blocks(mut b,[("Text","cat cat"),("Text","cat")])
+        let w=bsrt_open(mut b,"find")
+        bsrt_type(mut b,mut w,"cat")
+        let _=bsrt_key(mut b,mut w,.Char {ch:102},ui.Mods {cmd:true,opt:true})
+        assert b.search.find.replacing
+        bsrt_type(mut b,mut w,"catalog")
+        let _=bsrt_key(mut b,mut w,.Down,ui.Mods {})
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.s.doc.blocks[0].text=="cat catalog" && b.s.doc.blocks[1].text=="cat"
+        // Not the "cat" inside what was just written.
+        assert b.search.find.hits[b.search.rows[b.search.row].at].block==1 && b.s.dirty
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {cmd:true})
+        assert b.s.doc.blocks[0].text=="catalog catalogalog" && b.s.doc.blocks[1].text=="catalog"
+        assert b.search.find.said=="Replaced 3 matches" && b.search.find.undoable
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("foot").child("undo"))
+        assert b.s.doc.blocks[0].text=="cat catalog" && b.s.doc.blocks[1].text=="cat" && b.search.find.total==3 && b.panel=="find"
+        // Edits from elsewhere are seen before anything is replaced.
+        b.s.doc.blocks[1].text="dog"
+        b.generation+=1
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {cmd:true})
+        assert b.s.doc.blocks[0].text=="cat catalog" && b.search.find.total==2
+    }
+}
+
+test "all notes finds other notes and opens the one chosen before revealing" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        b.s.doc.blocks[0].text="unsaved needle"
+        let w=bsrt_open(mut b,"goto")
+        bsrt_type(mut b,mut w,"needle")
+        let at=for i in 0..b.search.rows.len() { if bsr_face(b,b.search.rows[i]).title.starts_with("Find “needle”") { break i } } else {0}
+        let _=bsrt_click(mut b,mut w,bsrt_row(at))
+        assert b.panel=="find" && b.search.find.scope==BSF_ALL && b.search.find.notes.result_count==6
+        let row=for i in 0..b.search.rows.len() {
+            let r=b.search.rows[i]
+            if r.kind==BSR_FOUND && b.search.find.notes.groups[r.at].name=="Recipes" { break i }
+        } else {0}
+        let kept=bsrt_click(mut b,mut w,bsrt_row(row))
+        assert b.name=="Recipes" && b.panel.is_empty() && kept.len()==1
+        let .Some(span)=bui_search_span(b.s.doc,kept[0]) else { assert false; return }
+        assert b.s.doc.blocks[span.block].text[span.from..span.to]=="needle"
+        // Two letters are too few to read every note for.
+        b.pending.push(BMsg {op:"panel",text:"find"})
+        let _=bsrt_drain(mut b,mut w)
+        let _=bsrt_click(mut b,mut w,bsrt_panel().child("filters").child("All notes"))
+        bsrt_set(mut b,mut w,"")
+        bsrt_type(mut b,mut w,"ne")
+        assert b.search.rows.is_empty() && bsr_find_count(b).is_empty() && bsr_empty(b).contains("three")
+    }
+}
+
+test "the list draws only what is in view and keeps the selection visible" {
+    let b=Bui {width:900.0,height:600.0}
+    for i in 0..5000 { b.names.push("Estimates/Note $i") }
+    b.panel="goto"
+    bsr_goto_items(mut b)
+    bsr_filter(mut b)
+    assert b.search.rows.len()>=5000
+    let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+    w.prefer(.Instant)
+    bsrt_step(b,mut w)
+    let shown=0u64
+    for i in 0..b.search.rows.len() { if w.rect_of(bsrt_row(i)).is_some() { shown+=1 } }
+    assert shown>8 && shown<40
+    for way in ["up","page-up","down","page-down","down"] {
+        bsr_step(mut b,way)
+        bsrt_step(b,mut w)
+        let list=w.rect_of(bsrt_panel().child("list")) ?? ui.Rect.zero()
+        let row=w.rect_of(bsrt_row(b.search.row)) ?? ui.Rect.zero()
+        assert row.h>0.0 && row.y>=list.y-0.5 && row.y+row.h<=list.y+list.h+0.5
+    }
+}
+
+test "the wheel scrolls a long list and stops at its ends" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let b=Bui {base:"pad"}
+        for i in 0..200 { b.names.push("Note $i") }
+        let w=bsrt_open(mut b,"goto")
+        let r=w.rect_of(bsrt_panel().child("list")) ?? ui.Rect.zero()
+        w.input_with(mut b,.Wheel {x:r.x+40.0,y:r.y+40.0,dy:300.0},bsrt_draw,bsrt_on)
+        let _=bsrt_drain(mut b,mut w)
+        assert b.search.scroll>200.0 && b.search.view==r.h
+        w.input_with(mut b,.Wheel {x:r.x+40.0,y:r.y+40.0,dy:-90000.0},bsrt_draw,bsrt_on)
+        let _=bsrt_drain(mut b,mut w)
+        assert b.search.scroll==0.0
+    }
+}
+
+test "note names are checked as they are typed" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        b.book.active="p_night"
+        let w=bsrt_open(mut b,"new")
+        assert bsr_name(b)==.Empty
+        bsrt_type(mut b,mut w,"brief")
+        assert bsr_name(b)==.Taken
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.name=="Nightfall/Brief" && b.panel.is_empty()
+        b.pending.push(BMsg {op:"panel",text:"rename"})
+        let _=bsrt_drain(mut b,mut w)
+        assert b.search.field.selected()=="Brief" && bsr_name(b)==.Same
+        bsrt_type(mut b,mut w,"print RUN")
+        assert bsr_name(b)==.Taken
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel=="rename" && b.name=="Nightfall/Brief"
+        bsrt_set(mut b,mut w,"Nightfall/..")
+        assert bsr_name(b)==.Bad
+        bsrt_set(mut b,mut w,"Nightfall/brief")
+        assert bsr_name(b)==.Ready
+        bsrt_set(mut b,mut w,"Nightfall/Synopsis")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.name=="Nightfall/Synopsis" && b.panel.is_empty() && b.names.contains("Nightfall/Synopsis")
+    }
+}
+
+test "capture lines wrap at spaces and map both ways" {
+    let text="one two three\n\nabcdefghijkl 中文字"
+    let lines=bsd_lines(text,8)
+    let shown:Vec<str> = []
+    for (a,z) in lines { shown.push(text[a..z].clone()) }
+    assert shown==["one two ","three","","abcdefgh","ijkl ","中文字"]
+    assert bsd_lines("",8)==[(0,0)] && bsd_lines("a\n",8)==[(0,1),(2,2)]
+    for (a,z) in lines {
+        for at in a..z {
+            if !text.is_char_boundary(at) { continue }
+            assert bsd_byte(text,(a,z),bsd_column(text,a,at))==at
+        }
+    }
+    // A caret at a soft break is on the later line.
+    assert bsd_line_of(lines,8)==1 && bsd_line_of(lines,0)==0 && bsd_line_of(lines,text.len())==5
+}
+
+test "the capture editor types, moves, selects and undoes" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        let w=bsrt_open(mut b,"capture")
+        bsrt_type(mut b,mut w,"hello world")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {shift:true})
+        bsrt_type(mut b,mut w,"é🍎x")
+        assert b.search.draft.text=="hello world\né🍎x"
+        let _=bsrt_key(mut b,mut w,.Backspace,ui.Mods {})
+        let _=bsrt_key(mut b,mut w,.Backspace,ui.Mods {})
+        assert b.search.draft.text=="hello world\né"
+        let _=bsrt_key(mut b,mut w,.Up,ui.Mods {})
+        assert b.search.draft.caret==1
+        let _=bsrt_key(mut b,mut w,.Right,ui.Mods {opt:true,shift:true})
+        assert b.search.draft.anchor==1 && b.search.draft.caret==5
+        bsrt_type(mut b,mut w,"i")
+        assert b.search.draft.text=="hi world\né"
+        let _=bsrt_key(mut b,mut w,.Char {ch:122},ui.Mods {cmd:true})
+        assert b.search.draft.text=="hello world\né"
+        let _=bsrt_key(mut b,mut w,.Char {ch:122},ui.Mods {cmd:true,shift:true})
+        assert b.search.draft.text=="hi world\né"
+        let _=bsrt_key(mut b,mut w,.Char {ch:97},ui.Mods {cmd:true})
+        let _=bsrt_key(mut b,mut w,.Delete,ui.Mods {})
+        assert b.search.draft.text.is_empty()
+        bsrt_type(mut b,mut w,"click here")
+        let r=w.rect_of(bsrt_panel().child("draft")) ?? ui.Rect.zero()
+        w.input_with(mut b,.Down {x:r.x+BSD_PAD+1.0,y:r.y+BSD_PAD+6.0},bsrt_draw,bsrt_on)
+        w.input_with(mut b,.Up {x:r.x+BSD_PAD+1.0,y:r.y+BSD_PAD+6.0},bsrt_draw,bsrt_on)
+        let _=bsrt_drain(mut b,mut w)
+        assert b.search.draft.caret==0
+        // Escape keeps the draft for next time.
+        let _=bsrt_key(mut b,mut w,.Escape,ui.Mods {})
+        assert b.panel.is_empty()
+        b.pending.push(BMsg {op:"panel",text:"capture"})
+        let _=bsrt_drain(mut b,mut w)
+        assert b.search.draft.text=="click here"
+    }
+}
+
+test "capture saves to the open note, another note and a new project inbox" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        b.tabs=["Scratchpad","Recipes"]
+        let w=bsrt_open(mut b,"capture")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel=="capture" && !b.search.draft.why.is_empty()
+        bsrt_type(mut b,mut w,"first")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel.is_empty() && b.s.dirty && b.active==1 && b.s.doc.blocks[1].text=="first" && b.s.doc.blocks[1].uid.is_some()
+        bui_undo(mut b,false)
+        assert b.s.doc.blocks.len()==1
+        // A closed inbox is made by its first capture and bound to the project.
+        b.pending.push(BMsg {op:"panel",text:"capture"})
+        let _=bsrt_drain(mut b,mut w)
+        let at=for i in 0..b.search.draft.places.len() { if b.search.draft.places[i].project=="p_night" { break i } } else {0}
+        assert at>0
+        let _=bsrt_click(mut b,mut w,bsrt_row(at))
+        bsrt_type(mut b,mut w,"for later")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel.is_empty() && b.name=="Scratchpad" && b.names.contains("Nightfall/Inbox")
+        let why=""
+        let .Some(file)=bui_store_read("pad","Nightfall/Inbox",mut why) else { assert false; return }
+        assert file.doc.blocks.len()==1 && file.doc.blocks[0].text=="for later"
+        assert file.doc.uid==.Some(b.book.items[0].inbox.clone())
+        // The last destination is remembered, and appends.
+        b.pending.push(BMsg {op:"panel",text:"capture"})
+        let _=bsrt_drain(mut b,mut w)
+        assert b.search.draft.places[b.search.row].project=="p_night"
+        bsrt_type(mut b,mut w,"again")
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        let .Some(more)=bui_store_read("pad","Nightfall/Inbox",mut why) else { assert false; return }
+        assert more.doc.blocks.len()==2 && more.doc.blocks[1].text=="again"
+    }
+}
+
+test "a capture that can't be saved stays in the panel" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bsrt_library()
+        b.tabs=["Scratchpad","Recipes"]
+        let w=bsrt_open(mut b,"capture")
+        bsrt_type(mut b,mut w,"keep me")
+        let _=bsrt_key(mut b,mut w,.Char {ch:100},ui.Mods {cmd:true,shift:true})
+        assert b.search.draft.places[b.search.row].name=="Recipes"
+        std.sys.Fs.remove(buffer_path("pad","Recipes")) ?? { assert false }
+        let _=bsrt_key(mut b,mut w,.Enter,ui.Mods {})
+        assert b.panel=="capture" && b.search.draft.text=="keep me" && b.search.draft.why.contains("moved or deleted")
+        assert !(std.sys.Fs.exists(buffer_path("pad","Recipes")) ?? true)
+    }
+}
+
+test "search panels fit narrow and short windows" {
+    for (width,height) in [(480.0f32,320.0f32),(700.0,500.0),(1400.0,900.0)] {
+        for panel in ["goto","commands","find","new","rename","capture"] {
+            let b=Bui {width,height,panel:panel.clone(),names:["One","Two"],tabs:["Scratchpad"]}
+            if panel=="goto" { bsr_goto_items(mut b); bsr_filter(mut b) }
+            if panel=="find" { b.search.find.replacing=true }
+            let w=ui.Scene.open<BMsg>(512,width,height)
+            w.prefer(.Instant)
+            bsrt_step(b,mut w)
+            let field=w.rect_of(bui_search_focus(b)) ?? ui.Rect.zero()
+            assert field.w>90.0 && field.x>=0.0 && field.x+field.w<=width && field.y+field.h<=height
+        }
+    }
+}

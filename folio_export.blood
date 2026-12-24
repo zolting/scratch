@@ -1,0 +1,557 @@
+namespace scratch
+
+// Handout limits. Exceeding one refuses the export and never truncates it.
+const FOLIO_HANDOUT_ROWS: u64 = 256
+const FOLIO_HANDOUT_CELLS: u64 = 1024
+const FOLIO_HANDOUT_DATA: u64 = 262144
+const FOLIO_HANDOUT_SECTION: u64 = 65536
+const FOLIO_EXPORT_PREVIEW: u64 = 1048576
+
+priv struct FolioHandout {
+    name: str
+    text: str
+}
+
+priv struct FolioHandouts {
+    error: str = ""
+    files: Vec<FolioHandout> = []
+    /// Mentions of another row that came from the recipient's own cells.
+    flags: Vec<str> = []
+}
+
+priv struct FolioTemplate {
+    error: str = ""
+    lines: Vec<str> = []
+    variable: str = ""
+    rows: str = ""
+}
+
+/// Literal text alternates with field names: text[0] field[0] text[1] ...
+priv struct FolioPieces {
+    error: str = ""
+    text: Vec<str> = []
+    fields: Vec<str> = []
+    money: Vec<bool> = []
+}
+
+// ---- Frozen Markdown -------------------------------------------------------
+
+/// Every point behind the charts on a page. The page itself shows only a
+/// sparkline, its extremes and the marked range.
+priv fn folio_export_charts(doc: Document, index: u64) -> str {
+    let out = ""
+    if doc.blocks[index].text.len() > FOLIO_MAX_SOURCE || !doc.blocks[index].text.contains("::plot ") { return out }
+    let scope = fp_scope(doc,index)
+    let hidden = fp_templates(scope)
+    let fence = MdFence {}
+    let plots: u64 = 0
+    let i: u64 = 0
+    while i < scope.lines.len() {
+        if hidden.lookup(i) is .Some(end) { i = std.num.max(end,i + 1); continue }
+        let line = scope.lines[i]
+        i += 1
+        if md_fence_line(line,mut fence) || fence.ch != 0 || !line.starts_with("::plot ") { continue }
+        // A plot that cannot be read is already reported on the page.
+        let by = line.find(" by ") ?? continue
+        let expr = line[7..by].trim()
+        let dot = std.text.rfind(expr,".") ?? continue
+        let at = fp_skip(line,by + 4)
+        let axis = line[at..fp_name(line,at)]
+        let ys = folio_eval(doc,index,scope.bindings,expr)
+        let xs = folio_eval(doc,index,scope.bindings,"${expr[0..dot]}.$axis")
+        if ys.kind != "column" || xs.kind != "column" || ys.keys != xs.keys || xs.values.len() != ys.values.len() || ys.values.len() > 512 { continue }
+        plots += 1
+        if plots > 32 { continue }
+        let name = expr[dot + 1..]
+        out.push("\n\n**Chart data: ${fp_escape(name,false,false)} by ${fp_escape(axis,false,false)}**\n\n| ${fp_escape(axis,false,true)} | ${fp_escape(name,false,true)} |\n| --- | --- |")
+        for j in 0..ys.values.len() {
+            out.push("\n| ${fp_escape(fp_clean(xs.values[j]),false,true)} | ${fp_escape(fp_clean(ys.values[j]),false,true)} |")
+        }
+    }
+    if plots > 32 { out.push("\n\nOnly the first 32 charts include their data.") }
+    out
+}
+
+/// Resolved Markdown for one Folio block. Problems are listed at the end. With
+/// `embed` false, pictures appear as file names so a preview stays readable.
+priv fn folio_frozen(doc: Document, index: u64, base: str, embed: bool) -> Option<str> needs { Mac } {
+    let page = folio_page(doc,index)
+    let b = doc.blocks[index]
+    let notes: Vec<str> = []
+    for note in page.diagnostics { if !notes.contains(note) { notes.push(note.clone()) } }
+    let source = b.text
+    let out = ""
+    if page.text.trim().is_empty() && !source.trim().is_empty() {
+        // Never drop a note because the reader produced nothing.
+        out.push(source)
+        notes.push("This page could not be resolved. Its source is shown instead.")
+    } else {
+        let lines = page.text.split("\n")
+        for fig in page.figures {
+            if fig.row==0 || fig.row>lines.len() { continue }
+            if !fig.mermaid.is_empty() {
+                let fence=fp_ruler(96,std.num.max(3u64,fp_ticks(fig.mermaid)+1))
+                let body=fig.mermaid.replace("\u{FFFC}","\u{FFFD}")
+                lines[fig.row-1]="${fence}mermaid\n$body\n$fence"
+            } else if fig.ui is .Some(ui) { lines[fig.row-1]=folio_ui_snapshot(ui) }
+        }
+        // A line holding only buttons, such as "- Claim · Settle", is dropped.
+        let buttons: Map<u64,str> = Map.new()
+        for a in page.actions {
+            if a.kind != "replace" || a.label.is_empty() || a.row == 0 { continue }
+            let joined = if buttons.lookup(a.row - 1) is .Some(have) { "$have · ${a.label}" } else { "- ${a.label}" }
+            buttons.insert(a.row - 1,joined)
+        }
+        for a in page.actions {
+            if a.row == 0 || a.row > lines.len() { continue }
+            let line = lines[a.row - 1].clone()
+            // A frozen copy has no controls to press.
+            if a.kind == "input" {
+                line = line.replace("Add answer","Not answered")
+                let note = "Not answered: ${if a.detail.is_empty() { a.label.clone() } else { a.detail.clone() }}"
+                if !notes.contains(note) { notes.push(note) }
+            } else if a.kind == "reveal" && line == a.label { line = "Answer hidden" }
+            else if a.kind == "replace" && a.label == "−" { line = line.replace(": − ",": ") }
+            else if a.kind == "replace" && a.label == "+" { line = line.replace(" + ("," (") }
+            else if a.kind == "replace" && a.label.starts_with("○ ") { line = line.replace("\u{a0}","") }
+            else if a.kind == "source" || line.starts_with("**Choose source** for ") { line = line.replace("**Choose source** for ","Missing source: ") }
+            else { continue }
+            lines[a.row - 1] = move line
+        }
+        for i in 0..lines.len() {
+            if buttons.lookup(i) is .Some(label) { if lines[i].trim() == label { continue } }
+            if !out.is_empty() { out.push("\n") }
+            out.push(lines[i])
+        }
+        out.push(folio_export_charts(doc,index))
+    }
+    let marks = std.text.count(out,"\u{FFFC}")
+    if marks != 0 {
+        let files = b.images ?? []
+        let paired = files.len() == marks
+        let filled = ""
+        let pos: u64 = 0
+        for i in 0..marks {
+            let at = out.find_from("\u{FFFC}",pos) ?? return .None
+            filled.push(out[pos..at])
+            if paired && !files[i].is_empty() {
+                let .Some(image) = flat_image(base,inline_file(files[i]),embed) else { return .None }
+                filled.push(image)
+            } else { filled.push("[Image not included]") }
+            if filled.len() > 134217728 { return .None }
+            pos = at + 3
+        }
+        filled.push(out[pos..])
+        out = move filled
+        if !paired { notes.push("A linked image was not included.") }
+    }
+    if !notes.is_empty() {
+        out = std.text.trim_end(out)
+        out.push("\n\n---\n\n**Unresolved when exported**\n")
+        for note in notes { out.push("\n- ${note.replace("\n"," ")}") }
+        out.push("\n")
+    }
+    .Some(move out)
+}
+
+// ---- One file per row ------------------------------------------------------
+
+priv fn folio_export_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+/// Find the only `::show #section for name in rows` and that section's body.
+priv fn folio_handout_template(source: str, bindings: Vec<FolioBinding>) -> FolioTemplate {
+    let lines = std.text.lines(source)
+    let fence = MdFence {}
+    let slug = ""
+    let variable = ""
+    let rows = ""
+    let found: u64 = 0
+    for line in lines {
+        if md_fence_line(line,mut fence) || fence.ch != 0 { continue }
+        let part = fp_repeated(line)
+        if part.is_empty() { continue }
+        found += 1
+        let i = fp_skip(line,line.find(" for ") ?? continue) + 3
+        i = fp_skip(line,i)
+        let end = fp_name(line,i)
+        let next = fp_skip(line,end)
+        if end == i || !std.text.matches_at(line,next,"in ") { return FolioTemplate { error: "“$line” is incomplete. Write it as “::show #$part for person in #table”." } }
+        slug = move part
+        variable = line[i..end].clone()
+        rows = line[next + 3..].trim()
+    }
+    if found == 0 { return FolioTemplate { error: "Add a line such as “::show #part for person in #cast” to repeat one section for each row." } }
+    if found > 1 { return FolioTemplate { error: "This page repeats more than one section. Keep one “::show … for …” line and try again." } }
+    // Follow names to their table, so rows left out by a filter stay known.
+    for _ in 0..32 {
+        let next: Option<str> = .None
+        for b in bindings { if b.name == rows { next = .Some(b.expr.trim()) } }
+        let .Some(expr) = next else { break }
+        rows = move expr
+    }
+    let base = folio_handout_base(rows)
+    if !(base.starts_with("#") || base.starts_with("@")) || base.contains(" ") || base.contains(".") {
+        return FolioTemplate { error: "“$rows” is too complex to split safely. Repeat over a table such as #cast, with or without a filter." }
+    }
+    let heads = fp_heads(lines)
+    let (at,bad) = fp_find_head(heads,slug)
+    if !bad.is_empty() { return FolioTemplate { error: "$bad. Fix the heading and try again." } }
+    // A table nested in the repeated section would put every row in each file.
+    for h in heads {
+        if h.line >= heads[at].line && h.line < heads[at].end && base == "#${h.slug}" {
+            return FolioTemplate { error: "$base is inside the repeated section. Move the table to its own section so it stays out of the files." }
+        }
+    }
+    FolioTemplate { lines: lines.slice(heads[at].line + 1,heads[at].end), variable: move variable, rows: move rows }
+}
+
+priv fn folio_handout_base(rows: str) -> str {
+    let cut = rows.find("[") ?? rows.len()
+    rows[0..cut].trim()
+}
+
+/// Only literal Markdown and direct fields of the current row can leave the
+/// page. Calculations and links can depend on other rows, so they are refused.
+priv fn folio_handout_pieces(t: FolioTemplate) -> FolioPieces {
+    let texts: Vec<str> = []
+    let fields: Vec<str> = []
+    let money: Vec<bool> = []
+    let out = ""
+    let fence = MdFence {}
+    for n in 0..t.lines.len() {
+        let line = t.lines[n]
+        if n != 0 { out.push("\n") }
+        if line.contains("\u{FFFC}") || line.contains("![") { return FolioPieces { error: "The repeated section contains an image. Remove it before exporting separate files." } }
+        if line.contains("<!--") { return FolioPieces { error: "The repeated section contains a hidden comment. Remove it before exporting separate files." } }
+        if md_fence_line(line,mut fence) || fence.ch != 0 { out.push(line); continue }
+        if line.starts_with("::") { return FolioPieces { error: "“$line” can include other rows. Use only text and fields such as {{${t.variable}.name}} in the repeated section." } }
+        let pos: u64 = 0
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line.byte(i)
+            if c == '\\' && (std.text.matches_at(line,i + 1,"{{") || std.text.matches_at(line,i + 1,"[[") || (i == 0 && std.text.matches_at(line,1,"::"))) {
+                out.push(line[pos..i])
+                pos = i + 1
+                i += 3
+            } else if c == '`' {
+                let run: u64 = 0
+                while i + run < line.len() && line.byte(i + run) == '`' { run += 1 }
+                let j = i + run
+                let close = i + run
+                while j < line.len() {
+                    if line.byte(j) != '`' { j += 1; continue }
+                    let size: u64 = 0
+                    while j + size < line.len() && line.byte(j + size) == '`' { size += 1 }
+                    j += size
+                    if size == run { close = j; break }
+                }
+                i = close
+            } else if std.text.matches_at(line,i,"[[") {
+                return FolioPieces { error: "The repeated section links to another source. Replace the link with text before exporting separate files." }
+            } else if std.text.matches_at(line,i,"{{") {
+                let end = line.find_from("}}",i + 2) ?? return FolioPieces { error: "“$line” has an unfinished value." }
+                let expr = line[i + 2..end].trim()
+                let prefix = "${t.variable}."
+                let usd = false
+                let bar = expr.find("|") ?? expr.len()
+                if bar < expr.len() && expr[bar + 1..].trim() == "usd" { usd = true; expr = expr[0..bar].trim() }
+                if !expr.starts_with(prefix) || expr.len() == prefix.len() || fp_name(expr,prefix.len()) != expr.len() {
+                    return FolioPieces { error: "{{$expr}} is not a field of this row. Separate files can use only fields such as {{${t.variable}.name}}." }
+                }
+                out.push(line[pos..i])
+                texts.push(std.mem.take(mut out))
+                fields.push(expr[prefix.len()..].clone())
+                money.push(usd)
+                i = end + 2
+                pos = i
+            } else { i += 1 }
+        }
+        out.push(line[pos..])
+    }
+    if fields.is_empty() { return FolioPieces { error: "Add a field such as {{${t.variable}.name}} to the repeated section so each file has something of its own." } }
+    texts.push(move out)
+    FolioPieces { text: move texts, fields: move fields, money: move money }
+}
+
+priv fn folio_export_fold(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        let x: u32 = c
+        if x >= 65 && x <= 90 { x += 32 }
+        std.text.push_scalar(mut out,x)
+    }
+    out
+}
+
+/// Whole-word search in text folded by folio_export_fold.
+priv fn folio_export_mentions(text: str, value: str) -> bool {
+    let from: u64 = 0
+    while from + value.len() <= text.len() {
+        let at = text.find_from(value,from) ?? return false
+        let end = at + value.len()
+        let left = at == 0 || !folio_export_word(text.byte(at - 1)) || !folio_export_word(value.byte(0))
+        let right = end == text.len() || !folio_export_word(text.byte(end)) || !folio_export_word(value.byte(value.len() - 1))
+        if left && right { return true }
+        from = at + 1
+        while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    }
+    false
+}
+
+priv fn folio_export_stem(s: str) -> str {
+    let out = ""
+    for c in s.trim().chars() {
+        if out.len() >= 80 { break }
+        if c < 32 || c == 127 || c == 47 || c == 58 || c == 92 { out.push("-") }
+        else if c == 46 && out.is_empty() { out.push("-") }
+        else { std.text.push_scalar(mut out,c) }
+    }
+    out.trim()
+}
+
+/// `all` is the unfiltered table, so rows left out by a filter are checked too.
+priv fn folio_handout_files(t: FolioTemplate, rows: FolioValue, all: FolioValue) -> FolioHandouts {
+    if !t.error.is_empty() { return FolioHandouts { error: t.error.clone() } }
+    let p = folio_handout_pieces(t)
+    if !p.error.is_empty() { return FolioHandouts { error: p.error.clone() } }
+    if rows.kind != "rows" || all.kind != "rows" {
+        let why = if rows.kind == "error" || rows.kind == "missing" { rows.text } else { "" }
+        return FolioHandouts { error: if why.is_empty() { "${t.rows} is not a table of rows." } else { "${t.rows}: $why" } }
+    }
+    if rows.rows.is_empty() { return FolioHandouts { error: "${t.rows} has no rows." } }
+    if rows.rows.len() > FOLIO_HANDOUT_ROWS { return FolioHandouts { error: "Separate files are limited to $FOLIO_HANDOUT_ROWS rows. This table has ${rows.rows.len()}." } }
+    for i in 0..rows.fields.len() {
+        for j in 0..i { if rows.fields[i] == rows.fields[j] { return FolioHandouts { error: "${t.rows} has two columns named “${rows.fields[i]}”." } } }
+    }
+    let used: Vec<u64> = []
+    for name in p.fields {
+        let column = std.u64.MAX
+        for i in 0..rows.fields.len() { if rows.fields[i] == name { column = i } }
+        if column == std.u64.MAX { return FolioHandouts { error: "${t.rows} has no “$name” column." } }
+        used.push(column)
+    }
+    let cells: u64 = 0
+    let bytes: u64 = 0
+    // Fold each distinct cell once and count how many rows contain it.
+    let values: Vec<str> = []
+    let labels: Vec<str> = []
+    let counts: Vec<u64> = []
+    let seen: Map<str,u64> = Map.new()
+    for row in all.rows {
+        if row.len() != all.fields.len() { return FolioHandouts { error: "A row in ${t.rows} has the wrong number of cells." } }
+        let mine: Set<str> = Set.new()
+        for cell in row {
+            cells += 1
+            bytes += cell.len()
+            if cells > FOLIO_HANDOUT_CELLS || bytes > FOLIO_HANDOUT_DATA { return FolioHandouts { error: "This table is too large to check safely. Separate files are limited to $FOLIO_HANDOUT_CELLS cells and 256 KB." } }
+            let value = folio_export_fold(cell.trim())
+            // One and two byte cells match too much ordinary prose.
+            if value.len() < 3 || !mine.insert(value.clone()) { continue }
+            if seen.lookup(value) is .Some(at) { counts[at] += 1 }
+            else {
+                seen.insert(value.clone(),values.len())
+                values.push(move value)
+                labels.push(cell.trim())
+                counts.push(1)
+            }
+        }
+    }
+    let shared = folio_export_fold(std.text.join(p.text,"\n"))
+    if shared.len() > FOLIO_HANDOUT_SECTION || p.fields.len() > FOLIO_HANDOUT_CELLS { return FolioHandouts { error: "The repeated section is larger than 64 KB. Shorten it before exporting separate files." } }
+    for i in 0..values.len() {
+        if counts[i] < all.rows.len() && folio_export_mentions(shared,values[i]) {
+            return FolioHandouts { error: "The repeated section says “${labels[i]}”, which belongs to only some rows. Everyone would receive it. Replace it with a field or reword the section." }
+        }
+    }
+    let files: Vec<FolioHandout> = []
+    let flags: Vec<str> = []
+    let names: Set<str> = Set.new()
+    let total: u64 = 0
+    for r in 0..rows.rows.len() {
+        let row = rows.rows[r]
+        if row.len() != rows.fields.len() { return FolioHandouts { error: "Row ${r + 1} of ${t.rows} has the wrong number of cells." } }
+        let text = p.text[0].clone()
+        let own = ""
+        let heard_columns: Set<u64> = Set.new()
+        for i in 0..used.len() {
+            let cell = row[used[i]]
+            if cell.trim().is_empty() { return FolioHandouts { error: "Row ${r + 1} has no “${p.fields[i]}”. Fill it in before exporting." } }
+            if heard_columns.insert(used[i]) { own.push(cell); own.push("\n") }
+            let shown = fp_clean(cell)
+            if p.money[i] {
+                let amount = try {
+                    let .Some(n) = fe_table_number(shown) else { fail fe_error("") }
+                    fe_dec_usd(n)?
+                } catch { FeFail { .. } => return FolioHandouts { error: "“$shown” in row ${r + 1} is not an amount." } }
+                shown = move amount
+            }
+            let from = std.text.rfind(text,"\n") ?? 0
+            // Cell text is data, so it cannot become Markdown or HTML.
+            text.push(fp_escape(shown,fp_lead(text[from..].trim()),false))
+            text.push(p.text[i + 1])
+            if text.len() > FOLIO_EXPORT_PREVIEW { return FolioHandouts { error: "These files are larger than 1 MB together. Export fewer rows." } }
+        }
+        text = text.trim()
+        text.push("\n")
+        let stem = folio_export_stem(row[used[0]])
+        if stem.is_empty() { stem = "Handout" }
+        // The file system usually ignores case.
+        let name = stem.clone()
+        let n: u64 = 2
+        while !names.insert(folio_export_fold(name)) { name = "$stem $n"; n += 1 }
+        name.push(".md")
+        let mine: Set<str> = Set.new()
+        for cell in row { let _ = mine.insert(folio_export_fold(cell.trim())) }
+        let heard = folio_export_fold(own)
+        for i in 0..values.len() {
+            if !mine.contains(values[i]) && folio_export_mentions(heard,values[i]) { flags.push("$name mentions “${labels[i]}” from another row.") }
+        }
+        total += text.len() + name.len() + 16
+        if total > FOLIO_EXPORT_PREVIEW { return FolioHandouts { error: "These files are larger than 1 MB together. Export fewer rows." } }
+        files.push(FolioHandout { name: move name, text: move text })
+    }
+    FolioHandouts { files: move files, flags: move flags }
+}
+
+priv fn folio_handouts(doc: Document, index: u64) -> FolioHandouts {
+    if doc.blocks[index].text.len() > FOLIO_MAX_SOURCE { return FolioHandouts { error: "This note is larger than 512 KB." } }
+    let t = folio_handout_template(doc.blocks[index].text,fp_scope(doc,index).bindings)
+    if !t.error.is_empty() { return FolioHandouts { error: t.error.clone() } }
+    let rows = folio_eval(doc,index,[],t.rows)
+    let base = folio_handout_base(t.rows)
+    if base == t.rows { return folio_handout_files(t,rows,rows) }
+    folio_handout_files(t,rows,folio_eval(doc,index,[],base))
+}
+
+/// Build in a hidden sibling and move it into place. A failure leaves no
+/// partial set, and an existing folder is never changed.
+priv fn folio_handouts_save(files: Vec<FolioHandout>, folder: str, title: str) -> str needs { Mac, std.sys.Fs } {
+    let manager = get(Mac.cls(c"NSFileManager"),c"defaultManager")
+    let id = read_string(get(make(c"NSUUID"),c"UUIDString"))
+    let stage = "$folder/.Scratch-$id"
+    if !Mac.create_dir(manager,Mac.sel(c"createDirectoryAtPath:withIntermediateDirectories:attributes:error:"),ns(stage),false,0,0) { return "Choose a writable folder." }
+    defer { let _ = Mac.pair(manager,Mac.sel(c"removeItemAtPath:error:"),ns(stage),0) }
+    for file in files {
+        std.sys.Fs.write_atomic("$stage/${file.name}",file.text) ?? return "Cannot write ${file.name}."
+    }
+    if Mac.three(manager,Mac.sel(c"moveItemAtPath:toPath:error:"),ns(stage),ns("$folder/$title"),0) & 1 == 0 {
+        return "Choose a writable folder that doesn’t already contain “$title”."
+    }
+    ""
+}
+
+// ---- Commands --------------------------------------------------------------
+
+priv fn folio_export_preview(title: str, info: str, text: str, accept: str, careful: bool) -> bool needs { Mac } {
+    let dialog = make(c"NSAlert")
+    set(dialog,c"setMessageText:",ns(title))
+    set(dialog,c"setInformativeText:",ns(info))
+    let box = make(c"NSView")
+    frame(box,0.0,0.0,560.0,340.0)
+    let view = revision_ui_text_view(box,0.0,0.0,560.0,340.0)
+    set(view,c"setAccessibilityLabel:",ns("Export preview"))
+    set(view,c"setString:",ns(text))
+    set(dialog,c"setAccessoryView:",box)
+    // With warnings, Return cancels.
+    let _ = Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns(if careful { "Cancel" } else { accept }))
+    let _ = Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns(if careful { accept } else { "Cancel" }))
+    get(dialog,c"runModal") == if careful { 1001 } else { 1000 }
+}
+
+/// The selected Folio block, or the only one in the buffer.
+priv fn folio_export_target(doc: Document, active: u64) -> Option<u64> {
+    if active < doc.blocks.len() && doc.blocks[active].lang == "Folio" { return .Some(active) }
+    let found: Option<u64> = .None
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].lang != "Folio" { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn folio_export_inside(base: str, path: str) -> bool {
+    !base.is_empty() && (path == base || path.starts_with("$base."))
+}
+
+priv fn folio_export_file(d: Desk, name: str, message: str, text: str) needs { Mac, std.sys.Fs } {
+    let panel = get(Mac.cls(c"NSSavePanel"),c"savePanel")
+    set(panel,c"setNameFieldStringValue:",ns(name))
+    set(panel,c"setMessage:",ns(message))
+    if get(panel,c"runModal") != 1 { return }
+    let path = read_string(get(get(panel,c"URL"),c"path"))
+    if folio_export_inside(d.base,path) { alert("Choose another destination","Export outside your Scratch library."); return }
+    std.sys.Fs.write_atomic(path,text) ?? return alert("Cannot save export","Choose a writable destination.")
+    status(d,"Exported $name")
+}
+
+/// 1801 saves the exact source, 1802 a frozen copy and 1803 one file per row.
+/// Each export is built before a dialog opens, so what is previewed is saved.
+priv fn folio_export(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    if tag < 1801 || tag > 1803 { return }
+    sync_edit(mut d,mut s)
+    let .Some(index) = folio_export_target(s.doc,d.active) else { alert("Select a Folio block","Place the cursor in the Folio block you want to export."); return }
+    let stem = folio_export_stem(s.doc.blocks[index].alias ?? leaf_name(d.name))
+    if stem.is_empty() { stem = "Folio" }
+    if tag == 1801 {
+        folio_export_file(d,"$stem.folio","Saves the source exactly as written. Links to other blocks stay as links.",s.doc.blocks[index].text.clone())
+    } else if tag == 1802 {
+        let .Some(shown) = folio_frozen(s.doc,index,d.base,false) else { alert("Could not export","Check for missing images."); return }
+        if shown.len() > FOLIO_EXPORT_PREVIEW { alert("Could not export","This page is larger than 1 MB. Export a smaller page."); return }
+        let made = if s.doc.blocks[index].images.is_none() { Option.Some(shown.clone()) } else { folio_frozen(s.doc,index,d.base,true) }
+        let .Some(text) = made else { alert("Could not export","Check for missing images or an export larger than 128 MiB."); return }
+        if !folio_export_preview("Export a frozen copy?","This is everything the file will contain. It won’t change when the note does.",shown,"Save…",false) { return }
+        folio_export_file(d,"$stem.md","Saves the page as Markdown with its current values.",text)
+    } else {
+        let made = folio_handouts(s.doc,index)
+        if !made.error.is_empty() { alert("Cannot export separate files",made.error); return }
+        let shown = ""
+        for file in made.files { shown.push("━━ ${file.name} ━━\n\n${file.text}\n") }
+        let count = made.files.len()
+        let info = "Each file contains only what is shown under its name."
+        if !made.flags.is_empty() {
+            info.push("\n\nCheck these before sharing:")
+            for i in 0..std.num.min(made.flags.len(),8) { info.push("\n• ${made.flags[i]}") }
+            if made.flags.len() > 8 { info.push("\n• ${made.flags.len() - 8} more") }
+        }
+        if !folio_export_preview(if count == 1 { "Export 1 file?" } else { "Export $count files?" },info,shown,"Choose Folder…",!made.flags.is_empty()) { return }
+        let panel = get(Mac.cls(c"NSOpenPanel"),c"openPanel")
+        set(panel,c"setCanChooseDirectories:",1)
+        set(panel,c"setCanChooseFiles:",0)
+        set(panel,c"setCanCreateDirectories:",1)
+        set(panel,c"setPrompt:",ns("Export"))
+        set(panel,c"setMessage:",ns("The files go in a new folder named “$stem Handouts”."))
+        if get(panel,c"runModal") != 1 { return }
+        let folder = read_string(get(get(panel,c"URL"),c"path"))
+        if folder.is_empty() || folio_export_inside(d.base,folder) { alert("Choose another destination","Export outside your Scratch library."); return }
+        let error = folio_handouts_save(made.files,folder,"$stem Handouts")
+        if !error.is_empty() { alert("Cannot save the files",error); return }
+        status(d,if count == 1 { "Exported 1 file" } else { "Exported $count files" })
+    }
+}
+
+// Write the values and visible narrative, leaving out controls that would
+// present an alternative state as if it were part of the chosen one.
+priv fn folio_ui_snapshot(ui:FolioComponent)->str {
+    let lines:Vec<str>=[]
+    for node in ui.nodes {
+        if node.kind=="button" { continue }
+        let label=fv_plain(node.text)
+        let value=fp_escape(label,true,false)
+        if node.kind=="title" { value=fv_strong(label) }
+        else if node.kind=="toggle" {
+            let state=if fud_style(node.style).value>0.5 { "On" } else { "Off" }
+            value="$value · $state"
+        } else if node.kind=="input" && node.action is .Some(a) {
+            if value.is_empty() { value="Not answered" }
+            if !a.label.is_empty() { value="${fv_escape(a.label)} · $value" }
+        } else if node.kind=="slider" && node.action is .Some(a) {
+            let current=fp_def(a.before,a.line).expr
+            if !value.contains(current) { value.push(" · $current") }
+        }
+        if !value.is_empty() { lines.push(move value) }
+    }
+    std.text.join(lines,"  \n")
+}

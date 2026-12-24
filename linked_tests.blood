@@ -1,0 +1,325 @@
+namespace scratch
+
+priv fn linked_test_doc(build: bool) -> Document {
+    if build {
+        Document { blocks: [Block { lang: "Text", text: "" }] }
+    } else {
+        blank()
+    }
+}
+
+priv fn linked_test_json(name: str, text: str) -> Block {
+    Block { alias: .Some(name.clone()), lang: "JSON", text: text.clone() }
+}
+
+priv fn linked_test_math(alias: Option<str>, text: str) -> Block {
+    Block { alias: alias.clone(), lang: "Math", text: text.clone() }
+}
+
+test "linked names are sanitized unique and survive reorder" {
+    let doc = Document { blocks: [
+        Block { lang: "JSON", text: "{\"amount\":[1]}" },
+        Block { lang: "Math", text: "sum(@orders.amount)" },
+        Block { lang: "Text", text: "note" },
+    ] }
+    assert linked_sanitize_alias(" @order total ") == "order_total"
+    assert linked_sanitize_alias("-bad") == "_bad"
+    assert linked_sanitize_alias("a.b") == ""
+    assert linked_sanitize_alias("9lives") == "_9lives"
+    assert linked_valid_alias("_9lives")
+    assert !linked_valid_alias("9lives")
+    assert !linked_valid_alias("")
+
+    let r = linked_set_alias(mut doc, 0, "orders")
+    assert r.ok && doc.blocks[0].alias is .Some("orders")
+    let second = linked_set_alias(mut doc, 1, " @total ")
+    assert second.ok && doc.blocks[1].alias is .Some("total")
+    let duplicate = linked_set_alias(mut doc, 2, "orders")
+    assert !duplicate.ok
+    assert duplicate.error.contains("already used")
+    assert doc.blocks[2].alias.is_none()
+    let invalid = linked_set_alias(mut doc, 2, "bad.name")
+    assert !invalid.ok
+    assert doc.blocks[2].alias.is_none()
+    assert linked_unique_name(doc, 2, "orders") == "orders_2"
+    assert linked_alias_owner(doc, "orders", 0).is_none()
+    assert linked_alias_owner(doc, "orders", 1) is .Some(0)
+    assert linked_block_by_alias(doc, "orders") is .Some(0)
+
+    let up = apply(mut doc, req("up", 1, "", "", ""))
+    assert up.ok
+    assert doc.blocks[0].alias is .Some("total")
+    assert doc.blocks[1].alias is .Some("orders")
+    assert linked_block_by_alias(doc, "orders") is .Some(1)
+    assert linked_math_result(doc, 0, "") == "= 1"
+
+    let duplicate_block = apply(mut doc, req("duplicate", 1, "", "", ""))
+    assert duplicate_block.ok
+    assert doc.blocks[2].alias.is_none()
+    assert doc.blocks[1].alias is .Some("orders")
+
+    let cleared = linked_set_alias(mut doc, 1, "   ")
+    assert cleared.ok && doc.blocks[1].alias.is_none()
+    assert linked_block_by_alias(doc, "orders").is_none()
+}
+
+test "linked Math reads JSON arrays and fields" {
+    let doc = Document { blocks: [
+        linked_test_json("orders", "{\"amount\":[10,20,30],\"nested\":{\"fees\":[5,7]},\"meta\":{\"count\":4}}"),
+        linked_test_math(.Some("total"), "sum(@orders.amount)"),
+        linked_test_math(.None, "avg(@orders.amount)"),
+        linked_test_math(.None, "@orders.meta.count * 2"),
+        linked_test_math(.None, "sum(@orders.nested.fees) + sum(@orders.amount)"),
+        linked_test_math(.None, "mean(@orders.amount)"),
+        linked_test_json("rows", "[{\"amount\":2,\"qty\":1},{\"amount\":5,\"qty\":3},{\"amount\":8,\"qty\":2}]"),
+        linked_test_math(.None, "sum(@rows.amount) + avg(@rows.qty)"),
+        linked_test_math(.Some("sheet"), "total = sum(@orders.amount)\ntotal / 2\n@orders.amount[1] + 1"),
+        linked_test_json("cfg", "{\"tax\":0.2}"),
+        linked_test_math(.None, "100 * @cfg.tax"),
+        linked_test_math(.None, "2 * (1 + 3)"),
+    ] }
+    assert linked_math_result(doc, 1, "") == "= 60"
+    assert linked_math_result(doc, 2, "") == "= 20"
+    assert linked_math_result(doc, 3, "") == "= 8"
+    assert linked_math_result(doc, 4, "") == "= 72"
+    assert linked_math_result(doc, 5, "") == "= 20"
+    assert linked_math_result(doc, 7, "") == "= 17"
+    assert linked_math_result(doc, 10, "") == "= 20"
+    assert linked_math_result(doc, 11, "") == "= 8"
+    let sheet = linked_math_lines(doc, 8, "")
+    assert sheet.len() == 3
+    assert sheet[0] == "= 60"
+    assert sheet[1] == "= 30"
+    assert sheet[2] == "= 11"
+
+    // Errors stay bounded and identify the failing line or field.
+    let bad = Document { blocks: [
+        linked_test_json("data", "{\"amount\":[1,2],\"name\":\"x\"}"),
+        linked_test_math(.None, "@missing.amount"),
+        linked_test_math(.None, "sum(@data.nofield)"),
+        linked_test_math(.None, "sum(@data.name)"),
+        linked_test_math(.None, "sum(@data.amount) + 1\n@data.amount +"),
+        linked_test_json("broken", "{"),
+        linked_test_math(.None, "@broken.amount"),
+        linked_test_json("empty", "{\"amount\":[]}"),
+        linked_test_math(.None, "sum(@empty.amount)"),
+    ] }
+    let missing = linked_math_result(bad, 1, "")
+    assert missing.contains("unknown reference")
+    assert linked_math_result(bad, 2, "").contains("missing JSON field")
+    assert linked_math_result(bad, 3, "").contains("not numeric")
+    let mixed = linked_math_lines(bad, 4, "")
+    assert mixed[0] == "= 4"
+    assert mixed[1].contains("line 2")
+    assert linked_math_result(bad, 6, "").contains("invalid JSON")
+    assert linked_math_result(bad, 8, "").contains("empty array")
+}
+
+test "linked Markdown resolves named values and skips code" {
+    let doc = Document { blocks: [
+        linked_test_json("orders", "{\"amount\":[10,20,30]}"),
+        linked_test_math(.Some("total"), "sum(@orders.amount)"),
+        linked_test_math(.None, "subtotal = sum(@orders.amount)\nsubtotal * 2"),
+        Block { lang: "Markdown", text: "Total: {{@total}} / {{total}} / {{subtotal}}\nRaw: @total and @orders.amount and {{@orders.amount}}\nInline: `{{@total}}` and `@total`\n```\n{{@total}}\n@total\n```\nEmail me@example.com stays\nUnknown {{nope}} and @nope\n" },
+        linked_test_math(.Some("loop"), "@loop + 1"),
+        Block { lang: "Markdown", text: "Broken {{@loop}}\n" },
+    ] }
+    let rendered = linked_markdown_render(doc, 3)
+    assert rendered.contains("Total: 60 / 60 / 60")
+    assert rendered.contains("Raw: 60 and [10, 20, 30] and [10, 20, 30]")
+    assert rendered.contains("Inline: `{{@total}}` and `@total`")
+    assert rendered.contains("```\n{{@total}}\n@total\n```")
+    assert rendered.contains("Email me@example.com stays")
+    assert rendered.contains("Unknown [error: unknown reference @nope] and @nope")
+    let broken = linked_markdown_render(doc, 5)
+    assert broken.contains("[error:") && broken.contains("dependency cycle")
+
+    // Code-only references do not count as dependencies.
+    assert linked_references(doc, 3) == ["@total", "@subtotal", "@orders.amount", "@nope"]
+    assert linked_dependencies(doc, 3) == [1u64, 2, 0]
+}
+
+test "linked cycles and depth are bounded" {
+    let doc = Document { blocks: [
+        linked_test_math(.Some("a"), "@b + 1"),
+        linked_test_math(.Some("b"), "@a + 1"),
+        linked_test_math(.Some("loop"), "@loop + 1"),
+        linked_test_math(.Some("ok"), "1"),
+        linked_test_math(.Some("uses"), "@ok + 2"),
+    ] }
+    let a = linked_math_result(doc, 0, "")
+    assert a.contains("dependency cycle")
+    assert a.contains("@a")
+    assert a.contains("@b")
+    assert linked_math_result(doc, 1, "").contains("dependency cycle")
+    let self_result = linked_math_result(doc, 2, "")
+    assert self_result.contains("dependency cycle")
+    assert self_result.contains("@loop -> @loop")
+    assert linked_math_result(doc, 4, "") == "= 3"
+
+    // A chain past the explicit depth limit fails cleanly.
+    let chain: Vec<Block> = []
+    let count: u64 = 34
+    for i in 0..count {
+        if i == 0 {
+            chain.push(linked_test_math(.Some("n0"), "1"))
+        } else {
+            chain.push(linked_test_math(.Some("n${i}"), "@n${i - 1} + 1"))
+        }
+    }
+    let deep = Document { blocks: move chain }
+    assert linked_math_result(deep, 30, "") == "= 31"
+    let too_deep = linked_math_result(deep, count - 1, "")
+    assert too_deep.contains("nesting exceeds")
+    assert linked_dependency_report(doc).contains("cycle:")
+}
+
+test "linked dependency report and unresolved references" {
+    let doc = Document { blocks: [
+        linked_test_json("orders", "{\"amount\":[1,2,3]}"),
+        linked_test_math(.Some("total"), "sum(@orders.amount)"),
+        linked_test_math(.Some("broken"), "@missing + 1"),
+        Block { lang: "Markdown", text: "Total {{@total}}" },
+        Block { alias: .Some("total"), lang: "Text", text: "duplicate" },
+    ] }
+    assert linked_references(doc, 1) == ["@orders.amount"]
+    assert linked_references(doc, 3) == ["@total"]
+    assert linked_dependencies(doc, 1) == [0u64]
+    assert linked_dependencies(doc, 3) == [1u64]
+    assert linked_unresolved_references(doc, 2) == ["@missing"]
+    let report = linked_dependency_report(doc)
+    assert report.contains("Duplicate names: total")
+    assert report.contains("@orders (JSON)")
+    assert report.contains("@total (Math)")
+    assert report.contains("uses: @orders.amount")
+    assert report.contains("depends on: @orders")
+    assert report.contains("unresolved: @missing")
+    let empty = linked_dependency_report(Document { blocks: [Block { lang: "Text", text: "plain" }] })
+    assert empty == "(no named blocks or references)"
+}
+
+test "linked chart series come from JSON and Math references" {
+    let doc = Document { blocks: [
+        linked_test_json("orders", "{\"amount\":[2,4,8],\"qty\":[1,3]}"),
+        linked_test_json("nums", "[1,2,3]"),
+        linked_test_json("rows", "[{\"amount\":2},{\"amount\":5},{\"amount\":9}]"),
+        linked_test_math(.Some("total"), "sum(@orders.amount)"),
+        linked_test_math(.None, "sum(@missing.values)"),
+        linked_test_json("bad", "{"),
+    ] }
+    let series = linked_plot_data(doc, 0)
+    assert series.len() == 2
+    assert series[0].label == "@orders.amount"
+    assert series[0].values == [2.0f64, 4.0, 8.0]
+    assert series[1].label == "@orders.qty"
+    assert series[1].values == [1.0f64, 3.0]
+    let nums = linked_plot_data(doc, 1)
+    assert nums.len() == 1 && nums[0].label == "@nums"
+    assert nums[0].values == [1.0f64, 2.0, 3.0]
+    let rows = linked_plot_data(doc, 2)
+    assert rows.len() == 1 && rows[0].label == "@rows.amount"
+    assert rows[0].values == [2.0f64, 5.0, 9.0]
+    let referenced = linked_plot_data(doc, 3)
+    assert referenced.len() == 1 && referenced[0].label == "@orders.amount"
+    assert referenced[0].values == [2.0f64, 4.0, 8.0]
+    assert linked_plot_data(doc, 4).is_empty()
+    assert linked_plot_data(doc, 5).is_empty()
+    let chart = linked_chart_text(series)
+    assert chart.contains("@orders.amount (3 points, min 2, max 8)")
+    assert chart.contains("8 |")
+    assert chart.contains("█")
+    assert linked_chart_text([]) == "(no numeric data)\n"
+}
+
+test "linked serialization preview and document validation keep aliases" {
+    let doc = Document { blocks: [
+        linked_test_json("orders", "{\"amount\":[4,6]}"),
+        linked_test_math(.Some("total"), "sum(@orders.amount)"),
+        Block { lang: "Markdown", text: "Total {{@total}}" },
+        Block { lang: "Text", text: "plain" },
+    ] }
+    assert valid(doc)
+    let encoded = std.json.encode(doc)
+    assert encoded.contains("\"alias\":\"orders\"")
+    assert encoded.contains("\"alias\":\"total\"")
+    let decoded: Document = std.json.decode(encoded) ?? blank()
+    assert decoded.blocks[0].alias is .Some("orders")
+    assert decoded.blocks[1].alias is .Some("total")
+    assert decoded.blocks[3].alias.is_none()
+    assert linked_math_result(decoded, 1, "") == "= 10"
+
+    let raw = std.bytes.Bytes.into_str(encode_document(decoded)) ?? ""
+    assert raw.contains("\"alias\":\"orders\"")
+    let from_raw: Document = std.json.decode_bytes(std.bytes.of_str(raw)) ?? blank()
+    assert from_raw.blocks[0].alias is .Some("orders")
+    let plain = Document { blocks: [Block { lang: "Text", text: "x" }] }
+    let plain_raw = std.bytes.Bytes.into_str(encode_document(plain)) ?? ""
+    assert !plain_raw.contains("alias")
+
+    let preview_math = linked_preview_text(doc, 1, "")
+    assert preview_math.contains("Name: @total")
+    assert preview_math.contains("= 10")
+    let preview_md = linked_preview_text(doc, 2, "")
+    assert preview_md == "Total 10"
+    let preview_json = linked_preview_text(doc, 0, "")
+    assert preview_json.contains("@orders.amount")
+}
+
+test "linked refresh updates mounted answers without changing the document" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let doc = Document { blocks: [
+            linked_test_json("orders", "{\"amount\":[10,20,30]}"),
+            linked_test_math(.Some("total"), "sum(@orders.amount)"),
+            Block { lang: "Markdown", text: "Total {{@total}}" },
+            linked_test_math(.None, "a = sum(@orders.amount)\na / 2"),
+            linked_test_math(.None, "1 + 1"),
+        ] }
+        let s = Session { path: "pad", doc: doc.clone(), loaded: true }
+        reset_views(mut d, s.doc, 1, 0)
+        assert d.live.contains(1u64)
+        let before_json = std.json.encode(s.doc)
+        let before_md = s.doc.blocks[2].text.clone()
+        linked_refresh(d, s.doc)
+        assert read_string(get(d.panes[1].result, c"stringValue")) == "= 60"
+        let md_result = read_string(get(d.panes[2].result, c"stringValue"))
+        assert md_result == "Total 60"
+        assert !flag(d.panes[2].result, c"isHidden")
+        let labels = get(d.panes[3].answers, c"subviews")
+        assert get(labels, c"count") == 2
+        let first_label = Mac.one(labels, Mac.sel(c"objectAtIndex:"), 0)
+        let second_label = Mac.one(labels, Mac.sel(c"objectAtIndex:"), 1)
+        assert read_string(get(first_label, c"stringValue")) == "= 60"
+        assert read_string(get(second_label, c"stringValue")) == "= 30"
+        assert std.json.encode(s.doc) == before_json
+        assert s.doc.blocks[2].text == before_md
+        assert s.doc.blocks[1].alias is .Some("total")
+
+        // Changing a source block updates only displayed linked answers.
+        s.doc.blocks[0].text = "{\"amount\":[100,200]}"
+        linked_refresh(d, s.doc)
+        assert read_string(get(d.panes[1].result, c"stringValue")) == "= 300"
+        assert read_string(get(d.panes[2].result, c"stringValue")) == "Total 300"
+        let changed_labels = get(d.panes[3].answers, c"subviews")
+        assert get(changed_labels, c"count") == 2
+        assert read_string(get(Mac.one(changed_labels, Mac.sel(c"objectAtIndex:"), 0), c"stringValue")) == "= 300"
+        assert read_string(get(Mac.one(changed_labels, Mac.sel(c"objectAtIndex:"), 1), c"stringValue")) == "= 150"
+
+        // Unrelated documents are ignored without recomputing unrelated rows.
+        let unrelated = Document { blocks: [
+            Block { lang: "JSON", text: "{\"amount\":[1]}" },
+            linked_test_math(.Some("unused"), "3 + 3"),
+            Block { lang: "Markdown", text: "plain" },
+            linked_test_math(.None, "4 + 4"),
+            linked_test_math(.None, "5 + 5"),
+        ] }
+        linked_refresh(d, unrelated)
+        assert read_string(get(d.panes[4].result, c"stringValue")) == "= 2"
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

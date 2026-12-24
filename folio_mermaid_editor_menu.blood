@@ -1,0 +1,276 @@
+namespace scratch
+
+// The right-click menu on a live flowchart. Menu tags sit far above every
+// range the app dispatches, and the choice is collected before returning.
+const FME_TAG:u64 = 0x464D4500
+const FME_TAGS:u64 = 65536
+
+@derive(Copy,Eq)
+priv enum FmeOp { Rename, Next, Connect, Reconnect, Unlink, Reset, Source, Delete, Add, ResetAll }
+priv struct FmeCommand { op:FmeOp,id:str = "",edge:u64 = 0,side:bool = false }
+/// A click inside a diagram. An empty id is the background.
+priv struct FmeHit { row:u64,id:str,x:f64,y:f64,pin:Option<(u64,u64)> }
+
+/// The component on screen for the attachment at `at`. Hit testing goes
+/// through here only, so a display-time camera has one place to plug in.
+priv fn fme_shown(p:Pane,at:u64,ui:FolioComponent)->FolioComponent needs { Mac } { fm_camera_ui(p,at,ui) }
+
+priv fn fme_node_tag(n:FolioNode)->str {
+    let at=n.style.find(" fmnode=") ?? return ""
+    if n.source_line==0 { return "" }
+    mer_first_word(n.style[at+8..])
+}
+priv fn fme_hit(p:Pane,wx:f64,wy:f64)->Option<FmeHit> needs { Mac } {
+    let v=p.reader
+    if v==0 { return .None }
+    let pt=Mac.local(v,Mac.sel(c"convertRect:fromView:"),wx,wy,0.0,0.0,0)
+    for photo in p.reader_photos {
+        let .Some(drawn)=photo.ui else { continue }
+        if drawn.nodes.len()<3 || drawn.nodes[1].kind!="canvas" { continue }
+        let rect=inline_bounds(v,photo.at)
+        let x=pt.x-rect.x
+        let y=pt.y-rect.y
+        if x<0.0 || y<0.0 || x>=rect.w || y>=rect.h { continue }
+        let ui=fme_shown(p,photo.at,drawn)
+        let hits=Mac.assoc_get(inline_image(v,photo.at),Mac.sel(c"scratchFolioLayout"))
+        let count=std.num.min(get(hits,c"count"),ui.nodes.len())
+        if count<3 { return .None }
+        let a=Mac.rect(Mac.one(hits,Mac.sel(c"objectAtIndex:"),1),Mac.sel(c"rectValue"))
+        let out=FmeHit {row:0,id:"",x:pt.x,y:pt.y,pin:.None}
+        // A zoomed canvas clips, so nothing outside it can be hit.
+        let within=x>=a.x && y>=a.y && x<a.x+a.w && y<a.y+a.h
+        let k=count
+        while k>2 {
+            k-=1
+            let id=fme_node_tag(ui.nodes[k])
+            if id.is_empty() { continue }
+            out.row=ui.nodes[k].source_line
+            if !within { break }
+            let b=Mac.rect(Mac.one(hits,Mac.sel(c"objectAtIndex:"),k),Mac.sel(c"rectValue"))
+            if x>=b.x && x<b.x+b.w && y>=b.y && y<b.y+b.h { out.id=id; break }
+        }
+        // Without a tagged node this is a fence, an import or another family.
+        if out.row==0 { return .None }
+        let view=fg_spec("canvas",ui.nodes[1].style).view
+        if within && view.len()==4 && a.w>0.0 && a.h>0.0 && view[2]>0.0 && view[3]>0.0 {
+            let scale=std.num.min(a.w/view[2],a.h/view[3])
+            let gx=(x-a.x-(a.w-view[2]*scale)*0.5)/scale+view[0]
+            let gy=(y-a.y-(a.h-view[3]*scale)*0.5)/scale+view[1]
+            if gx>=0.0 && gy>=0.0 && gx<=16384.0 && gy<=16384.0 { out.pin=.Some(((gx+0.5).to_u64(),(gy+0.5).to_u64())) }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+// ---- Menu ----
+
+/// One line for a menu. Labels with live values fall back to the node's id.
+priv fn fme_name(scan:FmeScan,id:str)->str {
+    let s=fme_label(scan,id)
+    if s.contains("{{") { return id.clone() }
+    s=s.replace("\n"," ")
+    if s.len()>48 { s="${s[0..s.floor_char_boundary(46)]}…" }
+    for other in fme_ids(scan) { if other!=id && fme_label(scan,other)==fme_label(scan,id) { return "$s ($id)" } }
+    s
+}
+priv fn fme_item(menu:u64,title:str,on:bool,command:FmeCommand,mut commands:Vec<FmeCommand>) needs { Mac } {
+    action(menu,title,"",FME_TAG+commands.len())
+    if !on { set(Mac.one(menu,Mac.sel(c"itemWithTag:"),FME_TAG+commands.len()),c"setEnabled:",0) }
+    commands.push(command.clone())
+}
+priv fn fme_break(menu:u64) needs { Mac } { set(menu,c"addItem:",get(Mac.cls(c"NSMenuItem"),c"separatorItem")) }
+priv fn fme_menu()->u64 needs { Mac } {
+    let menu=make(c"NSMenu")
+    set(menu,c"setAutoenablesItems:",0)
+    menu
+}
+/// Attach a submenu, dimmed when it has nothing to offer.
+priv fn fme_sub(menu:u64,title:str,sub:u64) needs { Mac } {
+    let entry=make(c"NSMenuItem")
+    set(entry,c"setTitle:",ns(title))
+    if get(sub,c"numberOfItems")==0 { set(entry,c"setEnabled:",0) } else { set(entry,c"setSubmenu:",sub) }
+    set(menu,c"addItem:",entry)
+}
+priv fn fme_build(scan:FmeScan,id:str,mut commands:Vec<FmeCommand>)->u64 needs { Mac } {
+    let menu=fme_menu()
+    let open=!scan.dynamic
+    if id.is_empty() {
+        set(menu,c"addItem:",workspace_menu_heading("Flowchart"))
+        fme_item(menu,"Add Node…",open,FmeCommand {op:.Add},mut commands)
+        fme_break(menu)
+        fme_item(menu,"Reset All Positions",fme_pinned(scan,""),FmeCommand {op:.ResetAll},mut commands)
+        fme_item(menu,"Show in Source",true,FmeCommand {op:.Source},mut commands)
+        return menu
+    }
+    let group=scan.groups.contains(id)
+    let ids=fme_ids(scan)
+    let names=Map.new<str,str>()
+    for n in ids { names.insert(n.clone(),fme_name(scan,n)) }
+    let title=names.lookup(id) ?? id.clone()
+    set(menu,c"addItem:",workspace_menu_heading(title))
+    fme_item(menu,"Rename…",!group,FmeCommand {op:.Rename,id:id.clone()},mut commands)
+    fme_item(menu,"Add Connected Node…",open && !group,FmeCommand {op:.Next,id:id.clone()},mut commands)
+    fme_break(menu)
+    let connect=fme_menu()
+    let reconnect=fme_menu()
+    let unlink=fme_menu()
+    if open && !group {
+        for other in ids {
+            let linked=other==id
+            for e in scan.edges { if e.from==id && e.to==other { linked=true } }
+            if !linked { fme_item(connect,names.lookup(other) ?? other.clone(),true,FmeCommand {op:.Connect,id:other.clone()},mut commands) }
+        }
+    }
+    if open {
+        for i in 0..scan.edges.len() {
+            let e=scan.edges[i]
+            if e.from!=id && e.to!=id { continue }
+            let side=e.from==id
+            let far=if side { e.to.clone() } else { e.from.clone() }
+            let text="${if side { "To" } else { "From" }} ${names.lookup(far) ?? far.clone()}"
+            if !e.label.is_empty() && !fme_covers(scan.slots,scan.stmts[e.stmt].links[e.link].0,scan.stmts[e.stmt].links[e.link].1) {
+                text="$text · ${e.label.replace("\n"," ")}"
+            }
+            fme_item(unlink,text,true,FmeCommand {op:.Unlink,edge:i},mut commands)
+            let choices=fme_menu()
+            for other in ids {
+                let taken=other==id || other==far
+                for o in scan.edges { if side && o.from==id && o.to==other || !side && o.to==id && o.from==other { taken=true } }
+                if !taken { fme_item(choices,names.lookup(other) ?? other.clone(),true,FmeCommand {op:.Reconnect,id:other.clone(),edge:i,side},mut commands) }
+            }
+            fme_sub(reconnect,text,choices)
+        }
+    }
+    fme_sub(menu,"Connect To",connect)
+    fme_sub(menu,"Reconnect",reconnect)
+    fme_sub(menu,"Unlink",unlink)
+    fme_break(menu)
+    fme_item(menu,"Reset Position",fme_pinned(scan,id),FmeCommand {op:.Reset,id:id.clone()},mut commands)
+    fme_item(menu,"Show in Source",true,FmeCommand {op:.Source,id:id.clone()},mut commands)
+    fme_break(menu)
+    fme_item(menu,"Delete Node",open && !group && ids.len()>1,FmeCommand {op:.Delete,id:id.clone()},mut commands)
+    menu
+}
+
+/// Menu items report through the app's queue. Take ours, hand back the rest.
+priv fn fme_picked(wait:f64)->Option<u64> needs { Mac } {
+    let app=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+    let held:Vec<u64>=[]
+    let out:Option<u64>=.None
+    for _ in 0..32 {
+        let ev=Mac.event(app,Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),32768,
+            Mac.number(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),wait),ns("kCFRunLoopDefaultMode"),true)
+        if ev==0 { break }
+        let tag=get(ev,c"data2")
+        if (get(ev,c"subtype") & 65535)==317 && tag>=FME_TAG && tag<FME_TAG+FME_TAGS { out=.Some(tag-FME_TAG); break }
+        held.push(get(ev,c"retain"))
+    }
+    ag_window_hand_back(app,held)
+    out
+}
+
+// ---- Prompts ----
+
+priv fn fme_prompt(title:str,note:str,initial:str,button:str)->Option<str> needs { Mac } {
+    let .Some(raw)=library_prompt(LibraryPromptSpec {title:title.clone(),informative:note.clone(),initial:initial.clone(),button:button.clone(),accessibility:"Node name",placeholder:"Name",preserve:true,multiline:true}) else { return .None }
+    let text=fme_tidy(raw)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+/// What else goes away, or "" when the edit touches nothing but the graph.
+priv fn fme_losses(p:FmePlan)->str {
+    let parts:Vec<str>=[]
+    if p.signals>0 { parts.push(if p.signals==1 { "a moving signal" } else { "${p.signals} moving signals" }) }
+    if p.controls>0 { parts.push(if p.controls==1 { "1 control or annotation" } else { "${p.controls} controls and annotations" }) }
+    std.text.join(parts," and ")
+}
+
+// ---- Commit ----
+
+/// Evaluate the page with the new source before it reaches the document.
+priv fn fme_apply(mut d:Desk,mut s:Session,i:u64,row:u64,plan:FmePlan,done:str)->str needs { Mac } {
+    if !plan.error.is_empty() { return plan.error.clone() }
+    let next=plan.text.clone()
+    let previous=std.mem.replace(mut s.doc.blocks[i].text,move next)
+    let page=folio_page(s.doc,i)
+    let proposed=std.mem.replace(mut s.doc.blocks[i].text,move previous)
+    let shown=false
+    for fig in page.figures {
+        let .Some(ui)=fig.ui else { continue }
+        for n in ui.nodes { if n.source_line==row && !fme_node_tag(n).is_empty() { shown=true; break } }
+    }
+    if !shown {
+        for note in page.diagnostics { if note.contains("Mermaid: ") { return "${note[(note.find("Mermaid: ") ?? 0)+9..]}. The source is unchanged" } }
+        return "Couldn’t lay out this change. The source is unchanged"
+    }
+    if !folio_commit_text(mut d,mut s,i,move proposed) { return "Finish the text you are entering, then try again" }
+    status(d,"$done · ⌘Z to undo")
+    ""
+}
+
+priv fn fme_perform(mut d:Desk,mut s:Session,i:u64,hit:FmeHit,c:FmeCommand)->str needs { Mac } {
+    let raw=s.doc.blocks[i].text.clone()
+    let row=hit.row
+    let scan=fme_scan(raw,row)
+    if !scan.error.is_empty() { return scan.error.clone() }
+    let name=if hit.id.is_empty() { "" } else { fme_name(scan,hit.id) }
+    let plan=FmePlan {}
+    let done=""
+    match c.op {
+        .Source => {
+            let line=row
+            for r in scan.refs { if r.id==hit.id { for k in 0..r.lo { if scan.body.byte(k)=='\n' { line+=1 } }; line+=1; break } }
+            folio_jump(mut d,mut s,FolioAction {kind:"jump",row:0,block:i,line})
+            return ""
+        }
+        .Rename => {
+            let old=fme_label(scan,hit.id)
+            let note=if old.contains("{{") { "Keep the {{…}} parts to leave their values live." } else { "Press Option-Return for a new line." }
+            let .Some(text)=fme_prompt("Rename node",note,old,"Rename") else { return "" }
+            if text==old { return "" }
+            plan=fme_rename(raw,row,hit.id,text)
+            done="Renamed $name"
+        }
+        .Next | .Add => {
+            let after=c.op==FmeOp.Next
+            let note=if after { "The new node follows $name." } else { "You can connect it afterwards." }
+            let .Some(text)=fme_prompt(if after { "Add connected node" } else { "Add node" },note,"","Add") else { return "" }
+            plan=fme_add(raw,row,text,if after { hit.id } else { "" },if after { .None } else { hit.pin })
+            done="Added ${text.replace("\n"," ")}"
+        }
+        .Connect => { plan=fme_connect(raw,row,hit.id,c.id); done="Connected $name → ${fme_name(scan,c.id)}" }
+        .Reconnect => { plan=fme_reconnect(raw,row,c.edge,c.side,c.id); done="Reconnected $name" }
+        .Unlink => { plan=fme_unlink(raw,row,c.edge); done="Removed connection" }
+        .Reset => { plan=fme_reset(raw,row,hit.id); done="Reset $name" }
+        .ResetAll => { plan=fme_reset(raw,row,""); done="Reset all positions" }
+        .Delete => { plan=fme_delete(raw,row,hit.id); done="Deleted $name" }
+    }
+    if !plan.error.is_empty() { return plan.error.clone() }
+    let losses=fme_losses(plan)
+    if !losses.is_empty() {
+        let title=if c.op==FmeOp.Delete { "Delete $name?" } else if c.op==FmeOp.Unlink { "Remove this connection?" } else { "Reconnect $name?" }
+        if !library_confirm(title,"This also removes $losses that depend on it. You can undo this.",if c.op==FmeOp.Reconnect { "Reconnect" } else { "Remove" }) { return "" }
+    }
+    fme_apply(mut d,mut s,i,row,plan,done)
+}
+
+/// Right-click on pane `i`. False leaves the event to the ordinary menu.
+priv fn fm_editor_menu(mut d:Desk,mut s:Session,i:u64,event:u64)->bool needs { Mac } {
+    if event==0 || i>=d.panes.len() || i>=s.doc.blocks.len() || s.doc.blocks[i].lang!="Folio" { return false }
+    let v=d.panes[i].reader
+    if v==0 || d.panes[i].folded || get(event,c"window")!=get(v,c"window") { return false }
+    let at=Mac.measure(event,Mac.sel(c"locationInWindow"))
+    let .Some(hit)=fme_hit(d.panes[i],at.w,at.h) else { return false }
+    sync_edit(mut d,mut s)
+    let scan=fme_scan(s.doc.blocks[i].text,hit.row)
+    if !scan.error.is_empty() { return false }
+    let commands:Vec<FmeCommand>=[]
+    let menu=fme_build(scan,hit.id,mut commands)
+    if !Mac.tile_popup(menu,Mac.sel(c"popUpMenuPositioningItem:atLocation:inView:"),0,hit.x,hit.y,v) { return true }
+    let .Some(k)=fme_picked(0.2) else { return true }
+    if k>=commands.len() { return true }
+    d.active=i
+    let error=fme_perform(mut d,mut s,i,hit,commands[k])
+    if !error.is_empty() { alert("Diagram unchanged",error) }
+    true
+}

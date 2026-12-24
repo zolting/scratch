@@ -1,0 +1,275 @@
+namespace scratch
+
+// Only import relative files while the user is importing the actual Markdown
+// document. A later preview resolves library leaves, never an arbitrary path.
+priv fn markdown_file(path:str)->bool {
+    let name=std.text.ascii_lower_str(path)
+    name.ends_with(".md") || name.ends_with(".markdown")
+}
+
+priv fn md_image_end(text:str,from:u64)->u64 {
+    let depth=0u64
+    let skip=false
+    for i in from..text.len() {
+        let b=text.byte(i)
+        if skip { skip=false; continue }
+        if b==92 { skip=true; continue }
+        if b==40 { depth+=1 }
+        if b==41 {
+            if depth==0 { return i }
+            depth-=1
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn md_destination(href:str)->str {
+    let value=href.trim()
+    if value.starts_with("<") {
+        let stop=value.find(">") ?? return ""
+        return value[1..stop].clone()
+    }
+    for delimiter in [" \""," '"," ("] {
+        let i=value.find(delimiter) ?? continue; return value[0..i].clone()
+    }
+    value.replace("\\(","(").replace("\\)",")")
+}
+
+priv fn md_sibling(folder:str,href:str)->str needs { Mac } {
+    if href.len()>1024 || folder.is_empty() { return "" }
+    let path=cv_url_decode(md_destination(href)) ?? return ""
+    if path.contains(":") || path.contains("\\") || has_nul(path) { return "" }
+    let lower=std.text.ascii_lower_str(path)
+    if !lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") &&
+       !lower.ends_with(".gif") && !lower.ends_with(".webp") && !lower.ends_with(".heic") { return "" }
+    let file=folder.clone()
+    for part in path.split("/") {
+        if part=="." { continue }
+        if part.is_empty() || part.starts_with(".") || part.len()>255 { return "" }
+        file.push(part)
+        if attach_is_symlink(file) { return "" }
+        file.push("/")
+    }
+    file[0..file.len()-1].clone()
+}
+
+priv fn markdown_import_images(mut block:Block,base:str,path:str) needs { Mac,std.sys.Fs } {
+    if !block.text.contains("![") { return }
+    let folder=picture_library(path)
+    let assets:Vec<MarkdownAsset> = []
+    let seen:Set<str> = Set.new()
+    let budget=52428800u64
+    let doc=md_image_parse(block.text)
+    for part in doc.blocks {
+        for run in part.runs {
+            if run.kind!=7 || run.href.len()>1024 || seen.contains(run.href) { continue }
+            if seen.len()>=64 || budget==0 { break }
+            let _=seen.insert(run.href.clone())
+            let pool=Mac.pool()
+            defer Mac.drain(pool)
+            let file=md_sibling(folder,run.href)
+            if file.is_empty() { continue }
+            let png=read_picture(file)
+            let bytes=get(png,c"length")
+            if bytes==0 || bytes>budget { continue }
+            let leaf=attachment_save_png(base,png)
+            if !leaf.is_empty() {
+                assets.push(MarkdownAsset { path:run.href.clone(),leaf })
+                budget-=bytes
+            }
+        }
+    }
+    if !assets.is_empty() { block.assets=.Some(move assets) }
+}
+
+// Keep large image payloads out of the Markdown text budget. The parser
+// still decides whether a destination is an image (including code fences).
+priv fn md_image_parse(text:str)->PgMdDoc {
+    if text.len()<=PG_MD_MAX_BYTES || !text.contains("](data:image/") { return pg_md_parse(text) }
+    let payloads:Vec<str> = []
+    let compact=""
+    let start=0u64
+    let scan=0u64
+    let key="scratch-data-"
+    while text.contains(key) { if key.len()>512 { return pg_md_parse(text) }; key.push(key.clone()) }
+    while scan<text.len() && payloads.len()<64 {
+        let at=text.find_from("](data:image/",scan) ?? break
+        if compact.len()+at-start>=PG_MD_MAX_BYTES { break }
+        let end=text.find_from(")",at+2) ?? break
+        scan=end+1
+        if end-at<256 || text[at..end].contains("\n") { continue }
+        compact.push(text[start..at+2])
+        compact.push("$key${payloads.len()}")
+        payloads.push(if end-at<=35000000 { text[at+2..end].clone() } else { "" })
+        start=end
+    }
+    if payloads.is_empty() { return pg_md_parse(text) }
+    compact.push(text[start..text.floor_char_boundary(std.num.min(text.len(),start+PG_MD_MAX_BYTES+4))])
+    let doc=pg_md_parse(compact)
+    for part in mut doc.blocks {
+        for run in mut part.runs {
+            if run.kind==7 && run.href.starts_with(key) {
+                let i=std.num.parse_u64(run.href[key.len()..]) ?? continue
+                if i<payloads.len() { run.href=payloads[i].clone() }
+            }
+        }
+    }
+    doc
+}
+
+priv fn md_data_image(url:str)->u64 needs { Mac } {
+    if url.len()>35000000 { return 0 }
+    let comma=url.find(",") ?? return 0
+    let mime=url[0..comma]
+    if mime!="data:image/png;base64" && mime!="data:image/jpeg;base64" &&
+       mime!="data:image/gif;base64" && mime!="data:image/webp;base64" { return 0 }
+    let alloc=get(Mac.cls(c"NSData"),c"alloc")
+    let data=Mac.pair(alloc,Mac.sel(c"initWithBase64EncodedString:options:"),ns(url[comma+1..].clone()),0)
+    if data==0 { return 0 }
+    defer call(data,c"release")
+    let png=attachment_png_data(data)
+    if png==0 { return 0 }
+    let image=Mac.one(get(Mac.cls(c"NSImage"),c"alloc"),Mac.sel(c"initWithData:"),png)
+    get(image,c"autorelease")
+}
+
+priv fn md_local_image(base:str,block:Block,href:str)->u64 needs { Mac } {
+    if href.starts_with("data:image/") { return md_data_image(href) }
+    if href.is_empty() || href.len()>1024 { return 0 }
+    if block.assets is .Some(assets) {
+        for asset in assets { if asset.path==href { return attachment_image(base,asset.leaf) } }
+    }
+    let path=md_destination(href)
+    for prefix in ["heynote-file://image/",".images/","./.images/"] {
+        if path.starts_with(prefix) { return attachment_image(base,path[prefix.len()..]) }
+    }
+    if path.contains(":") { return 0 }
+    attachment_image(base,path)
+}
+
+// The source and preview must not share a mutable NSImage. Record only
+// rendered UTF-16 offsets and natural dimensions for subsequent resizes.
+@derive(std.Json)
+priv struct MdPhoto {
+    ui:Option<FolioComponent> = .None
+    night:bool = false
+    at:u64
+    width:f64
+    height:f64
+    indent:f64
+}
+
+priv struct MdSlot {
+    ui:Option<FolioComponent> = .None
+    image:u64
+    alt:str = ""
+    indent:f64 = 0.0
+}
+
+priv fn md_fit_photos(view:u64,photos:Vec<MdPhoto>,width:f64) needs { Mac } {
+    if photos.is_empty() { return }
+    let room=width-2.0*Mac.measure(view,Mac.sel(c"textContainerInset")).w-12.0
+    let lm=get(view,c"layoutManager")
+    for photo in photos {
+        let image=inline_image(view,photo.at)
+        let w=std.num.min(photo.width,std.num.max(if photo.ui.is_some() {100.0} else {1.0},room-photo.indent))
+        if image==0 || Mac.measure(image,Mac.sel(c"size")).w==w { continue }
+        if photo.ui is .Some(ui) {
+            let replacement=fm_camera_panel(image,ui,w,photo.night)
+            if replacement==0 { continue }
+            set(replacement,c"setAccessibilityDescription:",get(image,c"accessibilityDescription"))
+            let attachment=Mac.three(get(view,c"textStorage"),Mac.sel(c"attribute:atIndex:effectiveRange:"),ns("NSAttachment"),photo.at,0)
+            set(get(attachment,c"attachmentCell"),c"setImage:",replacement)
+        } else { Mac.size(image,Mac.sel(c"setSize:"),w,w*photo.height/photo.width) }
+        let _=Mac.three(lm,Mac.sel(c"invalidateLayoutForCharacterRange:actualCharacterRange:"),photo.at,1,0)
+        Mac.two(lm,Mac.sel(c"invalidateDisplayForCharacterRange:"),photo.at,1)
+    }
+}
+
+priv fn md_render_images(mut doc:PgMdDoc,block:Block,base:str,editor:u64,night:bool,mut photos:Vec<MdPhoto>,actions:Vec<FolioAction>,mut hits:Vec<FolioHit>,figures:Vec<FolioFigure>,reader:u64) -> u64 needs { Mac } {
+    let previous=std.mem.take(mut photos)
+    if figures.is_empty() && block.images.is_none() && !block.text.contains("![") { return pg_md_doc_attrs(doc,night,actions,mut hits) }
+    let original:Vec<u64> = []
+    if block.images is .Some(files) {
+        let pos=0u64
+        for c in block.text.chars() {
+            if c==65532 && original.len()<files.len() {
+                let ref=files[original.len()]
+                let src=inline_image(editor,pos)
+                let image=if src!=0 { get(get(src,c"copy"),c"autorelease") } else { 0 }
+                if image==0 && !ref.is_empty() {
+                    image=attachment_image(base,inline_file(ref))
+                    if image!=0 && inline_width(ref) is .Some(w) {
+                        let size=Mac.measure(image,Mac.sel(c"size"))
+                        if size.w>0.0 { Mac.size(image,Mac.sel(c"setSize:"),w.to_f64(),w.to_f64()*size.h/size.w) }
+                    }
+                }
+                original.push(image)
+            }
+            pos+=if c>65535 {2} else {1}
+            if original.len()>=64 || original.len()>=files.len() { break }
+        }
+    }
+    let slots:Vec<MdSlot> = []
+    let cursor=0u64
+    let attempts=0u64
+    for part in mut doc.blocks {
+        let indent=if part.kind==2 {12.0} else if part.kind>=3 {18.0+18.0*part.level.to_f64()} else {0.0}
+        if part.kind==2 { cursor+=image_slots(part.marker) }
+        let figure=folio_figure_at(figures,part.row)
+        if figure is .Some(k) && figures[k].xs.is_empty() {
+            let chart=if figures[k].ui is .Some(ui) {
+                let w=if reader==0 {600.0} else {std.num.clamp(bounds(editor).w-2.0*Mac.measure(reader,Mac.sel(c"textContainerInset")).w-12.0-indent,100.0,1600.0)}
+                folio_repaint(reader,previous,slots.len(),ui,w,night)
+            } else { folio_figure_draw(figures[k],0,night) }
+            if chart!=0 {
+                part.runs=[PgMdRun {kind:0,text:"\u{FFFC}",href:""}]
+                slots.push(MdSlot {image:chart,ui:figures[k].ui.clone(),alt:figures[k].caption.clone(),indent})
+                continue
+            }
+        }
+        for run in mut part.runs {
+            if run.kind==7 && attempts<64 && !run.text.contains("\u{FFFC}") {
+                attempts+=1
+                let image=md_local_image(base,block,run.href)
+                if image!=0 {
+                    if figure is .Some(k) && !figures[k].xs.is_empty() { image=folio_figure_draw(figures[k],image,night) }
+                    slots.push(MdSlot {image,alt:run.text.clone(),indent})
+                    run.kind=0
+                    run.text="\u{FFFC}"
+                    continue
+                }
+            }
+            for _ in 0..image_slots(run.text) {
+                let image=if cursor<original.len() {original[cursor]} else {0}
+                slots.push(MdSlot {image,indent})
+                cursor+=1
+            }
+            if !original.is_empty() { cursor+=image_slots(run.href) }
+        }
+    }
+    let out=pg_md_doc_attrs(doc,night,actions,mut hits)
+    if slots.is_empty() { return out }
+    let text=read_string(get(out,c"string"))
+    let next=0u64
+    let at=0u64
+    for c in text.chars() {
+        if c==65532 && next<slots.len() {
+            let slot=slots[next]
+            next+=1
+            if slot.image!=0 {
+                let size=Mac.measure(slot.image,Mac.sel(c"size"))
+                if size.w>0.0 && size.h>0.0 {
+                    attach_bitmap(out,at,slot.image)
+                    // A figure's alternative text can describe an entire dashboard.
+                    // Expose it to VoiceOver without covering the controls on hover.
+                    Mac.color(out,Mac.sel(c"removeAttribute:range:"),ns("NSToolTip"),at,1)
+                    if !slot.alt.is_empty() { set(slot.image,c"setAccessibilityDescription:",ns(slot.alt)) }
+                    photos.push(MdPhoto { at,ui:slot.ui.clone(),night,width:if slot.ui.is_some() {1600.0} else {size.w},height:size.h,indent:slot.indent })
+                }
+            }
+        }
+        at+=if c>65535 {2} else {1}
+    }
+    out
+}

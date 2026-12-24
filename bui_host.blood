@@ -1,0 +1,313 @@
+namespace scratch
+
+
+priv fn bui_prepare(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if b.reset {
+        ag_ensure(mut b.s.doc)
+        bui_library_sync(mut b)
+        bui_editor_sync(mut b)
+        b.reset=false
+    }
+    if b.panel=="data" { let _=bui_data_sync(mut b) }
+    bui_math_sync(mut b)
+    bui_folio_sync(mut b)
+    bui_media_sync(mut b,mut sh)
+    scene.invalidate()
+}
+
+priv fn bui_present(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>) needs {ui.WindowHost} {
+    let kind=scene.step_host_with(b,mut sh,bui_draw)
+    // During live resize the host can present many frames before the
+    // event loop resumes. Fit Markdown to the new tile before submission.
+    let fit=false
+    if !(kind is .Idle) && !b.reset {
+        for i in 0..b.editor.rows.len() {
+            if b.editor.rows[i].lang!="Markdown" || b.editor.rows[i].behind || b.editor.rows[i].field.is_none() { continue }
+            let rect=scene.rect_of(b.editor.rows[i].field) ?? continue
+            if std.f32.abs(rect.w-b.editor.rows[i].width)>0.25 {
+                let _=bed_fit(mut b,scene,i,sh.host_handle(),mut fit)
+            }
+        }
+    }
+    if !(kind is .Idle) && br_refresh(mut b,scene,sh.host_handle()) { fit=true }
+    if bui_blocks_anchor(mut b,scene) || fit {
+        scene.invalidate()
+        kind=scene.step_host_with(b,mut sh,bui_draw)
+    }
+    if !(kind is .Idle) || sh.has_pending_submit() {
+        let _=sh.present(mut scene,kind,scene.wants_frame())
+    }
+}
+
+/// Drain actions between individual events. A paste followed by Cmd-S within
+/// a single host poll must commit in order, and no effect may run from draw.
+priv fn bui_drain(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    let rounds=0u64
+    while !b.pending.is_empty() {
+        if rounds>=32 { b.pending=[]; b.error="Action loop stopped"; scene.invalidate(); break }
+        rounds+=1
+        let work=move b.pending
+        b.pending=[]
+        for m in move work {
+            if m.op.starts_with("read-") { br_on(mut b,scene,sh.host_handle(),m); continue }
+            let generation=b.generation
+            let was=b.panel.clone()
+            let editor=m.op.starts_with("editor-")
+            let divider=m.op=="blocks-cut" || m.op=="blocks-place"
+            if m.op=="editor-paste" && bed_board_read(b).is_empty() {
+                let leaf=capture_pasteboard_image(b.base,bed_board(b))
+                if !leaf.is_empty() {
+                    if m.i<b.s.doc.blocks.len() && b.s.doc.blocks[m.i].lang=="Markdown" && !(b.s.doc.blocks[m.i].preview ?? false) {
+                        bui_editor_on(mut b,mut scene,BMsg {op:"editor-text",i:m.i,text:"![](.images/$leaf)"})
+                    } else { bui_commit_picture(mut b,std.u64.MAX,leaf) }
+                    b.save_at=std.sys.Clock.now()+250000000
+                }
+                continue
+            }
+            let sync=m.op=="refresh" || m.op=="new-note" || m.op=="project" || m.op.starts_with("organize-")
+            let prefs=m.op=="prefs"
+            if editor { bui_editor_on(mut b,mut scene,move m) }
+            else { bui_handle(mut b,move m) }
+            if sync { bui_library_sync(mut b) }
+            if prefs { bui_host_style(mut sh,mut b,mut scene,false,false) }
+            if generation!=b.generation {
+                if !editor && !divider { b.reset=true }
+                if b.s.dirty { b.save_at=std.sys.Clock.now()+250000000 }
+            }
+            if !b.panel.is_empty() || !was.is_empty() || (!editor && !b.editor.focused) { b.field_changed=true }
+            bui_sketch_sync(mut b,mut sh)
+            if !was.is_empty() && b.panel.is_empty() { bui_editor_focus(mut b) }
+        }
+        scene.invalidate()
+    }
+}
+
+/// Focus changes are normally settled once per frame. When a shortcut and
+/// typing arrive in the same poll, bind the new field before routing the
+/// next keystroke. Layout only, no intermediate GPU submissions.
+priv fn bui_flush_input(mut b:Bui,mut scene:ui.Scene<BMsg>,mut sh:ui.Window) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if b.reset { bui_prepare(mut b,mut sh,mut scene) }
+    // TextField changes carry a revision. Publish the accepted change before
+    // another key in the same poll builds its edit from that revision.
+    if b.field_changed || !b.focus.is_none() {
+        let _=scene.step_host_with(b,mut sh,bui_draw)
+        b.field_changed=false
+        scene.invalidate()
+    }
+    if !b.focus.is_none() {
+        ui.dispatch_with(mut scene,mut b,BMsg {op:"request-focus"},bui_draw,bui_receive)
+        scene.invalidate()
+    }
+    if !b.panel.is_empty() || (!b.editor.want && b.editor.held.is_empty()) { return }
+    if b.active>=b.s.doc.blocks.len() || b.s.doc.blocks[b.active].lang=="Image" ||
+        (b.s.doc.blocks[b.active].preview ?? false) || (b.s.doc.blocks[b.active].folded ?? false) { return }
+    for _ in 0..12 {
+        let _=scene.step_host_with(b,mut sh,bui_draw)
+        let _=bui_editor_frame(mut b,mut scene,mut sh)
+        if !b.pending.is_empty() { bui_drain(mut b,mut sh,mut scene) }
+        if b.reset || (b.editor.held.is_empty() && !b.editor.want) { break }
+    }
+    scene.invalidate()
+}
+
+priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let mode:ui.SurfaceMode=if snapshot.is_empty() {
+        .Standard {tabbed:true,min_w_pt:480.0,min_h_pt:320.0,start_hidden:true}
+    } else { .Headless {} }
+    let sh=ui.Window.open(b.width,b.height,"Scratch",.Dark,mode)
+    if !sh.is_open() { std.sys.Stdio.eprintln("Blood UI could not open the window"); return 2 }
+    defer sh.close()
+    b.system_dark=dark()
+    b.t=bui_theme(b.prefs,b.system_dark)
+    b.syntax=bui_syntax(b.prefs,b.system_dark)
+    let scene=ui.Scene.open<BMsg>(512,b.width,b.height)
+    if snapshot.is_empty() { b.menu_target=bui_install_menu(sh.host_handle()) }
+    bui_host_style(mut sh,mut b,mut scene,true,!snapshot.is_empty())
+    let ev=std.buf.filled<ui.engine.HostEvent>(48,ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0})
+    if snapshot.is_empty() { b.agent.shows=true; bui_agent_start(mut b) }
+    defer { if snapshot.is_empty() { bui_agent_stop(mut b) } }
+    let _=bui_reference_tick(mut b)
+    let slot=std.hot.box_new<Vec<BLive>>(Vec.with_capacity<BLive>(1))
+    defer { if slot!=0 { std.hot.box_drop<Vec<BLive>>(slot) } }
+    let next_check=std.sys.Clock.now()+1000000000
+    let settle=0u64
+    let rendered=0u64
+    let wake=false
+    let first=true
+    let pointer=ui.PointerCursor.Default
+    loop {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        if !snapshot.is_empty() {
+            if rendered==0 { bui_prepare(mut b,mut sh,mut scene) }
+            scene.invalidate()
+            let kind=scene.step_host_with(b,mut sh,bui_draw)
+            let _=sh.present_offscreen(mut scene,kind,false)
+            if bui_editor_frame(mut b,mut scene,mut sh) && rendered<3 { rendered+=1; continue }
+            return if sh.screenshot(snapshot) {0} else {3}
+        }
+        if rendered!=b.generation || b.reset {
+            bui_prepare(mut b,mut sh,mut scene)
+            rendered=b.generation
+        }
+        if bui_folio_playing(b) && bui_folio_tick(mut b,std.sys.Clock.now()) { scene.invalidate() }
+        let dragging=bui_blocks_track(mut b,mut scene,std.sys.Clock.now())
+        if br_scroll(mut b,mut scene,sh.host_handle()) { dragging=true }
+        bui_present(mut b,mut sh,mut scene)
+        b.field_changed=false
+        let cursor=if b.panel.is_empty() { bui_library_cursor(b) } else { ui.PointerCursor.Default }
+        if cursor is .Default { cursor=bui_blocks_cursor(b,scene) }
+        if cursor is .Default && br_cursor(b,scene) { cursor=.Text }
+        if cursor!=pointer {
+            let _=sh.set_cursor(cursor)
+            pointer=cursor
+        }
+        if first {
+            first=false
+            if b.foreground { sh.set_visible(true) }
+        }
+        if !b.focus.is_none() {
+            ui.dispatch_with(mut scene,mut b,BMsg {op:"request-focus"},bui_draw,bui_receive)
+            wake=true
+        }
+        let old=b.generation
+        if bui_editor_frame(mut b,mut scene,mut sh) { wake=true }
+        if old!=b.generation && b.s.dirty { b.save_at=std.sys.Clock.now()+250000000 }
+        if !b.pending.is_empty() { bui_drain(mut b,mut sh,mut scene); wake=true }
+        let wait_ms:u64=if wake {0} else if dragging || scene.wants_frame_now() || bui_folio_playing(b) {16} else {(bui_agent_delay(b,0.1)*1000.0).to_u64()}
+        wake=false
+        let events=std.buf.slice_mut<ui.engine.HostEvent>(mut ev,0,48)
+        let (n,resized)=bui_poll(mut b,mut sh,mut scene,slot,wait_ms,mut events)
+        if resized {
+            settle=std.sys.Clock.now()+100000000
+            wake=true
+        }
+        for i in 0..n {
+            let e=events[i]
+            if e.kind==ui.engine.EV_KEY || e.kind==ui.engine.EV_TEXT || e.kind==ui.engine.EV_PREEDIT ||
+                e.kind==ui.engine.EV_COMMIT || e.kind==ui.engine.EV_QUIT {
+                bui_flush_input(mut b,mut scene,mut sh)
+            }
+            if e.kind==ui.engine.EV_QUIT { b.closing=true; break }
+            if e.kind==ui.engine.EV_KEY && bui_key_down(mut b,ui.engine.mac_key(e.a),ui.engine.mac_mods(e.mods)) {
+                bui_drain(mut b,mut sh,mut scene)
+                continue
+            }
+            if e.kind==ui.engine.EV_MENU {
+                bui_native_action(mut b,mut sh,e.a)
+                bui_drain(mut b,mut sh,mut scene)
+                continue
+            }
+            if e.kind==ui.engine.EV_HOTKEY {
+                bui_hotkey(mut b,mut sh,e.a)
+                bui_drain(mut b,mut sh,mut scene)
+                continue
+            }
+            if e.kind==ui.EV_REOPEN { sh.set_visible(true) }
+            if e.kind==ui.engine.EV_FOCUS || e.kind==ui.engine.EV_BLUR {
+                b.foreground=e.kind==ui.engine.EV_FOCUS
+                if !b.foreground { b.read.drag=0 }
+                if b.prefs.opaque_inactive { bui_material(mut b,mut sh); scene.invalidate() }
+            }
+            if e.kind==ui.engine.EV_RESIZE {
+                bui_dimensions(mut b,e)
+                settle=std.sys.Clock.now()+100000000
+                scene.invalidate()
+            }
+            if !sh.route_event_with(e,mut scene,mut b,bui_draw,bui_receive) { b.closing=true; break }
+            if !b.pending.is_empty() {
+                bui_drain(mut b,mut sh,mut scene)
+                if b.reset { bui_prepare(mut b,mut sh,mut scene); rendered=b.generation }
+            }
+            if b.closing { break }
+        }
+        if b.closing && b.panel=="data" && b.data.edit.on {
+            b.pending.push(BMsg {op:"data-commit"})
+            bui_drain(mut b,mut sh,mut scene)
+            if b.data.edit.on || !b.error.is_empty() { b.closing=false; sh.set_visible(true) }
+        }
+        if b.closing && bui_sketch_hold(mut b) {
+            b.closing=false
+            b.panel="sketch"
+            sh.set_visible(true)
+            scene.invalidate()
+        }
+        if b.confirm_capture && !bsr_draft_ready(b) { b.confirm_capture=false; scene.invalidate() }
+        if b.closing && bsr_draft_ready(b) {
+            b.closing=false
+            b.confirm_capture=true
+            sh.set_visible(true)
+            scene.invalidate()
+        }
+        if b.closing {
+            if bui_store_save(mut b) {
+                bui_store_stop(mut b)
+                return 0
+            }
+            if b.error.is_empty() { b.error=b.store.trouble.clone() }
+            b.closing=false
+            sh.set_visible(true)
+            scene.invalidate()
+        }
+        if b.s.dirty && b.save_at!=0 && std.sys.Clock.now()>=b.save_at {
+            b.save_at=0
+            if !bui_store_save(mut b) { scene.invalidate() }
+        }
+        if settle!=0 && std.sys.Clock.now()>=settle {
+            settle=0
+            bui_media_sync(mut b,mut sh)
+            scene.invalidate()
+        }
+        if std.sys.Clock.now()>=next_check {
+            if sh.has_cap(ui.CAP_GLASS) && b.material.reduced!=reduced_transparency() {
+                bui_material(mut b,mut sh)
+                scene.invalidate()
+            }
+            if bui_reference_tick(mut b) { scene.invalidate() }
+            next_check=std.sys.Clock.now()+1000000000
+            if !bui_editor_busy(b) && !bui_sketch_unsaved(b.sketch) && disk_changed(b.s) && !b.s.save_blocked {
+                b.pending.push(BMsg {op:"refresh"})
+            }
+        }
+        let prev=b.generation
+        let panel=b.panel.clone()
+        let rev=b.agent.rev
+        b.agent.busy=bui_editor_busy(b) || bui_sketch_unsaved(b.sketch) || b.blocks.lift.moving || b.blocks.cut.on || b.library.sizing.is_some() || b.data.edit.on
+        bui_agent_tick(mut b)
+        if b.agent.show { sh.set_visible(true); b.agent.show=false }
+        if prev!=b.generation {
+            b.reset=true
+            if b.s.dirty { b.save_at=std.sys.Clock.now()+250000000 }
+        }
+        if b.panel!=panel || b.agent.rev!=rev { scene.invalidate() }
+        if !b.pending.is_empty() { bui_drain(mut b,mut sh,mut scene) }
+    }
+}
+
+priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    if path.is_empty() { return 1 }
+    let snapshot=if std.sys.Env.arg(1)==.Some("--snapshot") { std.sys.Env.arg(2) ?? return 2 } else { "" }
+    let lock=std.sys.Fs.open("$path.lock",.ReadWriteCreateNoFollow) ?? {
+        std.sys.Stdio.eprintln("Could not open the Scratch library lock.")
+        if snapshot.is_empty() { let _=bui_recovery_window(BRecovery {title:"Can’t open this library",detail:"Check that the folder is writable and reopen Scratch.\n$path"}) }
+        return 1
+    }
+    defer std.sys.Fs.close(move lock) ?? ()
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("This Scratch library is already open or cannot be locked.")
+            if snapshot.is_empty() { let _=bui_recovery_window(BRecovery {title:"Library unavailable",detail:"Another window may have this library open. Quit that copy of Scratch before reopening it.\n$path"}) }
+            return 1
+        }
+    }
+    let b=Bui {base:path.clone()}
+    if !snapshot.is_empty() && (!snapshot.ends_with(".png") || snapshot==path || snapshot.starts_with("$path.") || (std.sys.Fs.exists(snapshot) ?? true)) {
+        std.sys.Stdio.eprintln("Choose an unused PNG filename outside the library.")
+        return 2
+    }
+    if !bui_store_start(mut b) {
+        std.sys.Stdio.eprintln(b.error)
+        if !snapshot.is_empty() || !bui_recover(mut b) { return 1 }
+    }
+    bui_run(mut b,snapshot)
+}

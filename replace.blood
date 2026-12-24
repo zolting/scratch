@@ -1,0 +1,594 @@
+namespace scratch
+
+// All Objective-C calls dispatch through Mac (objc_msgSend in package ffi).
+
+
+struct BlockChange {
+    index: u64
+    text: str
+    count: u64
+}
+
+struct ReplacePlan {
+    ok: bool
+    error: str
+    changes: Vec<BlockChange>
+    count: u64
+}
+
+struct ReplaceSummary {
+    ok: bool
+    error: str
+    count: u64
+    changed: bool
+    start: u64
+    stop: u64
+    block: u64 = 0
+    offset: u64 = 0
+    match_length: u64 = 0
+    new_length: u64 = 0
+    has_next: bool = false
+    next_block: u64 = 0
+    next_start: u64 = 0
+    next_length: u64 = 0
+}
+
+@derive(Copy)
+priv struct MatchHit {
+    found: bool
+    result: u64 = 0
+    block: u64
+    start: u64
+    length: u64
+}
+
+priv fn regex_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let meta = c == 92 || c == 46 || c == 94 || c == 36 || c == 124 || c == 63
+            || c == 42 || c == 43 || c == 40 || c == 41 || c == 91 || c == 93
+            || c == 123 || c == 125
+        if meta { out.push(r"\") }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+priv fn replacement_template(regex_obj: u64, regex: bool, replacement: str) -> u64 needs { Mac } {
+    if regex { ns(replacement) } else {
+        Mac.one(Mac.cls(c"NSRegularExpression"), Mac.sel(c"escapedTemplateForString:"), ns(replacement))
+    }
+}
+
+/// Preserve the context outside the range (word boundaries, lookaround,
+/// and anchors). Retain capture groups until the replacement is expanded.
+priv fn next_nonempty_match(regex_obj: u64, text_obj: u64, from: u64, to: u64) -> u64 needs { Mac } {
+    let first = Mac.sel(c"firstMatchInString:options:range:")
+    let range = Mac.sel(c"range")
+    let pos = from
+    while pos < to {
+        // An expression can match nothing millions of times in a row.
+        let pool = Mac.pool()
+        let found: u64 = 0
+        for _ in 0..MATCH_BATCH {
+            if pos >= to { break }
+            let result = Mac.matches(regex_obj, first, text_obj, 24, pos, to - pos)
+            if result == 0 { pos = to; break }
+            let hit = Mac.range(result, range)
+            if hit.length > 0 { found = result; break }
+            pos = after_empty(text_obj, hit.start, to)
+        }
+        if found != 0 { call(found, c"retain") }
+        Mac.drain(pool)
+        if found != 0 { return get(found, c"autorelease") }
+    }
+    0
+}
+
+/// Matches examined between autorelease pool drains.
+const MATCH_BATCH: u64 = 256
+
+/// Where Foundation looks next after an empty match: one code point later.
+/// Counting, stepping and Replace All must all agree on this.
+priv fn after_empty(text_obj: u64, start: u64, to: u64) -> u64 needs { Mac } {
+    if start + 1 >= to { return start + 1 }
+    let unit = Mac.sel(c"characterAtIndex:")
+    let high = Mac.one(text_obj, unit, start) & 0xFC00
+    if high == 0xD800 && Mac.one(text_obj, unit, start + 1) & 0xFC00 == 0xDC00 { start + 2 } else { start + 1 }
+}
+
+// ---- Replacement size ---------------------------------------------------------
+
+/// One piece of a replacement template, read the way Foundation reads it. A
+/// backslash quotes the next character. $ takes as many digits as the highest
+/// group number has, and a group that is missing or did not match is empty.
+@derive(Copy)
+priv struct TemplateToken {
+    next: u64
+    start: u64
+    stop: u64
+    /// u64.MAX for literal text between start and stop.
+    group: u64
+}
+
+priv fn template_digits(ranges: u64) -> u64 {
+    let digits: u64 = 1
+    let magnitude: u64 = 10
+    while magnitude < ranges { digits += 1; magnitude *= 10 }
+    digits
+}
+
+/// The end of the character at `at`, or of the text.
+priv fn template_char(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let end = at + 1
+    while !text.is_char_boundary(end) { end += 1 }
+    end
+}
+
+priv fn template_token(text: str, at: u64, digits: u64) -> TemplateToken {
+    let n = text.len()
+    let c = text.byte(at)
+    if c == '\\' {
+        let stop = template_char(text, at + 1)
+        // After quoting a character outside the BMP, Foundation resumes inside
+        // its surrogate pair and overlooks whatever follows, even a $ or a
+        // backslash. Read it the same way, so the preview is what you get.
+        if stop - at > 4 {
+            while stop < n && text.byte(stop) >= 0xF0 { stop = template_char(text, stop) }
+            stop = template_char(text, stop)
+        }
+        return TemplateToken { next: stop, start: at + 1, stop, group: std.u64.MAX }
+    }
+    if c == '$' {
+        let i = at + 1
+        let group: u64 = 0
+        while i < n && i <= at + digits && is_digit(text.byte(i)) { group = group * 10 + (text.byte(i) - 48).to_u64(); i += 1 }
+        if i > at + 1 { return TemplateToken { next: i, start: at, stop: at, group } }
+        return TemplateToken { next: at + 1, start: at, stop: at + 1, group: std.u64.MAX }
+    }
+    let i = at
+    while i < n && text.byte(i) != '\\' && text.byte(i) != '$' { i += 1 }
+    TemplateToken { next: i, start: at, stop: i, group: std.u64.MAX }
+}
+
+@derive(Copy)
+priv struct GroupUse { group: u64, times: u64 }
+
+/// The length of any expansion, in UTF-16 units, without building it.
+priv struct TemplateSize {
+    literal: u64
+    /// References to groups, counted once per group.
+    uses: Vec<GroupUse> = []
+    references: u64 = 0
+}
+
+priv fn template_size(regex_obj: u64, regex: bool, replacement: str) -> TemplateSize needs { Mac } {
+    if !regex { return TemplateSize { literal: utf16_width(replacement) } }
+    let ranges = get(regex_obj, c"numberOfCaptureGroups") + 1
+    let digits = template_digits(ranges)
+    let times: Vec<u64> = Vec.filled(ranges, 0)
+    let size = TemplateSize { literal: 0 }
+    let at: u64 = 0
+    while at < replacement.len() {
+        let token = template_token(replacement, at, digits)
+        at = token.next
+        if token.group == std.u64.MAX { size.literal += utf16_width(replacement[token.start..token.stop]) }
+        else if token.group < ranges { times[token.group] += 1; size.references += 1 }
+    }
+    for i in 0..ranges { if times[i] > 0 { size.uses.push(GroupUse { group: i, times: times[i] }) } }
+    size
+}
+
+priv fn expansion_units(result: u64, size: TemplateSize) -> u64 needs { Mac } {
+    let total = size.literal
+    let at = Mac.sel(c"rangeAtIndex:")
+    // A group inside a lookahead can be longer than the match itself.
+    for use_ in size.uses { total += use_.times * Mac.cluster(result, at, use_.group).length }
+    total
+}
+
+/// True when replacing every match would change the text and leave more than
+/// `limit` units. UTF-8 is never shorter than UTF-16, so nothing that fits in
+/// history is refused here. Stops at the first match that settles it.
+priv fn expansion_exceeds(regex_obj: u64, text_obj: u64, units: u64, count: u64, size: TemplateSize, limit: u64) -> bool needs { Mac } {
+    let first = Mac.sel(c"firstMatchInString:options:range:")
+    let range = Mac.sel(c"range")
+    let ceiling = std.num.max(limit, units)
+    let pos: u64 = 0
+    let copied: u64 = 0
+    let total: u64 = 0
+    let left = count
+    while left > 0 && pos <= units {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        for _ in 0..MATCH_BATCH {
+            if left == 0 || pos > units { break }
+            let result = Mac.matches(regex_obj, first, text_obj, 24, pos, units - pos)
+            if result == 0 { left = 0; break }
+            left -= 1
+            let hit = Mac.range(result, range)
+            total += hit.start - copied + expansion_units(result, size)
+            copied = hit.start + hit.length
+            if total > ceiling { return true }
+            pos = if hit.length > 0 { copied } else { after_empty(text_obj, hit.start, units) }
+        }
+    }
+    total += units - copied
+    total != units && total > limit
+}
+
+/// Foundation replaces in place and moves the rest of the text every time the
+/// length changes, so many matches take quadratic time. Build the result from
+/// front to back instead. Foundation still finds and expands each match. None
+/// means the matches found differ from its own count.
+priv fn replace_in_order(regex_obj: u64, text_obj: u64, units: u64, count: u64, template: u64) -> Option<u64> needs { Mac } {
+    let first = Mac.sel(c"firstMatchInString:options:range:")
+    let range = Mac.sel(c"range")
+    let expand = Mac.sel(c"replacementStringForResult:inString:offset:template:")
+    let cut = Mac.sel(c"substringWithRange:")
+    let append = Mac.sel(c"appendString:")
+    let out = get(Mac.cls(c"NSMutableString"), c"string")
+    let pos: u64 = 0
+    let copied: u64 = 0
+    let found: u64 = 0
+    while pos <= units {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        for _ in 0..MATCH_BATCH {
+            if pos > units { break }
+            let result = Mac.matches(regex_obj, first, text_obj, 24, pos, units - pos)
+            if result == 0 { pos = units + 1; break }
+            found += 1
+            if found > count { return .None }
+            let hit = Mac.range(result, range)
+            if hit.start > copied { Mac.set(out, append, Mac.pair(text_obj, cut, copied, hit.start - copied)) }
+            Mac.set(out, append, Mac.matches(regex_obj, expand, result, text_obj, 0, template))
+            copied = hit.start + hit.length
+            pos = if hit.length > 0 { copied } else { after_empty(text_obj, hit.start, units) }
+        }
+    }
+    if found != count { return .None }
+    if copied < units { Mac.set(out, append, Mac.pair(text_obj, cut, copied, units - copied)) }
+    .Some(out)
+}
+
+/// Matches in one block above which building in order is faster.
+const REPLACE_IN_ORDER: u64 = 50000
+
+/// The beginning of one expansion. Reads no more than `limit` units of the
+/// template or of any group, and marks where it stopped.
+priv fn expansion_start(regex_obj: u64, result: u64, text_obj: u64, regex: bool, replacement: str, limit: u64) -> str needs { Mac } {
+    let out = ""
+    let left = limit
+    let ranges = get(result, c"numberOfRanges")
+    let digits = template_digits(ranges)
+    let at: u64 = 0
+    while at < replacement.len() {
+        let token = if regex { template_token(replacement, at, digits) } else { TemplateToken { next: replacement.len(), start: 0, stop: replacement.len(), group: std.u64.MAX } }
+        at = token.next
+        if token.group == std.u64.MAX {
+            for c in replacement[token.start..token.stop].chars() {
+                let width: u64 = if c > 0xFFFF { 2 } else { 1 }
+                if width > left { out.push("…"); return out }
+                std.text.push_scalar(mut out, c)
+                left -= width
+            }
+        } else if token.group < ranges {
+            let r = Mac.cluster(result, Mac.sel(c"rangeAtIndex:"), token.group)
+            if r.length == 0 { continue }
+            let (piece, whole) = text_start(text_obj, r, left)
+            out.push(piece)
+            if !whole { out.push("…"); return out }
+            left -= r.length
+        }
+    }
+    out
+}
+
+/// Up to `limit` units of a range, ending between composed characters.
+priv fn text_start(text_obj: u64, r: Range, limit: u64) -> (str, bool) needs { Mac } {
+    if r.length <= limit { return (read_string(Mac.pair(text_obj, Mac.sel(c"substringWithRange:"), r.start, r.length)), true) }
+    let cut = Mac.cluster(text_obj, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), r.start + limit).start
+    if cut <= r.start { return ("", false) }
+    (read_string(Mac.pair(text_obj, Mac.sel(c"substringWithRange:"), r.start, cut - r.start)), false)
+}
+
+priv fn block_match(
+    regex_obj: u64,
+    index: u64,
+    block: Block,
+    probe: str,
+    use_probe: bool,
+    from: u64,
+    to: u64,
+) -> MatchHit needs { Mac } {
+    if block.lang == "Image" { return MatchHit { found: false, block: 0, start: 0, length: 0 } }
+    if use_probe && !might_contain(block.text, probe) {
+        return MatchHit { found: false, block: 0, start: 0, length: 0 }
+    }
+    let pool = Mac.pool()
+    let text_obj = ns(block.text)
+    let length = get(text_obj, c"length")
+    let from_clamped = std.num.min(from, length)
+    let to_clamped = std.num.min(to, length)
+    let result = next_nonempty_match(regex_obj, text_obj, from_clamped, to_clamped)
+    if result == 0 {
+        Mac.drain(pool)
+        return MatchHit { found: false, block: 0, start: 0, length: 0 }
+    }
+    let hit = Mac.range(result, Mac.sel(c"range"))
+    call(result, c"retain")
+    Mac.drain(pool)
+    call(result, c"autorelease")
+    MatchHit { found: true, result, block: index, start: hit.start, length: hit.length }
+}
+
+/// Search from cursor in the starting block, continue through the scope, and
+/// wrap back to the beginning of the starting block. Replace Next therefore
+/// always makes progress when the scope contains a match.
+priv fn find_next_in_scope(
+    doc: Document,
+    start_block: u64,
+    whole_buffer: bool,
+    cursor: u64,
+    regex_obj: u64,
+    probe: str,
+    use_probe: bool,
+) -> MatchHit needs { Mac } {
+    let n = doc.blocks.len()
+    if start_block >= n { return MatchHit { found: false, block: 0, start: 0, length: 0 } }
+    let hit = block_match(regex_obj, start_block, doc.blocks[start_block], probe, use_probe, cursor, std.u64.MAX)
+    if hit.found { return hit }
+    if whole_buffer {
+        for step in 1..n {
+            let index = (start_block + step) % n
+            let found = block_match(regex_obj, index, doc.blocks[index], probe, use_probe, 0, std.u64.MAX)
+            if found.found { return found }
+        }
+    }
+    if cursor > 0 {
+        let wrapped = block_match(regex_obj, start_block, doc.blocks[start_block], probe, use_probe, 0, cursor)
+        if wrapped.found { return wrapped }
+    }
+    MatchHit { found: false, block: 0, start: 0, length: 0 }
+}
+
+priv fn replace_pattern(find: str, regex: bool, whole_word: bool) -> str {
+    let base = if regex { find.clone() } else { regex_escape(find) }
+    if !whole_word { return base }
+    let out = r"(?<!\w)(?:"
+    out.push(base)
+    out.push(r")(?!\w)")
+    out
+}
+
+priv fn compute_replace(
+    doc: Document,
+    active: u64,
+    whole_buffer: bool,
+    find: str,
+    replacement: str,
+    regex: bool,
+    whole_word: bool,
+    case_sensitive: bool,
+) -> ReplacePlan needs { Mac } {
+    if find.is_empty() {
+        return ReplacePlan { ok: false, error: "Find text is empty.", changes: [], count: 0 }
+    }
+    if active >= doc.blocks.len() {
+        return ReplacePlan { ok: false, error: "Active block is unavailable.", changes: [], count: 0 }
+    }
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let regex_obj = compile_find(find, regex, whole_word, case_sensitive)
+    if regex_obj == 0 {
+        return ReplacePlan { ok: false, error: "Invalid regular expression.", changes: [], count: 0 }
+    }
+    let replacement_obj = if regex { ns(replacement) } else {
+        Mac.one(Mac.cls(c"NSRegularExpression"), Mac.sel(c"escapedTemplateForString:"), ns(replacement))
+    }
+    let start = if whole_buffer { 0 } else { active }
+    let end = if whole_buffer { doc.blocks.len() } else { active + 1 }
+    let changes: Vec<BlockChange> = []
+    let total: u64 = 0
+    let cost = HISTORY_ENTRY_OVERHEAD
+    let probe = if regex { "" } else { literal_probe(find) }
+    let size = template_size(regex_obj, regex, replacement)
+    for i in start..end {
+        if !might_contain(doc.blocks[i].text, probe) { continue }
+        if doc.blocks[i].lang == "Image" { continue }
+        let block_pool = Mac.pool()
+        let text = doc.blocks[i].text
+        defer Mac.drain(block_pool)
+        let output = Mac.one(Mac.cls(c"NSMutableString"), Mac.sel(c"stringWithString:"), ns(text))
+        let units = get(output, c"length")
+        // What this block costs in history before its new text is added.
+        let base = cost + 2 * block_size(doc.blocks[i]) - text.len()
+        let limit = if base < HISTORY_MAX_BYTES { HISTORY_MAX_BYTES - base } else { 0 }
+        // Captures can multiply a short template many times over. Measure
+        // anything that could be too large before Foundation builds it. A
+        // pattern matches at most once per unit, plus once at the end.
+        let each = size.literal.to_f64() + size.references.to_f64() * units.to_f64()
+        let built: u64 = 0
+        if units >= REPLACE_IN_ORDER || units.to_f64() + (units + 1).to_f64() * each > limit.to_f64() {
+            let count = Mac.matches(regex_obj, Mac.sel(c"numberOfMatchesInString:options:range:"), output, 0, 0, units)
+            if count == 0 { continue }
+            if units.to_f64() + count.to_f64() * each > limit.to_f64() && expansion_exceeds(regex_obj, output, units, count, size, limit) {
+                return ReplacePlan { ok: false, error: "Replacement exceeds the undo history limit.", changes: [], count: total }
+            }
+            if count > REPLACE_IN_ORDER && replace_in_order(regex_obj, output, units, count, replacement_obj) is .Some(text_) {
+                output = text_
+                built = count
+            }
+        }
+        let count = if built > 0 { built } else {
+            Mac.replace_template(regex_obj, Mac.sel(c"replaceMatchesInString:options:range:withTemplate:"),
+                output, 0, 0, units, replacement_obj)
+        }
+        if count == 0 { continue }
+        total += count
+        let new_text = read_string(output)
+        if new_text != text {
+            cost = base + new_text.len()
+            if cost > HISTORY_MAX_BYTES {
+                return ReplacePlan { ok: false, error: "Replacement exceeds the undo history limit.", changes: [], count: total }
+            }
+            changes.push(BlockChange { index: i, text: move new_text, count })
+        }
+    }
+    ReplacePlan { ok: true, error: "", changes: changes, count: total }
+}
+
+priv fn commit_replace(mut h: History, mut doc: Document, plan: ReplacePlan) -> ReplaceSummary {
+    if !plan.ok {
+        return ReplaceSummary {
+            ok: false, error: plan.error.clone(), count: plan.count,
+            changed: false, start: 0, stop: 0
+        }
+    }
+    if plan.changes.is_empty() {
+        return ReplaceSummary {
+            ok: true, error: "", count: plan.count,
+            changed: false, start: 0, stop: 0
+        }
+    }
+    let start = plan.changes[0].index
+    let last = plan.changes[plan.changes.len() - 1].index
+    let stop = last + 1
+    if !record_replacements(mut h, mut doc, plan.changes) {
+        return ReplaceSummary {
+            ok: false, error: "Replacement would detach an image or exceed the undo history limit.",
+            count: plan.count, changed: false, start: 0, stop: 0
+        }
+    }
+    ReplaceSummary {
+        ok: true, error: "", count: plan.count,
+        changed: true, start: start, stop: stop
+    }
+}
+
+/// Replace all matches as one undoable history action, or reject before any
+/// document/history change when the pattern is invalid or history is too large.
+priv fn replace_all(
+    mut h: History,
+    mut doc: Document,
+    active: u64,
+    whole_buffer: bool,
+    find: str,
+    replacement: str,
+    regex: bool,
+    whole_word: bool,
+    case_sensitive: bool,
+) -> ReplaceSummary needs { Mac } {
+    let plan = compute_replace(
+        doc, active, whole_buffer, find, replacement,
+        regex, whole_word, case_sensitive
+    )
+    commit_replace(mut h, mut doc, plan)
+}
+
+/// Replace the next single match as one undoable history action. The next
+/// match location is returned so the find bar can advance and repeat.
+priv fn replace_next(
+    mut h: History,
+    mut doc: Document,
+    active: u64,
+    whole_buffer: bool,
+    cursor: u64,
+    find: str,
+    replacement: str,
+    regex: bool,
+    whole_word: bool,
+    case_sensitive: bool,
+) -> ReplaceSummary needs { Mac } {
+    if find.is_empty() {
+        return ReplaceSummary {
+            ok: false, error: "Find text is empty.", count: 0, changed: false,
+            start: 0, stop: 0
+        }
+    }
+    if active >= doc.blocks.len() {
+        return ReplaceSummary {
+            ok: false, error: "Active block is unavailable.", count: 0, changed: false,
+            start: 0, stop: 0
+        }
+    }
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let regex_obj = compile_find(find, regex, whole_word, case_sensitive)
+    if regex_obj == 0 {
+        return ReplaceSummary {
+            ok: false, error: "Invalid regular expression.", count: 0, changed: false,
+            start: 0, stop: 0
+        }
+    }
+    let probe = if regex { "" } else { literal_probe(find) }
+    let hit = find_next_in_scope(doc, active, whole_buffer, cursor, regex_obj, probe, !regex)
+    if !hit.found {
+        return ReplaceSummary { ok: true, error: "", count: 0, changed: false, start: 0, stop: 0 }
+    }
+    let old_text = doc.blocks[hit.block].text
+    // UTF-8 needs at most three bytes per unit, so growth past this point
+    // cannot fit in history even if every matched character is reused.
+    if expansion_units(hit.result, template_size(regex_obj, regex, replacement)) > HISTORY_MAX_BYTES + 3 * hit.length {
+        return ReplaceSummary { ok: false, error: "Replacement exceeds the undo history limit.", count: 1, changed: false, start: 0, stop: 0 }
+    }
+    let replacement_obj = replacement_template(regex_obj, regex, replacement)
+    let text_obj = ns(old_text)
+    let expanded = Mac.matches(regex_obj, Mac.sel(c"replacementStringForResult:inString:offset:template:"),
+        hit.result, text_obj, 0, replacement_obj)
+    let replacement_len = get(expanded, c"length")
+    let output = Mac.three(text_obj, Mac.sel(c"stringByReplacingCharactersInRange:withString:"), hit.start, hit.length, expanded)
+    if output == 0 {
+        return ReplaceSummary {
+            ok: false, error: "Cannot apply replacement.", count: 0, changed: false,
+            start: 0, stop: 0
+        }
+    }
+    let new_text = read_string(output)
+    let changed = new_text != old_text
+    let summary = ReplaceSummary { ok: true, error: "", count: 1, changed, start: hit.block, stop: hit.block + 1 }
+    if changed {
+        // A single replacement needs only its text delta. Keep the same
+        // preflight as Replace All for edits touching object characters.
+        if doc.blocks[hit.block].images.is_some() && image_slots(new_text) != image_slots(old_text) {
+            return ReplaceSummary { ok: false, error: "Replacement would detach an image.", count: 1, changed: false, start: 0, stop: 0 }
+        }
+        if old_text.len() + new_text.len() + HISTORY_ENTRY_OVERHEAD > HISTORY_MAX_BYTES {
+            let (prefix, suffix) = common_affixes(old_text, new_text)
+            if old_text.len() + new_text.len() - 2 * (prefix + suffix) + HISTORY_ENTRY_OVERHEAD > HISTORY_MAX_BYTES {
+                return ReplaceSummary { ok: false, error: "Replacement exceeds the undo history limit.", count: 1, changed: false, start: 0, stop: 0 }
+            }
+        }
+        record_edit(mut h, hit.block, old_text, new_text)
+        doc.blocks[hit.block].text = move new_text
+    }
+    summary.block = hit.block
+    summary.offset = hit.start
+    summary.match_length = hit.length
+    summary.new_length = replacement_len
+    if !summary.ok { return summary }
+    let after = hit.start + replacement_len
+    let next = find_next_in_scope(doc, hit.block, whole_buffer, after, regex_obj, probe, !regex)
+    if next.found {
+        summary.has_next = true
+        summary.next_block = next.block
+        summary.next_start = next.start
+        summary.next_length = next.length
+    }
+    summary
+}
+
+priv fn dialog_label(parent: u64, text: str, x: f64, y: f64, w: f64) -> u64 needs { Mac } {
+    let view = make(c"NSTextField")
+    frame(view, x, y, w, 18.0)
+    set(view, c"setStringValue:", ns(text))
+    set(view, c"setEditable:", 0)
+    set(view, c"setBordered:", 0)
+    set(view, c"setDrawsBackground:", 0)
+    set(view, c"setAlignment:", 2)
+    set(view, c"setFont:", Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"systemFontOfSize:weight:"), 13.0, 0.0))
+    set(parent, c"addSubview:", view)
+    view
+}

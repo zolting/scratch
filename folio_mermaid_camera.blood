@@ -1,0 +1,206 @@
+namespace scratch
+
+// A local camera over a painted diagram. It lives on the attachment image, so
+// it follows a repaint or a resize and never reaches the source, the undo
+// history, an export or an agent. Offsets are fractions of the authored view,
+// so an authored `zoom` that changes under the camera carries it along.
+@derive(Copy)
+priv struct FmCamera { z:f64 = 1.0, x:f64 = 0.0, y:f64 = 0.0 }
+
+const FM_CAMERA_NEAR:f64 = 24.0
+const FM_CAMERA_FAR:f64 = 0.2
+/// Far enough to feel unbounded, near enough to keep every coordinate exact.
+const FM_CAMERA_REACH:f64 = 1000.0
+/// Annotations written with `folio detail` appear from this magnification.
+const FM_CAMERA_DETAIL:f64 = 1.25
+
+priv fn fm_camera_rest(c:FmCamera)->bool { c.z==1.0 && c.x==0.0 && c.y==0.0 }
+
+priv fn fm_camera_bound(c:FmCamera)->FmCamera {
+    if !std.f64.is_finite(c.z) || !std.f64.is_finite(c.x) || !std.f64.is_finite(c.y) { return FmCamera {} }
+    let r=FM_CAMERA_REACH
+    FmCamera {z:std.num.clamp(c.z,FM_CAMERA_FAR,FM_CAMERA_NEAR),x:std.num.clamp(c.x,-r,r),y:std.num.clamp(c.y,-r,r)}
+}
+
+/// Page points per diagram unit on a `w` by `h` canvas.
+priv fn fm_camera_scale(c:FmCamera,view:Vec<f64>,w:f64,h:f64)->f64 { c.z*std.num.min(w/view[2],h/view[3]) }
+
+/// Zoom by `factor` and keep the diagram point under (px, py) where it is.
+priv fn fm_camera_zoom(c:FmCamera,view:Vec<f64>,w:f64,h:f64,px:f64,py:f64,factor:f64)->FmCamera {
+    let z=std.num.clamp(c.z*factor,FM_CAMERA_FAR,FM_CAMERA_NEAR)
+    if !std.f64.is_finite(z) { return c }
+    // Half of what each view shows, then the pointer's distance from the middle.
+    let half=(1.0/c.z-1.0/z)*0.5
+    let slide=1.0/fm_camera_scale(c,view,w,h)-1.0/fm_camera_scale(FmCamera {z},view,w,h)
+    fm_camera_bound(FmCamera {z,x:c.x+half+(px-w*0.5)*slide/view[2],y:c.y+half+(py-h*0.5)*slide/view[3]})
+}
+
+/// Move the drawing by page points, the way the fingers move.
+priv fn fm_camera_pan(c:FmCamera,view:Vec<f64>,w:f64,h:f64,dx:f64,dy:f64)->FmCamera {
+    let k=fm_camera_scale(c,view,w,h)
+    fm_camera_bound(FmCamera {z:c.z,x:c.x-dx/(k*view[2]),y:c.y-dy/(k*view[3])})
+}
+
+/// Land exactly on the authored view when a gesture ends beside it, so the
+/// page scrolls normally again.
+priv fn fm_camera_settle(c:FmCamera)->FmCamera {
+    if (c.z-1.0).abs()<0.04 && c.x.abs()<0.04 && c.y.abs()<0.04 { FmCamera {} } else { c }
+}
+
+priv fn fm_camera_canvas(ui:FolioComponent)->Option<u64> {
+    for i in 0..ui.nodes.len() {
+        if ui.nodes[i].kind=="canvas" && ui.nodes[i].style.contains(" diagram=1") { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fm_camera_view(ui:FolioComponent,canvas:u64)->Vec<f64> { fg_spec("canvas",ui.nodes[canvas].style).view.clone() }
+
+/// Every other token stays: later `view=` wins, and hit testing reads the same.
+priv fn fm_camera_token(style:str,key:str,value:str)->str {
+    let out=""
+    for part in style.split(" ") {
+        if part.is_empty() || part.starts_with(key) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(part)
+    }
+    if !value.is_empty() { out.push(" $key$value") }
+    out
+}
+
+priv fn fm_camera_n(v:f64)->f64 { (v*100000.0+0.5).floor()/100000.0 }
+
+/// The scene a camera shows on a page `width` points wide.
+priv fn fm_camera_scene(ui:FolioComponent,c:FmCamera,width:f64)->FolioComponent {
+    let out=ui.clone()
+    if fm_camera_rest(c) { return out }
+    let .Some(at)=fm_camera_canvas(ui) else { return out }
+    let v=fm_camera_view(ui,at)
+    if v.len()!=4 { return out }
+    let w=v[2]/c.z
+    // `camera` names the resting view. Labels wrap and settle against it, so
+    // they keep their place on the drawing while it moves past the edges.
+    out.nodes[at].style.push(" view=${fm_camera_n(v[0]+c.x*v[2])},${fm_camera_n(v[1]+c.y*v[3])},${fm_camera_n(w)},${fm_camera_n(v[3]/c.z)} camera=${v[0]},${v[1]},${v[2]},${v[3]}")
+    // The first view is the whole drawing. An authored focus comes after it.
+    let whole=v[2]
+    for part in ui.nodes[at].style.split(" ") {
+        if !part.starts_with("view=") { continue }
+        let all=fg_floats(part[5..])
+        if all.len()==4 { whole=all[2] }
+        break
+    }
+    let near=whole/w
+    for i in at+1..out.nodes.len() {
+        if out.nodes[i].parent!=at || out.nodes[i].kind!="label" { continue }
+        let found=out.nodes[i].style.find(" halo=true above=") ?? continue
+        let least=fg_float(mer_first_word(out.nodes[i].style[found+17..])) ?? continue
+        if near<FM_CAMERA_DETAIL {
+            // An authored focus showed it. Zooming back out hides it again.
+            if least==0.0 { out.nodes[i].style=fm_camera_token(out.nodes[i].style,"above=","1600") }
+        } else if width<least {
+            let shown=std.num.clamp(0.2+(near-FM_CAMERA_DETAIL)*3.2,0.2,1.0)
+            out.nodes[i].style=fm_camera_token(out.nodes[i].style,"above=","0")
+            if shown<1.0 { out.nodes[i].style.push(" opacity=${fm_camera_n(shown)}") }
+        }
+    }
+    out
+}
+
+// ---- The attachment ----
+
+priv fn fm_camera_read(image:u64,key:std.ffi.CStr)->Option<(FmCamera,f64)> needs { Mac } {
+    if image==0 { return .None }
+    let value=Mac.assoc_get(image,Mac.sel(key))
+    if value==0 { return .None }
+    let r=Mac.rect(value,Mac.sel(c"rectValue"))
+    .Some((FmCamera {z:r.x,x:r.y,y:r.w},r.h))
+}
+priv fn fm_camera_write(image:u64,key:std.ffi.CStr,c:FmCamera,held:f64) needs { Mac } {
+    Mac.assoc_set(image,Mac.sel(key),Mac.rgba(Mac.cls(c"NSValue"),Mac.sel(c"valueWithRect:"),c.z,c.x,c.y,held),1)
+}
+/// The camera this image was painted with.
+priv fn fm_camera_shown(image:u64)->FmCamera needs { Mac } {
+    let (c,_)=fm_camera_read(image,c"scratchFolioCamera") ?? return FmCamera {}
+    c
+}
+/// The camera the next paint should use. Ahead of `shown` while catching up.
+priv fn fm_camera_now(image:u64)->FmCamera needs { Mac } {
+    let (c,_)=fm_camera_read(image,c"scratchFolioCameraNext") ?? return fm_camera_shown(image)
+    c
+}
+
+priv fn fm_camera_draw(ui:FolioComponent,c:FmCamera,w:f64,night:bool)->u64 needs { Mac } {
+    if fm_camera_rest(c) { return folio_panel_image(ui,w,night) }
+    let image=folio_panel_image(fm_camera_scene(ui,c,w),w,night)
+    if image!=0 { fm_camera_write(image,c"scratchFolioCamera",c,0.0) }
+    image
+}
+
+/// For md_fit_photos: redraw `ui` at a new width through the old image's camera.
+priv fn fm_camera_panel(old:u64,ui:FolioComponent,w:f64,night:bool)->u64 needs { Mac } {
+    fm_camera_draw(ui,fm_camera_now(old),w,night)
+}
+
+/// Same drawing, allowing for live values that change its words or paint.
+priv fn fm_camera_alike(a:FolioComponent,b:FolioComponent,strict:bool)->bool {
+    let .Some(i)=fm_camera_canvas(a) else { return false }
+    let .Some(k)=fm_camera_canvas(b) else { return false }
+    if i!=k { return false }
+    if mer_first_word(a.nodes[i].style)==mer_first_word(b.nodes[k].style) && a.nodes.len()==b.nodes.len() {
+        if !strict { return true }
+        for n in i+1..a.nodes.len() { if a.nodes[n].kind!=b.nodes[n].kind || a.nodes[n].text!=b.nodes[n].text { return false } }
+        return true
+    }
+    if strict { return false }
+    // Resized by a longer value or a status mark, but still the same steps.
+    for n in i+1..std.num.min(a.nodes.len(),b.nodes.len()) {
+        if !a.nodes[n].text.is_empty() && a.nodes[n].text==b.nodes[n].text { return true }
+    }
+    false
+}
+
+/// For folio_repaint: the camera a rebuilt page should keep for figure `index`.
+/// An unchanged drawing keeps it even when a figure was added above.
+priv fn fm_camera_carry(reader:u64,old:Vec<MdPhoto>,index:u64,ui:FolioComponent)->FmCamera needs { Mac } {
+    if reader==0 || fm_camera_canvas(ui).is_none() { return FmCamera {} }
+    if index<old.len() && old[index].ui is .Some(prev) && fm_camera_alike(prev,ui,true) { return fm_camera_now(inline_image(reader,old[index].at)) }
+    for k in 0..old.len() {
+        if k!=index && old[k].ui is .Some(prev) && fm_camera_alike(prev,ui,true) { return fm_camera_now(inline_image(reader,old[k].at)) }
+    }
+    if index<old.len() && old[index].ui is .Some(prev) && fm_camera_alike(prev,ui,false) { return fm_camera_now(inline_image(reader,old[index].at)) }
+    FmCamera {}
+}
+priv fn fm_camera_repaint(reader:u64,old:Vec<MdPhoto>,index:u64,ui:FolioComponent,w:f64,night:bool)->u64 needs { Mac } {
+    fm_camera_draw(ui,fm_camera_carry(reader,old,index,ui),w,night)
+}
+
+/// The scene now on screen for the figure at `at`. Its nodes line up one to
+/// one with `ui` and with scratchFolioLayout.
+priv fn fm_camera_ui(p:Pane,at:u64,ui:FolioComponent)->FolioComponent needs { Mac } {
+    let image=inline_image(p.reader,at)
+    if image==0 { return ui.clone() }
+    fm_camera_scene(ui,fm_camera_shown(image),Mac.measure(image,Mac.sel(c"size")).w)
+}
+
+/// Swap in a new frame. The canvas keeps its size, so TextKit only redraws
+/// one glyph and the page around it never reflows.
+priv fn fm_camera_paint(p:Pane,index:u64,c:FmCamera)->bool needs { Mac } {
+    let photo=p.reader_photos[index]
+    let .Some(ui)=photo.ui else { return false }
+    let v=p.reader
+    let old=inline_image(v,photo.at)
+    if old==0 { return false }
+    let size=Mac.measure(old,Mac.sel(c"size"))
+    let image=fm_camera_draw(ui,c,size.w,photo.night)
+    if image==0 { return false }
+    set(image,c"setAccessibilityDescription:",get(old,c"accessibilityDescription"))
+    let attachment=Mac.three(get(v,c"textStorage"),Mac.sel(c"attribute:atIndex:effectiveRange:"),ns("NSAttachment"),photo.at,0)
+    set(get(attachment,c"attachmentCell"),c"setImage:",image)
+    let lm=get(v,c"layoutManager")
+    if Mac.measure(image,Mac.sel(c"size")).h!=size.h {
+        let _=Mac.three(lm,Mac.sel(c"invalidateLayoutForCharacterRange:actualCharacterRange:"),photo.at,1,0)
+    }
+    Mac.two(lm,Mac.sel(c"invalidateDisplayForCharacterRange:"),photo.at,1)
+    if p.folio_key<p.folio_ranges.len() { folio_focus_ring(p,false) }
+    true
+}

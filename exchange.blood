@@ -1,0 +1,480 @@
+namespace scratch
+
+/// Opt-in live currency rates. No request is made until refresh_exchange is
+/// explicitly invoked. Fetched rates are validated, cached separately from
+/// manual Settings.rates, and merged with manual entries when evaluated.
+pub const EXCHANGE_EVENT_SUBTYPE: u16 = 321
+pub const EXCHANGE_SOURCE_URL: str = "https://currencies.heynote.com/rates.json"
+pub const EXCHANGE_TIMEOUT_SECONDS: f64 = 20.0
+
+const EXCHANGE_MAX_BODY: u64 = 1_048_576
+const EXCHANGE_MAX_CACHE_RATES: u64 = 32768
+
+priv struct ExchangeError {
+    message: str
+}
+
+priv struct ExchangeRates {
+    base: str
+    timestamp: u64
+    rates: str
+}
+
+@derive(std.Json)
+priv struct ExchangePayload {
+    base: str = ""
+    timestamp: u64 = 0
+    success: bool = true
+    rates: Map<str, f64> = Map.new()
+}
+
+@derive(std.Json)
+priv struct ExchangeCache {
+    source: str = ""
+    base: str = ""
+    timestamp: u64 = 0
+    rates: str = ""
+}
+
+priv fn exchange_valid_code(code: str) -> bool {
+    if code.len() != 3 { return false }
+    for i in 0..3 {
+        let b = code.byte(i)
+        if b < 'A' || b > 'Z' { return false }
+    }
+    true
+}
+
+priv fn exchange_parse_payload(raw: str) -> ExchangeRates fails { ExchangeError } {
+    if raw.is_empty() || raw.len() > EXCHANGE_MAX_BODY {
+        fail ExchangeError { message: "empty or oversized rate response" }
+    }
+    let payload: ExchangePayload = std.json.decode(raw) catch {
+        std.json.Bad { .. } => fail ExchangeError { message: "invalid JSON from rate service" },
+    }
+    if !payload.success {
+        fail ExchangeError { message: "rate service reported failure" }
+    }
+    let base = std.text.ascii_upper_str(payload.base.trim())
+    if !exchange_valid_code(base) {
+        fail ExchangeError { message: "invalid base currency" }
+    }
+    if payload.rates.len() == 0 {
+        fail ExchangeError { message: "no rates returned" }
+    }
+    if payload.rates.len() > 512 {
+        fail ExchangeError { message: "too many rates returned" }
+    }
+    let usd_rate: f64 = 1.0
+    if base != "USD" {
+        let .Some(rate) = payload.rates.lookup("USD") else {
+            fail ExchangeError { message: "USD rate is missing" }
+        }
+        usd_rate = move rate
+        if !std.f64.is_finite(usd_rate) || usd_rate <= 0.0 {
+            fail ExchangeError { message: "invalid USD rate" }
+        }
+    }
+    let codes: Vec<str> = Vec.new()
+    let values: Map<str, f64> = Map.new()
+    for key in payload.rates.keys_view() {
+        let code = key.clone()
+        if !exchange_valid_code(code) {
+            fail ExchangeError { message: "invalid currency code" }
+        }
+        let value = payload.rates.lookup(key) ?? 0.0
+        if !std.f64.is_finite(value) || value <= 0.0 || value > 1.0e15 {
+            fail ExchangeError { message: "invalid rate for $code" }
+        }
+        if code == base && (value < 0.999999 || value > 1.000001) {
+            fail ExchangeError { message: "base rate must be 1" }
+        }
+        if code == "USD" {
+            if base == "USD" && (value < 0.999999 || value > 1.000001) {
+                fail ExchangeError { message: "USD rate must be 1" }
+            }
+            continue
+        }
+        let normalized = if base == "USD" { value } else { value / usd_rate }
+        if !std.f64.is_finite(normalized) || normalized <= 0.0 {
+            fail ExchangeError { message: "invalid normalized rate for $code" }
+        }
+        values.insert(code.clone(), normalized)
+        codes.push(code)
+    }
+    if base != "USD" && !values.lookup(base.clone()).is_some() {
+        let unit = 1.0 / usd_rate
+        if !std.f64.is_finite(unit) || unit <= 0.0 { fail ExchangeError { message: "invalid normalized base" } }
+        values.insert(base.clone(), unit)
+        codes.push(base.clone())
+    }
+    if codes.is_empty() {
+        fail ExchangeError { message: "no usable exchange rates" }
+    }
+    codes.sort()
+    let out = ""
+    for code in codes {
+        if values.lookup(code.clone()) is .Some(value) {
+            if !out.is_empty() { out.push("\n") }
+            out.push("$code = $value")
+        }
+    }
+    if out.is_empty() {
+        fail ExchangeError { message: "no usable exchange rates" }
+    }
+    ExchangeRates { base, timestamp: payload.timestamp, rates: move out }
+}
+
+priv fn exchange_cache_path(base: str) -> str {
+    if base.is_empty() { return "" }
+    let path = base.clone()
+    path.push(".exchange")
+    path
+}
+
+priv fn exchange_write_cache(base: str, data: ExchangeRates) -> bool needs { std.sys.Fs } {
+    let path = exchange_cache_path(base)
+    if path.is_empty() { return true }
+    let cache = ExchangeCache {
+        source: EXCHANGE_SOURCE_URL.clone()
+        base: data.base.clone()
+        timestamp: data.timestamp
+        rates: data.rates.clone()
+    }
+    std.sys.Fs.write_atomic(path, std.json.encode(cache)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn exchange_read_cache(base: str) -> Option<ExchangeRates> needs { std.sys.Fs } {
+    let path = exchange_cache_path(base)
+    if path.is_empty() { return .None }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let cache: ExchangeCache = std.json.decode(raw) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if cache.rates.is_empty() || cache.rates.len() > EXCHANGE_MAX_CACHE_RATES { return .None }
+    let parsed = calc_parse_rates(cache.rates) catch {
+        CalcError { .. } => return .None,
+    }
+    if parsed.is_empty() { return .None }
+    .Some(ExchangeRates { base: cache.base, timestamp: cache.timestamp, rates: cache.rates })
+}
+
+/// Merge cached live rates with manual Settings.rates. Manual rates win per
+/// currency and keep the user's original formatting.
+priv fn exchange_merge_rates(cached: str, manual: str) -> str {
+    if cached.is_empty() { return manual.clone() }
+    if manual.trim().is_empty() { return cached.clone() }
+    let parsed = calc_parse_rates(manual) catch {
+        CalcError { .. } => return manual.clone(),
+    }
+    let manual_codes: Set<str> = Set.new()
+    for rate in parsed { manual_codes.insert(rate.code.clone()) }
+    let out = ""
+    let budget = CALC_MAX_RATES - std.num.min(parsed.len(), CALC_MAX_RATES)
+    for line in cached.lines() {
+        if budget == 0 { break }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts = trimmed.split(" ")
+        if parts.is_empty() { continue }
+        let code = parts[0].clone()
+        if manual_codes.contains(code) { continue }
+        if !out.is_empty() { out.push("\n") }
+        budget -= 1
+        out.push(trimmed)
+    }
+    if out.is_empty() { return manual.clone() }
+    out.push("\n")
+    out.push(manual)
+    out
+}
+
+priv fn exchange_window_state_existing(window: u64) -> u64 needs { Mac } {
+    if window == 0 { return 0 }
+    Mac.assoc_get(window, Mac.sel(c"scratchExchangeWindowState"))
+}
+
+priv fn exchange_window_state(window: u64) -> u64 needs { Mac } {
+    if window == 0 { return 0 }
+    let key = Mac.sel(c"scratchExchangeWindowState")
+    let existing = Mac.assoc_get(window, key)
+    if existing != 0 { return existing }
+    let state = get(Mac.cls(c"NSMutableDictionary"), c"dictionary")
+    if state != 0 { Mac.assoc_set(window, key, state, 1) }
+    state
+}
+
+priv fn exchange_app_state() -> u64 needs { Mac } {
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    if app == 0 { return 0 }
+    let key = Mac.sel(c"scratchExchangeAppState")
+    let existing = Mac.assoc_get(app, key)
+    if existing != 0 { return existing }
+    let state = get(Mac.cls(c"NSMutableDictionary"), c"dictionary")
+    if state != 0 { Mac.assoc_set(app, key, state, 1) }
+    state
+}
+
+priv fn exchange_set_global_rates(rates: str) needs { Mac } {
+    let state = exchange_app_state()
+    if state == 0 { return }
+    Mac.two(state, Mac.sel(c"setObject:forKey:"), ns(rates), ns("rates"))
+}
+
+priv fn exchange_global_rates() -> str needs { Mac } {
+    let state = exchange_app_state()
+    if state == 0 { return "" }
+    let obj = Mac.one(state, Mac.sel(c"objectForKey:"), ns("rates"))
+    if obj == 0 { return "" }
+    read_string(obj)
+}
+
+priv fn exchange_dictionary_remove(state: u64, key: str) needs { Mac } {
+    Mac.set(state, Mac.sel(c"removeObjectForKey:"), ns(key))
+}
+
+priv fn exchange_clear_request(state: u64) needs { Mac } {
+    for key in ["done", "error", "status", "busy", "data", "session", "task", "delegate"] {
+        exchange_dictionary_remove(state, key)
+    }
+}
+
+priv fn exchange_cleanup_request(state: u64, delegate: u64) needs { Mac } {
+    if delegate != 0 {
+        Mac.assoc_set(delegate, Mac.sel(c"scratchExchangeDelegateState"), 0, 1)
+    }
+    if state != 0 {
+        let session = Mac.one(state, Mac.sel(c"objectForKey:"), ns("session"))
+        if session != 0 { Mac.call(session, Mac.sel(c"invalidateAndCancel")) }
+        exchange_clear_request(state)
+    }
+}
+
+priv fn exchange_new_delegate() -> u64 needs { Mac } {
+    let cls = Mac.cls(c"ScratchExchangeDelegate")
+    if cls == 0 {
+        let fresh = Mac.allocate(Mac.cls(c"NSObject"), c"ScratchExchangeDelegate", 0)
+        if fresh == 0 { return 0 }
+        let data_ok = Mac.add_method_5(
+            fresh, Mac.sel(c"URLSession:dataTask:didReceiveData:"), Mac.exchange_data_imp(), c"v@:@@@")
+        let done_ok = Mac.add_method_5(
+            fresh, Mac.sel(c"URLSession:task:didCompleteWithError:"), Mac.exchange_complete_imp(), c"v@:@@@")
+        if !data_ok || !done_ok { return 0 }
+        Mac.register(fresh)
+        cls = fresh
+    }
+    get(cls, c"new")
+}
+
+priv fn exchange_post_event() needs { Mac } {
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    if app == 0 { return }
+    let event = Mac.wake(Mac.cls(c"NSEvent"),
+        Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        15, 0.0, 0.0, 0, 0.0, 0, 0, 321, 0, 0)
+    if event != 0 { Mac.two(app, Mac.sel(c"postEvent:atStart:"), event, 1) }
+}
+
+priv fn exchange_start(mut d: Desk) needs { Mac } {
+    let state = exchange_window_state(d.window)
+    if state == 0 { status(d, "Rate update unavailable"); return }
+    if Mac.one(state, Mac.sel(c"objectForKey:"), ns("busy")) != 0 {
+        status(d, "Updating currency rates…")
+        return
+    }
+    exchange_clear_request(state)
+    let buffer = get(Mac.cls(c"NSMutableData"), c"data")
+    if buffer == 0 { status(d, "Rate update unavailable"); return }
+    Mac.two(state, Mac.sel(c"setObject:forKey:"), buffer, ns("data"))
+    Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("1"), ns("busy"))
+    let delegate = exchange_new_delegate()
+    if delegate == 0 {
+        exchange_clear_request(state)
+        status(d, "Rate update unavailable")
+        return
+    }
+    Mac.assoc_set(delegate, Mac.sel(c"scratchExchangeDelegateState"), state, 1)
+    Mac.two(state, Mac.sel(c"setObject:forKey:"), delegate, ns("delegate"))
+    call(delegate, c"release")
+    let config = get(Mac.cls(c"NSURLSessionConfiguration"), c"ephemeralSessionConfiguration")
+    if config == 0 {
+        exchange_cleanup_request(state, delegate)
+        status(d, "Rate update unavailable")
+        return
+    }
+    set(config, c"setHTTPShouldSetCookies:", 0)
+    set(config, c"setRequestCachePolicy:", 1)
+    let queue = get(Mac.cls(c"NSOperationQueue"), c"mainQueue")
+    let session = Mac.three(Mac.cls(c"NSURLSession"),
+        Mac.sel(c"sessionWithConfiguration:delegate:delegateQueue:"), config, delegate, queue)
+    if session == 0 {
+        exchange_cleanup_request(state, delegate)
+        status(d, "Rate update unavailable")
+        return
+    }
+    Mac.two(state, Mac.sel(c"setObject:forKey:"), session, ns("session"))
+    let url = Mac.one(Mac.cls(c"NSURL"), Mac.sel(c"URLWithString:"), ns(EXCHANGE_SOURCE_URL))
+    if url == 0 {
+        exchange_cleanup_request(state, delegate)
+        status(d, "Rate update unavailable")
+        return
+    }
+    let request = Mac.one(Mac.cls(c"NSMutableURLRequest"), Mac.sel(c"requestWithURL:"), url)
+    if request == 0 {
+        exchange_cleanup_request(state, delegate)
+        status(d, "Rate update unavailable")
+        return
+    }
+    Mac.scalar(request, Mac.sel(c"setTimeoutInterval:"), EXCHANGE_TIMEOUT_SECONDS)
+    Mac.two(request, Mac.sel(c"setValue:forHTTPHeaderField:"), ns("application/json"), ns("Accept"))
+    let task = Mac.one(session, Mac.sel(c"dataTaskWithRequest:"), request)
+    if task == 0 {
+        exchange_cleanup_request(state, delegate)
+        status(d, "Rate update unavailable")
+        return
+    }
+    Mac.two(state, Mac.sel(c"setObject:forKey:"), task, ns("task"))
+    call(task, c"resume")
+    status(d, "Updating currency rates…")
+}
+
+/// Explicit, opt-in refresh. Starts one asynchronous NSURLSession data task on
+/// the main queue. No network, file or settings work happens at startup.
+pub fn refresh_exchange(mut d: Desk) needs { Mac } {
+    exchange_start(mut d)
+}
+
+@c_fn("scratch_exchange_data")
+pub fn exchange_received_data(self_: u64, _cmd: u64, _session: u64, task: u64, data: u64) {
+    provide { Mac } {
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchExchangeDelegateState"))
+        if state == 0 || data == 0 { return }
+        let buffer = Mac.one(state, Mac.sel(c"objectForKey:"), ns("data"))
+        if buffer == 0 { return }
+        let current = Mac.get(buffer, Mac.sel(c"length"))
+        let added = Mac.get(data, Mac.sel(c"length"))
+        if current > EXCHANGE_MAX_BODY || added > EXCHANGE_MAX_BODY - current {
+            Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("Response is too large."), ns("error"))
+            if task != 0 { Mac.call(task, Mac.sel(c"cancel")) }
+            return
+        }
+        Mac.set(buffer, Mac.sel(c"appendData:"), data)
+    }
+}
+
+@c_fn("scratch_exchange_complete")
+pub fn exchange_completed(self_: u64, _cmd: u64, session: u64, task: u64, error: u64) {
+    provide { Mac } {
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchExchangeDelegateState"))
+        if state == 0 { return }
+        let error_key = ns("error")
+        let existing = Mac.one(state, Mac.sel(c"objectForKey:"), error_key)
+        if error != 0 && existing == 0 {
+            let description = Mac.get(error, Mac.sel(c"localizedDescription"))
+            let message = if description != 0 { description } else { ns("Network error") }
+            Mac.two(state, Mac.sel(c"setObject:forKey:"), message, error_key)
+        }
+        if Mac.one(state, Mac.sel(c"objectForKey:"), error_key) == 0 {
+            let response = if task != 0 { Mac.get(task, Mac.sel(c"response")) } else { 0 }
+            if response == 0 {
+                Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("No response from the rate service."), error_key)
+            } else if Mac.one(response, Mac.sel(c"respondsToSelector:"), Mac.sel(c"statusCode")) & 1 == 0 {
+                Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("Unexpected response from the rate service."), error_key)
+            } else {
+                let code = Mac.get(response, Mac.sel(c"statusCode"))
+                if code < 200 || code >= 300 {
+                    Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("Rate service returned HTTP ${code}."), error_key)
+                } else {
+                    let number = Mac.one(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithUnsignedLongLong:"), code)
+                    if number != 0 { Mac.two(state, Mac.sel(c"setObject:forKey:"), number, ns("status")) }
+                }
+            }
+        }
+        Mac.set(state, Mac.sel(c"removeObjectForKey:"), ns("busy"))
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("1"), ns("done"))
+        if session != 0 { Mac.call(session, Mac.sel(c"invalidateAndCancel")) }
+        for key in ["session", "task"] { exchange_dictionary_remove(state, key) }
+        Mac.assoc_set(self_, Mac.sel(c"scratchExchangeDelegateState"), 0, 1)
+        exchange_post_event()
+    }
+}
+
+priv fn exchange_apply(mut d: Desk, mut s: Session) needs { Mac } {
+    sync_edit(mut d, mut s)
+    for i in d.live {
+        if s.doc.blocks[i].lang == "Math" {
+            decorate(mut d.panes[i], s.doc,i, d.settings,d.base)
+        }
+    }
+    d.width = 0.0
+    d.outline.first = std.u64.MAX
+}
+
+priv fn exchange_commit(mut d: Desk, mut s: Session, body: str) -> bool needs { Mac, std.sys.Fs } {
+    let parsed = exchange_parse_payload(body) catch {
+        ExchangeError { .. } => return false,
+    }
+    if !exchange_write_cache(d.base, parsed) { return false }
+    exchange_set_global_rates(parsed.rates)
+    exchange_apply(mut d, mut s)
+    true
+}
+
+/// Load cached last-good rates after preferences are restored at startup.
+/// Invalid or missing cache is ignored and never replaces manual Settings.rates.
+pub fn exchange_restore(d: Desk) -> bool needs { Mac, std.sys.Fs } {
+    let .Some(data) = exchange_read_cache(d.base) else {
+        exchange_set_global_rates("")
+        return false
+    }
+    exchange_set_global_rates(data.rates)
+    true
+}
+
+/// Effective table for Math evaluation: cached live rates with manual
+/// Settings.rates overriding matching currency codes.
+priv fn exchange_effective_rates(prefs: Settings) -> str needs { Mac } {
+    exchange_merge_rates(exchange_global_rates(), prefs.rates)
+}
+
+priv fn exchange_deliver(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    let state = exchange_window_state_existing(d.window)
+    if state == 0 { return true }
+    if Mac.one(state, Mac.sel(c"objectForKey:"), ns("done")) == 0 { return true }
+    let error = Mac.one(state, Mac.sel(c"objectForKey:"), ns("error"))
+    let failure = if error != 0 { read_string(error) } else { "" }
+    if !failure.is_empty() {
+        let delegate = Mac.one(state, Mac.sel(c"objectForKey:"), ns("delegate"))
+        exchange_cleanup_request(state, delegate)
+        status(d, "Rate update failed · $failure")
+        return true
+    }
+    let data = Mac.one(state, Mac.sel(c"objectForKey:"), ns("data"))
+    let alloc = Mac.get(Mac.cls(c"NSString"), Mac.sel(c"alloc"))
+    let text_obj = if data != 0 && alloc != 0 {
+        Mac.pair(alloc, Mac.sel(c"initWithData:encoding:"), data, 4)
+    } else { 0 }
+    let text = if text_obj != 0 { read_string(text_obj) } else { "" }
+    if text_obj != 0 { Mac.call(text_obj, Mac.sel(c"release")) }
+    let delegate = Mac.one(state, Mac.sel(c"objectForKey:"), ns("delegate"))
+    if text.is_empty() || !exchange_commit(mut d, mut s, text) {
+        exchange_cleanup_request(state, delegate)
+        status(d, "Rate update failed")
+        return true
+    }
+    exchange_cleanup_request(state, delegate)
+    status(d, "Currency rates updated")
+    true
+}
+
+/// Deliver the asynchronous NSURLSession completion event posted with custom
+/// subtype 321. Returns true when the event belongs to this module.
+pub fn exchange_event(mut d: Desk, mut s: Session, ev: u64) -> bool needs { Mac, std.sys.Fs } {
+    if ev == 0 { return false }
+    if get(ev, c"type") != 15 { return false }
+    if (get(ev, c"subtype") & 65535) != EXCHANGE_EVENT_SUBTYPE.to_u64() { return false }
+    exchange_deliver(mut d, mut s)
+}

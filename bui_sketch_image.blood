@@ -1,0 +1,145 @@
+namespace scratch
+
+// Pixels for the drawing panel. One bitmap context makes both the preview
+// texture and the saved PNG, so what is saved matches what was on screen.
+
+const BUI_SKETCH_BYTES:u64 = 26214400
+/// Long edge of the preview. The saved copy always keeps every source pixel.
+const BUI_SKETCH_PREVIEW:u64 = 2048
+
+/// The attachment as a bitmap, within the same limits as every other image.
+priv fn bui_sketch_source(base:str,leaf:str)->u64 needs {Mac,std.sys.Fs} {
+    let path=attach_read_path(base,leaf)
+    if path.is_empty() { return 0 }
+    let st=std.sys.Fs.lstat(path) ?? return 0
+    if !(st.kind is .File) || st.len==0 || st.len>BUI_SKETCH_BYTES { return 0 }
+    let data=Mac.one(Mac.cls(c"NSData"),Mac.sel(c"dataWithContentsOfFile:"),ns(path))
+    if data==0 { return 0 }
+    let rep=Mac.one(Mac.cls(c"NSBitmapImageRep"),Mac.sel(c"imageRepWithData:"),data)
+    if rep==0 { return 0 }
+    let w=get(rep,c"pixelsWide")
+    let h=get(rep,c"pixelsHigh")
+    if w==0 || h==0 || w>16384 || h>16384 || w*h>40000000 { return 0 }
+    rep
+}
+
+/// An empty 8 bit RGBA bitmap in `space`, ready to draw into.
+priv fn bui_sketch_bitmap(w:u64,h:u64,space:u64)->u64 needs {Mac} {
+    if space==0 { return 0 }
+    // Core Image gives an exact pixel size on any display. AppKit would use the
+    // screen's scale and color format instead.
+    let context=get(Mac.cls(c"CIContext"),c"context")
+    let clear=get(Mac.cls(c"CIImage"),c"clearImage")
+    if context==0 || clear==0 { return 0 }
+    let cg=Mac.init_window(context,Mac.sel(c"createCGImage:fromRect:"),0.0,0.0,w.to_f64(),h.to_f64(),clear,0u64,false)
+    if cg==0 { return 0 }
+    defer Mac.release_image(cg)
+    let rep=Mac.one(Mac.get(Mac.cls(c"NSBitmapImageRep"),Mac.sel(c"alloc")),Mac.sel(c"initWithCGImage:"),cg)
+    if rep==0 { return 0 }
+    call(rep,c"autorelease")
+    // Tag before drawing: colors are then matched to the space being saved.
+    Mac.one(rep,Mac.sel(c"bitmapImageRepByRetaggingWithColorSpace:"),space)
+}
+
+/// Paint `source` (0 is a white sheet) and then strokes, at exact pixel size.
+priv fn bui_sketch_paint(source:u64,strokes:Vec<PictureStroke>,w:u64,h:u64,space:u64)->u64 needs {Mac} {
+    let out=bui_sketch_bitmap(w,h,space)
+    if out==0 { return 0 }
+    let kind=Mac.cls(c"NSGraphicsContext")
+    let ctx=Mac.one(kind,Mac.sel(c"graphicsContextWithBitmapImageRep:"),out)
+    if ctx==0 { return 0 }
+    call(kind,c"saveGraphicsState")
+    defer call(kind,c"restoreGraphicsState")
+    set(kind,c"setCurrentContext:",ctx)
+    set(ctx,c"setImageInterpolation:",3)
+    let fw=w.to_f64()
+    let fh=h.to_f64()
+    if source!=0 { Mac.frame(source,Mac.sel(c"drawInRect:"),0.0,0.0,fw,fh) }
+    else {
+        call(rgb(0xFFFFFF),c"setFill")
+        Mac.frame(Mac.cls(c"NSBezierPath"),Mac.sel(c"fillRect:"),0.0,0.0,fw,fh)
+    }
+    for s in strokes { picture_stroke_draw(s.color,s.width,s.points,fw,fh,fw) }
+    call(ctx,c"flushGraphics")
+    out
+}
+
+/// Save a new attachment. Returns its name, or nothing if any step failed.
+priv fn bui_sketch_write(b:Bui)->str needs {Mac,std.sys.Fs} {
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    let s=b.sketch
+    let source=if s.fresh {0} else {bui_sketch_source(b.base,s.leaf)}
+    let w=s.w.to_u64()
+    let h=s.h.to_u64()
+    if !s.fresh && (source==0 || get(source,c"pixelsWide")!=w || get(source,c"pixelsHigh")!=h) { return "" }
+    let srgb=get(Mac.cls(c"NSColorSpace"),c"sRGBColorSpace")
+    // Staying in the image's own RGB space leaves undrawn pixels as they were.
+    let own=if source==0 {0} else {get(source,c"colorSpace")}
+    let out=if own!=0 && get(own,c"colorSpaceModel")==1 {bui_sketch_paint(source,s.strokes,w,h,own)} else {0}
+    if out==0 { out=bui_sketch_paint(source,s.strokes,w,h,srgb) }
+    if out==0 { return "" }
+    if source!=0 {
+        // Keep the resolution, so a Retina screenshot does not double in size.
+        let size=Mac.measure(source,Mac.sel(c"size"))
+        if size.w>0.0 && size.h>0.0 { Mac.size(out,Mac.sel(c"setSize:"),size.w,size.h) }
+    }
+    let png=Mac.pair(out,Mac.sel(c"representationUsingType:properties:"),4,0)
+    attachment_save_png(b.base,png)
+}
+
+/// Straight alpha RGBA, as the window wants it. `rep` must be tightly packed.
+priv fn bui_sketch_pixels(rep:u64,w:u64,h:u64)->std.bytes.Bytes needs {Mac} {
+    let n=w*h*4
+    let from=get(rep,c"bitmapData")
+    if from==0 || n==0 || get(rep,c"bytesPerRow")!=w*4 { return std.bytes.Bytes.new() }
+    let data=Mac.three(Mac.cls(c"NSData"),Mac.sel(c"dataWithBytesNoCopy:length:freeWhenDone:"),from,n,0)
+    let out=std.bytes.Bytes.zeroed(n)
+    let _=Mac.copy_text(data,Mac.sel(c"getBytes:length:"),mut out.slice_mut(0,n),0)
+    let px=out.slice_mut(0,n)
+    let i:u64=0
+    while i<n {
+        let a=px[i+3].to_u64()
+        if a!=0 && a!=255 {
+            for k in 0..3 { px[i+k]=std.num.min(255u64,(px[i+k].to_u64()*255+a/2)/a).to_u8() }
+        }
+        i+=4
+    }
+    move out
+}
+
+priv fn bui_sketch_fit(w:u64,h:u64,limit:u64)->(u64,u64) {
+    let edge=std.num.max(w,h)
+    if edge<=limit { return (w,h) }
+    (std.num.max(1,w*limit/edge),std.num.max(1,h*limit/edge))
+}
+
+/// Upload the image being drawn on once, and free it when the drawing closes.
+/// Cheap when nothing changed, so call it before every presented frame.
+priv fn bui_sketch_sync(mut b:Bui,mut sh:ui.Window) needs {ui.WindowHost,Mac,std.sys.Fs} {
+    if b.sketch.shown==b.sketch.leaf { return }
+    let leaf=b.sketch.leaf.clone()
+    b.sketch.shown=leaf.clone()
+    if leaf.is_empty() {
+        sh.release_image(b.sketch.image)
+        b.sketch.image=ui.ImageId.none()
+        return
+    }
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    let source=bui_sketch_source(b.base,leaf)
+    if source!=0 {
+        let (w,h)=bui_sketch_fit(get(source,c"pixelsWide"),get(source,c"pixelsHigh"),BUI_SKETCH_PREVIEW)
+        let rep=bui_sketch_paint(source,[],w,h,get(Mac.cls(c"NSColorSpace"),c"sRGBColorSpace"))
+        if rep!=0 {
+            let pixels=bui_sketch_pixels(rep,w,h)
+            if !pixels.is_empty() {
+                let id=sh.replace_image(b.sketch.image,pixels.view_of(),w,h)
+                if !id.is_none() { b.sketch.image=id; return }
+            }
+        }
+    }
+    sh.release_image(b.sketch.image)
+    b.sketch.image=ui.ImageId.none()
+    b.sketch.issue="The image could not be displayed. The original file is unchanged."
+}

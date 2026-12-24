@@ -1,0 +1,349 @@
+namespace scratch
+
+// Mermaid v13 structured diagrams: json, yaml, treeView and packet. This file
+// reads what they share: front matter, the header, label text, and the
+// statements JSON and YAML diagrams put around their data.
+
+const FSD_WIDE:f64 = 760.0
+const FSD_NARROW:f64 = 540.0
+/// The tallest canvas the Folio renderer draws.
+const FSD_TALL:f64 = 2000.0
+const FSD_NONE:u64 = std.u64.MAX
+
+/// The first row is what followed the header word on its line.
+priv struct FsdDoc { setup:str = "", title:str = "", word:str = "", rows:Vec<str> = [], no:u64 = 1, error:str = "" }
+
+priv fn fm_structured(source:str)->FmResult {
+    if source.len()>MER_MAX_SOURCE { return fm_fail("Diagram exceeds 128 KiB") }
+    let doc=fsd_open(source)
+    if !doc.error.is_empty() { return fm_fail(doc.error) }
+    let (out,name)=match doc.word {
+        "json" | "json-beta" => (fsd_data(doc,false),"JSON"),
+        "yaml" | "yaml-beta" => (fsd_data(doc,true),"YAML"),
+        "treeview" | "treeview-beta" => (fsd_treeview(doc),"Tree view"),
+        "packet" | "packet-beta" => (fsd_packet(doc),"Packet"),
+        _ => (fm_fail("Line ${doc.no}: Expected json, yaml, treeView or packet."),""),
+    }
+    if out.error.is_empty() && !out.ui.diagnostics.is_empty() { return fm_fail(out.ui.diagnostics[0]) }
+    if out.title.is_empty() { out.title=if doc.title.is_empty() { name.clone() } else { doc.title.clone() } }
+    out
+}
+
+priv fn fsd_open(source:str)->FsdDoc {
+    let doc=FsdDoc {}
+    let rows=source.replace("\r\n","\n").replace("\r","\n").split("\n")
+    let i=0u64
+    while i<rows.len() && rows[i].trim().is_empty() { i+=1 }
+    if i<rows.len() && rows[i].trim()=="---" {
+        let from=i+1
+        i+=1
+        while i<rows.len() && rows[i].trim()!="---" {
+            if rows[i].starts_with("title:") { doc.title=fmb_unquote(rows[i][6..rows[i].len()].trim()) }
+            doc.setup.push(rows[i])
+            doc.setup.push("\n")
+            i+=1
+        }
+        if i>=rows.len() { doc.error="Line $from: Front matter needs a closing '---'."; return doc }
+        i+=1
+    }
+    while i<rows.len() {
+        let row=rows[i].trim()
+        if row.starts_with("%%{") {
+            let from=i+1
+            while i<rows.len() && !rows[i].contains("}%%") { doc.setup.push(rows[i]); doc.setup.push("\n"); i+=1 }
+            if i>=rows.len() { doc.error="Line $from: Directive needs a closing '}%%'."; return doc }
+            doc.setup.push(rows[i])
+            doc.setup.push("\n")
+            i+=1
+            continue
+        }
+        if !row.is_empty() && !row.starts_with("%%") { break }
+        i+=1
+    }
+    if i>=rows.len() { doc.error="Expected json, yaml, treeView or packet."; return doc }
+    let head=rows[i].trim()
+    let end=0u64
+    while end<head.len() && !fsd_blank(head.byte(end)) && !mer_at(head,end,"%%") { end+=1 }
+    doc.word=std.text.ascii_lower_str(head[0..end].clone())
+    doc.no=i+1
+    doc.rows.push(head[end..head.len()].trim().clone())
+    for k in i+1..rows.len() { doc.rows.push(rows[k].clone()) }
+    doc
+}
+
+priv fn fsd_blank(c:u8)->bool { c==32 || c==9 }
+priv fn fsd_skip(s:str,mut at:u64) { while at<s.len() && fsd_blank(s.byte(at)) { at+=1 } }
+priv fn fsd_digit(c:u8)->bool { c>=48 && c<=57 }
+priv fn fsd_letter(c:u8)->bool { c>=65 && c<=90 || c>=97 && c<=122 || c==95 }
+/// A letter, digit, `_` or `-`.
+priv fn fsd_wordy(c:u8)->bool { fsd_letter(c) || fsd_digit(c) || c==45 }
+priv fn fsd_quiet(s:str)->bool { let t=s.trim(); t.is_empty() || t.starts_with("%%") }
+/// `word`, then a blank or the end.
+priv fn fsd_starts(s:str,word:str)->bool { s.starts_with(word) && (s.len()==word.len() || fsd_blank(s.byte(word.len())) || mer_at(s,word.len(),"%%")) }
+
+/// Rows from an `accDescr { … }` to its `}`. False when it never closes.
+priv fn fsd_describe(rows:Vec<str>,mut i:u64)->bool {
+    while i<rows.len() && !rows[i].contains("}") { i+=1 }
+    if i>=rows.len() { return false }
+    i+=1
+    true
+}
+/// The words after `name:`, or none when the row is something else.
+priv fn fsd_field(row:str,name:str)->Option<str> {
+    if !row.starts_with(name) { return .None }
+    let at=name.len()
+    fsd_skip(row,mut at)
+    if at>=row.len() || row.byte(at)!=':' { return .None }
+    let rest=row[at+1..row.len()]
+    .Some(rest[0..rest.find("%%") ?? rest.len()].trim().clone())
+}
+priv fn fsd_block(row:str)->bool {
+    if !row.starts_with("accDescr") { return false }
+    let at=8u64
+    fsd_skip(row,mut at)
+    at<row.len() && row.byte(at)=='{'
+}
+
+// ---- Words ----
+
+/// Label text as it reads. Only a quoted name can be a Markdown string.
+priv fn fsd_words(raw:str,markdown:bool)->str {
+    let text=raw.clone()
+    let marked=raw.len()>=2 && raw.starts_with("`") && raw.ends_with("`")
+    if marked && !markdown { text=fmb_words(".$raw"); text=text[1..text.len()].clone() } else { text=fmb_words(raw) }
+    if text.contains("<") {
+        for tag in ["b","i","u","s","em","strong","code","sub","sup","small"] { text=text.replace("<$tag>","").replace("</$tag>","") }
+    }
+    fsd_safe(text.replace("\\n","\n"))
+}
+/// Control characters have no picture, and U+FFFC would claim an image slot.
+priv fn fsd_safe(text:str)->str {
+    let clean=true
+    for i in 0..text.len() { let c=text.byte(i); if c<32 && c!=10 || c==127 || c==0xEF { clean=false; break } }
+    if clean { return text.clone() }
+    let out=""
+    for c in text.chars() {
+        if c==10 || c>=32 && c!=127 && c!=0xFFFC { std.text.push_scalar(mut out,c) } else { out.push(if c==9 { " " } else { "\u{FFFD}" }) }
+    }
+    out
+}
+/// Wrap to at most `most` lines. The last one ends in an ellipsis when cut.
+priv fn fsd_wrap(text:str,size:f64,limit:f64,most:u64)->FmbText {
+    // A line that already fits keeps its spacing.
+    if !text.contains("\n") {
+        let w=fmb_width(text,size)
+        if w<=limit { return FmbText { text:text.clone(),w:w.ceil(),h:fmb_line_height(size) } }
+    }
+    // Far more text than the lines hold is not worth measuring.
+    let room=(limit/(size*0.34)+2.0).to_u64()*most
+    let long=text.len()>room*4
+    let out=fmb_wrap(if long { text[0..text.floor_char_boundary(room*4)].clone() } else { text.clone() },size,limit)
+    let lines=out.text.split("\n")
+    if lines.len()<=most { return out }
+    let kept:Vec<str>=[]
+    for i in 0..most { kept.push(lines[i].clone()) }
+    let last=kept[most-1].clone()
+    while !last.is_empty() && fmb_width("$last…",size)>limit { last=last[0..last.floor_char_boundary(last.len()-1)].clone() }
+    kept[most-1]="$last…"
+    let w=0.0
+    for line in kept { w=std.num.max(w,fmb_width(line,size)) }
+    FmbText { text:std.text.join(kept,"\n"),w:w.ceil(),h:fmb_line_height(size)*most.to_f64() }
+}
+/// Words that begin at `x`, centered on `y`.
+priv fn fsd_left(mut ui:FolioComponent,x:f64,y:f64,text:str,style:str) {
+    if !text.trim().is_empty() { fmb_words_at(mut ui,x,y,text,"anchor=left $style") }
+}
+
+// ---- Colors ----
+
+/// `#rgb` or `#rrggbb`.
+priv fn fsd_hex(text:str)->bool {
+    if text.len()!=4 && text.len()!=7 || text.byte(0)!='#' { return false }
+    for i in 1..text.len() { if cv_hex_val(text.byte(i))==255 { return false } }
+    true
+}
+/// The theme color nearest an authored one, so a warm highlight stays warm in
+/// light and dark. "" when it can't be read.
+priv fn fsd_tone(raw:str)->str {
+    let text=std.text.ascii_lower_str(raw.trim())
+    if text.len()==9 && text.starts_with("#") { text=text[0..7].clone() }
+    if !fsd_hex(text) {
+        return match text {
+            "red" | "crimson" | "tomato" | "darkred" | "salmon" => "red", "orange" | "darkorange" | "coral" | "brown" => "orange",
+            "yellow" | "gold" | "khaki" => "yellow", "green" | "lime" | "darkgreen" | "lightgreen" => "green",
+            "teal" | "cyan" | "aqua" | "turquoise" => "teal", "blue" | "navy" | "lightblue" | "skyblue" | "steelblue" => "blue",
+            "purple" | "violet" | "indigo" | "lavender" => "violet", "pink" | "magenta" | "fuchsia" | "hotpink" => "pink",
+            "black" | "white" | "gray" | "grey" | "silver" | "lightgray" | "lightgrey" => "muted", _ => "",
+        }
+    }
+    let part:Vec<f64>=[]
+    for k in 0..3u64 {
+        let a=if text.len()==4 { cv_hex_val(text.byte(k+1)).to_u64()*17 } else { cv_hex_val(text.byte(k*2+1)).to_u64()*16+cv_hex_val(text.byte(k*2+2)).to_u64() }
+        part.push(a.to_f64())
+    }
+    let r=part[0]
+    let g=part[1]
+    let b=part[2]
+    let high=std.num.max(r,std.num.max(g,b))
+    let spread=high-std.num.min(r,std.num.min(g,b))
+    if spread<12.0 { return "muted" }
+    let turn=if high==r { (g-b)/spread } else if high==g { 2.0+(b-r)/spread } else { 4.0+(r-g)/spread }
+    if turn<0.0 { turn+=6.0 }
+    let angle=turn*60.0
+    if angle<15.0 || angle>=345.0 { "red" } else if angle<42.0 { "orange" } else if angle<68.0 { "yellow" } else if angle<160.0 { "green" }
+        else if angle<195.0 { "teal" } else if angle<245.0 { "blue" } else if angle<290.0 { "violet" } else { "pink" }
+}
+/// `fill:#fff5ad,stroke:#ca8a04` as one theme color. The stroke says most.
+priv fn fsd_style(styles:str)->str {
+    let best=""
+    let rank=0u64
+    for part in styles.split(",") {
+        let at=part.find(":") ?? continue
+        let key=part[0..at].trim()
+        let n=match key { "stroke" => 3u64, "fill" => 2, "color" => 1, _ => 0 }
+        if n<=rank { continue }
+        let tone=fsd_tone(part[at+1..part.len()])
+        if !tone.is_empty() { best=tone; rank=n }
+    }
+    best
+}
+
+// ---- Statements around JSON and YAML ----
+
+/// One step of `fruits[0]["first name"]`. A key, or an index.
+priv struct FsdStep { key:str = "", index:u64 = std.u64.MAX }
+@derive(Copy, Eq)
+priv enum FsdOp { Class, Style, Fold, Open }
+priv struct FsdMark { op:FsdOp = .Class, path:Vec<FsdStep> = [], value:str = "" }
+priv struct FsdNotes {
+    dir:str = "LR"
+    marks:Vec<FsdMark> = []
+    names:Vec<str> = []
+    tones:Vec<str> = []
+    error:str = ""
+}
+
+/// Move `at` past a path. `$` alone, or first, is the whole document.
+priv fn fsd_path(s:str,mut at:u64)->Option<Vec<FsdStep>> {
+    let out:Vec<FsdStep>=[]
+    let first=true
+    while at<s.len() {
+        let c=s.byte(at)
+        if c=='[' {
+            let k=at+1
+            if k<s.len() && s.byte(k)=='"' {
+                let key=cv_json_read_string(s,mut k)?
+                out.push(FsdStep { key:key })
+            } else {
+                let from=k
+                while k<s.len() && fsd_digit(s.byte(k)) { k+=1 }
+                if k==from || k-from>9 || k-from>1 && s.byte(from)=='0' { return .None }
+                out.push(FsdStep { index:std.num.parse_u64(s[from..k]) ?? return .None })
+            }
+            if k>=s.len() || s.byte(k)!=']' { return .None }
+            at=k+1
+        } else if first || c=='.' {
+            let k=if first { at } else { at+1 }
+            let from=k
+            while k<s.len() && (fsd_letter(s.byte(k)) || s.byte(k)=='$' || k>from && fsd_digit(s.byte(k))) { k+=1 }
+            if k==from { return .None }
+            let key=s[from..k].clone()
+            if !first || key!="$" { out.push(FsdStep { key:key }) }
+            at=k
+        } else { break }
+        first=false
+    }
+    if first { return .None }
+    .Some(out)
+}
+
+/// A class name at `at`, moved past it. "" when there is none.
+priv fn fsd_name(s:str,mut at:u64)->str {
+    let from=at
+    if at<s.len() && fsd_letter(s.byte(at)) { while at<s.len() && fsd_wordy(s.byte(at)) { at+=1 } }
+    s[from..at].clone()
+}
+
+/// The statement without its trailing comment.
+priv fn fsd_cut(row:str)->str {
+    let quoted=false
+    let i=0u64
+    while i<row.len() {
+        let c=row.byte(i)
+        if quoted && c==92 { i+=2; continue }
+        if c=='"' { quoted=!quoted }
+        if !quoted && c=='%' && mer_at(row,i,"%%") { return row[0..i].trim().clone() }
+        i+=1
+    }
+    row.trim().clone()
+}
+
+/// Read the statement at `i` and move past it. False when the row is data.
+priv fn fsd_statement(rows:Vec<str>,mut i:u64,mut n:FsdNotes)->bool {
+    let raw=rows[i].trim()
+    if fsd_field(raw,"accTitle").is_some() || fsd_field(raw,"accDescr").is_some() { i+=1; return true }
+    if fsd_block(raw) {
+        if !fsd_describe(rows,mut i) { n.error="accDescr needs a closing '}'." }
+        return true
+    }
+    let word=""
+    for name in ["direction","classDef","class","style"] { if fsd_starts(raw,name) { word=name.clone(); break } }
+    let row=fsd_cut(raw)
+    if word.is_empty() {
+        let at=0u64
+        let path=fsd_path(row,mut at) ?? return false
+        if !mer_at(row,at,"@{") { return false }
+        i+=1
+        let data=row[at+2..row.len()].trim().clone()
+        if !data.ends_with("}") { n.error="A fold needs a closing '}'."; return true }
+        let part=data[0..data.len()-1].clone().split(":")
+        let view=if part.len()==2 && part[0].trim()=="view" { part[1].trim().clone() } else { "" }
+        if view!="collapsed" && view!="expanded" { n.error="Use @{ view: collapsed } or @{ view: expanded }."; return true }
+        n.marks.push(FsdMark { op:if view=="collapsed" { .Fold } else { .Open },path:move path })
+        return true
+    }
+    let at=word.len()
+    fsd_skip(row,mut at)
+    // `class: x` and `style : x` are YAML keys.
+    if at<row.len() && at>word.len() && (row.byte(at)==':' || row.byte(at)=='#') { return false }
+    i+=1
+    let rest=row[at..row.len()].clone()
+    let k=0u64
+    match word {
+        "direction" => {
+            n.dir=match rest { "TB" | "TD" => "TB", "BT" => "BT", "LR" => "LR", "RL" => "RL", _ => "" }
+            if n.dir.is_empty() { n.error="Direction is TB, BT, LR or RL." }
+        }
+        "classDef" => {
+            let names:Vec<str>=[]
+            while true {
+                let name=fsd_name(rest,mut k)
+                if name.is_empty() { n.error="classDef needs a name, then styles."; return true }
+                names.push(name)
+                if k<rest.len() && rest.byte(k)==',' { k+=1 } else { break }
+            }
+            let styles=rest[k..rest.len()].trim()
+            if styles.is_empty() || !fsd_blank(rest.byte(k)) { n.error="classDef needs a name, then styles such as fill:#fff5ad."; return true }
+            let tone=fsd_style(styles)
+            for name in names { n.names.push(name.clone()); n.tones.push(tone.clone()) }
+        }
+        "class" => {
+            let paths:Vec<Vec<FsdStep>>=[]
+            while true {
+                paths.push(fsd_path(rest,mut k) ?? { n.error="class needs a path such as fruits[0].name, then a class name."; return true })
+                if k<rest.len() && rest.byte(k)==',' { k+=1 } else { break }
+            }
+            let gap=k
+            fsd_skip(rest,mut k)
+            let name=fsd_name(rest,mut k)
+            if gap==k || name.is_empty() || k!=rest.len() { n.error="class needs a path such as fruits[0].name, then a class name."; return true }
+            for path in move paths { n.marks.push(FsdMark { op:.Class,path:move path,value:name.clone() }) }
+        }
+        _ => {
+            let path=fsd_path(rest,mut k) ?? { n.error="style needs a path, then styles such as stroke:#ca8a04."; return true }
+            if k>=rest.len() || !fsd_blank(rest.byte(k)) { n.error="style needs a path, then styles such as stroke:#ca8a04."; return true }
+            n.marks.push(FsdMark { op:.Style,path:move path,value:fsd_style(rest[k..rest.len()]) })
+        }
+    }
+    true
+}

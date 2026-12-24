@@ -1,0 +1,560 @@
+namespace scratch
+
+// JSON and YAML values for structured diagrams. Values keep their order, their
+// repeated keys and their numbers as written, which conversions do not need.
+
+const FSD_MAX_VALUES:u64 = 4096
+const FSD_MAX_DEPTH:u64 = 48
+
+@derive(Copy, Eq)
+priv enum FsdKind { Object, Array, Text, Number, Bool, Null, Alias }
+
+priv struct FsdValue {
+    kind:FsdKind = .Null
+    text:str = ""
+    // The anchor an alias names.
+    name:str = ""
+    target:u64 = std.u64.MAX
+    // A block scalar keeps its line breaks.
+    lines:bool = false
+    key:str = ""
+    index:u64 = std.u64.MAX
+    kids:Vec<u64> = []
+}
+priv struct FsdTree { all:Vec<FsdValue> = [], error:str = "", at:u64 = 0 }
+
+/// First mistake wins.
+priv fn fsd_bad(mut t:FsdTree,at:u64,message:str)->u64 {
+    if t.error.is_empty() { t.error=message.clone(); t.at=at }
+    FSD_NONE
+}
+priv fn fsd_add(mut t:FsdTree,at:u64,depth:u64,move v:FsdValue)->u64 {
+    if depth>FSD_MAX_DEPTH { return fsd_bad(mut t,at,"Values nest more than $FSD_MAX_DEPTH deep.") }
+    if t.all.len()>=FSD_MAX_VALUES { return fsd_bad(mut t,at,"More than $FSD_MAX_VALUES values. Show a smaller part of the document.") }
+    t.all.push(move v)
+    t.all.len()-1
+}
+/// Join a value to its parent, by key or by place.
+priv fn fsd_join(mut t:FsdTree,up:u64,kid:u64,key:Option<str>) {
+    if key is .Some(k) { t.all[kid].key=k.clone() } else { t.all[kid].index=t.all[up].kids.len() }
+    t.all[up].kids.push(kid)
+}
+
+// ---- JSON ----
+
+priv fn fsd_json(s:str,mut at:u64,mut t:FsdTree,depth:u64)->u64 {
+    cv_json_skip(s,mut at)
+    if at>=s.len() { return fsd_bad(mut t,at,"Expected a JSON value.") }
+    let c=s.byte(at)
+    let from=at
+    if c=='{' || c=='[' {
+        let object=c=='{'
+        let close=if object { '}' } else { ']' }
+        let node=fsd_add(mut t,at,depth,FsdValue { kind:if object { .Object } else { .Array } })
+        if node==FSD_NONE { return node }
+        at+=1
+        cv_json_skip(s,mut at)
+        if at<s.len() && s.byte(at)==close { at+=1; return node }
+        while true {
+            cv_json_skip(s,mut at)
+            let key:Option<str>=.None
+            if object {
+                let start=at
+                if at>=s.len() || s.byte(at)!='"' { return fsd_bad(mut t,at,"Expected a key in double quotes.") }
+                key=.Some(cv_json_read_string(s,mut at) ?? return fsd_bad(mut t,start,"This key is not a valid JSON string."))
+                cv_json_skip(s,mut at)
+                if at>=s.len() || s.byte(at)!=':' { return fsd_bad(mut t,at,"Expected ':' after the key.") }
+                at+=1
+            } else if at<s.len() && s.byte(at)==']' { return fsd_bad(mut t,at,"Remove the comma after the last value.") }
+            let kid=fsd_json(s,mut at,mut t,depth+1)
+            if kid==FSD_NONE { return kid }
+            fsd_join(mut t,node,kid,key)
+            cv_json_skip(s,mut at)
+            if at>=s.len() { return fsd_bad(mut t,from,if object { "This '{' is never closed." } else { "This '[' is never closed." }) }
+            if s.byte(at)==close { at+=1; return node }
+            if s.byte(at)!=',' { return fsd_bad(mut t,at,if object { "Expected ',' or '}'." } else { "Expected ',' or ']'." }) }
+            at+=1
+        }
+    }
+    let v=FsdValue {}
+    if c=='"' {
+        v.kind=.Text
+        v.text=cv_json_read_string(s,mut at) ?? return fsd_bad(mut t,from,"This is not a valid JSON string.")
+    } else if c=='-' || fsd_digit(c) {
+        v.kind=.Number
+        if cv_json_number(s,mut at).is_none() { return fsd_bad(mut t,from,"This is not a valid JSON number.") }
+        v.text=s[from..at].clone()
+    } else {
+        for word in ["true","false","null"] {
+            if mer_at(s,at,word) && (at+word.len()==s.len() || !fsd_wordy(s.byte(at+word.len()))) {
+                v.kind=if word=="null" { .Null } else { .Bool }
+                v.text=word.clone()
+                at+=word.len()
+                break
+            }
+        }
+        if at==from { return fsd_bad(mut t,at,"Expected a JSON value. Text needs double quotes.") }
+    }
+    fsd_add(mut t,from,depth,move v)
+}
+
+// ---- YAML ----
+
+/// `text` starts after the indent. Splitting `- a: b` moves both.
+priv struct FsdLine { indent:u64 = 0, text:str = "" }
+priv struct FsdYaml {
+    lines:Vec<FsdLine> = []
+    i:u64 = 0
+    t:FsdTree = FsdTree {}
+    names:Vec<str> = []
+    nodes:Vec<u64> = []
+    // An anchor waiting for the value after it.
+    pending:str = ""
+}
+
+/// Where a comment begins, or the end.
+priv fn fsd_comment(s:str)->u64 {
+    for i in 0..s.len() { if s.byte(i)=='#' && (i==0 || fsd_blank(s.byte(i-1))) { return i } }
+    s.len()
+}
+priv fn fsd_bare(s:str)->bool { let t=s.trim(); t.is_empty() || t.starts_with("#") }
+priv fn fsd_item(s:str)->bool { s.starts_with("-") && (s.len()==1 || fsd_blank(s.byte(1))) }
+/// A document marker at the margin.
+priv fn fsd_marker(l:FsdLine)->bool {
+    l.indent==0 && (l.text.starts_with("---") || l.text.starts_with("...")) && (l.text.len()==3 || fsd_blank(l.text.byte(3)))
+}
+
+/// Move past a quoted scalar. None when it does not close on its line.
+priv fn fsd_quoted(s:str,mut at:u64)->Option<str> {
+    let quote=s.byte(at)
+    let out=""
+    at+=1
+    let run=at
+    while at<s.len() {
+        let c=s.byte(at)
+        if c==quote {
+            out.push(s[run..at])
+            at+=1
+            if quote==39 && at<s.len() && s.byte(at)==39 { run=at; at+=1; continue }
+            return .Some(out)
+        }
+        if c!=92 || quote==39 { at+=1; continue }
+        out.push(s[run..at])
+        at+=1
+        if at>=s.len() { return .None }
+        let e=s.byte(at)
+        at+=1
+        let digits=match e { 'x' => 2u64, 'u' => 4, 'U' => 8, _ => 0 }
+        if digits>0 {
+            let n=0u64
+            for _ in 0..digits {
+                let d=if at<s.len() { cv_hex_val(s.byte(at)) } else { 255 }
+                if d==255 { return .None }
+                n=n*16+d.to_u64()
+                at+=1
+            }
+            if n>0x10FFFF || n>=0xD800 && n<=0xDFFF { return .None }
+            std.text.push_scalar(mut out,n.to_u32())
+        } else {
+            let code=match e {
+                '0' => 0u32, 'a' => 7, 'b' => 8, 't' => 9, 9 => 9, 'n' => 10, 'v' => 11, 'f' => 12, 'r' => 13, 'e' => 27, 32 => 32,
+                34 => 34, 47 => 47, 92 => 92, 'N' => 0x85, '_' => 0xA0, 'L' => 0x2028, 'P' => 0x2029, _ => 0xFFFFFFFF,
+            }
+            if code==0xFFFFFFFF { return .None }
+            std.text.push_scalar(mut out,code)
+        }
+        run=at
+    }
+    .None
+}
+
+/// Where the `:` after a key is. None when the row holds no key.
+priv fn fsd_colon(s:str)->u64 {
+    if s.is_empty() { return FSD_NONE }
+    let i=0u64
+    if s.byte(0)==34 || s.byte(0)==39 {
+        if fsd_quoted(s,mut i).is_none() { return FSD_NONE }
+        fsd_skip(s,mut i)
+        return if i<s.len() && s.byte(i)==':' && (i+1==s.len() || fsd_blank(s.byte(i+1))) { i } else { FSD_NONE }
+    }
+    if s.byte(0)=='[' || s.byte(0)=='{' || s.byte(0)=='#' { return FSD_NONE }
+    while i<s.len() {
+        let c=s.byte(i)
+        if c==':' && (i+1==s.len() || fsd_blank(s.byte(i+1))) { return i }
+        if c=='#' && fsd_blank(s.byte(i-1)) { return FSD_NONE }
+        i+=1
+    }
+    FSD_NONE
+}
+
+priv fn fsd_yaml_number(raw:str)->bool {
+    let i=if raw.starts_with("-") || raw.starts_with("+") { 1u64 } else { 0 }
+    let s=raw[i..raw.len()]
+    if s==".inf" || s==".Inf" || s==".INF" || i==0 && (s==".nan" || s==".NaN" || s==".NAN") { return true }
+    let base=if s.starts_with("0x") { 16u8 } else if s.starts_with("0o") { 8 } else if s.starts_with("0b") { 2 } else { 0 }
+    if base>0 {
+        for k in 2..s.len() { if cv_hex_val(s.byte(k))>=base { return false } }
+        return s.len()>2
+    }
+    let k=0u64
+    let digits=0u64
+    while k<s.len() && fsd_digit(s.byte(k)) { k+=1; digits+=1 }
+    if k<s.len() && s.byte(k)=='.' { k+=1; while k<s.len() && fsd_digit(s.byte(k)) { k+=1; digits+=1 } }
+    if digits==0 { return false }
+    if k<s.len() && (s.byte(k)=='e' || s.byte(k)=='E') {
+        k+=1
+        if k<s.len() && (s.byte(k)=='-' || s.byte(k)=='+') { k+=1 }
+        let from=k
+        while k<s.len() && fsd_digit(s.byte(k)) { k+=1 }
+        if k==from { return false }
+    }
+    k==s.len()
+}
+priv fn fsd_plain(text:str)->FsdValue {
+    let kind:FsdKind=match text {
+        "" | "~" | "null" | "Null" | "NULL" => .Null,
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => .Bool,
+        _ => if fsd_yaml_number(text) { .Number } else { .Text },
+    }
+    FsdValue { kind:kind,text:if kind is .Null { "null" } else { text.clone() } }
+}
+
+priv fn fsd_yaml_bad(mut y:FsdYaml,message:str)->u64 { fsd_bad(mut y.t,std.num.min(y.i,y.lines.len()-1),message) }
+priv fn fsd_yaml_add(mut y:FsdYaml,depth:u64,move v:FsdValue)->u64 {
+    let node=fsd_add(mut y.t,y.i,depth,move v)
+    if node!=FSD_NONE && !y.pending.is_empty() {
+        y.names.push(std.mem.take(mut y.pending))
+        y.nodes.push(node)
+    }
+    node
+}
+priv fn fsd_yaml_blank(mut y:FsdYaml) { while y.i<y.lines.len() && fsd_bare(y.lines[y.i].text) { y.i+=1 } }
+
+/// The value that starts on this line or below, indented at least `least`.
+priv fn fsd_yaml_block(mut y:FsdYaml,least:u64,depth:u64)->u64 {
+    fsd_yaml_blank(mut y)
+    if y.i>=y.lines.len() || y.lines[y.i].indent<least || fsd_marker(y.lines[y.i]) { return fsd_yaml_add(mut y,depth,fsd_plain("")) }
+    let n=y.lines[y.i].indent
+    let text=y.lines[y.i].text.clone()
+    if text.starts_with("\t") { return fsd_yaml_bad(mut y,"Indent YAML with spaces, not tabs.") }
+    let list=fsd_item(text)
+    if !list && text.starts_with("?") && (text.len()==1 || fsd_blank(text.byte(1))) { return fsd_yaml_bad(mut y,"'?' keys are not supported.") }
+    if !list && fsd_colon(text)==FSD_NONE { return fsd_yaml_inline(mut y,text,least,depth,false) }
+    let node=fsd_yaml_add(mut y,depth,FsdValue { kind:if list { .Array } else { .Object } })
+    if node==FSD_NONE { return node }
+    while true {
+        fsd_yaml_blank(mut y)
+        if y.i>=y.lines.len() || y.lines[y.i].indent<n || fsd_marker(y.lines[y.i]) { break }
+        let row=y.lines[y.i].text.clone()
+        if y.lines[y.i].indent>n { return fsd_yaml_bad(mut y,if row.starts_with("\t") { "Indent YAML with spaces, not tabs." } else { "This line is indented too far." }) }
+        if row.starts_with("\t") { return fsd_yaml_bad(mut y,"Indent YAML with spaces, not tabs.") }
+        if fsd_item(row)!=list {
+            // A list may sit at its key's own indent. The mapping above ends there.
+            if list { break }
+            return fsd_yaml_bad(mut y,"Expected 'key: value'.")
+        }
+        let kid=FSD_NONE
+        let key:Option<str>=.None
+        if list {
+            let at=1u64
+            fsd_skip(row,mut at)
+            if fsd_bare(row[at..row.len()]) { y.i+=1 } else {
+                y.lines[y.i].indent=n+at
+                y.lines[y.i].text=row[at..row.len()].clone()
+            }
+            kid=fsd_yaml_block(mut y,n+1,depth+1)
+        } else {
+            let colon=fsd_colon(row)
+            if colon==FSD_NONE { return fsd_yaml_bad(mut y,"Expected 'key: value'.") }
+            let name=row[0..colon].trim().clone()
+            if name.is_empty() { return fsd_yaml_bad(mut y,"Expected a key before ':'.") }
+            let c=name.byte(0)
+            if c==34 || c==39 {
+                let at=0u64
+                name=fsd_quoted(name,mut at) ?? return fsd_yaml_bad(mut y,"This key is not a valid quoted string.")
+            } else if c=='!' { return fsd_yaml_bad(mut y,"Tags such as !!str are not supported.") }
+            else if c=='&' || c=='*' { return fsd_yaml_bad(mut y,"A key can't be an anchor or alias. Put the anchor after ':'.") }
+            else if c=='?' && (name.len()==1 || fsd_blank(name.byte(1))) { return fsd_yaml_bad(mut y,"'?' keys are not supported.") }
+            else if c=='|' || c=='>' || c=='@' || c=='`' || c==',' || c==']' || c=='}' { return fsd_yaml_bad(mut y,"Put this key in quotes.") }
+            key=.Some(name)
+            let rest=row[colon+1..row.len()].trim().clone()
+            if fsd_bare(rest) { y.i+=1; kid=fsd_yaml_below(mut y,n,depth+1) } else { kid=fsd_yaml_inline(mut y,rest,n+1,depth+1,true) }
+        }
+        if kid==FSD_NONE { return kid }
+        fsd_join(mut y.t,node,kid,key)
+    }
+    node
+}
+/// What follows `key:` on its own line.
+priv fn fsd_yaml_below(mut y:FsdYaml,n:u64,depth:u64)->u64 {
+    fsd_yaml_blank(mut y)
+    let level=y.i<y.lines.len() && y.lines[y.i].indent==n && fsd_item(y.lines[y.i].text)
+    fsd_yaml_block(mut y,if level { n } else { n+1 },depth)
+}
+
+/// A value on this line. More of it is indented at least `least`.
+priv fn fsd_yaml_inline(mut y:FsdYaml,raw:str,least:u64,depth:u64,keyed:bool)->u64 {
+    let s=raw.trim().clone()
+    let c=s.byte(0)
+    if c=='&' || c=='*' {
+        let end=1u64
+        while end<s.len() && !fsd_blank(s.byte(end)) && !(s.byte(end)==',' || s.byte(end)=='[' || s.byte(end)==']' || s.byte(end)=='{' || s.byte(end)=='}') { end+=1 }
+        let name=s[1..end].clone()
+        if name.is_empty() { return fsd_yaml_bad(mut y,"An anchor or alias needs a name.") }
+        if !y.pending.is_empty() { return fsd_yaml_bad(mut y,"A value takes one anchor, and an alias takes none.") }
+        let rest=s[end..s.len()].trim().clone()
+        if c=='&' {
+            y.pending=name
+            if !fsd_bare(rest) { return fsd_yaml_inline(mut y,rest,least,depth,keyed) }
+            y.i+=1
+            return if keyed { fsd_yaml_below(mut y,least-1,depth) } else { fsd_yaml_block(mut y,least,depth) }
+        }
+        if !fsd_bare(rest) { return fsd_yaml_bad(mut y,"Unexpected text after the alias.") }
+        let node=fsd_yaml_alias(mut y,name,depth)
+        y.i+=1
+        return node
+    }
+    if c=='|' || c=='>' { return fsd_yaml_lines(mut y,s,least,depth) }
+    if c=='!' { return fsd_yaml_bad(mut y,"Tags such as !!str are not supported.") }
+    if c=='@' || c=='`' || c==',' || c==']' || c=='}' { return fsd_yaml_bad(mut y,"Put this value in quotes.") }
+    if c=='[' || c=='{' {
+        let from=y.i
+        let text=fsd_yaml_gather(mut y,s)
+        if text.is_empty() { y.i=from; return fsd_yaml_bad(mut y,"This '${if c=='[' { "[" } else { "{" }}' is never closed.") }
+        let last=y.i
+        // Mistakes point at the row where the collection begins.
+        y.i=from
+        let at=0u64
+        let node=fsd_yaml_flow(mut y,text,mut at,depth)
+        if node==FSD_NONE { return node }
+        if !fsd_bare(text[at..text.len()]) { return fsd_yaml_bad(mut y,"Unexpected text after the value.") }
+        y.i=last+1
+        return node
+    }
+    if c==34 || c==39 {
+        let at=0u64
+        let text=fsd_quoted(s,mut at) ?? return fsd_yaml_bad(mut y,"Close this quote on the same line, and check its escapes.")
+        if !fsd_bare(s[at..s.len()]) { return fsd_yaml_bad(mut y,"Unexpected text after the quoted value.") }
+        let node=fsd_yaml_add(mut y,depth,FsdValue { kind:.Text,text:text })
+        y.i+=1
+        return node
+    }
+    let text=s[0..fsd_comment(s)].trim().clone()
+    if fsd_colon(text)!=FSD_NONE { return fsd_yaml_bad(mut y,"Put this value in quotes, or move the inner key to its own line.") }
+    // A plain value may run on over deeper lines, until a comment.
+    let start=y.i
+    y.i+=1
+    let open=text.len()==s.len()
+    let gap=0u64
+    let k=y.i
+    while open && k<y.lines.len() {
+        let l=y.lines[k]
+        if l.text.trim().is_empty() { gap+=1; k+=1; continue }
+        if l.indent<least || fsd_marker(l) || l.text.starts_with("#") { break }
+        if fsd_colon(l.text)!=FSD_NONE { y.i=k; return fsd_yaml_bad(mut y,if keyed { "This line is indented too far." } else { "Unexpected text after the value." }) }
+        let end=fsd_comment(l.text)
+        text.push(if gap==0 { " " } else { std.text.repeat("\n",gap) })
+        text.push(l.text[0..end].trim())
+        open=end==l.text.len()
+        gap=0
+        k+=1
+        y.i=k
+    }
+    let v=fsd_plain(text)
+    v.lines=text.contains("\n")
+    let after=y.i
+    y.i=start
+    let node=fsd_yaml_add(mut y,depth,move v)
+    y.i=after
+    node
+}
+
+priv fn fsd_yaml_alias(mut y:FsdYaml,name:str,depth:u64)->u64 {
+    if !y.pending.is_empty() { return fsd_yaml_bad(mut y,"A value takes one anchor, and an alias takes none.") }
+    // An anchor may be reused. The latest one counts.
+    let i=y.names.len()
+    while i>0 { i-=1; if y.names[i]==name { return fsd_yaml_add(mut y,depth,FsdValue { kind:.Alias,name:name.clone(),target:y.nodes[i] }) } }
+    fsd_yaml_bad(mut y,"No anchor '&${fmb_short(name,40)}' above this alias.")
+}
+
+/// A `|` or `>` block. Line breaks at its end are not drawn.
+priv fn fsd_yaml_lines(mut y:FsdYaml,head:str,least:u64,depth:u64)->u64 {
+    let fold=head.byte(0)=='>'
+    let end=1u64
+    let extra=0u64
+    while end<head.len() && !fsd_blank(head.byte(end)) {
+        let c=head.byte(end)
+        if c>='1' && c<='9' && extra==0 { extra=(c-48).to_u64() } else if c!='-' && c!='+' { return fsd_yaml_bad(mut y,"Expected '|' or '>' alone at the end of the line.") }
+        end+=1
+    }
+    if !fsd_bare(head[end..head.len()]) { return fsd_yaml_bad(mut y,"Expected '|' or '>' alone at the end of the line.") }
+    let node=fsd_yaml_add(mut y,depth,FsdValue { kind:.Text,lines:true })
+    y.i+=1
+    if node==FSD_NONE { return node }
+    let base=if extra>0 { std.num.max(least,1)-1+extra } else { 0u64 }
+    let out=""
+    let gap=0u64
+    let first=true
+    let deep=false
+    while y.i<y.lines.len() {
+        let l=y.lines[y.i]
+        if l.text.is_empty() { gap+=1; y.i+=1; continue }
+        if base==0 && l.indent>=least { base=l.indent }
+        if l.indent<least || l.indent<base { break }
+        let more=l.indent>base || l.text.starts_with("\t")
+        if first { out.push(std.text.repeat("\n",gap)) }
+        else if fold && !more && !deep { out.push(if gap==0 { " " } else { std.text.repeat("\n",gap) }) }
+        else { out.push(std.text.repeat("\n",gap+1)) }
+        out.push(std.text.repeat(" ",l.indent-base))
+        out.push(l.text)
+        first=false
+        deep=more
+        gap=0
+        y.i+=1
+    }
+    y.t.all[node].text=out
+    node
+}
+
+/// Text of a flow collection, over as many lines as it takes. "" when open.
+priv fn fsd_yaml_gather(mut y:FsdYaml,first:str)->str {
+    let out=""
+    let depth=0u64
+    let row=first.clone()
+    while true {
+        let i=0u64
+        let fresh=true
+        while i<row.len() {
+            let c=row.byte(i)
+            if (c==34 || c==39) && fresh {
+                if fsd_quoted(row,mut i).is_none() { return "" }
+                fresh=false
+                continue
+            }
+            if c=='#' && (i==0 || fsd_blank(row.byte(i-1))) { break }
+            if c=='[' || c=='{' { depth+=1; fresh=true }
+            else if c==']' || c=='}' {
+                depth-=1
+                if depth==0 { out.push(row); return out }
+                fresh=false
+            } else if c==',' || c==':' { fresh=true } else if !fsd_blank(c) { fresh=false }
+            i+=1
+        }
+        // Comments inside go. What follows the end is checked later.
+        out.push(row[0..i])
+        out.push("\n")
+        y.i+=1
+        if y.i>=y.lines.len() || fsd_marker(y.lines[y.i]) { return "" }
+        row=y.lines[y.i].text.clone()
+    }
+    ""
+}
+priv fn fsd_flow_end(c:u8)->bool { c==',' || c=='[' || c==']' || c=='{' || c=='}' }
+/// Move past a plain word in a flow collection.
+priv fn fsd_flow_word(s:str,mut at:u64)->str {
+    let from=at
+    while at<s.len() {
+        let c=s.byte(at)
+        if fsd_flow_end(c) { break }
+        if c==':' && (at+1==s.len() || s.byte(at+1)<=32 || fsd_flow_end(s.byte(at+1))) { break }
+        at+=1
+    }
+    let words:Vec<str>=[]
+    let flat=s[from..at].clone().replace("\n"," ")
+    for w in flat.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    std.text.join(words," ")
+}
+priv fn fsd_yaml_flow(mut y:FsdYaml,s:str,mut at:u64,depth:u64)->u64 {
+    cv_json_skip(s,mut at)
+    if at>=s.len() { return fsd_yaml_bad(mut y,"Expected a value.") }
+    let c=s.byte(at)
+    if c=='&' || c=='*' {
+        let from=at+1
+        at+=1
+        while at<s.len() && s.byte(at)>32 && !fsd_flow_end(s.byte(at)) { at+=1 }
+        let name=s[from..at].clone()
+        if name.is_empty() { return fsd_yaml_bad(mut y,"An anchor or alias needs a name.") }
+        if c=='*' { return fsd_yaml_alias(mut y,name,depth) }
+        if !y.pending.is_empty() { return fsd_yaml_bad(mut y,"A value takes one anchor, and an alias takes none.") }
+        y.pending=name
+        return fsd_yaml_flow(mut y,s,mut at,depth)
+    }
+    if c==34 || c==39 {
+        let text=fsd_quoted(s,mut at) ?? return fsd_yaml_bad(mut y,"This is not a valid quoted string.")
+        return fsd_yaml_add(mut y,depth,FsdValue { kind:.Text,text:text })
+    }
+    if c!='[' && c!='{' {
+        if c=='!' { return fsd_yaml_bad(mut y,"Tags such as !!str are not supported.") }
+        if c=='@' || c=='`' || c=='|' || c=='>' { return fsd_yaml_bad(mut y,"Put this value in quotes.") }
+        return fsd_yaml_add(mut y,depth,fsd_plain(fsd_flow_word(s,mut at)))
+    }
+    let object=c=='{'
+    let close=if object { '}' } else { ']' }
+    let node=fsd_yaml_add(mut y,depth,FsdValue { kind:if object { .Object } else { .Array } })
+    if node==FSD_NONE { return node }
+    at+=1
+    while true {
+        cv_json_skip(s,mut at)
+        if at>=s.len() { return fsd_yaml_bad(mut y,"This collection is never closed.") }
+        if s.byte(at)==close { at+=1; return node }
+        if s.byte(at)==',' { return fsd_yaml_bad(mut y,"Expected a value before ','.") }
+        let key:Option<str>=.None
+        let start=at
+        let q=s.byte(at)
+        let name=""
+        if q==34 || q==39 { name=fsd_quoted(s,mut at) ?? return fsd_yaml_bad(mut y,"This is not a valid quoted string.") }
+        else if !fsd_flow_end(q) && q!='&' && q!='*' { name=fsd_flow_word(s,mut at) }
+        cv_json_skip(s,mut at)
+        let colon=at>start && at<s.len() && s.byte(at)==':'
+        let kid=FSD_NONE
+        if colon {
+            at+=1
+            cv_json_skip(s,mut at)
+            // `[a: 1]` holds a mapping of one key.
+            let up=if object { node } else { fsd_yaml_add(mut y,depth+1,FsdValue { kind:.Object }) }
+            if up==FSD_NONE { return up }
+            kid=if at>=s.len() || s.byte(at)==',' || s.byte(at)==close { fsd_yaml_add(mut y,depth+1,fsd_plain("")) }
+                else { fsd_yaml_flow(mut y,s,mut at,if object { depth+1 } else { depth+2 }) }
+            if kid==FSD_NONE { return kid }
+            if object { key=.Some(name) } else { fsd_join(mut y.t,up,kid,.Some(name)); kid=up }
+        } else if object {
+            if name.is_empty() && q!=34 && q!=39 { return fsd_yaml_bad(mut y,"Expected a key.") }
+            key=.Some(name)
+            kid=fsd_yaml_add(mut y,depth+1,fsd_plain(""))
+        } else { at=start; kid=fsd_yaml_flow(mut y,s,mut at,depth+1) }
+        if kid==FSD_NONE { return kid }
+        fsd_join(mut y.t,node,kid,key)
+        cv_json_skip(s,mut at)
+        if at<s.len() && s.byte(at)==',' { at+=1 }
+        else if at<s.len() && s.byte(at)!=close { return fsd_yaml_bad(mut y,if object { "Expected ',' or '}'." } else { "Expected ',' or ']'." }) }
+    }
+    node
+}
+
+/// One document. The first value is its root.
+priv fn fsd_yaml(rows:Vec<str>,from:u64)->FsdTree {
+    let y=FsdYaml {}
+    for i in from..rows.len() {
+        let row=rows[i]
+        let n=0u64
+        while n<row.len() && row.byte(n)==32 { n+=1 }
+        let text=row[n..row.len()]
+        y.lines.push(FsdLine { indent:n,text:if text.trim().is_empty() { "" } else { text.trim_end().clone() } })
+    }
+    y.lines.push(FsdLine {})
+    fsd_yaml_blank(mut y)
+    if y.i<y.lines.len() && y.lines[y.i].text.starts_with("---") && (y.lines[y.i].text.len()==3 || fsd_blank(y.lines[y.i].text.byte(3))) {
+        // A value may follow the marker on its line.
+        let tail=y.lines[y.i].text[3..y.lines[y.i].text.len()].trim().clone()
+        if fsd_bare(tail) { y.i+=1 } else { y.lines[y.i]=FsdLine { indent:4,text:tail } }
+    }
+    fsd_yaml_blank(mut y)
+    if y.i>=y.lines.len() || fsd_marker(y.lines[y.i]) { fsd_bad(mut y.t,0,"Add a YAML document below the header."); return move y.t }
+    if fsd_yaml_block(mut y,0,0)==FSD_NONE { return move y.t }
+    fsd_yaml_blank(mut y)
+    if y.i<y.lines.len() && fsd_marker(y.lines[y.i]) && y.lines[y.i].text.starts_with("...") { y.i+=1; fsd_yaml_blank(mut y) }
+    if y.i<y.lines.len() {
+        fsd_yaml_bad(mut y,if fsd_marker(y.lines[y.i]) { "A diagram draws one YAML document." } else { "Unexpected text after the value. Check its indent." })
+    }
+    move y.t
+}

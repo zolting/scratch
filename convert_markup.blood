@@ -1,0 +1,583 @@
+namespace scratch
+
+// Conservative XML/SQL formatting. XML is tokenized and validated for balanced
+// tags; mixed-content elements are copied verbatim. SQL formatting only moves
+// whitespace and line breaks, never changes keyword case or literal contents.
+
+// ---- XML -------------------------------------------------------------------
+
+priv struct CvXmlTok {
+    kind: u8, // 0 text, 1 open, 2 close, 3 self-closing, 4 comment/cdata/pi/decl
+    raw: str,
+    name: str,
+}
+
+priv struct CvXmlNode {
+    kind: u8,
+    raw: str,
+    close: str = "",
+    name: str,
+    children: Vec<CvXmlNode> = [],
+}
+
+priv fn cv_find_str(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() { return .Some(from) }
+    let i = from
+    while i + needle.len() <= s.len() {
+        if s[i..(i + needle.len())] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn cv_xml_name_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 62 || b == 47 || b == 60 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn cv_xml_tokens(s: str) -> Option<Vec<CvXmlTok>> {
+    let toks: Vec<CvXmlTok> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 60 {
+            let next = cv_find_str(s, "<", i) ?? s.len()
+            toks.push(CvXmlTok { kind: 0, raw: s[i..next].clone(), name: "" })
+            i = next
+            continue
+        }
+        if std.text.matches_at(s, i, "<!--") {
+            let end = cv_find_str(s, "-->", i + 4)? + 3
+            toks.push(CvXmlTok { kind: 4, raw: s[i..end].clone(), name: "" })
+            i = end
+            continue
+        }
+        if std.text.matches_at(s, i, "<![CDATA[") {
+            let end = cv_find_str(s, "]]>", i + 9)? + 3
+            toks.push(CvXmlTok { kind: 4, raw: s[i..end].clone(), name: "" })
+            i = end
+            continue
+        }
+        if std.text.matches_at(s, i, "<?") {
+            let end = cv_find_str(s, "?>", i + 2)? + 2
+            toks.push(CvXmlTok { kind: 4, raw: s[i..end].clone(), name: "" })
+            i = end
+            continue
+        }
+        if std.text.matches_at(s, i, "<!") {
+            let j = i + 2
+            let quote: u8 = 0
+            let brackets: u64 = 0
+            let end: u64 = 0
+            while j < s.len() {
+                let b = s.byte(j)
+                if quote != 0 {
+                    if b == quote { quote = 0 }
+                } else if b == 34 || b == 39 {
+                    quote = b
+                } else if b == 91 {
+                    brackets += 1
+                } else if b == 93 {
+                    if brackets > 0 { brackets -= 1 }
+                } else if b == 62 && brackets == 0 {
+                    end = j + 1
+                    break
+                }
+                j += 1
+            }
+            if end == 0 { return .None }
+            toks.push(CvXmlTok { kind: 4, raw: s[i..end].clone(), name: "" })
+            i = end
+            continue
+        }
+        if std.text.matches_at(s, i, "</") {
+            let name_start = i + 2
+            let name_end = cv_xml_name_end(s, name_start)
+            if name_end == name_start { return .None }
+            let j = name_end
+            while j < s.len() && (s.byte(j) == 32 || s.byte(j) == 9 || s.byte(j) == 10 || s.byte(j) == 13) { j += 1 }
+            if j >= s.len() || s.byte(j) != 62 { return .None }
+            let end = j + 1
+            toks.push(CvXmlTok { kind: 2, raw: s[i..end].clone(), name: s[name_start..name_end].clone() })
+            i = end
+            continue
+        }
+        let name_start = i + 1
+        let name_end = cv_xml_name_end(s, name_start)
+        if name_end == name_start { return .None }
+        let j = i + 1
+        let quote: u8 = 0
+        let end: u64 = 0
+        while j < s.len() {
+            let b = s.byte(j)
+            if quote != 0 {
+                if b == quote { quote = 0 }
+            } else if b == 34 || b == 39 {
+                quote = b
+            } else if b == 60 {
+                return .None
+            } else if b == 62 {
+                end = j + 1
+                break
+            }
+            j += 1
+        }
+        if end == 0 { return .None }
+        let raw = s[i..end].clone()
+        let self_close = raw.len() >= 3 && raw.byte(raw.len() - 2) == 47
+        let name = s[name_start..name_end].clone()
+        toks.push(CvXmlTok { kind: if self_close { 3 } else { 1 }, raw, name })
+        i = end
+    }
+    // Validate tag nesting.
+    let stack: Vec<str> = []
+    for tok in toks {
+        if tok.kind == 1 {
+            stack.push(tok.name.clone())
+        } else if tok.kind == 2 {
+            if stack.len() == 0 { return .None }
+            let last = stack.len() - 1
+            if stack[last] != tok.name { return .None }
+            stack.truncate(last)
+        }
+    }
+    if stack.len() != 0 { return .None }
+    .Some(toks)
+}
+
+priv fn cv_xml_parse_node(toks: Vec<CvXmlTok>, mut idx: u64, depth: u64) -> Option<CvXmlNode> {
+    if depth > 128 || idx >= toks.len() { return .None }
+    let t = toks[idx]
+    if t.kind == 1 {
+        let name = t.name.clone()
+        let open_raw = t.raw.clone()
+        idx += 1
+        let children: Vec<CvXmlNode> = []
+        while idx < toks.len() {
+            if toks[idx].kind == 2 {
+                if toks[idx].name != name { return .None }
+                let close_raw = toks[idx].raw.clone()
+                idx += 1
+                return .Some(CvXmlNode { kind: 1, raw: open_raw, close: close_raw, name, children })
+            }
+            let child = cv_xml_parse_node(toks, mut idx, depth + 1)?
+            children.push(child)
+        }
+        return .None
+    }
+    if t.kind == 0 || t.kind == 3 || t.kind == 4 {
+        idx += 1
+        return .Some(CvXmlNode { kind: t.kind, raw: t.raw.clone(), name: t.name.clone() })
+    }
+    .None
+}
+
+priv fn cv_xml_parse(s: str) -> Option<Vec<CvXmlNode>> {
+    let toks = cv_xml_tokens(s)?
+    let roots: Vec<CvXmlNode> = []
+    let idx: u64 = 0
+    while idx < toks.len() {
+        let node = cv_xml_parse_node(toks, mut idx, 0)?
+        roots.push(node)
+    }
+    .Some(roots)
+}
+
+priv fn cv_xml_mixed(node: CvXmlNode) -> bool {
+    for child in node.children {
+        if child.kind == 0 && !child.raw.trim().is_empty() { return true }
+        if child.kind == 4 && child.raw.starts_with("<![CDATA[") { return true }
+    }
+    false
+}
+
+priv fn cv_xml_has_content(node: CvXmlNode) -> bool {
+    for child in node.children {
+        if child.kind == 0 {
+            if !child.raw.trim().is_empty() { return true }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cv_xml_raw_emit(mut out: str, node: CvXmlNode) {
+    out.push(node.raw)
+    for child in node.children {
+        cv_xml_raw_emit(mut out, child)
+    }
+    out.push(node.close)
+}
+
+priv fn cv_xml_pretty_node(mut out: str, node: CvXmlNode, depth: u64) {
+    if node.kind != 1 {
+        out.push(node.raw)
+        return
+    }
+    if cv_xml_mixed(node) {
+        cv_xml_raw_emit(mut out, node)
+        return
+    }
+    if !cv_xml_has_content(node) {
+        out.push(node.raw)
+        out.push(node.close)
+        return
+    }
+    out.push(node.raw)
+    out.push("\n")
+    for child in node.children {
+        if child.kind == 0 && child.raw.trim().is_empty() { continue }
+        cv_push_spaces(mut out, (depth + 1) * 2)
+        cv_xml_pretty_node(mut out, child, depth + 1)
+        out.push("\n")
+    }
+    cv_push_spaces(mut out, depth * 2)
+    out.push(node.close)
+}
+
+priv fn cv_xml_pretty(input: str) -> Option<str> {
+    let roots = cv_xml_parse(input)?
+    let out = ""
+    let first = true
+    for node in roots {
+        if node.kind == 0 && node.raw.trim().is_empty() { continue }
+        if !first { out.push("\n") }
+        cv_xml_pretty_node(mut out, node, 0)
+        first = false
+    }
+    if out.is_empty() { return .Some("") }
+    out.push("\n")
+    .Some(out)
+}
+
+priv fn cv_xml_minify_node(mut out: str, node: CvXmlNode) {
+    if node.kind == 0 {
+        if !node.raw.trim().is_empty() { out.push(node.raw) }
+        return
+    }
+    if node.kind != 1 {
+        out.push(node.raw)
+        return
+    }
+    if cv_xml_mixed(node) {
+        cv_xml_raw_emit(mut out, node)
+        return
+    }
+    out.push(node.raw)
+    for child in node.children {
+        if child.kind == 0 && child.raw.trim().is_empty() { continue }
+        cv_xml_minify_node(mut out, child)
+    }
+    out.push(node.close)
+}
+
+priv fn cv_xml_minify(input: str) -> Option<str> {
+    let roots = cv_xml_parse(input)?
+    let out = ""
+    for node in roots {
+        if node.kind == 0 && node.raw.trim().is_empty() { continue }
+        cv_xml_minify_node(mut out, node)
+    }
+    .Some(out)
+}
+
+// ---- SQL -------------------------------------------------------------------
+
+priv struct CvSqlTok {
+    kind: u8, // 0 word/number, 1 quoted, 2 line comment, 3 block comment, 4 (, 5 ), 6 comma, 7 semicolon, 8 dot, 9 operator, 10 bracket
+    text: str,
+    tight: bool = false,
+}
+
+priv fn cv_sql_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b >= 128
+}
+
+priv fn cv_sql_operator_byte(b: u8) -> bool {
+    b == 61 || b == 60 || b == 62 || b == 33 || b == 43 || b == 45 || b == 42 || b == 47
+        || b == 37 || b == 124 || b == 38 || b == 94 || b == 126 || b == 58 || b == 63 || b == 64 || b == 35
+}
+
+priv fn cv_sql_tokens(s: str) -> Option<Vec<CvSqlTok>> {
+    let toks: Vec<CvSqlTok> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1; continue }
+        if b == 45 && i + 1 < s.len() && s.byte(i + 1) == 45 {
+            let start = i
+            while i < s.len() && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+            toks.push(CvSqlTok { kind: 2, text: s[start..i].clone() })
+            continue
+        }
+        if b == 47 && i + 1 < s.len() && s.byte(i + 1) == 42 {
+            let end = cv_find_str(s, "*/", i + 2)? + 2
+            toks.push(CvSqlTok { kind: 3, text: s[i..end].clone() })
+            i = end
+            continue
+        }
+        if b == 39 || b == 34 || b == 96 {
+            let quote = b
+            let start = i
+            i += 1
+            let closed = false
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == quote {
+                    if i + 1 < s.len() && s.byte(i + 1) == quote {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { return .None }
+            toks.push(CvSqlTok { kind: 1, text: s[start..i].clone() })
+            continue
+        }
+        if b == 91 {
+            let start = i
+            i += 1
+            let closed = false
+            while i < s.len() {
+                if s.byte(i) == 93 {
+                    if i + 1 < s.len() && s.byte(i + 1) == 93 {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { return .None }
+            let tight = start > 0 && s.byte(start - 1) != 32 && s.byte(start - 1) != 9
+                && s.byte(start - 1) != 10 && s.byte(start - 1) != 13
+            toks.push(CvSqlTok { kind: 10, text: s[start..i].clone(), tight })
+            continue
+        }
+        if b == 40 { toks.push(CvSqlTok { kind: 4, text: "(" })
+            i += 1
+            continue
+        }
+        if b == 41 { toks.push(CvSqlTok { kind: 5, text: ")" })
+            i += 1
+            continue
+        }
+        if b == 44 { toks.push(CvSqlTok { kind: 6, text: "," })
+            i += 1
+            continue
+        }
+        if b == 59 { toks.push(CvSqlTok { kind: 7, text: ";" })
+            i += 1
+            continue
+        }
+        if b == 46 && !(i + 1 < s.len() && s.byte(i + 1) >= 48 && s.byte(i + 1) <= 57) {
+            toks.push(CvSqlTok { kind: 8, text: "." })
+            i += 1
+            continue
+        }
+        if (b >= 48 && b <= 57) || (b == 46 && i + 1 < s.len() && s.byte(i + 1) >= 48 && s.byte(i + 1) <= 57) {
+            let start = i
+            if b == 48 && i + 1 < s.len() && (s.byte(i + 1) == 120 || s.byte(i + 1) == 88 || s.byte(i + 1) == 98 || s.byte(i + 1) == 66) {
+                i += 2
+                while i < s.len() && (cv_sql_word_byte(s.byte(i)) || s.byte(i) == 95) { i += 1 }
+            } else {
+                if s.byte(i) == 46 { i += 1 }
+                while i < s.len() && ((s.byte(i) >= 48 && s.byte(i) <= 57) || s.byte(i) == 95) { i += 1 }
+                if i < s.len() && s.byte(i) == 46 {
+                    i += 1
+                    while i < s.len() && ((s.byte(i) >= 48 && s.byte(i) <= 57) || s.byte(i) == 95) { i += 1 }
+                }
+                if i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+                    let j = i + 1
+                    if j < s.len() && (s.byte(j) == 43 || s.byte(j) == 45) { j += 1 }
+                    if j < s.len() && s.byte(j) >= 48 && s.byte(j) <= 57 {
+                        i = j
+                        while i < s.len() && ((s.byte(i) >= 48 && s.byte(i) <= 57) || s.byte(i) == 95) { i += 1 }
+                    }
+                }
+            }
+            toks.push(CvSqlTok { kind: 0, text: s[start..i].clone() })
+            continue
+        }
+        if (b == 58 || b == 64) && i + 1 < s.len() && cv_sql_word_byte(s.byte(i + 1)) {
+            let start = i
+            i += 1
+            while i < s.len() && cv_sql_word_byte(s.byte(i)) { i += 1 }
+            toks.push(CvSqlTok { kind: 0, text: s[start..i].clone() })
+            continue
+        }
+        if b == 63 && i + 1 < s.len() && s.byte(i + 1) >= 48 && s.byte(i + 1) <= 57 {
+            let start = i
+            i += 1
+            while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 { i += 1 }
+            toks.push(CvSqlTok { kind: 0, text: s[start..i].clone() })
+            continue
+        }
+        if cv_sql_word_byte(b) {
+            let start = i
+            while i < s.len() && cv_sql_word_byte(s.byte(i)) { i += 1 }
+            toks.push(CvSqlTok { kind: 0, text: s[start..i].clone() })
+            continue
+        }
+        if cv_sql_operator_byte(b) {
+            let start = i
+            while i < s.len() && cv_sql_operator_byte(s.byte(i)) {
+                // do not swallow the start of a comment
+                if i > start && s.byte(i) == 45 && i + 1 < s.len() && s.byte(i + 1) == 45 { break }
+                if i > start && s.byte(i) == 47 && i + 1 < s.len() && s.byte(i + 1) == 42 { break }
+                i += 1
+            }
+            if i == start { i += 1 }
+            toks.push(CvSqlTok { kind: 9, text: s[start..i].clone() })
+            continue
+        }
+        // Unknown punctuation is kept verbatim as an operator token.
+        toks.push(CvSqlTok { kind: 9, text: s[i..(i + 1)].clone() })
+        i += 1
+    }
+    let depth: i64 = 0
+    for tok in toks {
+        if tok.kind == 4 { depth += 1 }
+        else if tok.kind == 5 {
+            depth -= 1
+            if depth < 0 { return .None }
+        }
+    }
+    if depth != 0 { return .None }
+    if toks.len() == 0 { return .None }
+    .Some(toks)
+}
+
+priv fn cv_sql_word_is(tok: CvSqlTok, upper: str) -> bool {
+    if tok.kind != 0 { return false }
+    std.text.ascii_upper_str(tok.text) == upper
+}
+
+priv fn cv_sql_clause(upper: str) -> bool {
+    upper == "SELECT" || upper == "FROM" || upper == "WHERE" || upper == "GROUP"
+        || upper == "ORDER" || upper == "HAVING" || upper == "LIMIT" || upper == "OFFSET"
+        || upper == "JOIN" || upper == "INNER" || upper == "LEFT" || upper == "RIGHT"
+        || upper == "FULL" || upper == "CROSS" || upper == "UNION" || upper == "EXCEPT"
+        || upper == "INTERSECT" || upper == "VALUES" || upper == "SET" || upper == "RETURNING"
+        || upper == "INSERT" || upper == "UPDATE" || upper == "DELETE" || upper == "WITH"
+        || upper == "ON"
+}
+
+priv fn cv_sql_break_before(toks: Vec<CvSqlTok>, idx: u64) -> bool {
+    let tok = toks[idx]
+    if tok.kind != 0 { return false }
+    let upper = std.text.ascii_upper_str(tok.text)
+    if !cv_sql_clause(upper) { return false }
+    if idx == 0 { return false }
+    let prev = toks[idx - 1]
+    let pu = if prev.kind == 0 { std.text.ascii_upper_str(prev.text) } else { "" }
+    if upper == "JOIN" && (pu == "LEFT" || pu == "RIGHT" || pu == "FULL" || pu == "INNER" || pu == "CROSS" || pu == "OUTER") {
+        return false
+    }
+    if upper == "FROM" && pu == "DELETE" { return false }
+    if upper == "ON" && (pu == "UNION" || pu == "JOIN") { return false }
+    true
+}
+
+priv fn cv_sql_no_space_before(tok: CvSqlTok) -> bool {
+    tok.kind == 4 || tok.kind == 5 || tok.kind == 6 || tok.kind == 7 || tok.kind == 8
+}
+
+priv fn cv_sql_no_space_after(tok: CvSqlTok) -> bool {
+    tok.kind == 4 || tok.kind == 6 || tok.kind == 7 || tok.kind == 8
+}
+
+priv fn cv_sql_format(input: str) -> Option<str> {
+    let toks = cv_sql_tokens(input)?
+    let out = ""
+    let at_start = true
+    let depth: u64 = 0
+    for i in 0..toks.len() {
+        let tok = toks[i]
+        if tok.kind == 2 {
+            if !at_start && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") }
+            out.push(tok.text)
+            out.push("\n")
+            at_start = true
+            continue
+        }
+        if tok.kind == 7 {
+            out.push(";")
+            out.push("\n")
+            at_start = true
+            depth = 0
+            continue
+        }
+        if tok.kind == 4 { depth += 1 }
+        if tok.kind == 5 && depth > 0 { depth -= 1 }
+        let break_line = depth == 0 && tok.kind != 7 && cv_sql_break_before(toks, i)
+        if break_line {
+            if !at_start {
+                out.push("\n")
+                at_start = true
+            }
+        }
+        if tok.kind == 3 {
+            if !at_start && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") }
+            out.push(tok.text)
+            if !at_start { out.push(" ") }
+            continue
+        }
+        let no_space = at_start || cv_sql_no_space_before(tok) || (tok.kind == 10 && tok.tight)
+        if i > 0 && !at_start {
+            let prev = toks[i - 1]
+            if prev.kind == 6 { no_space = false }
+            else if cv_sql_no_space_after(prev) || prev.kind == 3 { no_space = true }
+            if prev.text == "::" || tok.text == "::" { no_space = true }
+            if prev.kind == 2 { no_space = true }
+            if prev.kind == 8 && tok.kind == 9 && tok.text == "*" { no_space = true }
+            if tok.kind == 8 { no_space = true }
+            if !no_space { out.push(" ") }
+        }
+        out.push(tok.text)
+        at_start = false
+    }
+    if !out.ends_with("\n") { out.push("\n") }
+    .Some(out)
+}
+
+priv fn cv_sql_minify(input: str) -> Option<str> {
+    let toks = cv_sql_tokens(input)?
+    let out = ""
+    let line_start = true
+    for i in 0..toks.len() {
+        let tok = toks[i]
+        if tok.kind == 2 {
+            if !line_start && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") }
+            out.push(tok.text)
+            out.push("\n")
+            line_start = true
+            continue
+        }
+        if !line_start {
+            let mut_space = true
+            let prev = toks[i - 1]
+            if cv_sql_no_space_before(tok) || cv_sql_no_space_after(prev) { mut_space = false }
+            if tok.kind == 10 && tok.tight { mut_space = false }
+            if prev.text == "::" || tok.text == "::" { mut_space = false }
+            if prev.kind == 2 { mut_space = false }
+            if prev.kind == 8 && tok.kind == 9 && tok.text == "*" { mut_space = false }
+            if tok.kind == 8 { mut_space = false }
+            if mut_space { out.push(" ") }
+        }
+        out.push(tok.text)
+        line_start = false
+    }
+    .Some(out)
+}

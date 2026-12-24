@@ -1,0 +1,565 @@
+namespace scratch
+
+extern service WorkspaceTestMouse {
+    fn mouse_event(cls: u64, sel: u64, kind: u64, x: f64, y: f64, mods: u64, time: f64,
+                   window: u64, ctx: u64, number: u64, clicks: u64, pressure: f64) -> u64 = "objc_msgSend";
+    fn point(obj: u64, sel: u64, x: f64, y: f64, view: u64) -> Size = "objc_msgSend";
+}
+
+priv fn wstest_mouse(d: Desk, kind: u64, x: f64, y: f64) -> u64 needs { Mac, WorkspaceTestMouse } {
+    let root = get(d.window, c"contentView")
+    let p = WorkspaceTestMouse.point(root, Mac.sel(c"convertPoint:toView:"), x, y, 0)
+    let num = get(d.window, c"windowNumber")
+    WorkspaceTestMouse.mouse_event(Mac.cls(c"NSEvent"),
+        Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+        kind, p.w, p.h, 0, 0.0, num, 0, 1, 1, 1.0)
+}
+
+priv fn wstest_note(text: str) -> Document {
+    Document { blocks: [Block { lang: "Text", text: text.clone() }] }
+}
+
+priv fn wstest_fixture(mut d: Desk, mut s: Session, base: str, names: Vec<str>) needs { Mac, std.sys.Fs } {
+    d.base = base.clone()
+    s.path = base.clone()
+    s.doc = wstest_note("Scratchpad content")
+    s.loaded = true
+    s.dirty = false
+    std.sys.write_text(base, std.json.encode(s.doc)) ?? ()
+    for name in names {
+        if d.names.contains(name) { continue }
+        assert create_buffer(base, name, wstest_note("$name content")) == ""
+    }
+    reload_buffers(mut d)
+    let _ = ensure_tab(mut d, "Scratchpad")
+    for name in names { let _ = ensure_tab(mut d, name) }
+    reset_views(mut d, s.doc, 0, 0)
+}
+
+priv fn wstest_close(mut d: Desk) needs { Mac } {
+    if d.workspace.detached != 0 { workspace_close_detached(mut d) }
+    call(d.window, c"close")
+    call(d.window, c"release")
+}
+
+test "workspace split right and below use native frames and a read-only reference" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta"])
+        assert switch_to(mut d, mut s, "Alpha")
+        assert d.name == "Alpha"
+        let original = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        assert d.workspace.side == 0
+
+        workspace_action(mut d, mut s, 1050)
+        assert d.workspace.mode == 1
+        assert d.workspace.secondary == "Beta"
+        assert d.name == "Alpha"
+        assert s.doc.blocks[0].text == "Alpha content"
+        assert d.workspace.side != 0
+        assert d.workspace.divider != 0
+        assert !flag(d.workspace.side, c"isHidden")
+        assert !flag(d.workspace.side_text, c"isEditable")
+        assert flag(d.workspace.side_text, c"isSelectable")
+        assert read_string(get(d.workspace.side_title, c"stringValue")).contains("Read-only")
+        assert read_string(get(d.workspace.side_text, c"string")).contains("Beta content")
+        let left = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let right = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        assert left.w < original.w
+        assert right.w > 80.0
+        assert right.x >= left.x + left.w
+        assert right.y == left.y && right.h == left.h
+        assert left.w + right.w < original.w + 0.01
+        assert Mac.rect(d.workspace.divider, Mac.sel(c"frame")).h == left.h
+
+        // Re-laying out from chrome's full rectangle is idempotent and never
+        // splits the already-reduced scroll frame again.
+        workspace_layout(mut d)
+        workspace_layout(mut d)
+        let left_again = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let right_again = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        assert left_again.x == left.x && left_again.w == left.w
+        assert right_again.x == right.x && right_again.w == right.w
+        assert left_again.w + right_again.w < original.w + 0.01
+
+        // Split below preserves the reference buffer and stacks the panes.
+        workspace_action(mut d, mut s, 1051)
+        assert d.workspace.mode == 2
+        assert d.workspace.secondary == "Beta"
+        assert read_string(get(d.workspace.side_text, c"string")).contains("Beta content")
+        let top = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let bottom = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        assert top.y > bottom.y
+        assert bottom.x == top.x && bottom.w == top.w
+        assert top.h + bottom.h < original.h + 0.01
+        assert top.y + top.h > original.y + original.h - 1.0
+
+        // Toggling orientation flips between side-by-side and stacked.
+        workspace_action(mut d, mut s, 1058)
+        assert d.workspace.mode == 1
+        assert d.workspace.secondary == "Beta"
+        workspace_action(mut d, mut s, 1058)
+        assert d.workspace.mode == 2
+        assert d.workspace.secondary == "Beta"
+
+        // Closing the split restores the full editor frame and hides the reference.
+        workspace_action(mut d, mut s, 1052)
+        assert d.workspace.mode == 0
+        assert flag(d.workspace.side, c"isHidden")
+        assert flag(d.workspace.divider, c"isHidden")
+        let restored = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        assert restored.w == original.w && restored.h == original.h
+        assert restored.x == original.x && restored.y == original.y
+        wstest_close(mut d)
+    }
+}
+
+test "workspace swap moves writable ownership and leaves a read-only reference" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta"])
+        assert switch_to(mut d, mut s, "Alpha")
+        workspace_action(mut d, mut s, 1050)
+        assert d.workspace.secondary == "Beta"
+        assert read_string(get(d.panes[0].editor, c"string")) == "Alpha content"
+
+        // Unsaved work in the primary pane belongs to Alpha and is saved before swapping.
+        set(d.panes[0].editor, c"insertText:", ns("edited "))
+        changed(mut d, mut s)
+        workspace_action(mut d, mut s, 1057)
+        assert d.name == "Beta"
+        assert s.path == buffer_path(d.base, "Beta")
+        assert s.doc.blocks[0].text == "Beta content"
+        assert read_string(get(d.panes[0].editor, c"string")) == "Beta content"
+        assert d.workspace.secondary == "Alpha"
+        assert read_string(get(d.workspace.side_text, c"string")).contains("edited Alpha content")
+        assert !flag(d.workspace.side_text, c"isEditable")
+
+        // Edits in the new primary Beta are saved before swapping back.
+        set(d.panes[0].editor, c"insertText:", ns("fresh "))
+        changed(mut d, mut s)
+        workspace_action(mut d, mut s, 1057)
+        assert d.name == "Alpha"
+        assert s.doc.blocks[0].text == "edited Alpha content"
+        assert d.workspace.secondary == "Beta"
+        assert read_string(get(d.workspace.side_text, c"string")).contains("fresh Beta content")
+        assert !flag(d.workspace.side_text, c"isEditable")
+        assert read_string(get(d.panes[0].editor, c"string")) == "edited Alpha content"
+        wstest_close(mut d)
+    }
+}
+
+test "pinned tabs toggle, expose close guard and persist in workspace state" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta"])
+        assert switch_to(mut d, mut s, "Alpha")
+        assert workspace_tab_closable(d, "Alpha")
+        assert !workspace_tab_pinned(d, "Alpha")
+
+        workspace_action(mut d, mut s, 1054)
+        assert workspace_tab_pinned(d, "Alpha")
+        assert !workspace_tab_closable(d, "Alpha")
+        let tooltip = read_string(get(d.tabs[1].select, c"toolTip"))
+        assert tooltip.contains("Pinned") && tooltip.contains("Alpha")
+        assert std.sys.Fs.exists("pad.json.workspace")?
+        let raw = std.sys.Fs.read_text("pad.json.workspace")?
+        let state: WorkspaceState = std.json.decode(raw) ?? WorkspaceState {}
+        assert state.pinned == ["Alpha"]
+
+        // A fresh workspace loads pins from disk.
+        d.workspace = Workspace {}
+        workspace_load_state(mut d)
+        assert workspace_tab_pinned(d, "Alpha")
+        assert !workspace_tab_pinned(d, "Beta")
+
+        workspace_action(mut d, mut s, 1054)
+        assert !workspace_tab_pinned(d, "Alpha")
+        assert workspace_tab_closable(d, "Alpha")
+        let raw2 = std.sys.Fs.read_text("pad.json.workspace")?
+        let state2: WorkspaceState = std.json.decode(raw2) ?? WorkspaceState {}
+        assert state2.pinned.is_empty()
+        wstest_close(mut d)
+    }
+}
+
+test "workspace back and forward follow buffer history and truncate after new visits" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta", "Gamma"])
+        assert switch_to(mut d, mut s, "Alpha")
+        assert switch_to(mut d, mut s, "Beta")
+        assert switch_to(mut d, mut s, "Gamma")
+        assert d.workspace.history.len() == 3
+        assert d.workspace.nav_index == 2
+
+        workspace_action(mut d, mut s, 1055)
+        assert d.name == "Beta"
+        assert s.doc.blocks[0].text == "Beta content"
+        assert d.workspace.nav_index == 1
+        workspace_action(mut d, mut s, 1055)
+        assert d.name == "Alpha"
+        assert s.doc.blocks[0].text == "Alpha content"
+        assert d.workspace.nav_index == 0
+        workspace_action(mut d, mut s, 1055)
+        assert d.name == "Alpha"
+        assert d.workspace.nav_index == 0
+
+        workspace_action(mut d, mut s, 1056)
+        assert d.name == "Beta"
+        assert d.workspace.nav_index == 1
+        workspace_action(mut d, mut s, 1056)
+        assert d.name == "Gamma"
+        assert d.workspace.nav_index == 2
+        workspace_action(mut d, mut s, 1056)
+        assert d.name == "Gamma"
+        assert d.workspace.nav_index == 2
+
+        // Walking back and then visiting another buffer drops the forward path.
+        workspace_action(mut d, mut s, 1055)
+        assert d.name == "Beta"
+        assert d.workspace.nav_index == 1
+        assert switch_to(mut d, mut s, "Scratchpad")
+        assert d.workspace.history.len() == 3
+        assert d.workspace.history[2].name == "Scratchpad"
+        assert d.workspace.nav_index == 2
+        workspace_action(mut d, mut s, 1056)
+        assert d.name == "Scratchpad"
+        assert d.workspace.nav_index == 2
+        workspace_action(mut d, mut s, 1055)
+        assert d.name == "Beta"
+        wstest_close(mut d)
+    }
+}
+
+test "detached view is a native read-only window and refreshes without duplicating" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta"])
+        assert switch_to(mut d, mut s, "Alpha")
+
+        workspace_action(mut d, mut s, 1053)
+        assert d.workspace.detached != 0
+        let win = d.workspace.detached
+        let text = d.workspace.detached_text
+        assert !flag(text, c"isEditable")
+        assert flag(text, c"isSelectable")
+        assert read_string(get(win, c"title")).contains("Detached")
+        assert read_string(get(win, c"title")).contains("Alpha")
+        assert read_string(get(text, c"string")).contains("Alpha content")
+        assert !flag(win, c"isVisible")
+
+        // Opening again keeps the same window and refreshes from the live document.
+        set(d.panes[0].editor, c"insertText:", ns("live "))
+        changed(mut d, mut s)
+        workspace_action(mut d, mut s, 1053)
+        assert d.workspace.detached == win
+        assert read_string(get(text, c"string")).contains("live Alpha content")
+
+        workspace_action(mut d, mut s, 1014)
+        assert d.workspace.detached == 0
+        assert d.workspace.detached_text == 0
+
+        // The split reference is independent of the detached window lifecycle.
+        workspace_action(mut d, mut s, 1050)
+        workspace_action(mut d, mut s, 1053)
+        workspace_action(mut d, mut s, 1014)
+        assert d.workspace.mode == 1
+        assert !flag(d.workspace.side, c"isHidden")
+        assert d.workspace.secondary == "Beta"
+        assert read_string(get(d.workspace.side_text, c"string")).contains("Beta content")
+        wstest_close(mut d)
+    }
+}
+
+test "named layouts save, restore, cycle and persist across workspace reload" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta"])
+        assert switch_to(mut d, mut s, "Alpha")
+
+        workspace_action(mut d, mut s, 1051)
+        d.workspace.ratio = 0.35
+        workspace_action(mut d, mut s, 1059)
+        assert workspace_save_current(mut d, mut s, "Review")
+        assert d.workspace.layout_name == "Review"
+        assert d.workspace.layouts.len() == 1
+
+        workspace_action(mut d, mut s, 1050)
+        d.workspace.ratio = 0.62
+        workspace_action(mut d, mut s, 1059)
+        assert workspace_save_current(mut d, mut s, "Side")
+        assert d.workspace.layouts.len() == 2
+
+        workspace_action(mut d, mut s, 1052)
+        assert d.workspace.mode == 0
+        assert workspace_open_named(mut d, mut s, "Review", false)
+        assert d.workspace.mode == 2
+        assert d.workspace.secondary == "Beta"
+        assert d.workspace.ratio == 0.35
+        assert !flag(d.workspace.side, c"isHidden")
+        let top = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let bottom = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        assert top.y > bottom.y
+        assert top.h < bottom.h
+
+        // Cycling wraps to the next saved layout.
+        workspace_action(mut d, mut s, 1016)
+        assert d.workspace.layout_name == "Side"
+        assert d.workspace.mode == 1
+        assert d.workspace.ratio == 0.62
+        workspace_action(mut d, mut s, 1016)
+        assert d.workspace.layout_name == "Review"
+        assert d.workspace.mode == 2
+
+        // The tag restores the currently named layout, and state survives a fresh Desk.
+        workspace_action(mut d, mut s, 1016)
+        assert d.workspace.layout_name == "Side"
+        workspace_action(mut d, mut s, 1013)
+        assert d.workspace.layout_name == "Side"
+        assert d.workspace.mode == 1
+        d.workspace = Workspace {}
+        workspace_load_state(mut d)
+        assert d.workspace.mode == 1
+        assert d.workspace.secondary == "Beta"
+        assert d.workspace.layout_name == "Side"
+        assert d.workspace.layouts.len() == 2
+        assert d.workspace.layouts[0].name == "Review"
+        assert d.workspace.layouts[1].name == "Side"
+        wstest_close(mut d)
+    }
+}
+
+test "reference cycling and refresh keep the split read-only and current" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta"])
+        assert switch_to(mut d, mut s, "Alpha")
+        workspace_action(mut d, mut s, 1050)
+        assert d.workspace.secondary == "Beta"
+
+        workspace_action(mut d, mut s, 1017)
+        assert d.workspace.secondary == "Scratchpad"
+        assert read_string(get(d.workspace.side_text, c"string")).contains("Scratchpad content")
+        workspace_action(mut d, mut s, 1017)
+        assert d.workspace.secondary == "Alpha"
+        workspace_action(mut d, mut s, 1017)
+        assert d.workspace.secondary == "Beta"
+
+        // Switch reference to the active buffer, edit, then refresh the native view.
+        d.workspace.secondary = "Alpha"
+        workspace_action(mut d, mut s, 1059)
+        assert read_string(get(d.workspace.side_text, c"string")).contains("Alpha content")
+        set(d.panes[0].editor, c"insertText:", ns("new "))
+        changed(mut d, mut s)
+        workspace_action(mut d, mut s, 1059)
+        let body = read_string(get(d.workspace.side_text, c"string"))
+        assert body.contains("new Alpha content")
+        assert !flag(d.workspace.side_text, c"isEditable")
+        let primary = read_string(get(d.panes[0].editor, c"string"))
+        assert primary == "new Alpha content"
+
+        // Ratio reset restores an equal axis split.
+        d.workspace.ratio = 0.2
+        workspace_action(mut d, mut s, 1059)
+        workspace_action(mut d, mut s, 1015)
+        assert d.workspace.ratio == 0.5
+        wstest_close(mut d)
+    }
+}
+
+test "single buffer split falls back to itself and default layout tags roundtrip" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", [])
+        assert d.tabs.len() == 1
+        assert d.name == "Scratchpad"
+
+        workspace_action(mut d, mut s, 1050)
+        assert d.workspace.mode == 1
+        assert d.workspace.secondary == "Scratchpad"
+        assert read_string(get(d.workspace.side_text, c"string")).contains("Scratchpad content")
+        assert !flag(d.workspace.side_text, c"isEditable")
+
+        assert workspace_save_current(mut d, mut s, "Default")
+        assert d.workspace.layout_name == "Default"
+        assert d.workspace.layouts.len() == 1
+        assert d.workspace.layouts[0].name == "Default"
+        assert d.workspace.layouts[0].mode == 1
+
+        workspace_action(mut d, mut s, 1051)
+        assert d.workspace.mode == 2
+        workspace_action(mut d, mut s, 1052)
+        assert d.workspace.mode == 0
+        workspace_action(mut d, mut s, 1013)
+        assert d.workspace.layout_name == "Default"
+        assert d.workspace.mode == 1
+        assert d.workspace.secondary == "Scratchpad"
+        assert !flag(d.workspace.side, c"isHidden")
+
+        // Startup hydration reads the persisted split and renders its reference.
+        d.workspace = Workspace {}
+        workspace_after_restore(mut d, mut s)
+        assert d.workspace.mode == 1
+        assert d.workspace.secondary == "Scratchpad"
+        assert read_string(get(d.workspace.side_text, c"string")).contains("Scratchpad content")
+        wstest_close(mut d)
+    }
+}
+
+test "workspace drag resizes the native divider in both orientations" {
+    provide { Mac, std.sys.MemFs, WorkspaceTestMouse } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d, mut s, "pad.json", ["Alpha", "Beta"])
+        assert switch_to(mut d, mut s, "Alpha")
+        workspace_action(mut d, mut s, 1050)
+        let scroll0 = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let side0 = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        let divider0 = Mac.rect(d.workspace.divider, Mac.sel(c"frame"))
+        let full_w = scroll0.w + divider0.w + side0.w
+        let cy = divider0.y + divider0.h * 0.5
+
+        // A click in the editor body is not a divider drag.
+        let miss = wstest_mouse(d, 1, scroll0.x + scroll0.w * 0.5, cy)
+        assert !workspace_drag(mut d, miss, 1)
+        assert !d.workspace.dragging
+
+        let cx = divider0.x + divider0.w * 0.5
+        let down = wstest_mouse(d, 1, cx, cy)
+        assert workspace_drag(mut d, down, 1)
+        assert d.workspace.dragging
+        // The down event is consumed before sidebar/tab handlers can see it.
+        let target_x = scroll0.x + full_w * 0.3
+        let moved = wstest_mouse(d, 6, target_x, cy)
+        assert workspace_drag(mut d, moved, 6)
+        assert d.workspace.ratio > 0.28 && d.workspace.ratio < 0.32
+        let scroll1 = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let side1 = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        let divider1 = Mac.rect(d.workspace.divider, Mac.sel(c"frame"))
+        assert scroll1.w < scroll0.w
+        assert side1.w > side0.w
+        assert scroll1.w + divider1.w + side1.w > full_w - 0.01
+        assert (divider1.x - (scroll1.x + scroll1.w)).abs() < 0.01
+        let up = wstest_mouse(d, 2, target_x, cy)
+        assert workspace_drag(mut d, up, 2)
+        assert !d.workspace.dragging
+        assert !workspace_drag(mut d, up, 2)
+
+        // Clamp far outside the window to the maximum ratio.
+        assert workspace_action_ok(mut d, mut s, 1052)
+        assert workspace_action_ok(mut d, mut s, 1051)
+        let top0 = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let bottom0 = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        let line = Mac.rect(d.workspace.divider, Mac.sel(c"frame"))
+        let full_h = top0.h + line.h + bottom0.h
+        let full_y = bottom0.y
+        let lx = line.x + line.w * 0.5
+        let ly = line.y + line.h * 0.5
+        let vdown = wstest_mouse(d, 1, lx, ly)
+        assert workspace_drag(mut d, vdown, 1)
+        // Move the divider down to y = 25% from the bottom -> top gets ~75%.
+        let vtarget = full_y + full_h * 0.25
+        let vmoved = wstest_mouse(d, 6, lx, vtarget)
+        assert workspace_drag(mut d, vmoved, 6)
+        assert d.workspace.ratio > 0.72 && d.workspace.ratio < 0.78
+        let top1 = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        let bottom1 = Mac.rect(d.workspace.side, Mac.sel(c"frame"))
+        assert top1.h > top0.h
+        assert bottom1.h < bottom0.h
+        assert top1.h + bottom1.h < full_h
+        let vup = wstest_mouse(d, 2, lx, vtarget)
+        assert workspace_drag(mut d, vup, 2)
+        assert !d.workspace.dragging
+        // An event while no drag is active is not consumed.
+        let stray = wstest_mouse(d, 6, lx, vtarget)
+        assert !workspace_drag(mut d, stray, 6)
+        wstest_close(mut d)
+    }
+}
+
+priv fn workspace_action_ok(mut d: Desk, mut s: Session, tag: u64) -> bool needs { Mac, std.sys.Fs } {
+    workspace_action(mut d, mut s, tag)
+    true
+}
+
+test "named layout save prompt is a native alert with an editable name field" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        assert WORKSPACE_TAG_SAVE_LAYOUT == 1012
+        assert WORKSPACE_TAG_RESTORE_LAYOUT == 1013
+        assert WORKSPACE_TAG_CLOSE_DETACHED == 1014
+        assert WORKSPACE_TAG_RESET_RATIO == 1015
+        assert WORKSPACE_TAG_CYCLE_LAYOUT == 1016
+        assert WORKSPACE_TAG_CYCLE_REFERENCE == 1017
+        let (dialog, field) = workspace_save_alert("Review")
+        assert read_string(get(dialog, c"messageText")) == "Save Workspace"
+        assert get(dialog, c"accessoryView") == field
+        assert read_string(get(field, c"stringValue")) == "Review"
+        assert read_string(get(field, c"placeholderString")) == "Workspace name"
+        let buttons = get(dialog, c"buttons")
+        assert get(buttons, c"count") == 2
+        assert read_string(get(Mac.one(buttons, Mac.sel(c"objectAtIndex:"), 0u64), c"title")) == "Save"
+        assert read_string(get(Mac.one(buttons, Mac.sel(c"objectAtIndex:"), 1u64), c"title")) == "Cancel"
+        let (dialog_empty, field_empty) = workspace_save_alert("")
+        assert read_string(get(field_empty, c"stringValue")) == "Default"
+        let _ = dialog_empty
+    }
+}
+
+test "broken references never display the active buffer under another name" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d = build_desk()
+        defer wstest_close(mut d)
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        wstest_fixture(mut d,mut s,"pad.json",["Beta"])
+        std.sys.write_text(buffer_path(d.base,"Beta"),"broken")?
+        workspace_open_split(mut d,mut s,WS_RIGHT)
+        assert d.workspace.secondary == "Beta"
+        let text = read_string(get(d.workspace.side_text,c"string"))
+        assert text.contains("could not be opened") && !text.contains("Scratchpad content")
+        std.sys.write_text(buffer_path(d.base,"Beta"),std.json.encode(wstest_note("repaired")))?
+        workspace_refresh(mut d,mut s)
+        assert read_string(get(d.workspace.side_text,c"string")).contains("repaired")
+    }
+}

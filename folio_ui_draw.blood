@@ -1,0 +1,1139 @@
+namespace scratch
+
+// Native renderer for Folio components.
+//
+// Layout is a handful of linear passes over the flattened tree, never a
+// recursion, so deep or hostile trees cost O(nodes):
+//   style/colour (down) -> intrinsic width (up) -> width (down)
+//   -> height (up) -> position (down) -> paint (document order)
+//
+// A placed element (`at`, or anything on a canvas) is a pin: it has a width and
+// a height like the rest, but its parent makes no room for it. Shapes skip the
+// box passes and get their outline during the position pass, when the canvas
+// size is final. folio_graphics*.blood holds their geometry and paint.
+//
+// Text conventions: a metric takes "value\ncaption" or "caption\nvalue";
+// slider and progress text is their label; an empty input shows its action
+// label as a placeholder; text on a container is a small heading.
+
+const FUD_MAX_NODES:u64 = 512
+const FUD_MAX_TEXT:u64 = 4000
+/// Points squared. At 2x this bounds one backing store to about 64 MB.
+const FUD_MAX_AREA:f64 = 4000000.0
+const FUD_MAX_HEIGHT:f64 = 8000.0
+
+@derive(Copy, Eq)
+priv enum FudKind { Stack, Row, Grid, Card, Text, Title, Caption, Metric, Button, Toggle, Input, Slider, Progress, Divider, Spacer, Badge, Layers, Canvas, Plot, Group, Shape, Label, Axis, Point }
+@derive(Copy, Eq)
+priv enum FudAlign { Unset, Start, Center, End, Stretch }
+@derive(Copy, Eq)
+priv enum FudInk { Unset, Clear, Hex { rgb:u64 }, Accent, Muted, Surface, Text, Positive, Paper, Hue { hue:FgHue } }
+
+/// Negative numbers mean "not given".
+@derive(Copy)
+priv struct FudStyle {
+    gap:f64 = -1.0
+    pad:f64 = -1.0
+    radius:f64 = -1.0
+    size:f64 = -1.0
+    weight:f64 = -1.0
+    columns:f64 = -1.0
+    min:f64 = -1.0
+    width:f64 = -1.0
+    height:f64 = -1.0
+    grow:f64 = -1.0
+    value:f64 = -1.0
+    bg:FudInk = .Unset
+    color:FudInk = .Unset
+    border:FudInk = .Unset
+    align:FudAlign = .Unset
+    bg_a:f64 = 1.0
+    color_a:f64 = 1.0
+    border_a:f64 = 1.0
+    opacity:f64 = 1.0
+    // Part of the parent's width, 0 to 1.
+    wide:f64 = -1.0
+    max:f64 = -1.0
+    aspect:f64 = -1.0
+    above:f64 = -1.0
+    below:f64 = -1.0
+    collapse:f64 = -1.0
+    tracking:f64 = 0.0
+    at:FgSpot = .Unset
+    anchor:FgSpot = .Unset
+    // 1 light, 2 dark
+    theme:u8 = 0
+    ink:Option<u64> = .None
+    paper:Option<u64> = .None
+    accent:Option<u64> = .None
+    positive:Option<u64> = .None
+    font:FudFont = .Unset
+}
+
+@derive(Copy, Eq)
+priv enum FudFont { Unset, Sans, Serif, Rounded, Mono }
+/// The parts of type beyond size, weight and colour.
+@derive(Copy)
+priv struct FudType { font:FudFont = .Sans, tracking:f64 = 0.0, fade:f64 = 1.0 }
+
+@derive(Copy)
+priv struct FudTheme { ink:u64, paper:u64, accent:u64, positive:u64 }
+
+priv struct FudBox {
+    diagram:bool = false
+    resting:Option<Rect> = .None
+    kind:FudKind = .Text
+    style:FudStyle
+    parent:u64 = 0
+    hidden:bool = false
+    // Children in the flow, and children placed on top of it.
+    kids:Vec<u64> = []
+    pins:Vec<u64> = []
+    pinned:bool = false
+    // Collapsed: children ignore `at`.
+    loose:bool = false
+    // The canvas this is drawn on, or MAX.
+    canvas:u64 = std.u64.MAX
+    t:FudTheme = FudTheme { ink:0, paper:0xFFFFFF, accent:0, positive:0 }
+    type:FudType = FudType {}
+    fill_a:f64 = 1.0
+    stroke_a:f64 = 1.0
+    gradient:Option<FgGradient> = .None
+    shadow:Option<FgShadow> = .None
+    // Ground left by a full-size backdrop for the layers in front.
+    behind:Option<u64> = .None
+    spec:FgSpec = FgSpec {}
+    shape:FgShape = FgShape {}
+    // Drawing units to page points, for what is inside.
+    m:FgMat = FgMat {}
+    // Where shapes may draw: the plot area, or the whole canvas.
+    clip:Rect = Rect { x:0.0, y:0.0, w:0.0, h:0.0 }
+    // Resolved paint. `ground` is the opaque colour behind this box's content.
+    ground:u64 = 0
+    // The opaque colour this box itself is painted on.
+    under:u64 = 0
+    fill:Option<u64> = .None
+    stroke:Option<u64> = .None
+    fg:u64 = 0
+    align:FudAlign = .Start
+    // Autoreleased attributed strings, alive for one render.
+    label:u64 = 0
+    extra:u64 = 0
+    label_h:f64 = 0.0
+    metric_width:f64 = 0.0
+    metric_scale:f64 = 1.0
+    extra_h:f64 = 0.0
+    px:f64 = 0.0
+    py:f64 = 0.0
+    gap:f64 = 0.0
+    // Natural width, and the width below which a row should wrap instead.
+    natural:f64 = 0.0
+    need:f64 = 0.0
+    line:u64 = 0
+    x:f64 = 0.0
+    y:f64 = 0.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+}
+
+priv fn fud_kind(kind:str, leaf:bool)->FudKind {
+    match kind {
+        "stack" => .Stack, "row" => .Row, "grid" => .Grid, "card" => .Card,
+        "text" => .Text, "title" => .Title, "caption" => .Caption, "metric" => .Metric,
+        "button" => .Button, "toggle" => .Toggle, "input" => .Input, "slider" => .Slider,
+        "progress" => .Progress, "divider" => .Divider, "spacer" => .Spacer, "badge" => .Badge,
+        "layers" => .Layers, "canvas" => .Canvas, "plot" => .Plot, "group" => .Group,
+        "line" | "circle" | "rect" | "arc" | "dot" | "path" => .Shape,
+        "label" => .Label, "axis" => .Axis, "point" => .Point,
+        _ => if leaf { .Text } else { .Stack },
+    }
+}
+priv fn fud_container(k:FudKind)->bool { k is .Stack | .Row | .Grid | .Card | .Layers | .Canvas | .Plot }
+priv fn fud_surface(k:FudKind)->bool { k is .Canvas | .Plot }
+/// Drawn with units instead of laid out.
+priv fn fud_graphic(k:FudKind)->bool { k is .Group | .Shape | .Label | .Axis | .Point }
+priv fn fud_holds(k:FudKind)->bool { fud_container(k) || k is .Group | .Shape }
+priv fn fud_prose(k:FudKind)->bool { k is .Text | .Title | .Caption | .Metric }
+
+priv fn fud_number(text:str, low:f64, high:f64)->f64 {
+    let raw = if text.ends_with("px") { text[0..text.len() - 2].clone() } else { text.clone() }
+    let n = std.num.parse_f64(raw) ?? -1.0
+    // Also rejects NaN, which compares false with everything.
+    if !(n >= 0.0) { return -1.0 }
+    std.num.clamp(n, low, high)
+}
+
+priv fn fud_ink(text:str)->FudInk {
+    match text {
+        "accent" => { return .Accent }
+        "muted" => { return .Muted }
+        "surface" => { return .Surface }
+        "text" => { return .Text }
+        "positive" => { return .Positive }
+        "paper" => { return .Paper }
+        "none" | "clear" | "transparent" => { return .Clear }
+        _ => { if fg_hue(text) is .Some(hue) { return .Hue(hue) } }
+    }
+    let n = text.len()
+    if !text.starts_with("#") || (n != 4 && n != 7) { return .Unset }
+    let rgb:u64 = 0
+    for i in 1..n {
+        let c = text.byte(i).to_u64()
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 }
+            else if c >= 65 && c <= 70 { c - 55 } else { return .Unset }
+        rgb = if n == 4 { rgb * 256 + d * 17 } else { rgb * 16 + d }
+    }
+    .Hex(rgb)
+}
+
+priv fn fud_hex(text:str)->Option<u64> { if fud_ink(text) is .Hex { rgb } { .Some(rgb) } else { .None } }
+
+priv fn fud_weight(text:str)->f64 {
+    match text {
+        "light" => 300.0, "regular" | "normal" => 400.0, "medium" => 500.0,
+        "semibold" => 600.0, "bold" => 700.0, "heavy" => 800.0,
+        _ => fud_number(text, 100.0, 900.0),
+    }
+}
+
+priv fn fud_style(source:str)->FudStyle {
+    let s = FudStyle {}
+    for part in source.split(" ") {
+        let at = part.find("=") ?? 0
+        if at == 0 { continue }
+        let key = part[0..at]
+        let v = part[at + 1..part.len()]
+        match key {
+            "gap" => { s.gap = fud_number(v, 0.0, 96.0) }
+            "pad" => { s.pad = fud_number(v, 0.0, 96.0) }
+            "radius" => { s.radius = fud_number(v, 0.0, 999.0) }
+            "size" => { s.size = fud_number(v, 8.0, 96.0) }
+            "weight" => { s.weight = fud_weight(v) }
+            "columns" => { s.columns = fud_number(v, 1.0, 12.0).floor() }
+            "min" => { s.min = fud_number(v, 0.0, 1600.0) }
+            "width" => {
+                if v.ends_with("%") { let n = fud_number(v[0..v.len() - 1], 1.0, 100.0); if n > 0.0 { s.wide = n / 100.0 } }
+                else { s.width = fud_number(v, 0.0, 1600.0) }
+            }
+            "height" => { s.height = fud_number(v, 0.0, 2000.0) }
+            "grow" => { s.grow = fud_number(v, 0.0, 100.0) }
+            "value" => { s.value = fud_number(v, 0.0, 1.0) }
+            "bg" => { let (c, a) = fg_ink(v); s.bg = c; s.bg_a = a }
+            "color" => { let (c, a) = fg_ink(v); s.color = c; s.color_a = a }
+            "border" => { let (c, a) = fg_ink(v); s.border = c; s.border_a = a }
+            "align" => {
+                s.align = match v {
+                    "start" | "left" | "top" => .Start, "center" | "middle" => .Center,
+                    "end" | "right" | "bottom" => .End, "stretch" => .Stretch, _ => .Unset,
+                }
+            }
+            "opacity" => { let n = fud_number(v, 0.0, 1.0); if n >= 0.0 { s.opacity = n } }
+            "max" => { s.max = fud_number(v, 0.0, 1600.0) }
+            "aspect" => { s.aspect = fud_number(v, 0.1, 20.0) }
+            "above" => { s.above = fud_number(v, 0.0, 1600.0) }
+            "below" => { s.below = fud_number(v, 0.0, 1600.0) }
+            "collapse" => { s.collapse = fud_number(v, 0.0, 1600.0) }
+            "tracking" => { s.tracking = std.num.clamp(fg_float(v) ?? 0.0, -4.0, 20.0) }
+            "at" => { s.at = fg_spot(v) }
+            "anchor" => { s.anchor = fg_spot(v) }
+            "theme" => { s.theme = if v == "light" { 1 } else if v == "dark" { 2 } else { 0 } }
+            "ink" => { s.ink = fud_hex(v) }
+            "paper" => { s.paper = fud_hex(v) }
+            "accent" => { s.accent = fud_hex(v) }
+            "positive" => { s.positive = fud_hex(v) }
+            "font" => {
+                s.font = match v { "sans" => .Sans, "serif" => .Serif, "rounded" => .Rounded, "mono" => .Mono, _ => .Unset }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+// Colour arithmetic on 0xRRGGBB.
+
+priv fn fud_channel(c:u64, shift:u64)->f64 { ((c >> shift) & 255).to_f64() }
+priv fn fud_mix(a:u64, b:u64, t:f64)->u64 {
+    let out:u64 = 0
+    for shift in [16u64, 8, 0] {
+        let v = fud_channel(a, shift) * (1.0 - t) + fud_channel(b, shift) * t
+        out = out * 256 + (v + 0.5).floor().to_u64()
+    }
+    out
+}
+priv fn fud_luminance(c:u64)->f64 {
+    0.2126 * folio_linear(c >> 16) + 0.7152 * folio_linear(c >> 8) + 0.0722 * folio_linear(c)
+}
+priv fn fud_contrast(a:u64, b:u64)->f64 {
+    let x = fud_luminance(a)
+    let y = fud_luminance(b)
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+priv fn fud_dark(ground:u64)->bool { fud_contrast(0xFFFFFF, ground) > fud_contrast(0x17181C, ground) }
+/// The theme's ink if it reads on this ground, otherwise near-black or white.
+priv fn fud_ink_on(t:FudTheme, ground:u64)->u64 {
+    if fud_contrast(t.ink, ground) >= 4.5 { return t.ink }
+    if fud_contrast(0xFFFFFF, ground) >= 4.5 { 0xFFFFFF } else if fud_contrast(0x17181C, ground) >= 4.5 { 0x17181C } else { 0 }
+}
+/// Resolve a foreground against the colour behind it. Unreadable choices
+/// fall back to ink, so a light-mode hex survives in dark mode.
+priv fn fud_fore(t:FudTheme, want:FudInk, ground:u64)->u64 {
+    let ink = fud_ink_on(t, ground)
+    let c = match want {
+        .Hex { rgb } => rgb, .Accent => t.accent, .Positive => t.positive, .Paper => t.paper,
+        .Hue { hue } => fg_hue_rgb(hue, fud_dark(ground)),
+        .Muted => {
+            // Saturated fills leave less room to fade.
+            let soft = fud_mix(ink, ground, 0.36)
+            soft
+        }
+        .Surface => fud_mix(ground, ink, 0.05),
+        .Unset | .Clear | .Text => ink,
+    }
+    folio_readable(c,ground,ink)
+}
+priv fn fud_back(t:FudTheme, want:FudInk, ground:u64)->Option<u64> {
+    let ink = fud_ink_on(t, ground)
+    match want {
+        .Unset | .Clear => .None, .Hex { rgb } => .Some(rgb),
+        .Accent => .Some(t.accent), .Positive => .Some(t.positive), .Text => .Some(ink), .Paper => .Some(t.paper),
+        .Hue { hue } => .Some(fg_hue_rgb(hue, fud_dark(ground))),
+        .Muted => .Some(fud_mix(ground, ink, 0.12)), .Surface => .Some(fud_mix(ground, ink, 0.045)),
+    }
+}
+
+priv fn fud_rgb_of(color:u64, fallback:u64)->u64 needs { Mac } {
+    let c = Mac.one(color, Mac.sel(c"colorUsingColorSpace:"), get(Mac.cls(c"NSColorSpace"), c"sRGBColorSpace"))
+    if c == 0 { return fallback }
+    let part = 0u64
+    for v in [Mac.float_value(c, Mac.sel(c"redComponent")), Mac.float_value(c, Mac.sel(c"greenComponent")), Mac.float_value(c, Mac.sel(c"blueComponent"))] {
+        part = part * 256 + (std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).floor().to_u64()
+    }
+    part
+}
+priv fn fud_theme(night:bool)->FudTheme needs { Mac } {
+    let ink = if night { 0xF1F2F5u64 } else { 0x1F2128 }
+    let paper = if night { 0x191A1Fu64 } else { 0xFEFDFB }
+    FudTheme {
+        ink: fud_rgb_of(themed(T_TEXT, ink), ink), paper: fud_rgb_of(themed(T_PAPER, paper), paper),
+        accent: fud_rgb_of(accent(night), 0xBB392E), positive: fud_rgb_of(ins_positive(night), 0x176E58),
+    }
+}
+
+/// A box's own colours: its parent's, then a fixed light or dark set, then single keys.
+priv fn fud_scope(t:FudTheme, s:FudStyle, night:bool)->FudTheme {
+    let out = t
+    if s.theme == 1 && (night || fud_dark(t.paper)) { out = FudTheme { ink:0x1F2128, paper:0xFEFDFB, accent:0xBB392E, positive:0x176E58 } }
+    if s.theme == 2 && (!night || !fud_dark(t.paper)) { out = FudTheme { ink:0xF1F2F5, paper:0x191A1F, accent:0xFF8F80, positive:0x87DCC0 } }
+    if s.paper is .Some(c) { out.paper = c }
+    if s.ink is .Some(c) { out.ink = c } else if s.paper.is_some() { out.ink = fud_ink_on(out, out.paper) }
+    if s.accent is .Some(c) { out.accent = c }
+    if s.positive is .Some(c) { out.positive = c }
+    out
+}
+
+// Text.
+
+priv fn fud_rgb(color:u64, alpha:f64)->u64 needs { Mac } { if alpha >= 1.0 { rgb(color) } else { tint(rgb(color), std.num.max(0.0, alpha)) } }
+priv fn fud_font(size:f64, weight:f64, face:FudFont)->u64 needs { Mac } {
+    let plain = Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"monospacedDigitSystemFontOfSize:weight:"), size, weight)
+    if face is .Unset | .Sans { return plain }
+    let design = match face { .Serif => "NSCTFontUIFontDesignSerif", .Rounded => "NSCTFontUIFontDesignRounded", _ => "NSCTFontUIFontDesignMonospaced" }
+    let shape = Mac.one(get(plain, c"fontDescriptor"), Mac.sel(c"fontDescriptorWithDesign:"), ns(design))
+    if shape == 0 { return plain }
+    // `blend` is the binding with one float and one object, whatever its name.
+    let font = Mac.blend(Mac.cls(c"NSFont"), Mac.sel(c"fontWithDescriptor:size:"), size, shape)
+    if font == 0 { plain } else { font }
+}
+
+priv fn fud_attributed(text:str, size:f64, weight:f64, color:u64, align:FudAlign, single:bool, kind:FudType)->u64 needs { Mac } {
+    let value = text.trim()
+    if value.is_empty() { return 0 }
+    if value.len() > FUD_MAX_TEXT { value = "${value[0..value.floor_char_boundary(FUD_MAX_TEXT)]}…" }
+    let w = if weight >= 850.0 { 0.62 } else if weight >= 750.0 { 0.56 } else if weight >= 650.0 { 0.4 }
+        else if weight >= 550.0 { 0.3 } else if weight >= 450.0 { 0.23 } else if weight >= 350.0 { 0.0 } else { -0.4 }
+    let attrs = make(c"NSMutableDictionary")
+    let para = make(c"NSMutableParagraphStyle")
+    // Apple silicon uses the iOS order: left, centre, right.
+    set(para, c"setAlignment:", if align is .Center { 1 } else if align is .End { 2 } else { 0 })
+    set(para, c"setLineBreakMode:", if single { 4 } else { 0 })
+    if !single && size < 18.0 { Mac.scalar(para, Mac.sel(c"setLineSpacing:"), (size * 0.16).floor()) }
+    let put = Mac.sel(c"setObject:forKey:")
+    // Digits share a width, so values do not jitter when a control changes.
+    Mac.two(attrs, put, fud_font(size, w, kind.font), ns("NSFont"))
+    Mac.two(attrs, put, fud_rgb(color, kind.fade), ns("NSColor"))
+    if kind.tracking != 0.0 { Mac.two(attrs, put, Mac.number(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithDouble:"), kind.tracking), ns("NSKern")) }
+    Mac.two(attrs, put, para, ns("NSParagraphStyle"))
+    let alloc = get(Mac.cls(c"NSAttributedString"), c"alloc")
+    get(Mac.pair(alloc, Mac.sel(c"initWithString:attributes:"), ns(value), attrs), c"autorelease")
+}
+priv fn fud_measure(text:u64, width:f64)->Size needs { Mac } {
+    if text == 0 { return Size { w:0.0, h:0.0 } }
+    // NSSize then options: the two trailing floating registers are ignored.
+    let r = Mac.local(text, Mac.sel(c"boundingRectWithSize:options:"), std.num.max(1.0, width), 100000.0, 0.0, 0.0, 1)
+    Size { w:r.w.ceil() + 1.0, h:r.h.ceil() }
+}
+
+priv fn fud_shrunk(text:u64, scale:f64)->u64 needs { Mac } {
+    fud_font_scale(text, scale, false)
+}
+
+priv fn fud_font_scale(text:u64, scale:f64, diagram:bool)->u64 needs { Mac } {
+    if text==0 || get(text,c"length")==0 || scale==1.0 { return text }
+    let copy = get(get(text, c"mutableCopy"), c"autorelease")
+    let font = Mac.three(copy, Mac.sel(c"attribute:atIndex:effectiveRange:"), ns("NSFont"), 0, 0)
+    let size = Mac.float_value(font, Mac.sel(c"pointSize"))
+    let small = Mac.number(font, Mac.sel(c"fontWithSize:"), if diagram { std.num.max(3.0f64,size*scale) } else { std.num.max(10.0f64,(size*scale).floor()) })
+    Mac.attribute(copy, Mac.sel(c"addAttribute:value:range:"), ns("NSFont"), small, 0, get(copy, c"length"))
+    copy
+}
+
+// Layout.
+
+priv fn fud_defaults(k:FudKind)->(f64, f64) {
+    match k {
+        .Title => (22.0, 600.0), .Caption => (12.0, 400.0), .Metric => (27.0, 600.0),
+        .Button => (13.0, 500.0), .Badge => (11.0, 600.0),
+        .Toggle | .Input | .Slider | .Progress => (13.0, 400.0),
+        .Stack | .Row | .Grid | .Card | .Layers | .Canvas | .Plot => (13.0, 600.0),
+        .Label => (12.0, 500.0), .Axis => (11.0, 500.0),
+        .Text | .Divider | .Spacer | .Group | .Shape | .Point => (14.0, 400.0),
+    }
+}
+/// Horizontal and vertical padding.
+priv fn fud_padding(k:FudKind, s:FudStyle)->(f64, f64) {
+    if fud_graphic(k) { return (0.0, 0.0) }
+    if s.pad >= 0.0 && fud_container(k) { return (s.pad, s.pad) }
+    if s.pad >= 0.0 { return (s.pad, (s.pad * 0.6).floor()) }
+    match k {
+        .Card => (16.0, 16.0), .Button => (13.0, 6.0), .Input => (10.0, 7.0), .Badge => (8.0, 3.0),
+        .Stack | .Row | .Grid => if s.bg is .Unset | .Clear { (0.0, 0.0) } else { (14.0, 14.0) },
+        .Text | .Title | .Caption | .Metric => if s.bg is .Unset | .Clear { (0.0, 0.0) } else { (10.0, 6.0) },
+        .Toggle | .Slider | .Progress | .Divider | .Spacer | .Layers | .Canvas | .Plot | .Group | .Shape | .Label | .Axis | .Point => (0.0, 0.0),
+    }
+}
+priv fn fud_has_digit(text:str)->bool {
+    for i in 0..text.len() { if text.byte(i) >= 48 && text.byte(i) <= 57 { return true } }
+    false
+}
+
+priv fn fud_build(component:FolioComponent, width:f64, t:FudTheme, night:bool)->Vec<FudBox> needs { Mac } {
+    let boxes:Vec<FudBox> = []
+    let count = std.num.min(component.nodes.len(), FUD_MAX_NODES)
+    let leaf:Vec<bool> = []
+    for i in 0..count { leaf.push(true) }
+    for i in 1..count {
+        let p = component.nodes[i].parent
+        if p < i { leaf[p] = false } else { leaf[0] = false }
+    }
+    for i in 0..count {
+        let node = component.nodes[i]
+        let style = fud_style(node.style)
+        if node.kind == "button" && style.bg is .Unset {
+            // State is explicit. An out-of-range stepper also lacks an action.
+            style.bg = if style.value == 1.0 { .Accent } else { .Surface }
+        }
+        let kind = if i == 0 && !(node.kind == "card" || node.kind == "row" || node.kind == "grid") { FudKind.Stack } else { fud_kind(node.kind, leaf[i]) }
+        if style.collapse >= 0.0 && width < style.collapse && kind is .Layers | .Row | .Grid { kind = .Stack }
+        let b = FudBox { kind, style, t }
+        b.diagram = kind is .Canvas && node.style.contains(" diagram=1")
+        if b.diagram && node.style.contains(" camera=") {
+            let at=node.style.find(" camera=") ?? 0
+            let v=fg_floats(mer_first_word(node.style[at+8..]))
+            if v.len()==4 && v[2]>0.0 && v[3]>0.0 { b.resting=.Some(Rect {x:v[0],y:v[1],w:v[2],h:v[3]}) }
+        }
+        b.loose = style.collapse >= 0.0 && width < style.collapse
+        let ground = t.paper
+        let inherited:FudAlign = .Start
+        if i > 0 {
+            // A malformed parent attaches to the root. A child of a leaf has no place to go.
+            b.parent = if node.parent < i { node.parent } else { 0 }
+            let p = b.parent
+            b.hidden = boxes[p].hidden || !fud_holds(boxes[p].kind)
+            b.canvas = if fud_surface(boxes[p].kind) { p } else if fud_graphic(boxes[p].kind) { boxes[p].canvas } else { std.u64.MAX }
+            b.t = boxes[p].t
+            b.type = FudType { tracking:0.0, ..boxes[p].type }
+            ground = boxes[p].behind ?? boxes[p].ground
+            if !(boxes[p].kind is .Row) { inherited = boxes[p].align }
+        }
+        if style.above >= 0.0 && width < style.above || style.below >= 0.0 && width >= style.below { b.hidden = true }
+        if fud_graphic(kind) && b.canvas == std.u64.MAX { b.hidden = true }
+        if b.canvas != std.u64.MAX || fud_surface(kind) || !(style.at is .Unset) { b.spec = fg_spec(node.kind, node.style) }
+        b.type.fade *= style.opacity
+        b.type.tracking = style.tracking
+        if !(style.font is .Unset) { b.type.font = style.font }
+        b.t = fud_scope(b.t, style, night)
+        if fud_container(kind) && style.bg is .Unset && (style.theme != 0 || style.paper.is_some()) && !node.style.contains("gradient=") { b.style.bg = .Paper }
+        for part in node.style.split(" ") {
+            if part.starts_with("gradient=") { b.gradient = fg_gradient(part[9..part.len()]) }
+            if part.starts_with("shadow=") { b.shadow = fg_shadow(part[7..part.len()]) }
+        }
+        if i > 0 && !b.hidden {
+            let p = b.parent
+            if kind is .Point {
+                if boxes[p].spec.kind is .Path { boxes[p].spec.points.push(b.spec.x); boxes[p].spec.points.push(b.spec.y) }
+                b.hidden = true
+            } else if kind is .Axis {
+                if boxes[p].kind is .Plot { boxes[p].kids.push(i) } else { b.hidden = true }
+            } else if !fud_graphic(kind) {
+                if b.canvas != std.u64.MAX { b.pinned = true; boxes[b.canvas].pins.push(i) }
+                else if !(style.at is .Unset) && !boxes[p].loose { b.pinned = true; boxes[p].pins.push(i) }
+                else { boxes[p].kids.push(i) }
+            }
+        }
+        b.align = if !(style.align is .Unset) { style.align } else if kind is .Row { .Unset } else { inherited }
+        b.under = ground
+        if style.at is .Fill && b.pinned && style.radius < 0.0 { b.style.radius = boxes[b.parent].style.radius }
+        fud_paint(mut b, b.t, ground)
+        if !b.hidden { fud_text(mut b, node, b.t, width) }
+        if i > 0 && !b.hidden && boxes[b.parent].kind is .Layers && fud_container(kind) && (!b.pinned || style.at is .Fill) && b.ground != ground { boxes[b.parent].behind = .Some(b.ground) }
+        boxes.push(move b)
+    }
+    boxes
+}
+
+priv fn fud_paint(mut b:FudBox, t:FudTheme, ground:u64) {
+    let s = b.style
+    if fud_graphic(b.kind) {
+        b.ground = ground
+        b.fg = if s.color is .Hex { rgb } { rgb } else { fud_fore(t, if s.color is .Unset && b.kind is .Axis { .Muted } else { s.color }, ground) }
+        if s.color_a < 1.0 { b.fg = fud_mix(ground, b.fg, s.color_a) }
+        return
+    }
+    let bg:FudInk = if !(s.bg is .Unset) { s.bg } else if b.kind is .Card { .Surface } else if b.kind is .Button { .Accent } else { .Unset }
+    b.fill = fud_back(t, bg, ground)
+    let ink = fud_ink_on(t, ground)
+    if b.kind is .Badge && s.bg is .Unset {
+        b.fill = .Some(fud_mix(ground, fud_fore(t, if s.color is .Unset { .Accent } else { s.color }, ground), 0.14))
+    }
+    if b.kind is .Input && s.bg is .Unset { b.fill = .Some(if ink == t.ink { t.paper } else { fud_mix(ground, ink, 0.08) }) }
+    if !(s.bg is .Unset) { b.fill_a = s.bg_a }
+    b.ground = if b.fill is .Some(c) { fud_mix(ground, c, b.fill_a) } else { ground }
+    if b.gradient is .Some(g) { b.fill = .None; b.ground = fg_gradient_ground(g, t, ground) }
+    if s.border is .Unset {
+        if b.kind is .Input { b.stroke = .Some(fud_mix(ground, ink, 0.19)) }
+        // Neutral surfaces need an edge; a saturated fill already has one.
+        else if (b.kind is .Card | .Button) && (bg is .Surface | .Clear) { b.stroke = .Some(fud_mix(ground, ink, if b.kind is .Card { 0.10 } else { 0.15 })) }
+    } else if s.border is .Surface | .Muted { b.stroke = .Some(fud_mix(ground, ink, 0.14)) }
+    else { b.stroke = fud_back(t, s.border, ground) }
+    if !(s.border is .Unset) { b.stroke_a = s.border_a }
+    let want:FudInk = if !(s.color is .Unset) { s.color } else if b.kind is .Caption { .Muted } else if b.kind is .Badge { .Accent } else { .Text }
+    // On these, colour belongs to the control and the label stays ink.
+    if b.kind is .Toggle | .Slider | .Progress { want = .Text }
+    b.fg = fud_fore(t, want, b.ground)
+    if s.color_a < 1.0 && want == s.color { b.fg = fud_mix(b.ground, b.fg, s.color_a) }
+}
+
+priv fn fud_text(mut b:FudBox, node:FolioNode, t:FudTheme, width:f64) needs { Mac } {
+    let (base, heavy) = fud_defaults(b.kind)
+    let size = if b.style.size >= 0.0 && !(b.kind is .Spacer | .Divider) { b.style.size } else { base }
+    // Display sizes scale down with the page.
+    if size > 24.0 { size = std.num.min(size, std.num.max(24.0, (width / 10.0).floor())) }
+    let weight = if b.style.weight >= 0.0 { b.style.weight } else { heavy }
+    let (px, py) = fud_padding(b.kind, b.style)
+    b.px = px
+    b.py = py
+    b.gap = if b.style.gap >= 0.0 { b.style.gap } else if b.kind is .Row { 8.0 } else if b.kind is .Card { 12.0 } else { 10.0 }
+    let muted = fud_fore(t, .Muted, b.ground)
+    match b.kind {
+        .Spacer | .Divider | .Layers | .Canvas | .Plot | .Group | .Shape | .Point => {}
+        .Label => {
+            let (u, _) = fg_spot_at(if b.style.anchor is .Unset { .Center } else { b.style.anchor })
+            let side:FudAlign = if u < 0.25 { .Start } else if u > 0.75 { .End } else { .Center }
+            b.label = fud_attributed(node.text, size, weight, b.fg, side, false, b.type)
+            if b.spec.halo { b.extra = fud_attributed(node.text, size, weight, b.ground, side, false, b.type) }
+        }
+        .Metric => {
+            let text = node.text.trim()
+            let cut = text.find("\n") ?? text.len()
+            let first = text[0..cut]
+            let rest = text[cut..text.len()].trim()
+            if !rest.is_empty() && !fud_has_digit(first) && fud_has_digit(rest) { std.mem.swap(mut first, mut rest) }
+            b.label = fud_attributed(first, size, weight, b.fg, b.align, true, b.type)
+            let tone = if rest.starts_with("+") { fud_fore(t, .Positive, b.ground) } else { muted }
+            b.extra = fud_attributed(rest, 12.0, 500.0, tone, b.align, false, b.type)
+        }
+        .Input => {
+            let hint = if node.action is .Some(a) { a.label.clone() } else { "" }
+            b.label = if node.text.trim().is_empty() { fud_attributed(hint, size, weight, muted, b.align, true, b.type) }
+                else { fud_attributed(node.text, size, weight, b.fg, b.align, true, b.type) }
+        }
+        .Slider | .Progress => {
+            b.label = fud_attributed(node.text, size, weight, b.fg, .Start, true, b.type)
+            let percent = (std.num.max(0.0, b.style.value) * 100.0 + 0.5).floor().to_u64()
+            if b.label != 0 && b.kind is .Progress { b.extra = fud_attributed("$percent%", std.num.max(8.0, size - 1.0), 500.0, muted, .End, true, b.type) }
+        }
+        .Button | .Badge => { b.label = fud_attributed(node.text, size, weight, b.fg, .Center, true, b.type) }
+        .Toggle => { b.label = fud_attributed(node.text, size, weight, b.fg, .Start, false, b.type) }
+        _ => { b.label = fud_attributed(node.text, size, weight, b.fg, b.align, false, b.type) }
+    }
+}
+
+/// Upward pass: natural width and comfortable minimum.
+priv fn fud_intrinsic(mut boxes:Vec<FudBox>, i:u64) needs { Mac } {
+    let kind = boxes[i].kind
+    let s = boxes[i].style
+    let label = fud_measure(boxes[i].label, 100000.0).w
+    if kind is .Metric { boxes[i].metric_width=label }
+    let extra = fud_measure(boxes[i].extra, 100000.0).w
+    let sides = boxes[i].px * 2.0
+    let natural:f64 = 0.0
+    let need:f64 = 0.0
+    if fud_graphic(kind) { return }
+    if fud_surface(kind) { natural = 320.0; need = 160.0 }
+    else if fud_container(kind) {
+        let total = 0.0
+        let widest = label
+        let floor_w = 0.0
+        for k in boxes[i].kids {
+            total += boxes[k].natural
+            widest = std.num.max(widest, boxes[k].natural)
+            // Text wraps; only the pieces that cannot shrink set a floor.
+            floor_w = std.num.max(floor_w, std.num.min(boxes[k].need, 180.0))
+        }
+        let n = boxes[i].kids.len().to_f64()
+        natural = if kind is .Row { std.num.max(label, total + std.num.max(0.0, n - 1.0) * boxes[i].gap) }
+            else if kind is .Grid {
+                let cols = if s.columns > 0.0 { std.num.min(s.columns, std.num.max(1.0, n)) } else { std.num.max(1.0, n) }
+                widest * cols + (cols - 1.0) * boxes[i].gap
+            } else { widest }
+        if kind is .Layers { for k in boxes[i].pins { if !(boxes[k].style.at is .Fill) { natural = std.num.max(natural, boxes[k].natural) } } }
+        natural += sides
+        need = std.num.min(natural, std.num.max(160.0, floor_w + sides))
+    } else {
+        natural = sides + match kind {
+            .Toggle => label + (if label > 0.0 { 10.0 } else { 0.0 }) + 36.0,
+            .Input => std.num.max(200.0, label), .Slider | .Progress => std.num.max(180.0, label + extra + 12.0),
+            .Divider => 1.0, .Spacer => std.num.max(0.0, s.size),
+            _ => std.num.max(label, extra),
+        }
+        need = match kind {
+            .Text | .Title | .Caption => std.num.min(natural, (if s.grow>0.0 {84.0} else {150.0}) + sides),
+            .Toggle => std.num.min(natural, 150.0), .Input | .Slider | .Progress => 120.0,
+            .Metric => std.num.min(natural, sides + std.num.max(label, 90.0)),
+            _ => natural,
+        }
+    }
+    if s.width >= 0.0 { natural = s.width; need = s.width }
+    // On a grid, min is the column minimum.
+    else if s.min >= 0.0 && !(kind is .Grid) { need = std.num.max(need,s.min); natural = std.num.max(natural, need) }
+    if s.max >= 0.0 { natural = std.num.min(natural, s.max); need = std.num.min(need, s.max) }
+    boxes[i].natural = natural
+    boxes[i].need = need
+}
+
+/// Width of a child on the cross axis of a stack, card or grid cell.
+priv fn fud_cross(b:FudBox, room:f64)->f64 {
+    let w = if b.style.wide > 0.0 { room * b.style.wide } else { fud_cross_free(b, room) }
+    if b.style.max >= 0.0 { std.num.min(w, b.style.max) } else { w }
+}
+priv fn fud_cross_free(b:FudBox, room:f64)->f64 {
+    if b.style.width >= 0.0 { return std.num.min(b.style.width, room) }
+    if fud_container(b.kind) || b.kind is .Progress | .Divider | .Spacer || b.align is .Stretch { return room }
+    if fud_prose(b.kind) { return if b.fill is .None && b.stroke is .None { room } else { std.num.min(b.natural, room) } }
+    if b.kind is .Toggle | .Input | .Slider { return room }
+    if b.style.grow > 0.0 { return room }
+    std.num.min(b.natural, room)
+}
+
+priv fn fud_columns(count:u64, wanted:f64, room:f64, min:f64, gap:f64)->u64 {
+    if count == 0 { return 1 }
+    let fit = std.num.max(1.0, ((room + gap) / (min + gap)).floor())
+    let most = if wanted > 0.0 { wanted } else { count.to_f64() }
+    let cols = std.num.min(fit, most).to_u64()
+    if wanted <= 0.0 || fit < wanted {
+        // Prefer 2+2 over 3+1.
+        while cols > 2 && count > cols && count % cols == 1 { cols -= 1 }
+    }
+    cols
+}
+
+/// Downward pass: give every child of `i` a whole-point width and a line.
+priv fn fud_widths(mut boxes:Vec<FudBox>, i:u64) {
+    let room = std.num.max(1.0, boxes[i].w - boxes[i].px * 2.0)
+    let kids = boxes[i].kids.clone()
+    let gap = boxes[i].gap
+    for k in boxes[i].pins.clone() {
+        let b = boxes[k]
+        let w = room
+        if b.style.at is .Fill { w = boxes[i].w }
+        else {
+            // Keep the same margin on the far side.
+            if !(b.style.at is .Unset) && b.style.anchor is .Unset && !b.spec.x_part { w = std.num.max(std.num.min(room, 40.0), room - std.f64.abs(b.spec.x) * 2.0) }
+            let want = if b.style.wide > 0.0 { room * b.style.wide } else if b.style.width >= 0.0 { b.style.width } else { b.natural }
+            if b.style.max >= 0.0 { want = std.num.min(want, b.style.max) }
+            w = std.num.min(w, want.ceil())
+        }
+        boxes[k].w = w
+    }
+    if kids.is_empty() || fud_surface(boxes[i].kind) { return }
+    if boxes[i].kind is .Row { fud_row(mut boxes, kids, room, gap); return }
+    if boxes[i].kind is .Grid {
+        let s = boxes[i].style
+        let cols = fud_columns(kids.len(), s.columns, room, std.num.max(1.0, if s.min >= 0.0 { s.min } else { 150.0 }), gap)
+        let cell = std.num.max(1.0, ((room - gap * (cols - 1).to_f64()) / cols.to_f64()).floor())
+        for n in 0..kids.len() {
+            let k = kids[n]
+            boxes[k].line = n / cols
+            boxes[k].x = (n % cols).to_f64() * (cell + gap)
+            boxes[k].w = fud_cross(boxes[k], cell)
+            boxes[k].x += fud_shift(boxes[k].align, cell - boxes[k].w)
+        }
+        return
+    }
+    for k in kids {
+        boxes[k].w = fud_cross(boxes[k], room).floor()
+        boxes[k].x = fud_shift(boxes[k].align, room - boxes[k].w)
+    }
+}
+priv fn fud_shift(align:FudAlign, slack:f64)->f64 {
+    if align is .Center { (slack * 0.5).floor() } else if align is .End { slack.floor() } else { 0.0 }
+}
+
+/// Flexible row: break into lines by comfortable width, then share each line.
+priv fn fud_row(mut boxes:Vec<FudBox>, kids:Vec<u64>, room:f64, gap:f64) {
+    let springs = false
+    for k in kids {
+        if boxes[k].style.wide <= 0.0 { continue }
+        // Shares count the gap, so two halves fit side by side.
+        let share = std.num.max((room + gap) * boxes[k].style.wide - gap, std.num.min(room, boxes[k].style.min))
+        if boxes[k].style.max >= 0.0 { share = std.num.min(share, boxes[k].style.max) }
+        boxes[k].need = share
+        boxes[k].natural = share
+    }
+    for k in kids { if boxes[k].kind is .Spacer && boxes[k].natural <= 0.0 && boxes[k].style.grow != 0.0 { springs = true } }
+    let whole = gap * (kids.len() - 1).to_f64()
+    for k in kids { whole += std.num.min(boxes[k].need, room) }
+    // When a row has to wrap, a flexible spacer is where it was meant to part.
+    let part = springs && whole > room
+    let start:u64 = 0
+    let line:u64 = 0
+    while start < kids.len() {
+        let end = start
+        let used = 0.0
+        while end < kids.len() {
+            let need = std.num.min(boxes[kids[end]].need, room) + (if end > start { gap } else { 0.0 })
+            if end > start && used + need > room + 0.01 { break }
+            used += need
+            end += 1
+            if part && boxes[kids[end - 1]].kind is .Spacer { break }
+        }
+        let grow:Vec<f64> = []
+        let size:Vec<f64> = []
+        let fixed = gap * (end - start - 1).to_f64()
+        let wish = fixed
+        for n in start..end {
+            let b = boxes[kids[n]]
+            let flexible = fud_container(b.kind) || b.kind is .Input | .Slider | .Progress
+            let g = if b.style.grow >= 0.0 { b.style.grow } else if b.style.width >= 0.0 || b.style.wide > 0.0 { 0.0 }
+                else if b.kind is .Spacer { if b.natural > 0.0 { 0.0 } else { 1.0 } }
+                else if flexible && !springs { 1.0 } else { 0.0 }
+            grow.push(g)
+            let least = std.num.min(b.need, room)
+            let want = if g > 0.0 { least } else { std.num.max(least, std.num.min(b.natural, room)) }
+            size.push(want)
+            wish += want
+        }
+        if wish > room {
+            // Give back only what lies between natural and comfortable width.
+            let slack = 0.0
+            for n in start..end { slack += size[n - start] - std.num.min(boxes[kids[n]].need, room) }
+            let ratio = if slack > 0.0 { std.num.min(1.0, (wish - room) / slack) } else { 0.0 }
+            for n in start..end {
+                let j = n - start
+                size[j] -= (size[j] - std.num.min(boxes[kids[n]].need, room)) * ratio
+            }
+        } else { fud_share(grow, mut size, room - fixed) }
+        for n in start..end { if boxes[kids[n]].style.max >= 0.0 { size[n - start] = std.num.min(size[n - start], boxes[kids[n]].style.max) } }
+        let x = 0.0
+        for n in start..end {
+            let k = kids[n]
+            let next = x + size[n - start]
+            boxes[k].line = line
+            boxes[k].x = x.floor()
+            boxes[k].w = std.num.max(0.0, next.floor() - x.floor())
+            // Nothing is left to divide at the end of a wrapped line.
+            if boxes[k].kind is .Divider && n + 1 == end && end < kids.len() { boxes[k].w = 0.0 }
+            x = next + gap
+        }
+        start = end
+        line += 1
+    }
+}
+
+/// Split `total` between growing items by weight, none below its own minimum.
+priv fn fud_share(grow:Vec<f64>, mut size:Vec<f64>, total:f64) {
+    let open:Vec<bool> = []
+    let free = total
+    let weight = 0.0
+    for n in 0..grow.len() {
+        open.push(grow[n] > 0.0)
+        if grow[n] > 0.0 { weight += grow[n] } else { free -= size[n] }
+    }
+    let changed = weight > 0.0
+    while changed {
+        changed = false
+        for n in 0..grow.len() {
+            if open[n] && size[n] > free * grow[n] / weight + 0.001 {
+                open[n] = false
+                free -= size[n]
+                weight -= grow[n]
+                changed = weight > 0.0
+                break
+            }
+        }
+    }
+    for n in 0..grow.len() { if open[n] { size[n] = free * grow[n] / weight } }
+}
+
+priv fn fud_lines(boxes:Vec<FudBox>, i:u64)->Vec<f64> {
+    let lines:Vec<f64> = []
+    for k in boxes[i].kids {
+        while lines.len() <= boxes[k].line { lines.push(0.0) }
+        let n = boxes[k].line
+        lines[n] = std.num.max(lines[n], boxes[k].h)
+    }
+    lines
+}
+
+/// Upward pass: height for the width already assigned.
+priv fn fud_height(mut boxes:Vec<FudBox>, i:u64) needs { Mac } {
+    let kind = boxes[i].kind
+    let s = boxes[i].style
+    let inner = std.num.max(1.0, boxes[i].w - boxes[i].px * 2.0)
+    if kind is .Metric && boxes[i].label != 0 {
+        let scale=std.num.min(fud_metric_scale(boxes[i]),boxes[i].metric_scale)
+        if scale<1.0 { boxes[i].label=fud_shrunk(boxes[i].label,scale) }
+    }
+    let room = if kind is .Toggle { std.num.max(1.0, inner - 46.0) } else if kind is .Progress && boxes[i].extra!=0 { std.num.max(1.0,inner-fud_measure(boxes[i].extra,100000.0).w-8.0) } else { inner }
+    boxes[i].label_h = fud_measure(boxes[i].label, room).h
+    boxes[i].extra_h = fud_measure(boxes[i].extra, inner).h
+    let label = boxes[i].label_h
+    let extra = boxes[i].extra_h
+    let h:f64 = 0.0
+    if fud_surface(kind) {
+        let view = boxes[i].spec.view
+        h = if s.height >= 0.0 { 0.0 } else if s.aspect > 0.0 { boxes[i].w / s.aspect }
+            else if kind is .Plot { std.num.clamp(boxes[i].w * 0.45, 160.0, 280.0) }
+            else if boxes[i].resting is .Some(r) { inner*r.h/r.w+boxes[i].py*2.0 }
+            else if view.len() == 4 { inner * view[3] / view[2] + boxes[i].py * 2.0 } else { boxes[i].w }
+        boxes[i].h = std.num.max(std.num.min(h, 2000.0), s.height).ceil()
+        return
+    }
+    if kind is .Layers {
+        for k in boxes[i].kids { h = std.num.max(h, boxes[k].h) }
+        for k in boxes[i].pins {
+            if boxes[k].style.at is .Fill { continue }
+            let off = if boxes[k].spec.y_part { 0.0 } else { std.f64.abs(boxes[k].spec.y) }
+            h = std.num.max(h, boxes[k].h + off)
+        }
+        // A lone backdrop decides for itself.
+        if h == 0.0 { for k in boxes[i].pins { h = std.num.max(h, boxes[k].h) } }
+    } else if fud_container(kind) {
+        let n:f64 = 0.0
+        if kind is .Row | .Grid {
+            for line in fud_lines(boxes, i) { h += line; n += 1.0 }
+        } else {
+            for k in boxes[i].kids { h += boxes[k].h; n += 1.0 }
+        }
+        h += std.num.max(0.0, n - 1.0) * boxes[i].gap
+        if label > 0.0 { h += label + (if n > 0.0 { boxes[i].gap } else { 0.0 }) }
+    } else {
+        h = match kind {
+            .Metric => label + extra + (if extra > 0.0 { 4.0 } else { 0.0 }),
+            .Toggle => std.num.max(22.0, label), .Input => std.num.max(16.0, label),
+            .Slider => 20.0 + (if label > 0.0 { label + 4.0 } else { 0.0 }),
+            .Progress => 5.0 + (if label > 0.0 { label + 7.0 } else { 0.0 }),
+            .Divider => 1.0,
+            .Spacer => if boxes[boxes[i].parent].kind is .Row { 0.0 } else if s.size >= 0.0 { s.size } else if s.height >= 0.0 { 0.0 } else { 8.0 },
+            .Button => std.num.max(16.0, label), _ => label,
+        }
+    }
+    h = std.num.max(h + boxes[i].py * 2.0, s.height)
+    if s.aspect > 0.0 && fud_container(kind) { h = std.num.max(h, std.num.min(2000.0, boxes[i].w / s.aspect)) }
+    boxes[i].h = h.ceil()
+}
+
+/// Downward pass: place the children of `i`. Heights may grow to fill a line.
+priv fn fud_place(mut boxes:Vec<FudBox>, i:u64) {
+    if boxes[i].kind is .Layers {
+        let inner = std.num.max(0.0, boxes[i].h - boxes[i].py * 2.0)
+        for k in boxes[i].kids.clone() {
+            boxes[k].x += boxes[i].x + boxes[i].px
+            boxes[k].y = boxes[i].y + boxes[i].py
+            if fud_container(boxes[k].kind) && boxes[k].style.height < 0.0 && boxes[k].style.aspect < 0.0 { boxes[k].h = std.num.max(boxes[k].h, inner) }
+        }
+        return
+    }
+    let kids = boxes[i].kids.clone()
+    if kids.is_empty() { return }
+    let gap = boxes[i].gap
+    let left = boxes[i].x + boxes[i].px
+    let head = if boxes[i].label_h > 0.0 { boxes[i].label_h + gap } else { 0.0 }
+    let y = boxes[i].y + boxes[i].py + head
+    let room = boxes[i].h - boxes[i].py * 2.0 - head
+    if boxes[i].kind is .Row | .Grid {
+        let lines = fud_lines(boxes, i)
+        if lines.len() == 1 { lines[0] = std.num.max(lines[0], room) }
+        let tops:Vec<f64> = []
+        for line in lines { tops.push(y); y += line + gap }
+        let own = if boxes[i].kind is .Row { boxes[i].align } else { FudAlign.Unset }
+        for k in kids {
+            let line = lines[boxes[k].line]
+            let fills = fud_container(boxes[k].kind) || boxes[k].kind is .Divider
+            if (fills && own is .Unset) || own is .Stretch { boxes[k].h = line }
+            let slack = std.num.max(0.0, line - boxes[k].h)
+            let mode = if own is .Unset { if boxes[k].kind is .Metric { FudAlign.Start } else { FudAlign.Center } } else { own }
+            boxes[k].x += left
+            boxes[k].y = tops[boxes[k].line] + fud_shift(mode, slack)
+        }
+        return
+    }
+    let used = gap * (kids.len() - 1).to_f64()
+    let weight = 0.0
+    for k in kids {
+        used += boxes[k].h
+        weight += fud_spring(boxes[k])
+    }
+    // Cards stretched to match a neighbour hand the spare height to spacers.
+    let spare = std.num.max(0.0, room - used)
+    for k in kids {
+        let g = fud_spring(boxes[k])
+        if g > 0.0 { boxes[k].h += (spare * g / weight).floor() }
+        boxes[k].x += left
+        boxes[k].y = y
+        y += boxes[k].h + gap
+    }
+}
+priv fn fud_spring(b:FudBox)->f64 {
+    if b.kind is .Spacer && b.style.size < 0.0 && b.style.height < 0.0 { return if b.style.grow >= 0.0 { b.style.grow } else { 1.0 } }
+    if fud_container(b.kind) { std.num.max(0.0, b.style.grow) } else { 0.0 }
+}
+
+priv fn fud_metric_scale(b:FudBox)->f64 {
+    let room=std.num.max(1.0,b.w-2.0*b.px)
+    if b.metric_width>room { std.num.max(0.4,room/b.metric_width*0.98) } else { 1.0 }
+}
+
+// Keep the values and captions on common baselines inside a grid row.
+// Explicit type sizes remain independent. Reuse the intrinsic text widths.
+priv fn fud_metric_grid(mut boxes:Vec<FudBox>,i:u64) {
+    let group:Vec<u64>=[]
+    let line=0u64
+    let scale=1.0
+    for k in boxes[i].kids.clone() {
+        if boxes[k].line!=line {
+            for j in group { boxes[j].metric_scale=scale }
+            group.clear()
+            line=boxes[k].line
+            scale=1.0
+        }
+        let j=if boxes[k].kind is .Card && boxes[k].kids.len()==1 { boxes[k].kids[0] } else { k }
+        if !(boxes[j].kind is .Metric) || boxes[j].style.size>=0.0 { continue }
+        group.push(j)
+        scale=std.num.min(scale,fud_metric_scale(boxes[j]))
+    }
+    for j in group { boxes[j].metric_scale=scale }
+}
+
+/// Every pass, in order. The root is boxes[0] at the origin.
+priv fn fud_layout(component:FolioComponent, width:f64, t:FudTheme, night:bool)->Vec<FudBox> needs { Mac } {
+    let boxes = fud_build(component, width, t, night)
+    let n = boxes.len()
+    if n == 0 { return boxes }
+    for i in 0..n { if !boxes[n - 1 - i].hidden { fud_intrinsic(mut boxes, n - 1 - i) } }
+    boxes[0].w = width
+    boxes[0].x = 0.0
+    for i in 0..n { if !boxes[i].hidden && !fud_graphic(boxes[i].kind) { fud_widths(mut boxes, i) } }
+    for i in 0..n { if boxes[i].kind is .Grid && !boxes[i].hidden { fud_metric_grid(mut boxes,i) } }
+    for i in 0..n { if !boxes[n - 1 - i].hidden && !fud_graphic(boxes[n - 1 - i].kind) { fud_height(mut boxes, n - 1 - i) } }
+    let ink:u64 = 0
+    for i in 0..n {
+        if boxes[i].hidden { continue }
+        if fud_graphic(boxes[i].kind) { fud_trace(mut boxes, i, mut ink); continue }
+        if boxes[i].pinned { fud_pin(mut boxes, i) }
+        if fud_surface(boxes[i].kind) { fud_canvas(mut boxes, i) } else { fud_place(mut boxes, i) }
+    }
+    boxes
+}
+
+// Paint. Coordinates come in top-left and flip once, here.
+
+priv fn fud_round(x:f64, y:f64, w:f64, h:f64, radius:f64)->u64 needs { Mac } {
+    let r=std.num.clamp(radius,0.0,std.num.min(w,h)*0.5)
+    Mac.rounded_rect(Mac.cls(c"NSBezierPath"),Mac.sel(c"bezierPathWithRoundedRect:xRadius:yRadius:"),x,y,w,h,r,r)
+}
+priv fn fud_fill(x:f64, y:f64, w:f64, h:f64, radius:f64, color:u64) needs { Mac } {
+    if w <= 0.0 || h <= 0.0 { return }
+    call(color, c"setFill")
+    call(fud_round(x, y, w, h, radius), c"fill")
+}
+priv fn fud_draw_text(text:u64, x:f64, y:f64, w:f64, h:f64) needs { Mac } {
+    if text == 0 || w <= 0.0 { return }
+    Mac.draw_attrs(text, Mac.sel(c"drawWithRect:options:"), x, y, w, h, 33)
+}
+priv fn fud_knob(cx:f64, cy:f64, size:f64, fade:f64) needs { Mac } {
+    let r = size * 0.5
+    fud_fill(cx - r - 0.5, cy - r - 1.25, size + 1.0, size + 1.0, r + 0.5, fud_rgb(0, 0.2 * fade))
+    fud_fill(cx - r, cy - r, size, size, r, fud_rgb(0xFFFFFF, fade))
+}
+
+priv fn fud_draw(b:FudBox, canvas:f64) needs { Mac } {
+    let s = b.style
+    let t = b.t
+    let fade = b.type.fade
+    if fade <= 0.0 { return }
+    let bottom = canvas - b.y - b.h
+    let radius = if s.radius >= 0.0 { s.radius } else {
+        match b.kind {
+            .Card | .Stack | .Row | .Grid | .Layers | .Canvas | .Plot => 12.0, .Badge => 999.0, .Text | .Title | .Caption | .Metric => 8.0, _ => 7.0,
+        }
+    }
+    if !(b.kind is .Divider | .Spacer) {
+        if b.w > 0.0 && b.h > 0.0 {
+            let filled = b.fill.is_some() || b.gradient.is_some()
+            if filled && b.shadow is .Some(drop) { fgd_shadow_behind(fud_round(b.x, bottom, b.w, b.h, radius), drop, t, b.under, fade) }
+            if b.gradient is .Some(g) { fgd_gradient(fud_round(b.x, bottom, b.w, b.h, radius), g, t, b.under, fade, false) }
+        }
+        if b.fill is .Some(c) { fud_fill(b.x, bottom, b.w, b.h, radius, fud_rgb(c, b.fill_a * fade)) }
+        if b.stroke is .Some(c) {
+            if b.w > 1.0 && b.h > 1.0 {
+                let path = fud_round(b.x + 0.5, bottom + 0.5, b.w - 1.0, b.h - 1.0, radius - 0.5)
+                Mac.scalar(path, Mac.sel(c"setLineWidth:"), 1.0)
+                call(fud_rgb(c, b.stroke_a * fade), c"setStroke")
+                call(path, c"stroke")
+            }
+        }
+    }
+    let x = b.x + b.px
+    let w = b.w - b.px * 2.0
+    let top = canvas - b.y - b.py
+    let on = if b.kind is .Progress | .Slider | .Toggle {
+        fud_back(t, if s.color is .Unset { .Accent } else { s.color }, b.ground) ?? t.accent
+    } else { t.accent }
+    let track = fud_mix(b.ground, fud_ink_on(t, b.ground), 0.13)
+    let value = std.num.clamp(s.value, 0.0, 1.0)
+    match b.kind {
+        .Spacer => {}
+        .Divider => { fud_fill(b.x, bottom, b.w, b.h, 0.0, fud_rgb(if s.color is .Unset { track } else { b.fg }, fade)) }
+        .Metric => {
+            // Both source orders share a value baseline across a grid.
+            fud_draw_text(b.label, x, top - b.label_h, w, b.label_h)
+            fud_draw_text(b.extra, x, top - b.label_h - 4.0 - b.extra_h, w, b.extra_h)
+        }
+        .Toggle => {
+            let mid = bottom + b.h * 0.5
+            let tx = b.x + b.w - b.px - 36.0
+            let lit = value >= 0.5
+            fud_draw_text(b.label, x, mid - b.label_h * 0.5, w - 46.0, b.label_h)
+            fud_fill(tx, mid - 10.0, 36.0, 20.0, 10.0, fud_rgb(if lit { on } else { fud_mix(b.ground, fud_ink_on(t, b.ground), 0.3) }, fade))
+            fud_knob(tx + (if lit { 26.0 } else { 10.0 }), mid, 16.0, fade)
+        }
+        .Slider | .Progress => {
+            let extra = if b.extra == 0 { 0.0 } else { fud_measure(b.extra, 100000.0).w }
+            fud_draw_text(b.label, x, top - b.label_h, w - extra - (if extra>0.0 {8.0} else {0.0}), b.label_h)
+            fud_draw_text(b.extra, x + w - extra, top - b.label_h + (b.label_h - b.extra_h) * 0.5, extra, b.extra_h)
+            if b.kind is .Progress {
+                let y = bottom + b.py
+                let thick = std.num.min(if s.height > 0.0 { 8.0 } else { 5.0 }, b.h)
+                fud_fill(x, y, w, thick, thick * 0.5, fud_rgb(track, fade))
+                if value > 0.0 { fud_fill(x, y, std.num.min(w, std.num.max(thick, w * value)), thick, thick * 0.5, fud_rgb(on, fade)) }
+            } else {
+                let y = bottom + b.py + 10.0
+                let knob = x + 9.0 + std.num.max(0.0, w - 18.0) * value
+                fud_fill(x, y - 2.0, w, 4.0, 2.0, fud_rgb(track, fade))
+                fud_fill(x, y - 2.0, knob - x, 4.0, 2.0, fud_rgb(on, fade))
+                fud_knob(knob, y, 18.0, fade)
+            }
+        }
+        .Button | .Badge | .Input => { fud_draw_text(b.label, x, bottom + ((b.h - b.label_h) * 0.5).floor(), w, b.label_h) }
+        .Group | .Shape | .Label | .Axis | .Point | .Canvas | .Plot | .Layers => {}
+        _ => {
+            // With nothing behind the words, the shadow is theirs.
+            let glow = b.label != 0 && b.fill.is_none() && b.gradient.is_none() && b.shadow.is_some()
+            if glow { fgd_save(); if b.shadow is .Some(drop) { fgd_shadow_set(drop, t, b.ground, fade) } }
+            fud_draw_text(b.label, x, top - b.label_h, w, b.label_h)
+            if glow { fgd_restore() }
+        }
+    }
+}
+
+/// Draw one component. Returns an autoreleased image exactly `width` points
+/// wide (clamped to 100..1600) and one top-left rectangle per node. Nodes that
+/// are not shown get an empty rectangle. An empty component returns (0, []).
+priv fn folio_ui_draw(component:FolioComponent,width:f64,night:bool)->(u64,Vec<Rect>) needs { Mac } {
+    let rects:Vec<Rect> = []
+    if component.nodes.is_empty() { return (0, rects) }
+    let page = if width >= 100.0 { std.num.min(width, 1600.0) } else { 100.0 }
+    // Strings, colours and paths die here instead of piling up in the event pool.
+    let pool = Mac.pool()
+    let t = fud_theme(night)
+    let count=component.nodes.len()
+    if component.nodes[0].style.contains(" fmpanels=") {
+        for i in 2..count {
+            if component.nodes[i].style.contains(" fmembed=") { count=i; break }
+        }
+    }
+    let boxes = if count==component.nodes.len() { fud_layout(component,page,t,night) }
+        else { fud_layout(fm_panel_slice(component,0,count),page,t,night) }
+    let limit = std.num.min(FUD_MAX_HEIGHT, (FUD_MAX_AREA / page).floor())
+    let height = std.num.clamp(boxes[0].h.ceil(), 1.0, limit)
+    let handles=0u64
+    let clipped=boxes[0].h>height
+    let visible=if clipped {height-32.0} else {height}
+    let image = Mac.rgba(get(Mac.cls(c"NSImage"), c"alloc"), Mac.sel(c"initWithSize:"), page, height, 0.0, 0.0)
+    fud_hits(component,boxes,visible,count,0.0,0.0,1.0,mut rects,mut handles)
+    if image != 0 {
+        call(image, c"lockFocus")
+        for i in 0..boxes.len() {
+            if boxes[i].hidden { continue }
+            if fud_graphic(boxes[i].kind) { fgd_graphic(boxes, i, height) } else if boxes[i].y < visible { fud_draw(boxes[i], height) }
+        }
+        if count<component.nodes.len() && boxes.len()>=2 {
+            fm_panel_draw(component,count,boxes[1],height,visible,night,mut rects,mut handles)
+        }
+        if clipped {
+            fud_fill(0.0,0.0,page,32.0,0.0,rgb(t.paper))
+            let warning=fud_attributed(if page<320.0 { "Preview clipped" } else { "Preview clipped · split into smaller UI sections" },12.0,500.0,t.ink,.Center,true,FudType {})
+            fud_draw_text(warning,0.0,7.0,page,18.0)
+        }
+        call(image, c"unlockFocus")
+    }
+    if image!=0 && handles!=0 { Mac.assoc_set(image,Mac.sel(c"scratchFolioHandles"),handles,1) }
+    Mac.drain(pool)
+    if image != 0 { call(image, c"autorelease") }
+    (image, rects)
+}
+
+priv fn fud_hits(component:FolioComponent,boxes:Vec<FudBox>,visible:f64,count:u64,x:f64,y:f64,scale:f64,mut rects:Vec<Rect>,mut handles:u64) needs { Mac } {
+    let start=rects.len()
+    for i in 0..count {
+        if i >= boxes.len() || boxes[i].hidden || boxes[i].y >= visible { rects.push(Rect { x:0.0, y:0.0, w:0.0, h:0.0 }); continue }
+        let b = boxes[i]
+        let rect = Rect { x:b.x, y:b.y, w:b.w, h:std.num.min(b.h, visible - b.y) }
+        if b.kind is .Plot && component.nodes[i].action.is_some() {
+            rect = Rect { x:b.clip.x, y:b.clip.y, w:b.clip.w, h:std.num.min(b.clip.h, std.num.max(0.0,visible - b.clip.y)) }
+        }
+        if b.spec.kind is .Dot && component.nodes[i].action.is_some() && b.w>0.0 && b.h>0.0 {
+            // Keep the signed data scale and displayed position with this
+            // frame, including inverted axes and transient timeline values.
+            if handles==0 { handles=make(c"NSMutableDictionary") }
+            let map=Mac.rgba(Mac.cls(c"NSValue"),Mac.sel(c"valueWithRect:"),b.m.a*scale,-b.m.d*scale,b.spec.x,b.spec.y)
+            Mac.two(handles,Mac.sel(c"setObject:forKey:"),map,ns("${start+i}"))
+            let pad=std.num.max(0.0,11.0-b.w*0.5)
+            let host=boxes[b.canvas]
+            let x0=std.num.max(host.x,b.x-pad)
+            let y0=std.num.max(host.y,b.y-pad)
+            rect=Rect {x:x0,y:y0,w:std.num.min(host.x+host.w,b.x+b.w+pad)-x0,h:std.num.min(visible,std.num.min(host.y+host.h,b.y+b.h+pad))-y0}
+        }
+        if component.nodes[i].action.is_some() { rect = fud_uncovered(boxes, i, rect) }
+        if start!=0 {
+            if b.kind is .Slider && component.nodes[i].action.is_some() {
+                if handles==0 { handles=make(c"NSMutableDictionary") }
+                Mac.two(handles,Mac.sel(c"setObject:forKey:"),Mac.number(Mac.cls(c"NSNumber"),Mac.sel(c"numberWithDouble:"),scale),ns("${start+i}"))
+            }
+            rect=Rect {x:x+rect.x*scale,y:y+rect.y*scale,w:rect.w*scale,h:rect.h*scale}
+        }
+        rects.push(rect)
+    }
+}

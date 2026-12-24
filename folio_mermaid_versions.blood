@@ -1,0 +1,113 @@
+namespace scratch
+
+priv fn fm_compare_aliases(doc:Document,scope:FolioScope,args:str,mut d:FolioDraft)->str {
+    let split=args.find(" at ") ?? args.len()
+    let names=fg_words(args[0..split].clone())
+    if names.len()!=2 { return "Use ::mermaid diff @before @after" }
+    let ids:Vec<u64>=[]
+    for name in names {
+        if !name.starts_with("@") { return "Expected a named Mermaid block" }
+        let (i,error)=fp_find_block(doc,name[1..])
+        if !error.is_empty() { return error.clone() }
+        if doc.blocks[i].lang!="Mermaid" { return "Expected a Mermaid block named $name" }
+        if doc.blocks[i].text.len()>MER_MAX_SOURCE { return "Diagram exceeds 128 KiB" }
+        ids.push(i)
+    }
+    let before=doc.blocks[ids[0]].text
+    let after=doc.blocks[ids[1]].text
+    if split==args.len() { return fm_publish(fm_diff(before,after),"","",mut d) }
+    let v=fp_eval(doc,scope,args[split+4..].trim(),mut d)
+    let fraction=fg_float(v.text) ?? -1.0
+    if v.kind!="number" || fraction<0.0 || fraction>1.0 { return "Choose a transition position between 0 and 1" }
+    let m=fmsc_morph(before,after)
+    if !m.ok { return "Both diagrams must render to play a transition" }
+    if m.heavy { return "Too many shapes to animate. Omit at to compare static diagrams." }
+    // An authored animation should land on clean frames. The static diff
+    // and the version browser retain the change annotations.
+    m.start.clear()
+    m.finish.clear()
+    let ui=fmsc_frame(m,fraction)
+    let caption="${names[0]} → ${names[1]} · ${(fraction*100.0+0.5).floor().to_u64()}%"
+    fm_publish(FmResult {ui:move ui},"",caption,mut d)
+}
+
+priv fn fm_version_sources(doc:Document,index:u64)->Vec<str> {
+    let b=doc.blocks[index]
+    if b.lang=="Mermaid" && b.text.len()<=MER_MAX_SOURCE { return [b.text.clone()] }
+    let out:Vec<str>=[]
+    if b.lang=="Folio" {
+        let page=folio_page(doc,index)
+        for f in page.figures { if !f.mermaid.is_empty() { out.push(f.mermaid.clone()) } }
+    }
+    out
+}
+
+// Stable block IDs survive moves. Compare resolved values in each revision,
+// never the old page evaluated with today's input tables.
+priv fn fm_version(old:Document,now:Document,bi:u64)->(FmResult,str,str) {
+    if bi>=old.blocks.len() { return (fm_fail("Choose a diagram in the saved version"),"","") }
+    let b=old.blocks[bi]
+    let id=ag_uid(b)
+    let next=std.u64.MAX
+    for i in 0..now.blocks.len() {
+        if !id.is_empty() && ag_uid(now.blocks[i])==id { next=i; break }
+        if id.is_empty() && b.alias.is_some() && b.alias==now.blocks[i].alias { next=i; break }
+    }
+    if next>=now.blocks.len() || now.blocks[next].lang!=b.lang { return (fm_fail("This block has no matching current version"),"","") }
+    let left=fm_version_sources(old,bi)
+    let right=fm_version_sources(now,next)
+    if left.is_empty() || right.is_empty() { return (fm_fail("Both versions need a diagram"),"","") }
+    if left.len()!=right.len() { return (fm_fail("Diagram counts differ. Compare two named blocks instead."),"","") }
+    for i in 0..left.len() {
+        if left[i]==right[i] { continue }
+        let r=fm_diff(left[i],right[i])
+        r.title="Diagram ${i+1} · Saved → Current · ${r.title}"
+        return (move r,left[i].clone(),right[i].clone())
+    }
+    (fm_fail("Diagrams match the saved version"),"","")
+}
+
+test "Folio Mermaid compares resolved diagrams by stable block ID across snapshots" {
+    let old=Document {blocks:[Block {uid:.Some("b_site"),lang:"Folio",text:"::mermaid @site"},Block {uid:.Some("b_graph"),lang:"Mermaid",alias:.Some("site"),text:"flowchart LR\nA-->B"}]}
+    let now=Document {blocks:[old.blocks[1].clone(),old.blocks[0].clone()]}
+    assert !fm_version(old,now,0).0.error.is_empty()
+    now.blocks[0].text.push("\nB-->C")
+    for i in 0..2 {
+        let (r,before,after)=fm_version(old,now,i)
+        assert before==old.blocks[1].text && after==now.blocks[0].text
+        assert r.error.is_empty() && r.ui.nodes.len()>2
+    }
+    now.blocks.push(Block {lang:"Mermaid",alias:.Some("original"),text:old.blocks[1].text.clone()})
+    now.blocks[1].text="::mermaid diff @original @site\nAfter"
+    let page=folio_page(now,1)
+    assert page.diagnostics.is_empty() && page.figures.len()==1 && page.text.contains("After")
+    now.blocks[1].text="::mermaid diff @missing @site"
+    assert !folio_page(now,1).diagnostics.is_empty()
+}
+
+test "Folio Mermaid scrubs a named transition without modifying its sources" {
+    let raw="::data\n::let frame = 35 from 0..100\n::end\n::mermaid diff @a @b at frame / 100"
+    let doc=Document {blocks:[Block {lang:"Folio",text:raw.clone()},Block {lang:"Mermaid",alias:.Some("a"),text:"pie\n\"A\":2\n\"B\":8"},Block {lang:"Mermaid",alias:.Some("b"),text:"pie\n\"A\":7\n\"B\":3"}]}
+    let last=""
+    for value in [0u64,35,58,100] {
+        doc.blocks[0].text=raw.replace("35 from","$value from")
+        let page=folio_page(doc,0)
+        assert page.diagnostics.is_empty() && page.figures.len()==1
+        assert page.figures[0].caption.contains("$value%")
+        let .Some(ui)=page.figures[0].ui else { assert false; return }
+        let ink=std.json.encode(ui)
+        assert last!=ink && ui.nodes.len()>2 && ui.nodes.len()<=FUD_MAX_NODES
+        last=move ink
+    }
+    doc.blocks[0].text=raw.replace("frame / 100","2")
+    let bad=folio_page(doc,0)
+    assert bad.figures.is_empty() && !bad.diagnostics.is_empty()
+}
+
+test "Folio Mermaid dissolves between unrelated diagrams without a blank frame" {
+    let m=fmsc_morph("flowchart LR\n  A[Start] --> B[Finish]","pie\n  \"Recorded\" : 32\n  \"Free\" : 12")
+    assert m.ok && m.dissolve && !m.heavy
+    for i in 0..21 { assert fmsc_frame(m,i.to_f64()/20.0).nodes.len()>2 }
+    let mid=std.json.encode(fmsc_frame(m,0.5))
+    assert mid.contains("Start") && mid.contains("Recorded")
+}

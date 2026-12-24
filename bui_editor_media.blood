@@ -1,0 +1,256 @@
+namespace scratch
+
+/// A picture belongs to a byte range of the shared document. A pasted
+/// attachment occupies one character. A Markdown reference stays editable.
+priv struct BEdPic {
+    start:u64
+    end:u64
+    word:BmWord
+    object:bool=false
+    line:u64=0
+    y:f32=0.0
+    size:ui.Size=ui.Size {w:0.0,h:0.0}
+}
+
+priv fn bed_pictures(block:Block)->Vec<BEdPic> {
+    let pics:Vec<BEdPic> = []
+    let text=block.text
+    if block.lang!="Markdown" || (!text.contains("![") && block.images.is_none()) { return pics }
+    let at:u64=0
+    let fence:u8=0
+    let length:u64=0
+    let slot:u64=0
+    while at<text.len() {
+        let e=text.find_from("\n",at) ?? text.len()
+        let line=text[at..e]
+        let (mark,ch,n,info)=pg_md_fence(line)
+        if fence!=0 || mark {
+            // Attachments in a code example still consume their place in
+            // the document's leaf list, even though it shows literal source.
+            if block.images.is_some() { slot+=image_slots(line) }
+            if fence==0 { fence=ch; length=n }
+            else if mark && ch==fence && n>=length && info.is_empty() { fence=0 }
+        } else {
+            if line.contains("![") {
+                for run in pg_md_inline(line) {
+                    if run.kind!=7 { continue }
+                    let key=bm_image_key(block,run.href)
+                    if key.is_empty() { continue }
+                    let start=at+run.start
+                    let end=start+run.text.len()+run.href.len()+5
+                    if end>e || text.byte(start)!=33 || text.byte(end-1)!=41 { continue }
+                    let word=BmWord {style:7,text:run.text.clone(),image:key,href:if run.href.starts_with("data:") { run.href.clone() } else { "" }}
+                    pics.push(BEdPic {start,end,word:move word})
+                }
+            }
+            if block.images is .Some(files) {
+                let p:u64=0
+                while slot<files.len() && p<line.len() {
+                    let start=line.find_from("\u{FFFC}",p) ?? break
+                    let ref=files[slot]
+                    slot+=1
+                    p=start+3
+                    let leaf=inline_file(ref)
+                    if !attach_safe_leaf(leaf) { continue }
+                    pics.push(BEdPic {start:at+start,end:at+p,object:true,word:BmWord {style:7,image:"file:$leaf",wide:inline_width(ref) ?? 0}})
+                }
+            }
+        }
+        at=e+1
+    }
+    pics.sort_by(|a,b| std.Ord.cmp(a.start,b.start))
+    move pics
+}
+
+/// Shape the runs on either side independently. A soft boundary here
+/// survives font measurement, but deleting a reference rejoins its line.
+priv fn bed_flow(text:str,a:u64,b:u64,width:f32,f:BEdFont,pics:Vec<BEdPic>,mut out:Vec<BEdLine>) {
+    let at=a
+    let fence:u8=0
+    let length:u64=0
+    let k:u64=0
+    while k<pics.len() && pics[k].start<a { k+=1 }
+    loop {
+        let e=at
+        while e<b && text.byte(e)!=10 { e+=1 }
+        let end=if e<b && e>at && text.byte(e-1)==13 { e-1 } else { e }
+        let pos=at
+        let before=out.len()
+        let md:u8=0
+        let (mark,ch,n,info)=pg_md_fence(text[at..end])
+        if fence!=0 {
+            if mark && ch==fence && n>=length && info.is_empty() { fence=0 }
+        } else if mark { fence=ch; length=n }
+        else if f.face!=16 && end-at<=BED_MEASURE_MAX {
+            let (level,_)=pg_md_heading(text[at..end])
+            md=if level>0 { level } else { 7 }
+        }
+        let font=bed_md_font(f,md)
+        while k<pics.len() && pics[k].start<end {
+            let pic=pics[k]
+            k+=1
+            if pic.start<pos || pic.end>end { continue }
+            if pos<pic.start {
+                bed_wrap(text,pos,pic.start,width,font,mut out)
+                out[out.len()-1].hard=false
+                out[out.len()-1].cut=true
+                pos=pic.start
+            }
+            bed_wrap(text,pos,pic.end,width,font,mut out)
+            out[out.len()-1].hard=pic.end==end
+            out[out.len()-1].cut=true
+            if pic.object { out[out.len()-1].object=true; out[out.len()-1].rough=false }
+            pos=pic.end
+        }
+        if pos<end || at==end { bed_wrap(text,pos,end,width,font,mut out) }
+        for j in before..out.len() { out[j].md=md }
+        if e>=b { return }
+        at=e+1
+    }
+}
+
+priv fn bed_reflow(mut row:BEdRow) {
+    let lines:Vec<BEdLine> = []
+    if row.lang=="Markdown" {
+        bed_flow(row.book.doc.text,0,row.book.doc.text.len(),bed_inner(row,row.width),row.font,row.pics,mut lines)
+    } else { bed_layout(row.book.doc.text,0,row.book.doc.text.len(),bed_inner(row,row.width),row.font,mut lines) }
+    row.tops=[]
+    row.lines=move lines
+}
+
+priv fn bed_sync_pics(mut row:BEdRow,block:Block) {
+    let key:Option<u64>=if block.lang=="Markdown" { .Some(bm_key(block,0.0)) } else { .None }
+    if key==row.pic_key { return }
+    let fenced=row.fenced
+    row.fenced=block.lang=="Markdown" && (block.text.contains("```") || block.text.contains("~~~"))
+    let old=row.pics.len()
+    row.pic_key=key
+    row.pics=bed_pictures(block)
+    if row.behind { row.pic_pending=true; return }
+    // A text edit already rewrapped its own paragraphs. Reuse all the
+    // measured runs when the picture boundaries survived that edit.
+    let rebuild=fenced || row.fenced || old!=row.pics.len()
+    if !rebuild {
+        for pic in row.pics {
+            let a=bed_line_at(row.lines,pic.start,false)
+            let z=bed_line_at(row.lines,pic.end-1,false)
+            if row.lines[a].at!=pic.start || row.lines[z].end!=pic.end || !row.lines[z].cut || row.lines[z].object!=pic.object {
+                rebuild=true
+                break
+            }
+        }
+    }
+    if rebuild { bed_reflow(mut row) }
+}
+
+/// Default prose uses the same faces as the reader. Code and explicit
+/// user fonts keep the editor metrics. All caret stops use the shaped font.
+priv fn bed_md_font(base:BEdFont,md:u8)->BEdFont {
+    if md==0 { return base }
+    let f=base
+    f.mono=false
+    f.face=if md==7 { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD }
+    if md!=7 { f.size=bm_head(f.size,md) }
+    f.adv=f.size*0.54
+    f.line=if md==7 { bm_line_h(f.size) } else { std.f32.round(f.size*1.32) }
+    f
+}
+
+/// An image is its own source affordance. Clicking it or moving
+/// into its line exposes the exact Markdown, including the destination.
+priv fn bed_open_pic(row:BEdRow,active:bool)->Option<u64> {
+    if !active || row.pics.is_empty() { return .None }
+    let sel=bed_sel(row)
+    let lo:u64=0
+    let hi=row.pics.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if row.pics[mid].end<sel.caret { lo=mid+1 } else { hi=mid }
+    }
+    if lo==row.pics.len() || row.pics[lo].start>sel.caret || row.pics[lo].object { return .None }
+    .Some(lo)
+}
+
+priv fn bed_position_pics(mut row:BEdRow,media:BMedia,active:bool) {
+    if row.lang!="Markdown" { row.tops=[]; return }
+    row.expanded=bed_open_pic(row,active)
+    let room=bed_inner(row,row.width)
+    let y:f32=2.0
+    let tops:Vec<f32> = []
+    let k:u64=0
+    for l in 0..row.lines.len() {
+        let end=row.lines[l].end
+        let h=bed_md_font(row.font,row.lines[l].md).line
+        if row.lines[l].md==7 && row.lines[l].at==end && l>0 && l+1<row.lines.len() {
+            let prev=row.lines[l-1].md
+            h=bm_above(.Text,0,if prev!=0 && prev<7 { .Some(.Heading) } else { .Some(.Text) },row.font.size)
+        }
+        tops.push(y)
+        row.lines[l].hidden=false
+        if k>=row.pics.len() || end<=row.pics[k].start { y+=h; continue }
+        let object=row.pics[k].object
+        let shot=bm_shot(media,row.pics[k].word.image)
+        let ready=shot is .Some(j) && !media.shots[j].image.is_none() && room>0.0
+        let hide=ready && (object || (row.expanded!=.Some(k)))
+        row.lines[l].hidden=hide
+        if !hide { y+=h }
+        if end<row.pics[k].end { continue }
+        row.pics[k].line=l
+        row.pics[k].y=y+4.0
+        row.pics[k].size=ui.Size {w:0.0,h:0.0}
+        if ready && shot is .Some(idx) {
+            let size=bm_picture_size(media.shots[idx],row.pics[k].word.wide,room)
+            row.pics[k].size=size
+            y+=size.h+8.0
+            if object {
+                row.lines[l].xs=[0.0,size.w]
+                row.lines[l].cs=[0,3]
+            }
+        }
+        k+=1
+    }
+    tops.push(y+6.0)
+    row.tops=move tops
+}
+
+priv fn bed_pic_index(row:BEdRow,line:u64)->u64 {
+    let lo:u64=0
+    let hi=row.pics.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if row.pics[mid].line<line { lo=mid+1 } else { hi=mid }
+    }
+    lo
+}
+
+priv fn bed_y(row:BEdRow,line:u64)->f32 {
+    if line<row.tops.len() { row.tops[line] } else { line.to_f32()*row.font.line }
+}
+
+priv fn bed_line_y(row:BEdRow,y:f32)->u64 {
+    if y<=0.0 { return 0 }
+    if row.tops.is_empty() { return std.num.min(row.lines.len()-1,(y/row.font.line).to_u64()) }
+    let lo:u64=0
+    let hi=row.lines.len()
+    while lo+1<hi {
+        let mid=lo+(hi-lo)/2
+        if bed_y(row,mid)<=y { lo=mid } else { hi=mid }
+    }
+    lo
+}
+
+priv fn bed_draw_pics(b:Bui,mut v:ui.View<BMsg>,row:BEdRow,first:u64,last:u64) {
+    let start=bed_pic_index(row,first)
+    let end=bed_pic_index(row,last)
+    if start==end { return }
+    v.col("pictures",ui.Box {h:.Fill,pad:ui.Insets {left:row.gutter}}) { mut v =>
+        let y:f32=0.0
+        for k in start..end {
+            let pic=row.pics[k]
+            if pic.size.h<=0.0 { continue }
+            v.spacer("gap-$k",.Fill,.Fixed {pt:std.num.max(0.0,pic.y-y)})
+            bm_picture(b,mut v,"photo-$k",pic.word,pic.size.w)
+            y=pic.y+pic.size.h
+        }
+    }
+}

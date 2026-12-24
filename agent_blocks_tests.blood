@@ -1,0 +1,227 @@
+namespace scratch
+
+priv fn agbt_args(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? .Null
+}
+
+test "agent block catalog lists only guarded block mutations" {
+    let methods = ag_block_methods()
+    let names: Vec<str> = [
+        "block.new", "block.replace", "block.append", "block.patch", "block.move",
+        "block.delete", "block.split", "block.merge", "block.duplicate",
+        "block.language", "block.fold", "block.name", "block.format",
+        "block.transform", "block.replace_all"
+    ]
+    assert methods.len() == names.len()
+    for i in 0..methods.len() {
+        let m = methods[i]
+        assert m.name == names[i]
+        assert m.access == "write" || m.access == "control" || m.access == "destructive"
+        assert m.access != "read"
+        assert !m.info.is_empty()
+        if m.name != "block.new" {
+            let fields = m.args.split(" ")
+            assert fields.contains("id!")
+        }
+    }
+}
+
+test "agent block edits preserve IDs, aliases and UTF-8 bounds" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let doc = Document { blocks: [Block { lang: "Text", text: "a😀b" }] }
+        ag_ensure(mut doc)
+        let first = doc.blocks[0].uid.clone() ?? ""
+        let first_json = std.json.encode(first.clone())
+
+        let bad_offset = ag_step(mut doc, "block.patch", agbt_args("{\"id\":$first_json,\"start\":2,\"length\":1,\"text\":\"x\"}"))
+        assert !bad_offset.ok && doc.blocks[0].text == "a😀b"
+        let bad_range = ag_step(mut doc, "block.patch", agbt_args("{\"id\":$first_json,\"start\":5,\"length\":2,\"text\":\"x\"}"))
+        assert !bad_range.ok && doc.blocks[0].text == "a😀b"
+        let patched = ag_step(mut doc, "block.patch", agbt_args("{\"id\":$first_json,\"start\":1,\"length\":4,\"text\":\"x\"}"))
+        assert patched.ok && patched.index == 0 && doc.blocks[0].text == "axb"
+        assert doc.blocks[0].uid == .Some(first.clone())
+
+        let appended = ag_step(mut doc, "block.append", agbt_args("{\"id\":$first_json,\"text\":\"!\"}"))
+        assert appended.ok && doc.blocks[0].text == "axb!"
+        let replaced = ag_step(mut doc, "block.replace", agbt_args("{\"id\":$first_json,\"text\":\"alpha\"}"))
+        assert replaced.ok && doc.blocks[0].text == "alpha"
+
+        let second = ag_step(mut doc, "block.duplicate", agbt_args("{\"id\":$first_json}"))
+        assert second.ok && second.index == 1 && doc.blocks.len() == 2
+        assert doc.blocks[1].text == "alpha"
+        ag_ensure(mut doc)
+        assert doc.blocks[0].uid != doc.blocks[1].uid
+        assert ag_index(doc, first.clone()) == .Some(0)
+        let second_json = std.json.encode(doc.blocks[1].uid)
+        let after = ag_step(mut doc, "block.move", agbt_args("{\"id\":$second_json,\"before\":$first_json}"))
+        assert after.ok && after.index == 0 && doc.blocks[0].text == "alpha" && doc.blocks[1].text == "alpha"
+        let moved_id = doc.blocks[0].uid.clone() ?? ""
+        assert moved_id != first
+        assert ag_index(doc, first.clone()) == .Some(1)
+        let self_move = ag_step(mut doc, "block.move", agbt_args("{\"id\":$first_json,\"after\":$first_json}"))
+        assert !self_move.ok
+        let both = ag_step(mut doc, "block.move", agbt_args("{\"id\":$first_json,\"after\":$first_json,\"before\":$first_json}"))
+        assert !both.ok
+
+        let merged = ag_step(mut doc, "block.merge", agbt_args("{\"id\":$first_json}"))
+        assert merged.ok && merged.index == 0 && doc.blocks.len() == 1 && doc.blocks[0].text == "alphaalpha"
+        assert doc.blocks[0].uid == .Some(moved_id)
+    }
+}
+
+test "agent block split creates stable IDs and rejects bad offsets" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let doc = Document { blocks: [Block { lang: "Markdown", text: "one😀two" }] }
+        ag_ensure(mut doc)
+        let id = std.json.encode(doc.blocks[0].uid)
+        let bad = ag_step(mut doc, "block.split", agbt_args("{\"id\":$id,\"offset\":4}"))
+        assert !bad.ok && doc.blocks.len() == 1
+        let outside = ag_step(mut doc, "block.split", agbt_args("{\"id\":$id,\"offset\":99}"))
+        assert !outside.ok && doc.blocks.len() == 1
+        let original = doc.blocks[0].uid.clone()
+        let split = ag_step(mut doc, "block.split", agbt_args("{\"id\":$id,\"offset\":7}"))
+        assert split.ok && split.index == 1 && doc.blocks.len() == 2
+        assert doc.blocks[0].text == "one😀" && doc.blocks[1].text == "two"
+        assert doc.blocks[0].uid == original && doc.blocks[0].uid.is_some()
+        assert doc.blocks[1].uid.is_none()
+        ag_ensure(mut doc)
+        assert doc.blocks[0].uid != doc.blocks[1].uid
+        assert doc.blocks[1].lang == "Markdown"
+    }
+}
+
+test "agent block aliases are unique and names can be cleared" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let doc = Document { blocks: [Block { lang: "Text", text: "a" }] }
+        ag_ensure(mut doc)
+        let first = std.json.encode(doc.blocks[0].uid)
+        let named = ag_step(mut doc, "block.name", agbt_args("{\"id\":$first,\"name\":\"@total\"}"))
+        assert named.ok && doc.blocks[0].alias == .Some("total")
+        let duplicate = ag_step(mut doc, "block.duplicate", agbt_args("{\"id\":$first}"))
+        assert duplicate.ok && doc.blocks.len() == 2
+        ag_ensure(mut doc)
+        assert doc.blocks[1].alias.is_none()
+        let new_named = ag_step(mut doc, "block.new", agbt_args(r#"{"lang":"JSON","text":"{}","alias":"total"}"#))
+        assert !new_named.ok && doc.blocks.len() == 2 && doc.blocks[1].text == "a"
+        let second = std.json.encode(doc.blocks[1].uid)
+        let clash = ag_step(mut doc, "block.name", agbt_args("{\"id\":$second,\"alias\":\"total\"}"))
+        assert !clash.ok && doc.blocks[1].alias.is_none()
+        let other = ag_step(mut doc, "block.name", agbt_args("{\"id\":$second,\"name\":\"other\"}"))
+        assert other.ok && doc.blocks[1].alias == .Some("other")
+        let cleared = ag_step(mut doc, "block.name", agbt_args("{\"id\":$second,\"name\":\"\"}"))
+        assert cleared.ok && doc.blocks[1].alias.is_none()
+        let added = ag_step(mut doc, "block.new", agbt_args("{\"text\":\"tail\",\"alias\":\"third\"}"))
+        assert added.ok && added.index == 2 && doc.blocks[2].alias == .Some("third")
+        assert doc.blocks[2].uid.is_none()
+        ag_ensure(mut doc)
+        assert doc.blocks[2].uid.is_some() && doc.blocks[2].uid != doc.blocks[1].uid
+    }
+}
+
+test "agent block mutations never corrupt inline or standalone images" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let doc = Document { blocks: [
+            Block { lang: "Text", text: "a\u{FFFC}b", images: .Some(["image-a.png"]) },
+            Block { lang: "Image", text: "image-b.png" }
+        ] }
+        ag_ensure(mut doc)
+        let inline_id = std.json.encode(doc.blocks[0].uid)
+        let image_id = std.json.encode(doc.blocks[1].uid)
+
+        let detach = ag_step(mut doc, "block.replace", agbt_args("{\"id\":$inline_id,\"text\":\"plain\"}"))
+        assert !detach.ok && doc.blocks[0].text == "a\u{FFFC}b"
+        let detach_append = ag_step(mut doc, "block.append", agbt_args("{\"id\":$inline_id,\"text\":\"\u{FFFC}\"}"))
+        assert !detach_append.ok && doc.blocks[0].text == "a\u{FFFC}b"
+        let detach_patch = ag_step(mut doc, "block.patch", agbt_args("{\"id\":$inline_id,\"start\":1,\"length\":3,\"text\":\"x\"}"))
+        assert !detach_patch.ok && doc.blocks[0].text == "a\u{FFFC}b"
+        let keep = ag_step(mut doc, "block.patch", agbt_args("{\"id\":$inline_id,\"start\":0,\"length\":1,\"text\":\"z\"}"))
+        assert keep.ok && doc.blocks[0].text == "z\u{FFFC}b" && doc.blocks[0].images == .Some(["image-a.png"])
+        let append_text = ag_step(mut doc, "block.append", agbt_args("{\"id\":$inline_id,\"text\":\"!\"}"))
+        assert append_text.ok && doc.blocks[0].text == "z\u{FFFC}b!"
+        let split = ag_step(mut doc, "block.split", agbt_args("{\"id\":$inline_id,\"offset\":1}"))
+        assert split.ok && doc.blocks[0].text == "z" && doc.blocks[0].images.is_none()
+        assert doc.blocks[1].text == "\u{FFFC}b!" && doc.blocks[1].images == .Some(["image-a.png"])
+        ag_ensure(mut doc)
+        let rest_id = std.json.encode(doc.blocks[1].uid)
+
+        let format_images = ag_step(mut doc, "block.format", agbt_args("{\"id\":$rest_id}"))
+        assert !format_images.ok
+        let transform_images = ag_step(mut doc, "block.transform", agbt_args("{\"id\":$rest_id,\"steps\":[\"UPPERCASE\"]}"))
+        assert !transform_images.ok
+
+        let bad_image = ag_step(mut doc, "block.new", agbt_args(r#"{"lang":"Image","text":"../evil.png"}"#))
+        assert !bad_image.ok && doc.blocks.len() == 3
+        let good_image = ag_step(mut doc, "block.new", agbt_args(r#"{"lang":"Image","text":"image-c.png","after":"missing"}"#))
+        assert !good_image.ok && doc.blocks.len() == 3
+        let image_edit = ag_step(mut doc, "block.replace", agbt_args("{\"id\":$image_id,\"text\":\"image-c.png\"}"))
+        assert !image_edit.ok && doc.blocks[2].text == "image-b.png"
+        let image_append = ag_step(mut doc, "block.append", agbt_args("{\"id\":$image_id,\"text\":\"x\"}"))
+        assert !image_append.ok
+        let dup_image = ag_step(mut doc, "block.duplicate", agbt_args("{\"id\":$image_id}"))
+        assert dup_image.ok && doc.blocks.len() == 4
+        assert doc.blocks[3].text == "image-b.png" && doc.blocks[3].lang == "Image"
+        assert doc.blocks[3].uid.is_none() && doc.blocks[3].alias.is_none()
+    }
+}
+
+test "agent block language, fold, format, transform and replace_all are bounded" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let doc = Document { blocks: [
+            Block { lang: "JSON", text: "{\"a\":1,\"b\":[2,3]}" },
+            Block { lang: "Text", text: "beta ALPHA beta" }
+        ] }
+        ag_ensure(mut doc)
+        let json_id = std.json.encode(doc.blocks[0].uid)
+        let text_id = std.json.encode(doc.blocks[1].uid)
+
+        let bad_lang = ag_step(mut doc, "block.language", agbt_args("{\"id\":$json_id,\"lang\":\"Unknown\"}"))
+        assert !bad_lang.ok && doc.blocks[0].lang == "JSON"
+        let lang = ag_step(mut doc, "block.language", agbt_args("{\"id\":$text_id,\"lang\":\"Markdown\"}"))
+        assert lang.ok && doc.blocks[1].lang == "Markdown" && doc.blocks[1].automatic == .Some(false)
+        let folded = ag_step(mut doc, "block.fold", agbt_args("{\"id\":$text_id,\"folded\":\"true\"}"))
+        assert folded.ok && doc.blocks[1].folded == .Some(true)
+        let unfolded = ag_step(mut doc, "block.fold", agbt_args("{\"id\":$text_id,\"folded\":\"false\"}"))
+        assert unfolded.ok && doc.blocks[1].folded.is_none()
+        let bad_fold = ag_step(mut doc, "block.fold", agbt_args("{\"id\":$text_id,\"folded\":\"maybe\"}"))
+        assert !bad_fold.ok
+
+        let formatted = ag_step(mut doc, "block.format", agbt_args("{\"id\":$json_id}"))
+        assert formatted.ok && doc.blocks[0].text.contains("\n    \"a\": 1")
+        let unchanged_uid = doc.blocks[0].uid.clone()
+
+        let sorted = ag_step(mut doc, "block.transform", agbt_args("{\"id\":$text_id,\"steps\":[\"UPPERCASE\",\"Sort Lines\"]}"))
+        assert sorted.ok && doc.blocks[1].text == "BETA ALPHA BETA"
+        let unknown_step = ag_step(mut doc, "block.transform", agbt_args("{\"id\":$text_id,\"steps\":[\"not a real operation\"]}"))
+        assert !unknown_step.ok && doc.blocks[1].text == "BETA ALPHA BETA"
+        let empty_steps = ag_step(mut doc, "block.transform", agbt_args("{\"id\":$text_id,\"steps\":[]}"))
+        assert !empty_steps.ok
+
+        let case_replaced = ag_step(mut doc, "block.replace_all", agbt_args("{\"id\":$text_id,\"find\":\"beta\",\"replace\":\"item\",\"case_sensitive\":\"false\"}"))
+        assert case_replaced.ok && doc.blocks[1].text == "item ALPHA item"
+        let regex_replaced = ag_step(mut doc, "block.replace_all", agbt_args("{\"id\":$text_id,\"find\":\"(ALPHA)\",\"replace\":\"<$1>\",\"regex\":\"true\",\"case_sensitive\":\"true\"}"))
+        assert regex_replaced.ok && doc.blocks[1].text == "item <ALPHA> item"
+        let bad_regex = ag_step(mut doc, "block.replace_all", agbt_args("{\"id\":$text_id,\"find\":\"[\",\"replace\":\"x\",\"regex\":\"true\"}"))
+        assert !bad_regex.ok && doc.blocks[1].text == "item <ALPHA> item"
+        let words = ag_step(mut doc, "block.replace_all", agbt_args("{\"id\":$text_id,\"find\":\"item\",\"replace\":\"row\",\"words\":\"true\",\"case_sensitive\":\"true\"}"))
+        assert words.ok && doc.blocks[1].text == "row <ALPHA> row"
+        assert doc.blocks[0].uid == unchanged_uid && doc.blocks[1].uid.is_some()
+
+        let deleted = ag_step(mut doc, "block.delete", agbt_args("{\"id\":$json_id}"))
+        assert deleted.ok && deleted.index == 0 && doc.blocks.len() == 1 && doc.blocks[0].text == "row <ALPHA> row"
+        let last = std.json.encode(doc.blocks[0].uid)
+        let blanked = ag_step(mut doc, "block.delete", agbt_args("{\"id\":$last}"))
+        assert blanked.ok && doc.blocks.len() == 1 && doc.blocks[0].text == "" && doc.blocks[0].uid.is_none()
+        let unknown = ag_step(mut doc, "block.float", agbt_args("{}"))
+        assert !unknown.ok
+    }
+}

@@ -1,0 +1,601 @@
+namespace scratch
+
+// Mermaid sequence diagram reader. Every line is understood or reported; the
+// only text that is dropped is a `%%` or `#` comment and a participant's menu, which
+// is read but never opened. Folio draws the result in
+// folio_mermaid_sequence.blood.
+
+const FMS_MAX_SOURCE:u64 = 65536
+const FMS_MAX_PEOPLE:u64 = 16
+const FMS_MAX_EVENTS:u64 = 400
+const FMS_MAX_TEXT:u64 = 600
+const FMS_MAX_DEPTH:u64 = 8
+const FMS_NONE:u64 = 1000000
+
+@derive(Copy, Eq)
+priv enum FmsKind { Message, Note, Activate, Deactivate, Begin, Section, End }
+@derive(Copy, Eq)
+priv enum FmsHead { None, Filled, Open, Cross, HalfTop, HalfBottom, StickTop, StickBottom }
+@derive(Copy, Eq)
+priv enum FmsSide { Over, Left, Right }
+
+@derive(Copy, Eq)
+priv enum FmsShape { Plain, Actor, Boundary, Control, Entity, Database, Collections, Queue }
+
+// `boxed` is the box a participant stands in.
+priv struct FmsPerson { id:str, name:str, actor:bool = false, shape:FmsShape = .Plain, boxed:u64 = FMS_NONE }
+priv struct FmsBox { line:u64, label:str, tint:str, first:u64 = FMS_NONE, last:u64 = 0, left:f64 = 0.0, right:f64 = 0.0 }
+priv struct FmsEvent {
+    kind:FmsKind
+    line:u64 = 0
+    a:u64 = 0
+    b:u64 = 0
+    text:str = ""
+    // The block's keyword on Begin.
+    word:str = ""
+    number:str = ""
+    dashed:bool = false
+    both:bool = false
+    // The head sits on the sender's side.
+    back:bool = false
+    head:FmsHead = .None
+    // Central connections: a ring on the sender's or receiver's lifeline.
+    ring_a:bool = false
+    ring_b:bool = false
+    // This message creates its receiver, or ends its sender or receiver.
+    born:bool = false
+    dies_a:bool = false
+    dies_b:bool = false
+    // A rect's color, already checked.
+    tint:str = ""
+    // `+` starts a bar on the receiver, `-` ends one on the sender.
+    plus:bool = false
+    minus:bool = false
+    side:FmsSide = .Over
+    // Layout. A Begin holds its whole frame; the rest hold themselves.
+    left:f64 = 0.0
+    right:f64 = 0.0
+    x1:f64 = 0.0
+    x2:f64 = 0.0
+    // Middle of the number, and of each ring.
+    number_x:f64 = 0.0
+    ring_ax:f64 = 0.0
+    ring_bx:f64 = 0.0
+    y:f64 = 0.0
+    h:f64 = 0.0
+}
+priv struct FmsOpen { word:str, line:u64 }
+priv struct FmsModel {
+    people:Vec<FmsPerson> = []
+    events:Vec<FmsEvent> = []
+    boxes:Vec<FmsBox> = []
+    open:Vec<FmsOpen> = []
+    // The box being declared.
+    boxing:u64 = FMS_NONE
+    // Waiting for the message that creates or ends them.
+    creating:u64 = FMS_NONE
+    ending:Vec<u64> = []
+    waiting:u64 = 0
+    title:str = ""
+    // accDescr, read aloud with the title.
+    about:str = ""
+    error:str = ""
+    counting:bool = false
+    // Numbers in hundredths.
+    next:u64 = 100
+    step:u64 = 100
+}
+
+priv fn fms_error(mut m:FmsModel,line:u64,message:str) {
+    if m.error.is_empty() { m.error="Line $line: $message" }
+}
+priv fn fms_clip(text:str)->str {
+    if text.len()<=48 { return text.clone() }
+    "${text[0..text.floor_char_boundary(48)]}…"
+}
+priv fn fms_wordy(c:u8)->bool { (c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) }
+
+/// Start of the character code that ends with the `;` at `end`, or `end`.
+priv fn fms_code_start(s:str,end:u64)->u64 {
+    let i=end
+    while i>0 && end-i<9 && fms_wordy(s.byte(i-1)) { i-=1 }
+    if i==end || i==0 { return end }
+    let c=s.byte(i-1)
+    if c==35 { return if i>1 && s.byte(i-2)==38 { i-2 } else { i-1 } }
+    if c==38 { i-1 } else { end }
+}
+priv fn fms_space(c:u8)->bool { c==32 || c==9 || c==10 }
+
+/// Mermaid also ends a statement at `;`, except inside a code such as `#35;`
+/// or a participant's `@{ … }`.
+priv fn fms_statements(line:str)->Vec<str> {
+    let out:Vec<str>=[]
+    let from=0u64
+    let skip=0u64
+    for i in 0..line.len() {
+        if i<skip { continue }
+        if line.byte(i)==64 && i+1<line.len() && line.byte(i+1)==123 { skip=line.find_from("}",i) ?? 0 }
+        if line.byte(i)==59 && fms_code_start(line,i)==i { out.push(line[from..i].trim()); from=i+1 }
+    }
+    out.push(line[from..line.len()].trim())
+    out
+}
+priv fn fms_code(raw:str)->str {
+    let name=raw.replace("&","").replace("#","")
+    match name { "quot" => { return "\"" }, "apos" => { return "'" }, "amp" => { return "&" }, "lt" => { return "<" }, "gt" => { return ">" }, "nbsp" => { return "\u{a0}" }, _ => {} }
+    let n=std.num.parse_u64(name) ?? 0
+    if n<32 || (n>=127 && n<160) || (n>=0xD800 && n<0xE000) || n>0x10FFFF { return "" }
+    fg_char(n.to_u32())
+}
+/// Authored words with line breaks and character codes resolved.
+priv fn fms_text(raw:str)->str {
+    let s=raw.trim().replace("<br/>","\n").replace("<br />","\n").replace("<br>","\n").replace("<BR/>","\n").replace("<BR>","\n").replace("\\n","\n")
+    if s.starts_with("wrap:") { s=s[5..s.len()].trim() } else if s.starts_with("nowrap:") { s=s[7..s.len()].trim() }
+    let out=""
+    let from=0u64
+    for i in 0..s.len() {
+        if s.byte(i)!=59 { continue }
+        let at=fms_code_start(s,i)
+        if at==i || at<from { continue }
+        let code=fms_code(s[at..i])
+        if code.is_empty() { continue }
+        out.push(s[from..at])
+        out.push(code)
+        from=i+1
+    }
+    out.push(s[from..s.len()])
+    out.trim()
+}
+
+priv fn fms_find(m:FmsModel,id:str)->Option<u64> {
+    for i in 0..m.people.len() { if m.people[i].id==id { return .Some(i) } }
+    .None
+}
+/// Index of a participant, added on first mention. Check m.error afterwards.
+priv fn fms_person(mut m:FmsModel,raw:str,line:u64)->u64 {
+    let id=raw.trim()
+    if fms_find(m,id) is .Some(i) { return i }
+    if id.is_empty() { fms_error(mut m,line,"A participant name is missing."); return 0 }
+    if id.contains("@{") { fms_error(mut m,line,"Give a type where the participant is declared: participant A@{ \"type\": \"queue\" }."); return 0 }
+    if id.starts_with("()") || id.ends_with("()") { fms_error(mut m,line,"Put () beside the arrow, as in A->>()B."); return 0 }
+    if id.contains("<") || id.contains(">") || id.contains(",") || id.contains(":") || id.len()>120 {
+        fms_error(mut m,line,"\"${fms_clip(id)}\" isn't a participant name. Use participant ID as Label for long names."); return 0
+    }
+    if m.people.len()>=FMS_MAX_PEOPLE { fms_error(mut m,line,"Too many participants. A diagram holds up to $FMS_MAX_PEOPLE."); return 0 }
+    m.people.push(FmsPerson { id:id.clone(),name:fms_text(id) })
+    m.people.len()-1
+}
+priv fn fms_push(mut m:FmsModel,move e:FmsEvent) {
+    if e.text.len()>FMS_MAX_TEXT { fms_error(mut m,e.line,"This text is too long. Keep it under $FMS_MAX_TEXT characters."); return }
+    if m.events.len()>=FMS_MAX_EVENTS { fms_error(mut m,e.line,"Diagram too long. Split it into smaller diagrams."); return }
+    m.events.push(move e)
+}
+
+@derive(Copy)
+priv struct FmsArrow { len:u64 = 0, head:FmsHead = .None, dashed:bool = false, both:bool = false, back:bool = false }
+
+/// The arrow that starts at `at`. Its length is 0 when there is none.
+priv fn fms_arrow_at(s:str,at:u64)->FmsArrow {
+    let c=s.byte(at)
+    if c!=45 && c!=60 && c!=47 && c!=92 { return FmsArrow {} }
+    let rest=s[at..s.len()]
+    // `x` may be written in either case.
+    for (mark,head) in [("--x",FmsHead.Cross),("--X",.Cross),("-x",.Cross),("-X",.Cross),("--)",.Open),("-)",.Open),
+        ("--|\\",.HalfTop),("-|\\",.HalfTop),("--|/",.HalfBottom),("-|/",.HalfBottom),
+        ("--\\\\",.StickTop),("-\\\\",.StickTop),("--//",.StickBottom),("-//",.StickBottom),
+        ("-->>",.Filled),("->>",.Filled),("-->",.None),("->",.None)] {
+        if rest.starts_with(mark) { return FmsArrow { len:mark.len(),head:head,dashed:mark.starts_with("--") } }
+    }
+    for (mark,head) in [("/|--",FmsHead.HalfTop),("/|-",.HalfTop),("\\|--",.HalfBottom),("\\|-",.HalfBottom),
+        ("//--",.StickTop),("//-",.StickTop),("\\\\--",.StickBottom),("\\\\-",.StickBottom)] {
+        if rest.starts_with(mark) { return FmsArrow { len:mark.len(),head:head,dashed:mark.ends_with("--"),back:true } }
+    }
+    if rest.starts_with("<<-->>") { return FmsArrow { len:6,head:.Filled,dashed:true,both:true } }
+    if rest.starts_with("<<->>") { return FmsArrow { len:5,head:.Filled,both:true } }
+    FmsArrow {}
+}
+
+/// Ties a message to the participants waiting to be created or ended by it.
+priv fn fms_lifecycle(mut m:FmsModel,mut e:FmsEvent) {
+    if m.creating!=FMS_NONE {
+        let who=m.people[m.creating].id.clone()
+        if e.b!=m.creating || e.a==m.creating { fms_error(mut m,e.line,"\"${fms_clip(who)}\" was just created, so the next message must go to it from someone else."); return }
+        m.creating=FMS_NONE
+        e.born=true
+    }
+    if m.ending.is_empty() { return }
+    let left:Vec<u64>=[]
+    for who in m.ending { if who==e.a { e.dies_a=true } else if who==e.b { e.dies_b=true } else { left.push(who) } }
+    if !e.dies_a && !e.dies_b && !e.born {
+        let who=m.people[left[0]].id.clone()
+        fms_error(mut m,e.line,"\"${fms_clip(who)}\" is being destroyed, so the next message must come from it or go to it.")
+        return
+    }
+    m.ending=left
+}
+
+/// Hundredths as people write them: 1250 is 12.5.
+priv fn fms_number(n:u64)->str {
+    let part=n%100
+    if part==0 { "${n/100}" } else if part%10==0 { "${n/100}.${part/10}" } else if part<10 { "${n/100}.0$part" } else { "${n/100}.$part" }
+}
+priv fn fms_hundredths(word:str)->Option<u64> {
+    let dot=word.find(".") ?? word.len()
+    let part=if dot<word.len() { word[dot+1..word.len()].clone() } else { "" }
+    if dot<word.len() && part.is_empty() || part.len()>2 || dot>6 { return .None }
+    for i in 0..word.len() { if i!=dot && !(word.byte(i)>=48 && word.byte(i)<=57) { return .None } }
+    let whole=if dot==0 { 0u64 } else { std.num.parse_u64(word[0..dot]) ?? 0 }
+    let small=if part.is_empty() { 0u64 } else { std.num.parse_u64(part) ?? 0 }
+    .Some(whole*100+(if part.len()==1 { small*10 } else { small }))
+}
+
+priv fn fms_message(mut m:FmsModel,s:str,line:u64) {
+    let colon=s.find(":") ?? s.len()
+    let route=s[0..colon].clone()
+    let text=if colon<s.len() { fms_text(s[colon+1..s.len()]) } else { "" }
+    // Names may hold hyphens (`api-xray`), so prefer a split at a known name.
+    let at=route.len()
+    let arrow=FmsArrow {}
+    let ring_a=false
+    for i in 0..route.len() {
+        let found=fms_arrow_at(route,i)
+        if found.len==0 { continue }
+        let from=route[0..i].trim()
+        let to=route[i+found.len..route.len()].trim()
+        if from.is_empty() || to.is_empty() || from.contains(">") || to.contains(">") || to.contains("<") { continue }
+        let ring=from.ends_with("()")
+        if ring { from=from[0..from.len()-2].trim() }
+        let known=fms_find(m,from).is_some()
+        if arrow.len==0 || known { at=i; arrow=found; ring_a=ring }
+        if known { break }
+    }
+    if arrow.len==0 {
+        fms_error(mut m,line,"Can't read \"${fms_clip(s)}\". Write a message as A->>B: text.")
+        return
+    }
+    let from=route[0..at].trim()
+    if ring_a { from=from[0..from.len()-2].trim() }
+    let to=route[at+arrow.len..route.len()].trim()
+    let plus=to.starts_with("+")
+    let minus=to.starts_with("-")
+    if plus || minus { to=to[1..to.len()].trim() }
+    let ring_b=to.starts_with("()")
+    if ring_b { to=to[2..to.len()].trim() }
+    let a=fms_person(mut m,from,line)
+    let b=fms_person(mut m,to,line)
+    if !m.error.is_empty() { return }
+    let number=if m.counting { fms_number(m.next) } else { "" }
+    // Messages count while numbers are off, as they do in Mermaid.
+    m.next+=m.step
+    let e=FmsEvent { kind:.Message,line:line,a:a,b:b,text:text,number:number,dashed:arrow.dashed,both:arrow.both,back:arrow.back,head:arrow.head,plus:plus,minus:minus,ring_a:ring_a,ring_b:ring_b }
+    fms_lifecycle(mut m,mut e)
+    fms_push(mut m,move e)
+}
+
+priv fn fms_note(mut m:FmsModel,rest:str,line:u64) {
+    let low=std.text.lower(rest)
+    let side:FmsSide=.Over
+    let skip=0u64
+    if low.starts_with("over ") { skip=5 }
+    else if low.starts_with("left of ") { side=.Left; skip=8 }
+    else if low.starts_with("right of ") { side=.Right; skip=9 }
+    let colon=rest.find(":") ?? 0
+    if skip==0 || colon<=skip { fms_error(mut m,line,"Write a note as Note over A,B: text, or Note right of A: text."); return }
+    let list=rest[skip..colon].clone()
+    let names=list.split(",")
+    let most=if side is .Over { 2u64 } else { 1 }
+    if names.len()>most { fms_error(mut m,line,if most==2 { "A note goes over one or two participants." } else { "A note beside a participant takes one name." }); return }
+    let a=fms_person(mut m,names[0],line)
+    let b=if names.len()==2 { fms_person(mut m,names[1],line) } else { a }
+    if !m.error.is_empty() { return }
+    let text=fms_text(rest[colon+1..rest.len()])
+    if text.is_empty() { fms_error(mut m,line,"This note has no text."); return }
+    fms_push(mut m,FmsEvent { kind:.Note,line:line,a:std.num.min(a,b),b:std.num.max(a,b),text:text,side:side })
+}
+
+/// Where the label's `as` starts, or the length of `s`.
+priv fn fms_as(s:str,from:u64)->u64 {
+    for i in from+1..s.len() {
+        if i+2<s.len() && fms_space(s.byte(i-1)) && (s.byte(i)==97 || s.byte(i)==65) && (s.byte(i+1)==115 || s.byte(i+1)==83) && fms_space(s.byte(i+2)) { return i }
+    }
+    s.len()
+}
+
+/// The next key or value of `@{ … }`, quoted or bare, and where it stopped.
+priv fn fms_config_word(s:str,from:u64,stop:u8)->(str,u64) {
+    let i=from
+    while i<s.len() && fms_space(s.byte(i)) { i+=1 }
+    if i<s.len() && (s.byte(i)==34 || s.byte(i)==39) {
+        let quote=s.byte(i)
+        let out=""
+        i+=1
+        let start=i
+        while i<s.len() && s.byte(i)!=quote {
+            // A double quoted value may escape a quote or a backslash.
+            if quote==34 && s.byte(i)==92 && i+1<s.len() && (s.byte(i+1)==34 || s.byte(i+1)==92) { out.push(s[start..i]); start=i+1; i+=2; continue }
+            i+=1
+        }
+        out.push(s[start..i])
+        i=std.num.min(s.len(),i+1)
+        while i<s.len() && fms_space(s.byte(i)) { i+=1 }
+        return (out,i)
+    }
+    let start=i
+    while i<s.len() && s.byte(i)!=stop && s.byte(i)!=10 && s.byte(i)!=44 { i+=1 }
+    (s[start..i].trim(),i)
+}
+priv fn fms_shape(word:str)->Option<FmsShape> {
+    match word {
+        "participant" => .Some(.Plain), "actor" => .Some(.Actor), "boundary" => .Some(.Boundary), "control" => .Some(.Control),
+        "entity" => .Some(.Entity), "database" => .Some(.Database), "collections" => .Some(.Collections), "queue" => .Some(.Queue), _ => .None,
+    }
+}
+/// Reads `"type": "queue", "alias": "Jobs"`. Returns the shape and the alias.
+priv fn fms_config(mut m:FmsModel,s:str,usual:FmsShape,line:u64)->(FmsShape,str) {
+    let shape=usual
+    let alias=""
+    let i=0u64
+    while i<s.len() {
+        if fms_space(s.byte(i)) || s.byte(i)==44 { i+=1; continue }
+        let (key,after)=fms_config_word(s,i,58)
+        if after>=s.len() || s.byte(after)!=58 { fms_error(mut m,line,"Write participant details as @{ \"type\": \"queue\", \"alias\": \"Jobs\" }."); return (shape,alias) }
+        let (value,end)=fms_config_word(s,after+1,44)
+        if end<s.len() && s.byte(end)!=44 && s.byte(end)!=10 { fms_error(mut m,line,"Separate participant details with commas."); return (shape,alias) }
+        i=end
+        match key {
+            "type" => {
+                let .Some(found)=fms_shape(value) else { fms_error(mut m,line,"\"${fms_clip(value)}\" isn't a participant type. Use participant, actor, boundary, control, entity, database, collections or queue."); return (shape,alias) }
+                shape=found
+            }
+            "alias" => { alias=fms_text(value) }
+            _ => { fms_error(mut m,line,"\"${fms_clip(key)}\" isn't a participant detail. Use type or alias."); return (shape,alias) }
+        }
+    }
+    (shape,alias)
+}
+
+priv fn fms_declare(mut m:FmsModel,rest:str,actor:bool,create:bool,line:u64) {
+    let shape:FmsShape=if actor { .Actor } else { .Plain }
+    let open=rest.find("@{") ?? rest.len()
+    let cut=fms_as(rest,0)
+    let id=rest[0..std.num.min(open,cut)].trim()
+    let name=""
+    if open<cut {
+        let close=rest.find_from("}",open) ?? rest.len()
+        if close==rest.len() { fms_error(mut m,line,"This @{ needs a closing }."); return }
+        cut=fms_as(rest,close)
+        if !rest[close+1..cut].trim().is_empty() { fms_error(mut m,line,"Put the label after as, or on its own in \"alias\"."); return }
+        let (kind,alias)=fms_config(mut m,rest[open+2..close],shape,line)
+        shape=kind
+        name=alias
+        if !m.error.is_empty() { return }
+    }
+    if cut<rest.len() {
+        name=fms_text(rest[cut+3..rest.len()])
+        if name.is_empty() { fms_error(mut m,line,"A participant label needs 1 to 200 characters."); return }
+    }
+    if name.len()>200 { fms_error(mut m,line,"A participant label needs 1 to 200 characters."); return }
+    if create {
+        if fms_find(m,id).is_some() { fms_error(mut m,line,"\"${fms_clip(id)}\" already exists. Create a new name, and use as to repeat a label."); return }
+        if m.creating!=FMS_NONE { fms_error(mut m,line,"Send a message to \"${fms_clip(m.people[m.creating].id)}\" before creating another participant."); return }
+    }
+    let i=fms_person(mut m,id,line)
+    if !m.error.is_empty() { return }
+    if create { m.creating=i; m.waiting=line }
+    if !name.is_empty() { m.people[i].name=name }
+    m.people[i].shape=shape
+    m.people[i].actor=shape is .Actor
+    if m.boxing==FMS_NONE { return }
+    let held=m.people[i].boxed
+    if held!=FMS_NONE && held!=m.boxing { fms_error(mut m,line,"\"${fms_clip(id)}\" is already in the box on line ${m.boxes[held].line}."); return }
+    m.people[i].boxed=m.boxing
+}
+
+/// Keeps each box's participants side by side, where the first of them stood.
+priv fn fms_gather(mut m:FmsModel) {
+    if m.boxes.is_empty() { return }
+    let order:Vec<u64>=[]
+    let seat:Vec<u64>=[]
+    for _ in m.people { seat.push(FMS_NONE) }
+    for i in 0..m.people.len() {
+        if seat[i]!=FMS_NONE { continue }
+        for k in i..m.people.len() {
+            if k==i || m.people[i].boxed!=FMS_NONE && m.people[k].boxed==m.people[i].boxed { seat[k]=order.len(); order.push(k) }
+        }
+    }
+    let people:Vec<FmsPerson>=[]
+    for k in order { people.push(m.people[k].clone()) }
+    m.people=people
+    for i in 0..m.people.len() {
+        let k=m.people[i].boxed
+        if k!=FMS_NONE { m.boxes[k].first=std.num.min(m.boxes[k].first,i); m.boxes[k].last=i }
+    }
+    for i in 0..m.events.len() {
+        let e=m.events[i].clone()
+        if !(e.kind is .Message | .Note | .Activate | .Deactivate) { continue }
+        let a=seat[e.a]
+        let b=seat[e.b]
+        m.events[i].a=if e.kind is .Note { std.num.min(a,b) } else { a }
+        m.events[i].b=if e.kind is .Note { std.num.max(a,b) } else { b }
+    }
+}
+
+priv fn fms_count(mut m:FmsModel,rest:str,line:u64) {
+    if std.text.lower(rest)=="off" { m.counting=false; return }
+    m.counting=true
+    let words=rest.replace("\t"," ").split(" ")
+    let i=0u64
+    for word in words {
+        if word.is_empty() { continue }
+        let n=fms_hundredths(word) ?? FMS_NONE*100
+        if i>1 || n>=FMS_NONE*100 { fms_error(mut m,line,"Write autonumber, autonumber 10, autonumber 10 5 or autonumber off. Numbers may have two decimals."); return }
+        // Zero keeps the count, as it does in Mermaid.
+        if i==0 { if n>0 { m.next=n }; m.step=100 } else if n>0 { m.step=n }
+        i+=1
+    }
+}
+
+priv fn fms_block_word(key:str)->bool { match key { "loop" | "alt" | "opt" | "par" | "par_over" | "critical" | "break" | "rect" => true, _ => false } }
+
+priv fn fms_statement(mut m:FmsModel,s:str,line:u64) {
+    let cut=s.len()
+    for i in 0..s.len() { if s.byte(i)==32 || s.byte(i)==9 { cut=i; break } }
+    let key=std.text.lower(s[0..cut])
+    let rest=s[cut..s.len()].trim()
+    // A participant may share a keyword's name: `Loop ->> API`.
+    if !rest.is_empty() && (rest.starts_with("()") || fms_arrow_at(rest,0).len>0) { fms_message(mut m,s,line); return }
+    if m.boxing!=FMS_NONE && !(key=="participant" || key=="actor" || key=="end") {
+        fms_error(mut m,line,"A box holds only participant and actor lines. Put end before \"${fms_clip(s)}\"."); return
+    }
+    if key.starts_with("title:") { m.title=fms_text(s[6..s.len()]); return }
+    if fms_block_word(key) {
+        if m.open.len()>=FMS_MAX_DEPTH { fms_error(mut m,line,"Blocks can nest up to $FMS_MAX_DEPTH deep."); return }
+        if key=="par_over" { key="par" }
+        m.open.push(FmsOpen { word:key.clone(),line:line })
+        let tint=if key=="rect" { fms_color(rest) } else { "" }
+        // Without a color, a rect takes the page's accent.
+        if key=="rect" && tint.is_empty() && !rest.is_empty() {
+            fms_error(mut m,line,"\"${fms_clip(rest)}\" isn't a color. Use a CSS color name, rgb(), rgba(), hsl() or hsla()."); return
+        }
+        fms_push(mut m,FmsEvent { kind:.Begin,line:line,text:if key=="rect" { "" } else { fms_text(rest) },word:key,tint:tint })
+        return
+    }
+    match key {
+        "participant" => { fms_declare(mut m,rest,false,false,line) }
+        "actor" => { fms_declare(mut m,rest,true,false,line) }
+        "create" => {
+            let low=std.text.lower(rest).replace("\t"," ")
+            if low.starts_with("participant ") { fms_declare(mut m,rest[12..rest.len()].trim(),false,true,line) }
+            else if low.starts_with("actor ") { fms_declare(mut m,rest[6..rest.len()].trim(),true,true,line) }
+            else { fms_error(mut m,line,"Write create participant B or create actor B.") }
+        }
+        "destroy" => {
+            let .Some(i)=fms_find(m,rest) else { fms_error(mut m,line,"\"${fms_clip(rest)}\" isn't a participant yet, so it can't be destroyed."); return }
+            for e in m.events { if e.dies_a && e.a==i || e.dies_b && e.b==i { fms_error(mut m,line,"\"${fms_clip(rest)}\" was already destroyed on line ${e.line}."); return } }
+            for k in m.ending { if k==i { return } }
+            m.ending.push(i)
+            m.waiting=line
+        }
+        "box" => {
+            let (tint,label)=fms_box_text(rest)
+            m.boxing=m.boxes.len()
+            m.boxes.push(FmsBox { line:line,label:fms_text(label),tint:tint })
+            if m.boxes[m.boxing].label.len()>200 { fms_error(mut m,line,"Keep a box label under 200 characters.") }
+        }
+        // Menus of links have no place in a still drawing. Nothing opens them.
+        "link" | "links" | "properties" | "details" => {
+            let colon=rest.find(":") ?? 0
+            if colon==0 { fms_error(mut m,line,"Write a menu as $key A: text."); return }
+            let _=fms_person(mut m,rest[0..colon],line)
+        }
+        "note" => { fms_note(mut m,rest,line) }
+        "autonumber" => { fms_count(mut m,rest,line) }
+        "title" => { m.title=fms_text(if rest.starts_with(":") { rest[1..rest.len()].clone() } else { rest.clone() }) }
+        "activate" | "deactivate" => {
+            let .Some(i)=fms_find(m,rest) else { fms_error(mut m,line,"\"${fms_clip(rest)}\" isn't a participant yet. Mention it before you $key it."); return }
+            fms_push(mut m,FmsEvent { kind:if key=="activate" { .Activate } else { .Deactivate },line:line,a:i,b:i })
+        }
+        "else" | "and" | "option" => {
+            let owner=if key=="else" { "alt" } else if key=="and" { "par" } else { "critical" }
+            if m.open.is_empty() || m.open[m.open.len()-1].word!=owner { fms_error(mut m,line,"\"$key\" goes directly inside $owner … end."); return }
+            fms_push(mut m,FmsEvent { kind:.Section,line:line,text:fms_text(rest) })
+        }
+        "end" => {
+            if !rest.is_empty() { fms_error(mut m,line,"Put end on its own line."); return }
+            if m.boxing!=FMS_NONE {
+                let held=false
+                for who in m.people { if who.boxed==m.boxing { held=true } }
+                if !held { fms_error(mut m,m.boxes[m.boxing].line,"This box is empty. Declare its participants inside it."); return }
+                m.boxing=FMS_NONE
+                return
+            }
+            if m.open.is_empty() { fms_error(mut m,line,"This end has no block to close."); return }
+            let _=m.open.pop() catch { std.NotFound { .. } => return }
+            fms_push(mut m,FmsEvent { kind:.End,line:line })
+        }
+        _ => { fms_message(mut m,s,line) }
+    }
+}
+
+/// Handles `accTitle:`, `accDescr:` and the start of `accDescr {`, which own
+/// their whole line. Returns 1 when done, 2 when a description stays open.
+priv fn fms_spoken(mut m:FmsModel,text:str)->u64 {
+    let low=std.text.lower(text)
+    if !low.starts_with("acctitle") && !low.starts_with("accdescr") { return 0 }
+    let after=text[8..text.len()].trim()
+    let mark=if after.is_empty() { 0u8 } else { after.byte(0) }
+    if mark==58 {
+        let words=fms_text(after[1..after.len()])
+        if low.starts_with("accdescr") { m.about=words } else if m.title.is_empty() { m.title=words }
+        return 1
+    }
+    if mark==123 && low.starts_with("accdescr") { m.about=""; return 2 }
+    0
+}
+
+priv fn fms_parse(source:str)->FmsModel {
+    let m=FmsModel {}
+    if source.len()>FMS_MAX_SOURCE { m.error="Diagram too long. Split it into smaller diagrams."; return m }
+    let lines=source.replace("\r\n","\n").split("\n")
+    // Line where an open description or participant began, or 0.
+    let since=0u64
+    let held=""
+    for i in 0..lines.len() {
+        let text=lines[i].trim()
+        let line=i+1
+        let spoken=0u64
+        if since==0 {
+            if text.starts_with("%%{") { fms_error(mut m,line,"Mermaid theme settings aren't supported. Diagrams use the page's colors."); return m }
+            if text.starts_with("%%") { continue }
+            if i>0 {
+                spoken=fms_spoken(mut m,text)
+                if spoken==1 { continue }
+                if spoken==2 { text=text[(text.find("{") ?? 0)+1..text.len()].clone() }
+            }
+            let open=text.find("@{") ?? text.len()
+            let low=std.text.lower(text)
+            let declares=low.starts_with("participant") || low.starts_with("actor") || low.starts_with("create")
+            if spoken==0 && declares && open<text.len() && (text.find_from("}",open) ?? text.len())==text.len() { since=line; held=text; continue }
+        } else if held.is_empty() { spoken=2 }
+        if spoken==2 {
+            if since==0 { since=line }
+            let close=text.find("}") ?? text.len()
+            m.about=fms_text("${m.about} ${text[0..close]}")
+            if close==text.len() { continue }
+            since=0
+            text=text[close+1..text.len()].trim()
+        } else if since>0 {
+            held.push("\n")
+            held.push(text)
+            if !text.contains("}") { continue }
+            text=held.clone()
+            line=since
+            since=0
+            held=""
+        }
+        let parts=fms_statements(text)
+        for k in 0..parts.len() {
+            if i==0 && k==0 {
+                if std.text.lower(parts[0])!="sequencediagram" { fms_error(mut m,1,"Start with sequenceDiagram on its own line."); return m }
+                continue
+            }
+            if parts[k].is_empty() { continue }
+            // A statement that starts with `#` is a comment to the end of the line.
+            if parts[k].starts_with("#") { break }
+            fms_statement(mut m,parts[k],line)
+            if !m.error.is_empty() { return m }
+        }
+    }
+    if since>0 { m.error="Line $since: This { needs a closing }." }
+    else if m.boxing!=FMS_NONE { m.error="Line ${m.boxes[m.boxing].line}: This box needs an end." }
+    else if !m.open.is_empty() {
+        let last=m.open.len()-1
+        m.error="Line ${m.open[last].line}: This ${m.open[last].word} block needs an end."
+    } else if m.creating!=FMS_NONE || !m.ending.is_empty() {
+        let who=if m.creating!=FMS_NONE { m.creating } else { m.ending[0] }
+        m.error="Line ${m.waiting}: Follow this with the message that ${if m.creating!=FMS_NONE { "creates" } else { "ends" }} \"${fms_clip(m.people[who].id)}\"."
+    } else if m.people.is_empty() { m.error="Empty diagram. Add a message such as A->>B: Hello." }
+    else if m.about.len()>FMS_MAX_TEXT { m.error="Keep accDescr under $FMS_MAX_TEXT characters." }
+    fms_gather(mut m)
+    m
+}

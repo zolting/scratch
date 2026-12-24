@@ -1,0 +1,159 @@
+namespace scratch
+
+// Command-drag exchanges two sibling subtrees. The handles in this routine
+// are source lines, never indexes into a repeated or conditional view.
+priv struct FolioArrange {
+    reader:u64
+    index:u64
+    uid:str
+    path:str
+    source:str
+    line:u64
+    marker:u64
+    diagram:Option<FmDrag> = .None
+    moved:bool = false
+}
+
+priv fn folio_element_at(p:Pane,wx:f64,wy:f64)->Option<(u64,Rect)> needs { Mac } {
+    let v=p.reader
+    let pt=Mac.local(v,Mac.sel(c"convertRect:fromView:"),wx,wy,0.0,0.0,0)
+    for photo in p.reader_photos {
+        let .Some(ui)=photo.ui else { continue }
+        let rect=inline_bounds(v,photo.at)
+        let x=pt.x-rect.x
+        let y=pt.y-rect.y
+        if x<0.0 || y<0.0 || x>=rect.w || y>=rect.h { continue }
+        let hits=Mac.assoc_get(inline_image(v,photo.at),Mac.sel(c"scratchFolioLayout"))
+        let n=std.num.min(get(hits,c"count"),ui.nodes.len())
+        while n>1 {
+            n-=1
+            let node=ui.nodes[n]
+            let r=Mac.rect(Mac.one(hits,Mac.sel(c"objectAtIndex:"),n),Mac.sel(c"rectValue"))
+            if x<r.x || x>=r.x+r.w || y<r.y || y>=r.y+r.h { continue }
+            if node.source_line==0 || node.style.contains(" fmnode=") { return .None }
+            return .Some((node.source_line,Rect {x:r.x+rect.x,y:r.y+rect.y,w:r.w,h:r.h}))
+        }
+    }
+    .None
+}
+
+// Find the first pair of separate branches under a common parent. A label
+// dragged onto another card moves the two cards, not just their labels.
+priv fn folio_arrange_text(source:str,from:u64,to:u64)->Option<str> {
+    if from==to || from==0 || to==0 { return .None }
+    let lines=source.split("\n")
+    let a=std.num.min(from,to)-1
+    let b=std.num.max(from,to)-1
+    if b>=lines.len() { return .None }
+    let stack:Vec<u64> = []
+    let first:Vec<u64> = []
+    let open=false
+    for i in 0..b+1 {
+        let line=lines[i]
+        if line.starts_with("::") {
+            if i>=a { return .None }
+            open=fp_word(line.trim())=="ui"
+            stack.clear()
+            continue
+        }
+        if !open || line.trim().is_empty() || line.trim().starts_with("//") { continue }
+        let spaces=fp_skip(line,0)
+        if spaces%2!=0 || spaces/2>stack.len() { return .None }
+        stack.truncate(spaces/2)
+        stack.push(i)
+        if i==a { first=stack.clone() }
+    }
+    let depth=0u64
+    while depth<first.len() && depth<stack.len() && first[depth]==stack[depth] { depth+=1 }
+    if depth>=first.len() || depth>=stack.len() { return .None }
+    a=first[depth]
+    b=stack[depth]
+    // Don't split a conditional chain or reorder a generated list.
+    for k in 0..depth+1 {
+        for i in [first[k],stack[k]] {
+            let line=lines[i].trim()
+            let word=line[0..fp_name(line,0)]
+            if word=="when" || word=="else" || word=="for" || word=="use" { return .None }
+        }
+    }
+    let end_a=folio_branch_end(lines,a,2*depth)
+    let end_b=folio_branch_end(lines,b,2*depth)
+    if end_a>b || end_b>=lines.len() { return .None }
+    let out=""
+    for (lo,hi) in [(0u64,a),(b,end_b),(end_a,b),(a,end_a),(end_b,lines.len())] {
+        for i in lo..hi {
+            out.push(lines[i])
+            if i+1<lines.len() { out.push("\n") }
+        }
+    }
+    if out==source || image_slots(out)!=image_slots(source) { return .None }
+    .Some(move out)
+}
+
+priv fn folio_branch_end(lines:Vec<str>,at:u64,depth:u64)->u64 {
+    let end=at+1
+    while end<lines.len() {
+        if !lines[end].trim().is_empty() && fp_skip(lines[end],0)<=depth { break }
+        end+=1
+    }
+    while end>at+1 && lines[end-1].trim().is_empty() { end-=1 }
+    end
+}
+
+priv fn folio_arrange_start(mut d:Desk,mut s:Session,i:u64,x:f64,y:f64)->bool needs { Mac } {
+    let diagram=fm_drag_at(d.panes[i],x,y)
+    let (line,rect)=if diagram is .Some(m) { (m.row,m.box) } else { folio_element_at(d.panes[i],x,y) ?? return false }
+    sync_edit(mut d,mut s)
+    d.active=i
+    let v=d.panes[i].reader
+    let marker=make(c"NSView")
+    background(marker,tint(accent(d.night),0.16),6.0)
+    frame(marker,rect.x,rect.y,rect.w,rect.h)
+    attach(v,marker)
+    let _=get(marker,c"retain")
+    d.arranging=.Some(FolioArrange {reader:v,index:i,path:s.path.clone(),uid:ag_uid(s.doc.blocks[i]),source:s.doc.blocks[i].text.clone(),line,marker,diagram})
+    true
+}
+
+priv fn folio_arrange_event(mut d:Desk,mut s:Session,ev:u64,kind:u64)->bool needs { Mac } {
+    if kind!=1 && kind!=2 && kind!=6 && kind!=10 && kind!=22 && kind!=3 && !(kind==13 && !flag(d.window,c"isKeyWindow")) { return false }
+    let .Some(drag)=std.mem.replace(mut d.arranging,Option<FolioArrange>.None) else { return false }
+    let i=drag.index
+    let pointer=kind==6 || kind==2
+    let valid=pointer && get(ev,c"window")==d.window && i<d.panes.len() && i<s.doc.blocks.len() && d.panes[i].reader==drag.reader &&
+        s.path==drag.path && ag_uid(s.doc.blocks[i])==drag.uid && s.doc.blocks[i].lang=="Folio" && s.doc.blocks[i].text==drag.source
+    if kind==6 && valid {
+        let pt=Mac.measure(ev,Mac.sel(c"locationInWindow"))
+        if drag.diagram is .Some(m) {
+            let local=Mac.local(drag.reader,Mac.sel(c"convertRect:fromView:"),pt.w,pt.h,0.0,0.0,0)
+            let dx=local.x-m.x
+            let dy=local.y-m.y
+            let r=m.box
+            if dx*dx+dy*dy>=9.0 { drag.moved=true }
+            if fm_drag_at(d.panes[i],pt.w,pt.h) is .Some(hit) && hit.row==m.row && hit.id!=m.id {
+                frame(drag.marker,hit.box.x,hit.box.y,hit.box.w,hit.box.h)
+            } else { frame(drag.marker,r.x+dx,r.y+dy,r.w,r.h) }
+            d.arranging=.Some(move drag)
+            return true
+        }
+        let target=folio_element_at(d.panes[i],pt.w,pt.h)
+        set(drag.marker,c"setHidden:",if target.is_none() { 1 } else { 0 })
+        if target is .Some((line,r)) { frame(drag.marker,r.x,r.y,r.w,r.h) }
+        drag.moved=true
+        d.arranging=.Some(move drag)
+        return true
+    }
+    call(drag.marker,c"removeFromSuperview")
+    call(drag.marker,c"release")
+    if !valid { return pointer || kind==10 && get(ev,c"keyCode")==53 }
+    if !drag.moved {
+        folio_jump(mut d,mut s,FolioAction {kind:"jump",block:i,line:drag.line,row:0})
+        return true
+    }
+    let pt=Mac.measure(ev,Mac.sel(c"locationInWindow"))
+    if drag.diagram is .Some(m) { fm_drop(mut d,mut s,i,m,pt.w,pt.h); return true }
+    let .Some((line,r))=folio_element_at(d.panes[i],pt.w,pt.h) else { return true }
+    let .Some(next)=folio_arrange_text(drag.source,drag.line,line) else { status(d,"Choose two items in the same layout"); return true }
+    if folio_commit_text(mut d,mut s,i,move next) { status(d,"Items swapped · ⌘Z to undo") }
+    true
+}

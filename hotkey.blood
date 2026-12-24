@@ -1,0 +1,480 @@
+namespace scratch
+
+// Global toggle hotkey via Carbon RegisterEventHotKey. Registration is opt-in:
+// nothing happens until register_hotkey() or register_hotkey_with(...) is called.
+// The Carbon handler posts a wake NSEvent (type 15, subtype 318) to NSApplication
+// so a manual AppKit event loop can identify it with is_hotkey_event(event).
+
+/// Default virtual key: space (kVK_Space).
+pub const HOTKEY_KEY_SPACE: u32 = 49
+/// Default modifiers: control + option (Carbon controlKey | optionKey).
+pub const HOTKEY_MODIFIERS_CONTROL_OPTION: u32 = 0x1800
+
+/// Carbon hotkey modifier masks (Events.h).
+pub const HOTKEY_MOD_CMD: u32 = 0x0100
+pub const HOTKEY_MOD_SHIFT: u32 = 0x0200
+pub const HOTKEY_MOD_OPT: u32 = 0x0800
+pub const HOTKEY_MOD_CTRL: u32 = 0x1000
+
+/// Default shortcut text. Kept in sync with parse/normalize output.
+pub const HOTKEY_DEFAULT: str = "ctrl+opt+space"
+
+const HOTKEY_EVENT_CLASS_KEYBOARD: u32 = 1801812322 // 'keyb'
+const HOTKEY_EVENT_KIND_PRESSED: u32 = 5 // kEventHotKeyPressed
+const HOTKEY_PARAM_DIRECT_OBJECT: u32 = 757935405 // '----'
+const HOTKEY_PARAM_TYPE_HOTKEY_ID: u32 = 1751869796 // 'hkid'
+const HOTKEY_SIGNATURE: u32 = 1396920904 // 'SCRH'
+const HOTKEY_ID: u32 = 1
+const HOTKEY_EVENT_NOT_HANDLED: i32 = -9874
+const HOTKEY_EVENT_TYPE_APPLICATION_DEFINED: u64 = 15
+const HOTKEY_WAKE_SUBTYPE: i16 = 318
+
+/// A parsed global shortcut: Carbon virtual key code, Carbon modifier mask and
+/// the canonical key name (lowercase, e.g. "space", "a", "f5").
+pub struct Hotkey {
+    pub key: u32
+    pub modifiers: u32
+    pub name: str
+}
+
+priv struct KeyInfo {
+    code: u32
+    name: str
+}
+
+@repr(C) @derive(Copy)
+priv struct EventTypeSpec {
+    eventClass: u32
+    eventKind: u32
+}
+
+@repr(C) @derive(Copy)
+priv struct EventHotKeyID {
+    signature: u32
+    id: u32
+}
+
+extern service Carbon {
+    fn app_target() -> u64 = "GetApplicationEventTarget"
+    fn install_handler(target: u64, handler: std.ffi.CFn<fn(u64, u64, u64) -> i32>, count: u64, @ptr list: [EventTypeSpec], user: u64, @ptr mut out_ref: [u64]) -> i32 = "InstallEventHandler"
+    fn remove_handler(handler: u64) -> i32 = "RemoveEventHandler"
+    fn register_hotkey(code: u32, modifiers: u32, id: u64, target: u64, options: u32, @ptr mut out_ref: [u64]) -> i32 = "RegisterEventHotKey"
+    fn unregister_hotkey(hotkey: u64) -> i32 = "UnregisterEventHotKey"
+    fn event_class(event: u64) -> u32 = "GetEventClass"
+    fn event_kind(event: u64) -> u32 = "GetEventKind"
+    fn get_parameter(event: u64, name: u32, desired: u32, @ptr mut actual_type: [u32], size: u64, @ptr mut actual_size: [u64], @ptr mut data: [EventHotKeyID]) -> i32 = "GetEventParameter"
+    @c_symbol("scratch_hotkey_handler")
+    fn handler_ptr() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+}
+
+/// ASCII lowercase without touching non-ASCII bytes. Shared with settings.
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..text.len() {
+        let b = text.byte(i);
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// ASCII uppercase; leaves existing non-ASCII bytes unchanged.
+priv fn ascii_upper(text: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..text.len() {
+        let b = text.byte(i);
+        if b >= 97 && b <= 122 { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn modifier_bit(token: str) -> Option<u32> {
+    if token == "cmd" || token == "command" || token == "meta" || token == "cmdorctrl" || token == "commandorcontrol" {
+        return .Some(HOTKEY_MOD_CMD)
+    }
+    if token == "ctrl" || token == "control" { return .Some(HOTKEY_MOD_CTRL) }
+    if token == "opt" || token == "option" || token == "alt" { return .Some(HOTKEY_MOD_OPT) }
+    if token == "shift" { return .Some(HOTKEY_MOD_SHIFT) }
+    .None
+}
+
+priv fn letter_key(b: u8) -> Option<u32> {
+    match b {
+        97 => .Some(0x00) // a
+        98 => .Some(0x0B)
+        99 => .Some(0x08)
+        100 => .Some(0x02)
+        101 => .Some(0x0E)
+        102 => .Some(0x03)
+        103 => .Some(0x05)
+        104 => .Some(0x04)
+        105 => .Some(0x22)
+        106 => .Some(0x26)
+        107 => .Some(0x28)
+        108 => .Some(0x25)
+        109 => .Some(0x2E)
+        110 => .Some(0x2D)
+        111 => .Some(0x1F)
+        112 => .Some(0x23)
+        113 => .Some(0x0C)
+        114 => .Some(0x0F)
+        115 => .Some(0x01)
+        116 => .Some(0x11)
+        117 => .Some(0x20)
+        118 => .Some(0x09)
+        119 => .Some(0x0D)
+        120 => .Some(0x07)
+        121 => .Some(0x10)
+        122 => .Some(0x06)
+        _ => .None,
+    }
+}
+
+priv fn digit_key(b: u8) -> Option<u32> {
+    match b {
+        48 => .Some(0x1D) // 0
+        49 => .Some(0x12)
+        50 => .Some(0x13)
+        51 => .Some(0x14)
+        52 => .Some(0x15)
+        53 => .Some(0x17)
+        54 => .Some(0x16)
+        55 => .Some(0x1A)
+        56 => .Some(0x1C)
+        57 => .Some(0x19)
+        _ => .None,
+    }
+}
+
+priv fn named_key(token: str) -> Option<KeyInfo> {
+    if token == "space" { return .Some(KeyInfo { code: 49, name: "space" }) }
+    if token == "tab" { return .Some(KeyInfo { code: 48, name: "tab" }) }
+    if token == "return" || token == "enter" { return .Some(KeyInfo { code: 36, name: "return" }) }
+    if token == "escape" || token == "esc" { return .Some(KeyInfo { code: 53, name: "escape" }) }
+    if token == "backspace" || token == "delete" { return .Some(KeyInfo { code: 51, name: "backspace" }) }
+    if token == "forwarddelete" || token == "forward-delete" { return .Some(KeyInfo { code: 117, name: "forwarddelete" }) }
+    if token == "left" || token == "leftarrow" { return .Some(KeyInfo { code: 123, name: "left" }) }
+    if token == "right" || token == "rightarrow" { return .Some(KeyInfo { code: 124, name: "right" }) }
+    if token == "down" || token == "downarrow" { return .Some(KeyInfo { code: 125, name: "down" }) }
+    if token == "up" || token == "uparrow" { return .Some(KeyInfo { code: 126, name: "up" }) }
+    if token == "home" { return .Some(KeyInfo { code: 115, name: "home" }) }
+    if token == "end" { return .Some(KeyInfo { code: 119, name: "end" }) }
+    if token == "pageup" || token == "page-up" { return .Some(KeyInfo { code: 116, name: "pageup" }) }
+    if token == "pagedown" || token == "page-down" { return .Some(KeyInfo { code: 121, name: "pagedown" }) }
+    if token == "minus" || token == "-" { return .Some(KeyInfo { code: 27, name: "minus" }) }
+    if token == "equal" || token == "=" { return .Some(KeyInfo { code: 24, name: "equal" }) }
+    if token == "leftbracket" || token == "[" { return .Some(KeyInfo { code: 33, name: "leftbracket" }) }
+    if token == "rightbracket" || token == "]" { return .Some(KeyInfo { code: 30, name: "rightbracket" }) }
+    if token == "backslash" || token == "\\" { return .Some(KeyInfo { code: 42, name: "backslash" }) }
+    if token == "semicolon" || token == ";" { return .Some(KeyInfo { code: 41, name: "semicolon" }) }
+    if token == "quote" || token == "'" { return .Some(KeyInfo { code: 39, name: "quote" }) }
+    if token == "comma" || token == "," { return .Some(KeyInfo { code: 43, name: "comma" }) }
+    if token == "period" || token == "." { return .Some(KeyInfo { code: 47, name: "period" }) }
+    if token == "slash" || token == "/" { return .Some(KeyInfo { code: 44, name: "slash" }) }
+    if token == "grave" || token == "`" { return .Some(KeyInfo { code: 50, name: "grave" }) }
+    if token == "f1" { return .Some(KeyInfo { code: 122, name: "f1" }) }
+    if token == "f2" { return .Some(KeyInfo { code: 120, name: "f2" }) }
+    if token == "f3" { return .Some(KeyInfo { code: 99, name: "f3" }) }
+    if token == "f4" { return .Some(KeyInfo { code: 118, name: "f4" }) }
+    if token == "f5" { return .Some(KeyInfo { code: 96, name: "f5" }) }
+    if token == "f6" { return .Some(KeyInfo { code: 97, name: "f6" }) }
+    if token == "f7" { return .Some(KeyInfo { code: 98, name: "f7" }) }
+    if token == "f8" { return .Some(KeyInfo { code: 100, name: "f8" }) }
+    if token == "f9" { return .Some(KeyInfo { code: 101, name: "f9" }) }
+    if token == "f10" { return .Some(KeyInfo { code: 109, name: "f10" }) }
+    if token == "f11" { return .Some(KeyInfo { code: 103, name: "f11" }) }
+    if token == "f12" { return .Some(KeyInfo { code: 111, name: "f12" }) }
+    if token == "f13" { return .Some(KeyInfo { code: 105, name: "f13" }) }
+    if token == "f14" { return .Some(KeyInfo { code: 107, name: "f14" }) }
+    if token == "f15" { return .Some(KeyInfo { code: 113, name: "f15" }) }
+    if token == "f16" { return .Some(KeyInfo { code: 106, name: "f16" }) }
+    if token == "f17" { return .Some(KeyInfo { code: 64, name: "f17" }) }
+    if token == "f18" { return .Some(KeyInfo { code: 79, name: "f18" }) }
+    if token == "f19" { return .Some(KeyInfo { code: 80, name: "f19" }) }
+    if token == "f20" { return .Some(KeyInfo { code: 90, name: "f20" }) }
+    .None
+}
+
+priv fn key_info(token: str) -> Option<KeyInfo> {
+    if named_key(token) is .Some(info) { return .Some(info) }
+    if token.len() == 1 {
+        let b = token.byte(0);
+        if b >= 97 && b <= 122 {
+            let .Some(code) = letter_key(b) else { return .None }
+            return .Some(KeyInfo { code, name: token.clone() })
+        }
+        if b >= 48 && b <= 57 {
+            let .Some(code) = digit_key(b) else { return .None }
+            return .Some(KeyInfo { code, name: token.clone() })
+        }
+    }
+    .None
+}
+
+/// Empty when valid; otherwise a short explanation. Shortcut syntax is
+/// `modifier+modifier+key`, for example `ctrl+opt+space` or `cmd+shift+h`.
+/// Modifiers: cmd/command, ctrl/control, opt/option/alt, shift. Keys: a-z,
+/// 0-9, space, tab, return, escape, backspace, arrows, home/end, pageup/down,
+/// function keys f1-f20 and common punctuation. Requires cmd, ctrl or opt.
+pub fn validate_hotkey(text: str) -> str {
+    if text.len() > 128 { return "Shortcut is too long." }
+    let clean = ascii_lower(text.trim());
+    if clean.is_empty() { return "Enter a shortcut such as ctrl+opt+space." }
+    let parts = clean.split("+");
+    if parts.len() < 2 || parts.len() > 8 { return "Use a modifier and a key, such as ctrl+opt+space." }
+    let last = parts.len() - 1
+    let key_token = parts[last].trim()
+    if key_token.is_empty() || key_info(key_token) is .None {
+        return "Unknown key '$key_token'."
+    }
+    let mods: u32 = 0
+    let strong = false
+    for i in 0..last {
+        let token = parts[i].trim()
+        if token.is_empty() { return "Missing modifier before '+'." }
+        let .Some(bit) = modifier_bit(token) else { return "Unknown modifier '$token'." }
+        if (mods & bit) != 0 { return "Duplicate modifier '$token'." }
+        mods |= bit
+        if bit != HOTKEY_MOD_SHIFT { strong = true }
+    }
+    if !strong { return "Include cmd, ctrl or opt in the shortcut." }
+    ""
+}
+
+/// Parse a shortcut string into Carbon registration values.
+pub fn parse_hotkey(text: str) -> Option<Hotkey> {
+    if !validate_hotkey(text).is_empty() { return .None }
+    let clean = ascii_lower(text.trim());
+    let parts = clean.split("+");
+    let last = parts.len() - 1
+    let .Some(info) = key_info(parts[last].trim()) else { return .None }
+    let mods: u32 = 0
+    for i in 0..last {
+        let .Some(bit) = modifier_bit(parts[i].trim()) else { return .None }
+        mods |= bit
+    }
+    .Some(Hotkey { key: info.code, modifiers: mods, name: info.name })
+}
+
+fn format_hotkey_mods(modifiers: u32) -> str {
+    let out = "";
+    if (modifiers & HOTKEY_MOD_CTRL) != 0 { out.push("ctrl") }
+    if (modifiers & HOTKEY_MOD_OPT) != 0 {
+        if !out.is_empty() { out.push("+") }
+        out.push("opt")
+    }
+    if (modifiers & HOTKEY_MOD_SHIFT) != 0 {
+        if !out.is_empty() { out.push("+") }
+        out.push("shift")
+    }
+    if (modifiers & HOTKEY_MOD_CMD) != 0 {
+        if !out.is_empty() { out.push("+") }
+        out.push("cmd")
+    }
+    out
+}
+
+/// Canonical lowercase form using modifier order ctrl, opt, shift, cmd.
+/// Returns "" for an invalid shortcut.
+pub fn normalize_hotkey(text: str) -> str {
+    let .Some(hk) = parse_hotkey(text) else { return "" }
+    let out = format_hotkey_mods(hk.modifiers);
+    if !out.is_empty() { out.push("+") }
+    out.push(hk.name);
+    out
+}
+
+fn key_display(name: str) -> str {
+    if name == "space" { return "Space" }
+    if name == "tab" { return "Tab" }
+    if name == "return" { return "Return" }
+    if name == "escape" { return "Esc" }
+    if name == "backspace" { return "Delete" }
+    if name == "forwarddelete" { return "Forward Delete" }
+    if name == "left" { return "←" }
+    if name == "right" { return "→" }
+    if name == "down" { return "↓" }
+    if name == "up" { return "↑" }
+    if name == "home" { return "Home" }
+    if name == "end" { return "End" }
+    if name == "pageup" { return "Page Up" }
+    if name == "pagedown" { return "Page Down" }
+    if name == "minus" { return "−" }
+    if name == "equal" { return "=" }
+    if name == "leftbracket" { return "[" }
+    if name == "rightbracket" { return "]" }
+    if name == "backslash" { return "\\" }
+    if name == "semicolon" { return ";" }
+    if name == "quote" { return "'" }
+    if name == "comma" { return "," }
+    if name == "period" { return "." }
+    if name == "slash" { return "/" }
+    if name == "grave" { return "`" }
+    if name.len() == 1 { return ascii_upper(name) }
+    if name.starts_with("f") && name.len() > 1 { return ascii_upper(name) }
+    name.clone()
+}
+
+/// Human-readable macOS style shortcut using modifier glyphs, e.g. `⌃⌥Space`.
+pub fn hotkey_label(text: str) -> str {
+    let .Some(hk) = parse_hotkey(text) else { return text.trim().clone() }
+    let out = "";
+    if (hk.modifiers & HOTKEY_MOD_CTRL) != 0 { out.push("⌃") }
+    if (hk.modifiers & HOTKEY_MOD_OPT) != 0 { out.push("⌥") }
+    if (hk.modifiers & HOTKEY_MOD_SHIFT) != 0 { out.push("⇧") }
+    if (hk.modifiers & HOTKEY_MOD_CMD) != 0 { out.push("⌘") }
+    out.push(key_display(hk.name));
+    out
+}
+
+priv fn store_refs(handler_ref: u64, hotkey_ref: u64) -> u64 needs { Mac } {
+    let array = Mac.get(Mac.cls(c"NSMutableArray"), Mac.sel(c"alloc"))
+    if array == 0 { return 0 }
+    let ready = Mac.get(array, Mac.sel(c"init"))
+    if ready == 0 {
+        Mac.call(array, Mac.sel(c"release"))
+        return 0
+    }
+    let value_class = Mac.cls(c"NSValue")
+    let handler_value = Mac.one(value_class, Mac.sel(c"valueWithPointer:"), handler_ref)
+    let hotkey_value = Mac.one(value_class, Mac.sel(c"valueWithPointer:"), hotkey_ref)
+    if handler_value == 0 || hotkey_value == 0 {
+        Mac.call(ready, Mac.sel(c"release"))
+        return 0
+    }
+    Mac.set(ready, Mac.sel(c"addObject:"), handler_value)
+    Mac.set(ready, Mac.sel(c"addObject:"), hotkey_value)
+    ready
+}
+
+/// Register the default control+option+space toggle. Returns a token, or 0 on
+/// failure. Callers must unregister the returned token during shutdown or when
+/// disabling the shortcut.
+pub fn register_hotkey() -> u64 needs { Carbon, Mac } {
+    register_hotkey_with(HOTKEY_KEY_SPACE, HOTKEY_MODIFIERS_CONTROL_OPTION)
+}
+
+/// Register a custom Carbon virtual key code and Carbon modifier mask. Returns
+/// a token, or 0 on failure.
+pub fn register_hotkey_with(key_code: u32, modifiers: u32) -> u64 needs { Carbon, Mac } {
+    register_hotkey_id(key_code, modifiers, HOTKEY_ID)
+}
+
+priv fn register_hotkey_id(key_code: u32, modifiers: u32, action_id: u32) -> u64 needs { Carbon, Mac } {
+    let target = Carbon.app_target()
+    if target == 0 { return 0 }
+    let specs: [EventTypeSpec; 1] = [
+        EventTypeSpec { eventClass: HOTKEY_EVENT_CLASS_KEYBOARD, eventKind: HOTKEY_EVENT_KIND_PRESSED },
+    ]
+    let handler_out: [u64; 1] = [0]
+    let installed = Carbon.install_handler(target, Carbon.handler_ptr(), 1u64, specs, 0u64, mut handler_out)
+    if installed != 0 || handler_out[0] == 0 { return 0 }
+    let handler_ref = handler_out[0]
+    let hotkey_out: [u64; 1] = [0]
+    // EventHotKeyID is an 8-byte value passed in a single arm64 register.
+    let id = HOTKEY_SIGNATURE.to_u64() | (action_id.to_u64() << 32)
+    let registered = Carbon.register_hotkey(key_code, modifiers, id, target, 0u32, mut hotkey_out)
+    if registered != 0 || hotkey_out[0] == 0 {
+        let _ = Carbon.remove_handler(handler_ref)
+        return 0
+    }
+    let hotkey_ref = hotkey_out[0]
+    let token = store_refs(handler_ref, hotkey_ref)
+    if token == 0 {
+        let _ = Carbon.unregister_hotkey(hotkey_ref)
+        let _ = Carbon.remove_handler(handler_ref)
+        return 0
+    }
+    token
+}
+
+/// Unregister a shortcut token returned by register_hotkey(_with). Zero and
+/// already-invalid tokens are not accepted; callers keep the live token.
+pub fn unregister_hotkey(token: u64) needs { Carbon, Mac } {
+    if token == 0 { return }
+    let count = Mac.get(token, Mac.sel(c"count"))
+    if count != 2 { return }
+    let handler_value = Mac.one(token, Mac.sel(c"objectAtIndex:"), 0u64)
+    let hotkey_value = Mac.one(token, Mac.sel(c"objectAtIndex:"), 1u64)
+    let handler_ref = if handler_value != 0 { Mac.get(handler_value, Mac.sel(c"pointerValue")) } else { 0 }
+    let hotkey_ref = if hotkey_value != 0 { Mac.get(hotkey_value, Mac.sel(c"pointerValue")) } else { 0 }
+    if hotkey_ref != 0 { let _ = Carbon.unregister_hotkey(hotkey_ref) }
+    if handler_ref != 0 { let _ = Carbon.remove_handler(handler_ref) }
+    Mac.call(token, Mac.sel(c"release"))
+}
+
+/// True for the wake NSEvent posted by the Carbon hotkey handler
+/// (NSEventTypeApplicationDefined = 15, subtype 318).
+pub fn is_hotkey_event(event: u64) -> bool needs { Mac } {
+    if event == 0 { return false }
+    if Mac.get(event, Mac.sel(c"type")) != HOTKEY_EVENT_TYPE_APPLICATION_DEFINED { return false }
+    (Mac.get(event, Mac.sel(c"subtype")) & 65535) == HOTKEY_WAKE_SUBTYPE.to_u64()
+}
+
+priv fn post_wake_event(action_id: u32) needs { Mac } {
+    let event = Mac.wake(Mac.cls(c"NSEvent"),
+        Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        15, 0.0, 0.0, 0, 0.0, 0, 0, HOTKEY_WAKE_SUBTYPE, action_id.to_u64(), 0)
+    if event == 0 { return }
+    let app = Mac.get(Mac.cls(c"NSApplication"), Mac.sel(c"sharedApplication"))
+    if app == 0 { return }
+    Mac.two(app, Mac.sel(c"postEvent:atStart:"), event, 1)
+}
+
+priv fn handle_hotkey_event(event: u64) -> i32 needs { Carbon, Mac } {
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    if event == 0 { return HOTKEY_EVENT_NOT_HANDLED }
+    if Carbon.event_class(event) != HOTKEY_EVENT_CLASS_KEYBOARD { return HOTKEY_EVENT_NOT_HANDLED }
+    if Carbon.event_kind(event) != HOTKEY_EVENT_KIND_PRESSED { return HOTKEY_EVENT_NOT_HANDLED }
+    let actual_type: [u32; 1] = [0]
+    let actual_size: [u64; 1] = [0]
+    let id: [EventHotKeyID; 1] = [EventHotKeyID { signature: 0, id: 0 }]
+    let status = Carbon.get_parameter(event, HOTKEY_PARAM_DIRECT_OBJECT, HOTKEY_PARAM_TYPE_HOTKEY_ID,
+        mut actual_type, 8u64, mut actual_size, mut id)
+    if status != 0 { return HOTKEY_EVENT_NOT_HANDLED }
+    if id[0].signature != HOTKEY_SIGNATURE || (id[0].id != HOTKEY_ID && id[0].id != 2 && id[0].id != 3) { return HOTKEY_EVENT_NOT_HANDLED }
+    post_wake_event(id[0].id)
+    0
+}
+
+/// Carbon callback. Posts the wake NSEvent directly to the application queue.
+@c_fn("scratch_hotkey_handler")
+pub fn scratch_hotkey_handler(_call: u64, event: u64, _user: u64) -> i32 {
+    provide { Carbon, Mac } {
+        handle_hotkey_event(event)
+    }
+}
+
+// Only expand leading macOS modifier glyphs. Keep typed names and invalid
+// input intact for validate_hotkey, including duplicate modifiers.
+priv fn settings_hotkey_input(text:str)->str {
+    let raw=text.trim()
+    let out=""
+    let i:u64=0
+    while i<raw.len() {
+        let rest:view str=raw[i..raw.len()]
+        if rest.starts_with("⌃") { out.push("ctrl+") }
+        else if rest.starts_with("⌥") { out.push("opt+") }
+        else if rest.starts_with("⇧") { out.push("shift+") }
+        else if rest.starts_with("⌘") { out.push("cmd+") }
+        else { break }
+        i+=3
+    }
+    if i==0 { return raw.clone() }
+    let key=ascii_lower(raw[i..raw.len()].trim())
+    for name in ["left","right","down","up","minus","pageup","pagedown","forwarddelete"] {
+        if key==ascii_lower(key_display(name)) { out.push(name); return out }
+    }
+    out.push(key)
+    out
+}
+
+test "settings accepts displayed shortcut glyphs and editable names" {
+    for key in ["a","1","left","right","down","up","minus","pageup","pagedown","forwarddelete","backspace","escape","space","f20","comma","period","grave","semicolon","quote","backslash","leftbracket","equal"] {
+        let raw="ctrl+opt+shift+cmd+$key"
+        assert !normalize_hotkey(raw).is_empty()
+        assert normalize_hotkey(settings_hotkey_input(hotkey_label(raw)))==normalize_hotkey(raw)
+    }
+    assert settings_hotkey_input("ctrl+alt+f")=="ctrl+alt+f"
+    assert !validate_hotkey(settings_hotkey_input("⌘⌘F")).is_empty()
+}

@@ -1,0 +1,630 @@
+namespace scratch
+
+priv fn jc_eof(c: Cursor, src: str) -> bool {
+    c.pos >= src.len()
+}
+
+priv fn jc_peek(c: Cursor, src: str) -> u8 {
+    if c.pos >= src.len() { 0 } else { src.byte(c.pos) }
+}
+
+priv fn jc_peek_at(c: Cursor, src: str, n: u64) -> u8 {
+    if c.pos + n >= src.len() { 0 } else { src.byte(c.pos + n) }
+}
+
+priv fn jc_bump(mut c: Cursor, src: str) {
+    if c.pos >= src.len() { return }
+    let b = src.byte(c.pos)
+    c.pos += 1
+    if (b & 0xC0) != 0x80 {
+        if b >= 0xF0 { c.u16 += 2 } else { c.u16 += 1 }
+    }
+}
+
+// Bounded recursion for nested JSX elements, template interpolations and
+// embedded expressions. Malformed input must never grow the call stack with
+// its length.
+priv fn js_nesting_limit() -> u64 { 32 }
+
+priv fn js_expr_prefix_word(src: str, s: u64, e: u64) -> bool {
+    eq_word(src, s, e, "return") || eq_word(src, s, e, "throw")
+        || eq_word(src, s, e, "case") || eq_word(src, s, e, "delete")
+        || eq_word(src, s, e, "typeof") || eq_word(src, s, e, "void")
+        || eq_word(src, s, e, "new") || eq_word(src, s, e, "yield")
+        || eq_word(src, s, e, "await") || eq_word(src, s, e, "in")
+        || eq_word(src, s, e, "of") || eq_word(src, s, e, "do")
+        || eq_word(src, s, e, "else") || eq_word(src, s, e, "export")
+        || eq_word(src, s, e, "default") || eq_word(src, s, e, "extends")
+        || eq_word(src, s, e, "instanceof")
+}
+
+priv fn js_ends_expression(b: u8) -> bool {
+    b == ')' || b == ']' || b == '}'
+}
+
+priv fn js_expr_start_after(b: u8) -> bool {
+    b == '(' || b == '[' || b == '{' || b == ',' || b == ';' || b == ':'
+        || b == '?' || b == '=' || b == '+' || b == '-' || b == '*' || b == '/'
+        || b == '%' || b == '&' || b == '|' || b == '^' || b == '!' || b == '~'
+        || b == '<' || b == '>' || b == '.'
+}
+
+priv fn scan_js_code(ts: bool, jsx: bool, src: str, mut out: Vec<Highlight>) {
+    let c = Cursor { pos: 0, u16: 0 }
+    scan_js_tokens(ts, jsx, src, mut c, mut out, 0, false)
+}
+
+priv fn scan_js_tokens(ts: bool, jsx: bool, src: str, mut c: Cursor,
+        mut out: Vec<Highlight>, depth: u64, stop_brace: bool) {
+    let braces: u64 = 0
+    let expr_start = true
+    let regex_skip: u64 = 0
+    while !jc_eof(c, src) {
+        let b = jc_peek(c, src)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            jc_bump(mut c, src)
+        } else if b == '/' && jc_peek_at(c, src, 1) == '/' {
+            let hs = c.u16
+            jc_bump(mut c, src)
+            jc_bump(mut c, src)
+            while !jc_eof(c, src) {
+                let x = jc_peek(c, src)
+                if x == '\n' || x == '\r' { break }
+                jc_bump(mut c, src)
+            }
+            emit(mut out, hs, c.u16, .Comment)
+        } else if b == '/' && jc_peek_at(c, src, 1) == '*' {
+            let hs = c.u16
+            jc_bump(mut c, src)
+            jc_bump(mut c, src)
+            while !jc_eof(c, src) {
+                if jc_peek(c, src) == '*' && jc_peek_at(c, src, 1) == '/' {
+                    jc_bump(mut c, src)
+                    jc_bump(mut c, src)
+                    break
+                }
+                jc_bump(mut c, src)
+            }
+            emit(mut out, hs, c.u16, .Comment)
+        } else if b == '/' && expr_start && c.pos >= regex_skip {
+            if js_scan_regex(src, c.pos) is .Some(end) {
+                let start = c.u16
+                advance_to(mut c, src, end)
+                emit(mut out, start, c.u16, .String)
+                expr_start = false
+            } else {
+                // Avoid repeatedly scanning an unterminated character class.
+                regex_skip = c.pos
+                while regex_skip < src.len() && src.byte(regex_skip) != 10 && src.byte(regex_skip) != 13 { regex_skip += 1 }
+                jc_bump(mut c, src)
+            }
+        } else if b == '`' {
+            scan_js_template(ts, jsx, src, mut c, mut out, depth)
+            expr_start = false
+        } else if b == '\'' || b == '"' {
+            let hs = c.u16
+            consume_basic_string(src, mut c, b, '\\', false, false)
+            emit(mut out, hs, c.u16, .String)
+            expr_start = false
+        } else if is_number_start(src, c.pos) {
+            let hs = c.u16
+            let start = c.pos
+            consume_number(if ts { .Ts } else { .Js }, src, mut c)
+            if c.pos > start {
+                emit(mut out, hs, c.u16, .Number)
+            }
+            expr_start = false
+        } else if is_ident_start(b) {
+            let hs = c.u16
+            let start = c.pos
+            while !jc_eof(c, src) && is_ident_continue(jc_peek(c, src)) {
+                jc_bump(mut c, src)
+            }
+            let end = c.pos
+            let keyword = if ts { ts_keyword(src, start, end) } else { js_keyword(src, start, end) }
+            if keyword {
+                emit(mut out, hs, c.u16, .Keyword)
+            }
+            expr_start = keyword && js_expr_prefix_word(src, start, end)
+        } else if stop_brace && b == '{' {
+            braces += 1
+            jc_bump(mut c, src)
+            expr_start = true
+        } else if stop_brace && b == '}' {
+            if braces == 0 { return }
+            braces -= 1
+            jc_bump(mut c, src)
+            expr_start = false
+        } else if jsx && b == '<' && expr_start && depth < js_nesting_limit() {
+            if !scan_jsx_element(ts, jsx, src, mut c, mut out, depth + 1) {
+                jc_bump(mut c, src)
+                expr_start = true
+            } else {
+                expr_start = false
+            }
+        } else if b == '=' && jc_peek_at(c, src, 1) == '>' {
+            jc_bump(mut c, src)
+            jc_bump(mut c, src)
+            expr_start = true
+        } else {
+            jc_bump(mut c, src)
+            if js_ends_expression(b) {
+                expr_start = false
+            } else if js_expr_start_after(b) {
+                expr_start = true
+            } else if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+                expr_start = false
+            }
+        }
+    }
+}
+
+priv fn scan_js_template_raw(src: str, mut c: Cursor, mut out: Vec<Highlight>) {
+    let hs = c.u16
+    jc_bump(mut c, src)
+    while !jc_eof(c, src) {
+        let b = jc_peek(c, src)
+        if b == '\\' {
+            jc_bump(mut c, src)
+            if !jc_eof(c, src) { bump_codepoint(src, mut c) }
+        } else if b == '`' {
+            jc_bump(mut c, src)
+            break
+        } else {
+            jc_bump(mut c, src)
+        }
+    }
+    emit(mut out, hs, c.u16, .String)
+}
+
+priv fn scan_js_template(ts: bool, jsx: bool, src: str, mut c: Cursor,
+        mut out: Vec<Highlight>, depth: u64) {
+    if depth >= js_nesting_limit() {
+        scan_js_template_raw(src, mut c, mut out)
+        return
+    }
+    let chunk_start = c.u16
+    jc_bump(mut c, src)
+    while !jc_eof(c, src) {
+        let b = jc_peek(c, src)
+        if b == '\\' {
+            jc_bump(mut c, src)
+            if !jc_eof(c, src) { bump_codepoint(src, mut c) }
+        } else if b == '`' {
+            jc_bump(mut c, src)
+            emit(mut out, chunk_start, c.u16, .String)
+            return
+        } else if b == '$' && jc_peek_at(c, src, 1) == '{' {
+            jc_bump(mut c, src)
+            jc_bump(mut c, src)
+            emit(mut out, chunk_start, c.u16, .String)
+            scan_js_tokens(ts, jsx, src, mut c, mut out, depth + 1, true)
+            if jc_eof(c, src) { return }
+            if jc_peek(c, src) == '}' {
+                chunk_start = c.u16
+                jc_bump(mut c, src)
+            } else {
+                chunk_start = c.u16
+            }
+        } else {
+            jc_bump(mut c, src)
+        }
+    }
+    emit(mut out, chunk_start, c.u16, .String)
+}
+
+priv fn jsx_name_start(b: u8) -> bool {
+    is_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn jsx_name_char(b: u8) -> bool {
+    is_ident_continue(b) || b == '-' || b == '.' || b == ':'
+}
+
+priv fn jsx_attr_start(b: u8) -> bool {
+    is_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn scan_js_braced(ts: bool, jsx: bool, src: str, mut c: Cursor,
+        mut out: Vec<Highlight>, depth: u64) {
+    if jc_eof(c, src) || jc_peek(c, src) != '{' { return }
+    jc_bump(mut c, src)
+    scan_js_tokens(ts, jsx, src, mut c, mut out, depth + 1, true)
+    if !jc_eof(c, src) && jc_peek(c, src) == '}' {
+        jc_bump(mut c, src)
+    }
+}
+
+priv fn scan_jsx_closing(src: str, mut c: Cursor, mut out: Vec<Highlight>) {
+    jc_bump(mut c, src)
+    jc_bump(mut c, src)
+    if jc_eof(c, src) { return }
+    if jc_peek(c, src) == '>' {
+        jc_bump(mut c, src)
+        return
+    }
+    if jsx_name_start(jc_peek(c, src)) {
+        let hs = c.u16
+        while !jc_eof(c, src) && jsx_name_char(jc_peek(c, src)) {
+            jc_bump(mut c, src)
+        }
+        emit(mut out, hs, c.u16, .Keyword)
+    }
+    while !jc_eof(c, src) {
+        let b = jc_peek(c, src)
+        if b == '>' {
+            jc_bump(mut c, src)
+            return
+        }
+        if b == '<' { return }
+        jc_bump(mut c, src)
+    }
+}
+
+priv fn scan_jsx_children(ts: bool, jsx: bool, src: str, mut c: Cursor,
+        mut out: Vec<Highlight>, depth: u64) {
+    while !jc_eof(c, src) {
+        let b = jc_peek(c, src)
+        if b == '<' {
+            let n = jc_peek_at(c, src, 1)
+            if n == '/' {
+                scan_jsx_closing(src, mut c, mut out)
+                return
+            } else if n == '>' || jsx_name_start(n) {
+                if depth >= js_nesting_limit() {
+                    jc_bump(mut c, src)
+                } else if !scan_jsx_element(ts, jsx, src, mut c, mut out, depth + 1) {
+                    jc_bump(mut c, src)
+                }
+            } else {
+                jc_bump(mut c, src)
+            }
+        } else if b == '{' {
+            scan_js_braced(ts, jsx, src, mut c, mut out, depth)
+        } else {
+            jc_bump(mut c, src)
+        }
+    }
+}
+
+priv fn scan_jsx_element(ts: bool, jsx: bool, src: str, mut c: Cursor,
+        mut out: Vec<Highlight>, depth: u64) -> bool {
+    if jc_eof(c, src) || jc_peek(c, src) != '<' { return false }
+    let save = c
+    let temp: Vec<Highlight> = []
+    let fragment = jc_peek_at(c, src, 1) == '>'
+    if fragment {
+        jc_bump(mut c, src)
+        jc_bump(mut c, src)
+        scan_jsx_children(ts, jsx, src, mut c, mut out, depth)
+        return true
+    }
+    if !jsx_name_start(jc_peek_at(c, src, 1)) { return false }
+    jc_bump(mut c, src)
+    let name_hs = c.u16
+    let name_start = c.pos
+    while !jc_eof(c, src) && jsx_name_char(jc_peek(c, src)) {
+        jc_bump(mut c, src)
+    }
+    if c.pos == name_start {
+        c = save
+        return false
+    }
+    emit(mut temp, name_hs, c.u16, .Keyword)
+    if jc_eof(c, src) {
+        c = save
+        return false
+    }
+    let next = jc_peek(c, src)
+    if next != ' ' && next != '\t' && next != '\n' && next != '\r'
+        && next != '/' && next != '>' {
+        c = save
+        return false
+    }
+    let self_closed = false
+    let opened = false
+    while !jc_eof(c, src) && !opened {
+        let x = jc_peek(c, src)
+        if x == ' ' || x == '\t' || x == '\n' || x == '\r' {
+            jc_bump(mut c, src)
+        } else if x == '>' {
+            jc_bump(mut c, src)
+            opened = true
+        } else if x == '/' && jc_peek_at(c, src, 1) == '>' {
+            jc_bump(mut c, src)
+            jc_bump(mut c, src)
+            self_closed = true
+            opened = true
+        } else if x == '{' {
+            scan_js_braced(ts, jsx, src, mut c, mut temp, depth)
+        } else if jsx_attr_start(x) {
+            let ax = c.u16
+            while !jc_eof(c, src) && jsx_name_char(jc_peek(c, src)) {
+                jc_bump(mut c, src)
+            }
+            emit(mut temp, ax, c.u16, .Key)
+            while !jc_eof(c, src) && (jc_peek(c, src) == ' ' || jc_peek(c, src) == '\t'
+                || jc_peek(c, src) == '\n' || jc_peek(c, src) == '\r') {
+                jc_bump(mut c, src)
+            }
+            if !jc_eof(c, src) && jc_peek(c, src) == '=' {
+                jc_bump(mut c, src)
+                while !jc_eof(c, src) && (jc_peek(c, src) == ' ' || jc_peek(c, src) == '\t'
+                    || jc_peek(c, src) == '\n' || jc_peek(c, src) == '\r') {
+                    jc_bump(mut c, src)
+                }
+                if jc_eof(c, src) {
+                    c = save
+                    return false
+                }
+                let v = jc_peek(c, src)
+                if v == '"' || v == '\'' {
+                    let vs = c.u16
+                    consume_basic_string(src, mut c, v, 0, false, false)
+                    emit(mut temp, vs, c.u16, .String)
+                } else if v == '{' {
+                    scan_js_braced(ts, jsx, src, mut c, mut temp, depth)
+                } else if v == '<' {
+                    if !scan_jsx_element(ts, jsx, src, mut c, mut temp, depth + 1) {
+                        c = save
+                        return false
+                    }
+                } else {
+                    let vs = c.u16
+                    let vstart = c.pos
+                    while !jc_eof(c, src) {
+                        let y = jc_peek(c, src)
+                        if y == ' ' || y == '\t' || y == '\n' || y == '\r'
+                            || y == '>' || (y == '/' && jc_peek_at(c, src, 1) == '>') {
+                            break
+                        }
+                        if y == '<' || y == '{' {
+                            c = save
+                            return false
+                        }
+                        jc_bump(mut c, src)
+                    }
+                    if c.pos == vstart {
+                        c = save
+                        return false
+                    }
+                    emit(mut temp, vs, c.u16, .String)
+                }
+            }
+        } else {
+            c = save
+            return false
+        }
+    }
+    if !opened {
+        c = save
+        return false
+    }
+    for h in temp {
+        out.push(h)
+    }
+    if !self_closed {
+        scan_jsx_children(ts, jsx, src, mut c, mut out, depth)
+    }
+    true
+}
+
+priv fn markup_value_eq_ci(src: str, s: u64, e: u64, word: str) -> bool {
+    let a = s
+    let b = e
+    while a < b && (at(src, a) == ' ' || at(src, a) == '\t') { a += 1 }
+    while b > a && (at(src, b - 1) == ' ' || at(src, b - 1) == '\t') { b -= 1 }
+    if b - a != word.len() { return false }
+    let i: u64 = 0
+    while i < word.len() {
+        if lower_ascii(at(src, a + i)) != word.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn markup_value_has_ci(src: str, s: u64, e: u64, word: str) -> bool {
+    if word.len() == 0 || e < s || e - s < word.len() { return false }
+    let i = s
+    while i + word.len() <= e {
+        let k: u64 = 0
+        let ok = true
+        while k < word.len() {
+            if lower_ascii(at(src, i + k)) != word.byte(k) {
+                ok = false
+                break
+            }
+            k += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn markup_value_ends_ci(src: str, s: u64, e: u64, word: str) -> bool {
+    if e < s || e - s < word.len() { return false }
+    let start = e - word.len()
+    let i: u64 = 0
+    while i < word.len() {
+        if lower_ascii(at(src, start + i)) != word.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn markup_tag_attr(src: str, tag_start: u64, tag_end: u64,
+        wanted: str) -> (bool, u64, u64) {
+    let found = false
+    let vs: u64 = 0
+    let ve: u64 = 0
+    let k = tag_start
+    if k < tag_end && at(src, k) == '<' { k += 1 }
+    if k < tag_end && at(src, k) == '/' { k += 1 }
+    if k < tag_end && (at(src, k) == '!' || at(src, k) == '?') { k += 1 }
+    while k < tag_end && is_markup_name_char(at(src, k)) { k += 1 }
+    while k < tag_end {
+        while k < tag_end && (at(src, k) == ' ' || at(src, k) == '\t'
+            || at(src, k) == '\n' || at(src, k) == '\r') {
+            k += 1
+        }
+        if k >= tag_end { break }
+        let b = at(src, k)
+        if b == '>' || (b == '/' && k + 1 < tag_end && at(src, k + 1) == '>') { break }
+        if b == '=' {
+            k += 1
+            continue
+        }
+        let ns = k
+        if is_markup_attr_char(b) {
+            while k < tag_end && is_markup_attr_char(at(src, k)) { k += 1 }
+        } else {
+            k += 1
+            continue
+        }
+        let ne = k
+        let match_attr = eq_word_ci(src, ns, ne, wanted)
+        while k < tag_end && (at(src, k) == ' ' || at(src, k) == '\t'
+            || at(src, k) == '\n' || at(src, k) == '\r') {
+            k += 1
+        }
+        if k >= tag_end || at(src, k) != '=' { continue }
+        k += 1
+        while k < tag_end && (at(src, k) == ' ' || at(src, k) == '\t'
+            || at(src, k) == '\n' || at(src, k) == '\r') {
+            k += 1
+        }
+        if k >= tag_end { break }
+        let q = at(src, k)
+        if q == '"' || q == '\'' {
+            k += 1
+            let start = k
+            while k < tag_end && at(src, k) != q { k += 1 }
+            let end = k
+            if k < tag_end { k += 1 }
+            if match_attr && !found {
+                found = true
+                vs = start
+                ve = end
+            }
+        } else {
+            let start = k
+            while k < tag_end {
+                let x = at(src, k)
+                if x == ' ' || x == '\t' || x == '\n' || x == '\r' || x == '>'
+                    || (x == '/' && k + 1 < tag_end && at(src, k + 1) == '>') {
+                    break
+                }
+                k += 1
+            }
+            let end = k
+            if match_attr && !found {
+                found = true
+                vs = start
+                ve = end
+            }
+        }
+    }
+    (found, vs, ve)
+}
+
+// 0 = JavaScript, 1 = TypeScript, 2 = JSX, 3 = TSX, 4 = JSON, 5 = plain
+priv fn markup_script_kind(src: str, tag_start: u64, tag_end: u64) -> u64 {
+    let (has_type, ts, te) = markup_tag_attr(src, tag_start, tag_end, "type")
+    if has_type {
+        if markup_value_has_ci(src, ts, te, "tsx") {
+            return 3
+        }
+        if markup_value_has_ci(src, ts, te, "typescript")
+            || markup_value_eq_ci(src, ts, te, "ts")
+            || markup_value_ends_ci(src, ts, te, "/ts") {
+            return 1
+        }
+        if markup_value_has_ci(src, ts, te, "jsx") {
+            return 2
+        }
+        if markup_value_has_ci(src, ts, te, "json") {
+            return 4
+        }
+        if markup_value_eq_ci(src, ts, te, "text/plain")
+            || markup_value_eq_ci(src, ts, te, "text/template")
+            || markup_value_eq_ci(src, ts, te, "text/html") {
+            return 5
+        }
+        if markup_value_eq_ci(src, ts, te, "importmap")
+            || markup_value_eq_ci(src, ts, te, "speculationrules") {
+            return 4
+        }
+    }
+    let (has_lang, ls, le) = markup_tag_attr(src, tag_start, tag_end, "lang")
+    if has_lang {
+        if markup_value_eq_ci(src, ls, le, "tsx")
+            || markup_value_has_ci(src, ls, le, "tsx") {
+            return 3
+        }
+        if markup_value_eq_ci(src, ls, le, "ts")
+            || markup_value_eq_ci(src, ls, le, "typescript")
+            || markup_value_has_ci(src, ls, le, "typescript") {
+            return 1
+        }
+        if markup_value_eq_ci(src, ls, le, "jsx") {
+            return 2
+        }
+        if markup_value_eq_ci(src, ls, le, "json") {
+            return 4
+        }
+    }
+    0
+}
+
+priv fn markup_mustache(src: str, mut c: Cursor, mut out: Vec<Highlight>) -> bool {
+    let n = src.len()
+    let start = c.pos
+    let k = start + 2
+    let quote: u8 = 0
+    let close_pos: u64 = 0
+    let found = false
+    while k + 1 < n {
+        let b = at(src, k)
+        if quote != 0 {
+            if b == '\\' {
+                k += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            k += 1
+            continue
+        }
+        if b == '\'' || b == '"' || b == '`' {
+            quote = b
+            k += 1
+            continue
+        }
+        if b == '}' && at(src, k + 1) == '}' {
+            close_pos = k
+            found = true
+            break
+        }
+        k += 1
+    }
+    if !found { return false }
+    let inner_start = start + 2
+    let inner_end = close_pos
+    let inner_u16 = c.u16 + 2
+    advance_to(mut c, src, inner_end)
+    if inner_end > inner_start {
+        let sub = src[inner_start..inner_end]
+        let temp: Vec<Highlight> = []
+        scan_js_code(false, false, sub, mut temp)
+        for h in temp {
+            out.push(Highlight { start: h.start + inner_u16, length: h.length, kind: h.kind })
+        }
+    }
+    // Uniformly advance through the delimiter while keeping UTF-16 accurate.
+    while c.pos < close_pos + 2 && c.pos < src.len() {
+        jc_bump(mut c, src)
+    }
+    true
+}

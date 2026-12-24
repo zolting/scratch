@@ -1,0 +1,338 @@
+namespace scratch
+
+// Actions for the data panel. A cell edit is one `replace` for the parent, so
+// it lands in the note's own history. Nothing else here changes the note.
+
+/// Open on the active block, or the nearest one that holds data. A SQL block
+/// brings its text along as the query.
+priv fn bui_data_begin(mut b: Bui) needs { Mac } {
+    ag_ensure(mut b.s.doc)
+    let sql = if b.active < b.s.doc.blocks.len() && b.s.doc.blocks[b.active].lang == "SQL" { bui_data_sql(b.s.doc.blocks[b.active].text) } else { "" }
+    if sql.len() > QUERYPAD_MAX_QUERY_BYTES { sql = "" }
+    let .Some(i) = bui_data_near(b.s.doc, b.active) else {
+        b.data = BData { board: b.data.board }
+        return
+    }
+    bui_data_bind(mut b, i, if sql.is_empty() { "" } else { "query" })
+    if !sql.is_empty() { b.data.sql = move sql; bui_data_run(mut b.data) }
+    bui_data_settle(mut b)
+}
+
+/// Put the keyboard where this mode is used first.
+priv fn bui_data_settle(mut b: Bui) {
+    b.focus = if b.data.mode == "query" { bui_data_id_sql() } else if b.data.problem.is_empty() { bui_data_id_rows() } else { ui.Id.none() }
+}
+
+priv fn bui_data_say(mut b: Bui, text: str, bad: bool = false) {
+    b.data.status = text.clone()
+    b.data.bad = bad
+}
+
+priv fn bui_data_copy(mut b: Bui, text: str, said: str) needs { Mac } {
+    let pb = if b.data.board != 0 { b.data.board } else { get(Mac.cls(c"NSPasteboard"), c"generalPasteboard") }
+    if pb == 0 { return }
+    call(pb, c"clearContents")
+    let _ = Mac.pair(pb, Mac.sel(c"setString:forType:"), ns(text), ns("public.utf8-plain-text"))
+    bui_data_say(mut b, said)
+}
+
+priv fn bui_data_open_cell(mut b: Bui, move typed: Option<str>) {
+    if b.data.mode != "table" || b.data.gone || b.data.row >= b.data.view.len() || b.data.col >= b.data.widths.len() { return }
+    let row = b.data.view[b.data.row]
+    let old = ic_cell(b.data.table, row, b.data.col)
+    let coded = typed.is_none() && bui_data_coded(old)
+    let text = if typed is .Some(text) { text.clone() } else if coded { bui_data_encode(old) } else { old.clone() }
+    b.data.edit = BDataEdit { on: true, row, col: b.data.col, text, old, coded }
+    bui_data_reveal(mut b)
+    b.focus = bui_data_id_edit(b.data.row)
+}
+
+/// Write the open cell to the note. False leaves the cell open, with a reason.
+priv fn bui_data_commit(mut b: Bui) -> bool {
+    if !b.data.edit.on { return true }
+    let edit = std.mem.replace(mut b.data.edit, BDataEdit {})
+    if b.data.gone || !b.data.problem.is_empty() || edit.row >= b.data.table.rows.len() {
+        bui_data_say(mut b, "The block changed and this cell is gone, so nothing was written.", true)
+        return true
+    }
+    let now = ic_cell(b.data.table, edit.row, edit.col)
+    let value = if edit.coded { bui_data_decode(edit.text) } else { edit.text.clone() }
+    if value == now { return true }
+    if now != edit.old {
+        // Someone else changed this very cell. Ask once before replacing it.
+        edit.old = move now
+        b.data.edit = move edit
+        bui_data_say(mut b, "This cell changed elsewhere. Press Return again to replace it.", true)
+        return false
+    }
+    let patch = bui_data_patch(b.data.source, b.data.table, edit.row, edit.col, value)
+    if !patch.error.is_empty() {
+        b.data.edit = move edit
+        bui_data_say(mut b, patch.error, true)
+        return false
+    }
+    let c = edit.col
+    b.pending.push(BMsg { op: "replace", i: b.data.at, text: patch.text.clone() })
+    b.pending.push(BMsg { op: "data-done" })
+    b.data.source = move patch.text
+    b.data.table = move patch.table
+    b.data.widths[c] = std.num.max<f32>(b.data.widths[c], bui_data_width(value.len()))
+    b.data.numeric[c] = ic_number_column(b.data.table, b.data.header, c)
+    if b.data.stamp != b.s.history.generation { b.data.undo = 0 }
+    b.data.undo += 1
+    b.data.redo = 0
+    true
+}
+
+/// After the parent has handled our `replace`, `undo` or `redo`.
+priv fn bui_data_done(mut b: Bui, which: str) {
+    if b.data.gone || b.data.at >= b.s.doc.blocks.len() { return }
+    if b.s.doc.blocks[b.data.at].text != b.data.source {
+        // Refused, for example over embedded images. Show what the note holds.
+        b.data.seen = std.u64.MAX
+        let _ = bui_data_sync(mut b)
+        b.data.undo = 0
+        bui_data_say(mut b, "The block did not accept this change.", true)
+    }
+    if which == "undo" { b.data.undo -= std.num.min(b.data.undo, 1); b.data.redo += 1 }
+    if which == "redo" { b.data.redo -= std.num.min(b.data.redo, 1); b.data.undo += 1 }
+    b.data.stamp = b.s.history.generation
+}
+
+/// Only edits made here, and only while nothing newer is on top of them.
+priv fn bui_data_can(b: Bui, redo: bool) -> bool {
+    b.data.mode == "table" && !b.data.gone && b.data.stamp == b.s.history.generation && (if redo { b.data.redo } else { b.data.undo }) > 0
+}
+
+priv fn bui_data_move(mut b: Bui, row: u64, col: u64) {
+    let n = bui_data_count(b.data)
+    if n == 0 { return }
+    b.data.row = std.num.min(row, n - 1)
+    if bui_data_grid(b.data) && !b.data.widths.is_empty() { b.data.col = std.num.min(col, b.data.widths.len() - 1) }
+    bui_data_reveal(mut b)
+}
+
+/// The cell after or before the selected one, over the ends of rows.
+priv fn bui_data_beside(mut b: Bui, back: bool) -> bool {
+    let cols = b.data.widths.len()
+    if cols == 0 || b.data.view.is_empty() { return false }
+    let at = b.data.row * cols + b.data.col
+    if (back && at == 0) || (!back && at + 1 >= b.data.view.len() * cols) { return false }
+    let to = if back { at - 1 } else { at + 1 }
+    bui_data_move(mut b, to / cols, to % cols)
+    true
+}
+
+priv fn bui_data_fold(mut b: Bui, row: u64, want: str) {
+    if row >= b.data.rows.rows.len() { return }
+    let at = b.data.rows.rows[row]
+    if b.data.tree.nodes[at.node].children.is_empty() { return }
+    // A filter holds the path to a match open.
+    let open = if want.is_empty() { !at.open } else { want == "open" }
+    if open == at.open { return }
+    b.data.open[at.node] = if open { 1 } else { 0 }
+    b.data.row = row
+    bui_data_filter(mut b.data)
+}
+
+/// Left closes a branch, then goes to its parent. Right opens it, then enters.
+priv fn bui_data_branch(mut b: Bui, left: bool) {
+    if b.data.row >= b.data.rows.rows.len() { return }
+    let at = b.data.rows.rows[b.data.row]
+    let leaf = b.data.tree.nodes[at.node].children.is_empty()
+    if !leaf && at.open == left {
+        let row = b.data.row
+        bui_data_fold(mut b, row, if left { "shut" } else { "open" })
+        if b.data.rows.rows[b.data.row].open != at.open { return }
+    }
+    if left {
+        let i = b.data.row
+        while i > 0 { i -= 1; if b.data.rows.rows[i].depth < at.depth { bui_data_move(mut b, i, 0); return } }
+    } else if !leaf && b.data.row + 1 < b.data.rows.rows.len() { let next = b.data.row + 1; bui_data_move(mut b, next, 0) }
+}
+
+priv fn bui_data_take(mut b: Bui, what: str) needs { Mac } {
+    let d: view BData = b.data
+    if what == "all" {
+        if !bui_data_ready(d) { return }
+        let rows = d.result.rows.len()
+        let text = try { querypad_to_tsv(d.result)? } catch { QuerypadError { message } => { bui_data_say(mut b, bui_data_sentence(message), true); return } }
+        bui_data_copy(mut b, text, "Copied ${bui_data_plural(rows, "row")}")
+        return
+    }
+    if d.row >= bui_data_count(d) { return }
+    if d.mode == "tree" {
+        let node = d.rows.rows[d.row].node
+        if what == "path" { let path = d.tree.nodes[node].path.clone(); bui_data_copy(mut b, path, "Copied path"); return }
+        let raw = ij_raw_value(d.tree, node)
+        bui_data_copy(mut b, raw, "Copied value")
+        return
+    }
+    let text = bui_data_value(d, d.row, d.col)
+    bui_data_copy(mut b, text, "Copied cell")
+}
+
+priv fn bui_data_plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn bui_data_ready(d: BData) -> bool {
+    d.mode == "query" && !d.gone && d.problem.is_empty() && d.fault.is_empty() && !bui_data_waiting(d) && !d.result.columns.is_empty()
+}
+
+priv fn bui_data_on(mut b: Bui, move m: BMsg) needs { Mac } {
+    let _ = bui_data_sync(mut b)
+    if m.op == "data-done" { bui_data_done(mut b, m.text); return }
+    // Scrolling leaves the open cell alone. Everything else settles it first.
+    match m.op {
+        "data-scroll" => {
+            b.data.y = bui_data_top(b) + bui_lib_unpack(m.i)
+            b.data.y = bui_data_top(b)
+            b.data.x = bui_data_left(b) + bui_lib_unpack(m.j)
+            b.data.x = bui_data_left(b)
+            return
+        }
+        "data-grab" => { bui_data_drag(mut b, m); return }
+        "data-draft" => { b.data.edit.text = m.text.clone(); return }
+        "data-cancel" => {
+            b.data.edit = BDataEdit {}
+            bui_data_say(mut b, "")
+            b.focus = bui_data_id_rows()
+            return
+        }
+        // Typing ahead of the field's focus belongs to the same cell.
+        "data-type" => {
+            if b.data.edit.on { b.data.edit.text.push(m.text); b.focus = bui_data_id_edit(b.data.row) }
+            else { bui_data_say(mut b, ""); bui_data_open_cell(mut b, .Some(m.text.clone())) }
+            return
+        }
+        _ => ()
+    }
+    bui_data_say(mut b, "")
+    if !bui_data_commit(mut b) { b.focus = bui_data_id_edit(b.data.row); return }
+    match m.op {
+        "data-commit" => {
+            if m.text == "next" || m.text == "back" {
+                if bui_data_beside(mut b, m.text == "back") { bui_data_open_cell(mut b, .None); return }
+            } else if m.text == "down" { let (row, col) = (b.data.row + 1, b.data.col); bui_data_move(mut b, row, col) }
+            b.focus = bui_data_id_rows()
+        }
+        "data-close" => b.pending.push(BMsg { op: "panel" })
+        "data-go" => {
+            let at = b.data.at
+            b.pending.push(BMsg { op: "panel" })
+            if !b.data.gone && !b.data.mode.is_empty() { b.pending.push(BMsg { op: "block", i: at }) }
+        }
+        "data-mode" => {
+            if b.data.mode.is_empty() || b.data.gone || m.text == b.data.mode || (m.text != "query" && m.text != bui_data_modes(b.data)[0]) { return }
+            b.data.mode = m.text.clone()
+            b.data.x = 0.0
+            b.data.y = 0.0
+            b.data.row = 0
+            b.data.col = 0
+            bui_data_read(mut b.data)
+            bui_data_settle(mut b)
+        }
+        "data-sources" => {
+            if b.data.menu { b.data.menu = false; return }
+            b.data.sources = bui_data_sources(b)
+            if b.data.sources.is_empty() { return }
+            b.data.pick = for i in 0..b.data.sources.len() { if b.data.sources[i].uid == b.data.uid { break i } } else { 0 }
+            b.data.menu = true
+            b.focus = bui_data_id_source(b.data.pick)
+        }
+        "data-step" => {
+            if b.data.sources.is_empty() { return }
+            b.data.pick = std.num.min(m.i, b.data.sources.len() - 1)
+            b.focus = bui_data_id_source(b.data.pick)
+        }
+        "data-dismiss" => { b.data.menu = false; b.focus = bui_data_id_picker() }
+        "data-pick" => {
+            b.data.menu = false
+            if m.i >= b.data.sources.len() { return }
+            // The note may have changed while the menu was open.
+            if ag_index(b.s.doc, b.data.sources[m.i].uid) is .Some(i) {
+                let mode = if b.data.mode == "query" { "query" } else { "" }
+                if b.data.gone || b.data.sources[m.i].uid != b.data.uid { bui_data_bind(mut b, i, mode) }
+                bui_data_settle(mut b)
+            } else { bui_data_say(mut b, "That block was removed.", true) }
+        }
+        "data-find" => {
+            if b.data.find == m.text { return }
+            b.data.find = m.text.clone()
+            b.data.y = 0.0
+            bui_data_filter(mut b.data)
+            if !m.text.is_empty() { b.data.row = 0 }
+            bui_data_reveal(mut b)
+        }
+        "data-focus" => b.focus = if m.text == "find" { bui_data_id_find(b.data) } else { bui_data_id_rows() }
+        "data-header" => {
+            if b.data.mode != "table" || b.data.table.rows.len() < 2 { return }
+            b.data.header = !b.data.header
+            bui_data_measure(mut b.data)
+            bui_data_filter(mut b.data)
+        }
+        // Up, down, then back to the note's own order.
+        "data-sort" => {
+            if b.data.mode != "table" || m.i >= b.data.widths.len() { return }
+            if b.data.sort != m.i { b.data.sort = m.i; b.data.down = false }
+            else if !b.data.down { b.data.down = true }
+            else { b.data.sort = std.u64.MAX; b.data.down = false }
+            b.data.y = 0.0
+            bui_data_filter(mut b.data)
+            bui_data_reveal(mut b)
+        }
+        "data-press" => {
+            if m.i >= bui_data_count(b.data) { return }
+            bui_data_move(mut b, m.i, m.j)
+            if m.text == "fold" { bui_data_fold(mut b, m.i, "") } else if m.text == "edit" { bui_data_open_cell(mut b, .None) }
+        }
+        "data-move" => bui_data_move(mut b, m.i, m.j)
+        "data-edit" => bui_data_open_cell(mut b, .None)
+        "data-fold" => { let row = b.data.row; bui_data_fold(mut b, row, m.text) }
+        "data-branch" => bui_data_branch(mut b, m.text == "left")
+        "data-all" => {
+            for i in 0..b.data.open.len() { b.data.open[i] = if m.text == "open" || i == b.data.tree.root { 1 } else { 0 } }
+            bui_data_filter(mut b.data)
+            bui_data_reveal(mut b)
+        }
+        "data-copy" => bui_data_take(mut b, m.text)
+        "data-undo" | "data-redo" => {
+            let redo = m.op == "data-redo"
+            if !bui_data_can(b, redo) { return }
+            let op = if redo { "redo" } else { "undo" }
+            b.pending.push(BMsg { op: op.clone() })
+            b.pending.push(BMsg { op: "data-done", text: op })
+            b.focus = bui_data_id_rows()
+        }
+        "data-sql" => {
+            b.data.sql = m.text.clone()
+            b.data.names = bui_data_names(b.data.sql)
+            if bui_data_live(b.data) { bui_data_run(mut b.data) }
+        }
+        "data-param" => {
+            b.data.values.insert(m.text.clone(), m.value.clone())
+            if bui_data_live(b.data) { bui_data_run(mut b.data) }
+        }
+        "data-run" => { if bui_data_waiting(b.data) { bui_data_run(mut b.data) } }
+        "data-insert" => {
+            if !bui_data_ready(b.data) { return }
+            b.pending.push(BMsg { op: "add", i: b.data.at + 1, text: "CSV", value: querypad_to_csv(b.data.result) })
+            let rows = bui_data_plural(b.data.result.rows.len(), "row")
+            bui_data_say(mut b, "Added $rows as a CSV block below the source")
+        }
+        _ => ()
+    }
+}
+
+/// Drag a scroll thumb. `i` is 0 at the start, and `j` the distance since.
+priv fn bui_data_drag(mut b: Bui, m: BMsg) {
+    let across = m.text == "x"
+    if m.i == 0 { b.data.grab = if across { bui_data_left(b) } else { bui_data_top(b) }; return }
+    let view = if across { bui_data_across(b) } else { bui_data_down(b) }
+    let total = if across { bui_data_total(b.data) } else { bui_data_count(b.data).to_f32() * bui_data_pitch(b.data) }
+    let room = view - bui_data_thumb(view, total)
+    if room < 1.0 { return }
+    let at = b.data.grab + bui_lib_unpack(m.j) * (total - view) / room
+    if across { b.data.x = bui_data_limit(at, total, view) } else { b.data.y = bui_data_limit(at, total, view) }
+}
+
+priv fn bui_data_thumb(view: f32, total: f32) -> f32 { std.num.min<f32>(std.num.max<f32>(view * view / std.num.max<f32>(total, 1.0), 28.0), view) }

@@ -1,0 +1,484 @@
+namespace scratch
+
+/// A page of editors in a scene without a window, driven as the app drives it:
+/// input is routed, its messages run in order, then the frame hook catches up.
+priv struct BEdRig {
+    b:Bui
+    w:ui.Scene<BMsg>
+    sh:ui.Window
+}
+
+priv fn bedt_draw(b:Bui,mut v:ui.View<BMsg>) {
+    v.scroll("page",ui.Box {h:.Fill}) { mut v =>
+        for i in 0..b.s.doc.blocks.len() {
+            if b.s.doc.blocks[i].folded ?? false { continue }
+            let key=b.s.doc.blocks[i].uid.clone() ?? "none"
+            v.col(key,ui.Box {h:.Hug}) { mut v => bui_editor(b,mut v,i) }
+        }
+    }
+}
+priv fn bedt_on(mut b:Bui,move m:BMsg,move cmds:ui.Cmds<BMsg>)->ui.Cmds<BMsg> { b.pending.push(move m); move cmds }
+
+priv fn bedt_rig(blocks:Vec<(str,str)>,width:f32,height:f32)->BEdRig needs {Mac,ui.WindowHost} {
+    let list:Vec<Block> = []
+    for (lang,text) in blocks { list.push(Block {uid:.Some("b_${list.len()}"),lang:lang.clone(),text:text.clone(),automatic:.Some(false)}) }
+    let b=Bui {name:"Test",s:Session {path:"pad",doc:Document {blocks:move list}}}
+    b.editor.board=Mac.one(Mac.cls(c"NSPasteboard"),Mac.sel(c"pasteboardWithName:"),ns("scratch.editor.tests"))
+    b.reset=true
+    let rig=BEdRig {b:move b,w:ui.Scene.open<BMsg>(64,width,height),sh:ui.Window.headless(.Dark)}
+    bedt_frames(mut rig)
+    move rig
+}
+
+priv fn bedt_drain(mut r:BEdRig) needs {Mac} {
+    let rounds:u64=0
+    while !r.b.pending.is_empty() && rounds<64 {
+        rounds+=1
+        let work=std.mem.take(mut r.b.pending)
+        for m in move work {
+            if m.op.starts_with("editor-") { bui_editor_on(mut r.b,mut r.w,move m); continue }
+            if m.op=="undo" || m.op=="redo" {
+                if undo_change(mut r.b.s.history,mut r.b.s.doc,m.op=="redo") is .Some(i) { r.b.active=i; r.b.generation+=1; r.b.reset=true }
+            }
+            if m.op=="drop" {
+                let _=r.b.s.doc.blocks.try_remove(m.i)
+                r.b.active=std.num.min(m.i,r.b.s.doc.blocks.len()-1)
+                r.b.generation+=1
+                r.b.reset=true
+            }
+        }
+        r.w.invalidate()
+    }
+    assert r.b.pending.is_empty()
+}
+
+priv fn bedt_frames(mut r:BEdRig) needs {Mac,ui.WindowHost} {
+    let left:u64=40
+    while left>0 {
+        left-=1
+        if r.b.reset { bui_editor_sync(mut r.b); r.b.reset=false; r.w.invalidate() }
+        let _=r.w.step_with(r.b,mut r.sh,ui.OutlineText {},bedt_draw)
+        let again=bui_editor_frame(mut r.b,mut r.w,mut r.sh)
+        if !r.b.pending.is_empty() { bedt_drain(mut r); again=true }
+        if !again && !r.b.reset { return }
+    }
+    // The hook must come to rest, or the app would never sleep.
+    assert false
+}
+
+/// Route one event and run its messages, with no frame in between.
+priv fn bedt_event(mut r:BEdRig,ev:ui.Input) needs {Mac} {
+    r.w.input_with(mut r.b,ev,bedt_draw,bedt_on)
+    bedt_drain(mut r)
+    if r.b.reset { bui_editor_sync(mut r.b); r.b.reset=false; r.w.invalidate() }
+}
+priv fn bedt_type(mut r:BEdRig,text:str) needs {Mac} {
+    for c in text.chars() { bedt_event(mut r,.Commit {text:std.text.from_scalar(c)}) }
+}
+priv fn bedt_key(mut r:BEdRig,key:ui.KeyIn,mods:ui.Mods) needs {Mac} { bedt_event(mut r,.Key {key,mods}) }
+priv fn bedt_text(r:BEdRig,i:u64)->str { r.b.s.doc.blocks[i].text.clone() }
+
+/// Everything that mirrors a block agrees with it.
+priv fn bedt_sound(r:BEdRig) {
+    for i in 0..r.b.editor.rows.len() {
+        let row=r.b.editor.rows[i]
+        assert row.book.doc.text==r.b.s.doc.blocks[i].text
+        let lines:Vec<BEdLine> = []
+        bed_layout(row.book.doc.text,0,row.book.doc.text.len(),bed_inner(row,row.width),row.font,mut lines)
+        assert lines.len()==row.lines.len()
+        for l in 0..lines.len() {
+            assert lines[l].at==row.lines[l].at && lines[l].end==row.lines[l].end && lines[l].hard==row.lines[l].hard
+        }
+    }
+    let bytes:u64=0
+    for c in r.b.s.history.undo { bytes+=c.bytes }
+    for c in r.b.s.history.redo { bytes+=c.bytes }
+    assert bytes==r.b.s.history.bytes
+}
+
+test "editor types, edits and undoes through the scene" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","one"),("Text","two")],600.0,400.0)
+        assert r.b.editor.focused && r.w.focused()==r.b.editor.rows[0].field
+        bedt_key(mut r,.Down,ui.Mods {cmd:true})
+        // No frame between keys: a fast burst arrives in one poll.
+        bedt_type(mut r," fast")
+        assert bedt_text(r,0)=="one fast" && r.b.s.dirty && r.b.s.history.undo.len()==1
+        bedt_key(mut r,.Enter,ui.Mods {})
+        bedt_type(mut r,"né👩‍💻")
+        assert bedt_text(r,0)=="one fast\nné👩‍💻"
+        bedt_key(mut r,.Backspace,ui.Mods {})
+        assert bedt_text(r,0)=="one fast\nné"
+        bedt_sound(r)
+        bedt_frames(mut r)
+        for _ in 0..8 { bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true}) }
+        assert bedt_text(r,0)=="one"
+        bedt_type(mut r,"!")
+        assert bedt_text(r,0)=="one!"
+        bedt_frames(mut r)
+        bedt_sound(r)
+        assert bedt_text(r,1)=="two" && r.w.focused()==r.b.editor.rows[0].field
+    }
+}
+
+test "editor redoes and keeps typing in order around undo" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","ab")],600.0,400.0)
+        bedt_key(mut r,.End,ui.Mods {})
+        bedt_type(mut r,"cd")
+        // Queue undo and a letter together, as a held queue would.
+        r.b.pending=[BMsg {op:"editor-undo"},BMsg {op:"editor-text",text:"X"}]
+        bedt_drain(mut r)
+        bedt_frames(mut r)
+        assert bedt_text(r,0)=="abX"
+        bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true})
+        bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true,shift:true})
+        bedt_frames(mut r)
+        assert bedt_text(r,0)=="abX"
+        bedt_sound(r)
+    }
+}
+
+test "editor first text stamps an empty block and undoes in one step" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","")],600.0,400.0)
+        bedt_type(mut r,"hello")
+        assert bedt_text(r,0)=="hello" && r.b.s.doc.blocks[0].created.is_some() && r.b.s.history.undo.len()==1
+        bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true})
+        bedt_frames(mut r)
+        assert bedt_text(r,0)=="" && r.b.s.doc.blocks[0].created.is_none()
+        bedt_sound(r)
+    }
+}
+
+test "editor selects, copies, cuts and pastes" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","alpha beta\ngamma")],600.0,400.0)
+        let cmd=ui.Mods {cmd:true}
+        bedt_key(mut r,.Right,ui.Mods {opt:true,shift:true})
+        bedt_key(mut r,.Char {ch:'c'},cmd)
+        assert bed_board_read(r.b)=="alpha"
+        bedt_key(mut r,.Down,cmd)
+        bedt_key(mut r,.Char {ch:'v'},cmd)
+        assert bedt_text(r,0)=="alpha beta\ngammaalpha"
+        bedt_key(mut r,.Up,cmd)
+        // Without a selection, cut takes the whole line.
+        bedt_key(mut r,.Char {ch:'x'},cmd)
+        assert bedt_text(r,0)=="gammaalpha" && bed_board_read(r.b)=="alpha beta\n"
+        bedt_key(mut r,.Char {ch:'a'},cmd)
+        let _=Mac.pair(r.b.editor.board,Mac.sel(c"setString:forType:"),ns("a\r\nb\rc\u{FFFC}"),ns("public.utf8-plain-text"))
+        bedt_key(mut r,.Char {ch:'v'},cmd)
+        assert bedt_text(r,0)=="a\nb\nc"
+        bedt_sound(r)
+    }
+}
+
+test "editor pointer places, extends and selects by word and line" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","one two\nthree"),("Text","four")],600.0,400.0)
+        let f=r.b.editor.font
+        let y=f.line*0.5
+        bedt_event(mut r,.Down {x:f.adv*5.0,y})
+        assert r.b.editor.drag==1 && bui_editor_busy(r.b) && bed_sel(r.b.editor.rows[0]).caret==5
+        bedt_event(mut r,.Move {x:f.adv*2.0,y:y+f.line})
+        assert bed_sel(r.b.editor.rows[0])==ui.doc.Selection {anchor:5,caret:10}
+        bedt_event(mut r,.Up {x:f.adv*2.0,y:y+f.line})
+        assert !bui_editor_busy(r.b)
+        bed_down(mut r.b,0,5,2*4)
+        assert bed_sel(r.b.editor.rows[0])==ui.doc.Selection {anchor:4,caret:7}
+        bed_drag(mut r.b,0,1,0)
+        assert bed_sel(r.b.editor.rows[0])==ui.doc.Selection {anchor:7,caret:0}
+        bed_down(mut r.b,0,5,3*4)
+        assert bed_sel(r.b.editor.rows[0])==ui.doc.Selection {anchor:0,caret:8}
+        r.b.editor.drag=0
+        // The second block, right below the first.
+        bedt_event(mut r,.Down {x:0.0,y:y+f.line*2.0})
+        bedt_event(mut r,.Up {x:0.0,y:y+f.line*2.0})
+        bedt_type(mut r,"X")
+        assert r.b.active==1 && bedt_text(r,1)=="Xfour" && bedt_text(r,0)=="one two\nthree"
+    }
+}
+
+test "editor wraps, keeps its column and crosses blocks" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","aaaa bbbb cccc"),("Text","dddddd")],600.0,400.0)
+        let adv=r.b.editor.font.adv
+        r.w.input_with(mut r.b,.Resize {width:adv*10.4,height:400.0},bedt_draw,bedt_on)
+        bedt_frames(mut r)
+        assert r.b.editor.rows[0].lines.len()==2 && r.b.editor.rows[0].lines[1].at==10
+        bedt_key(mut r,.End,ui.Mods {})
+        assert bed_sel(r.b.editor.rows[0]).caret==10 && r.b.editor.rows[0].trail && bed_caret(r.b.editor.rows[0],10).y==0.0
+        bedt_key(mut r,.Home,ui.Mods {})
+        for _ in 0..3 { bedt_key(mut r,.Right,ui.Mods {}) }
+        bedt_key(mut r,.Down,ui.Mods {})
+        assert bed_sel(r.b.editor.rows[0]).caret==13
+        bedt_key(mut r,.Down,ui.Mods {})
+        assert r.b.active==1 && bed_sel(r.b.editor.rows[1]).caret==3
+        bedt_type(mut r,"-")
+        assert bedt_text(r,1)=="ddd-ddd"
+        bedt_key(mut r,.Up,ui.Mods {})
+        assert r.b.active==0 && bed_sel(r.b.editor.rows[0]).caret==14
+        bedt_sound(r)
+    }
+}
+
+test "editor composes without touching the note until it commits" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","ab")],600.0,400.0)
+        bedt_key(mut r,.Right,ui.Mods {})
+        bedt_event(mut r,.Preedit {text:"に",cursor_start:3,cursor_end:3})
+        assert bedt_text(r,0)=="ab" && r.b.editor.mark=="に" && bui_editor_busy(r.b) && !r.b.s.dirty
+        bedt_frames(mut r)
+        bedt_event(mut r,.Preedit {text:"",cursor_start:0,cursor_end:0})
+        assert !bui_editor_busy(r.b)
+        bedt_event(mut r,.Preedit {text:"日本",cursor_start:6,cursor_end:6})
+        bedt_event(mut r,.Commit {text:"日本",composed:true})
+        assert bedt_text(r,0)=="a日本b" && !bui_editor_busy(r.b)
+        assert r.b.store.cursor==3
+        bedt_sound(r)
+    }
+}
+
+test "editor holds input for a field that is off screen, in order" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let long="line\n".repeat(200)
+        let r=bedt_rig([("Text",long),("Text","end")],600.0,200.0)
+        let n=bedt_text(r,1).len()
+        bui_editor_select(mut r.b,1,n,n)
+        assert bui_editor_focus_id(r.b,r.w,1).is_none()
+        r.b.pending=[BMsg {op:"editor-text",i:1,text:"x"},BMsg {op:"editor-undo",i:1},BMsg {op:"editor-text",i:1,text:"y"}]
+        bedt_drain(mut r)
+        assert bui_editor_busy(r.b) && bedt_text(r,1)=="end"
+        bedt_frames(mut r)
+        assert !bui_editor_busy(r.b) && bedt_text(r,1)=="endy"
+        assert bui_editor_focus_id(r.b,r.w,1)==.Some(r.w.focused())
+        bedt_sound(r)
+    }
+}
+
+test "editor stops waiting for a folded block" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","a"),("Text","b")],600.0,200.0)
+        r.b.s.doc.blocks[1].folded=.Some(true)
+        r.b.active=1
+        r.b.reset=true
+        bedt_frames(mut r)
+        r.b.pending=[BMsg {op:"editor-text",i:1,text:"x"}]
+        bedt_drain(mut r)
+        bedt_frames(mut r)
+        assert bedt_text(r,1)=="b" && !bui_editor_busy(r.b)
+    }
+}
+
+test "editor select reveals a match by byte offsets" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let long="é line\n".repeat(150)
+        let r=bedt_rig([("Text","top"),("Text",long.clone())],600.0,200.0)
+        let at=long.len()-8
+        bui_editor_select(mut r.b,1,at,at+2)
+        bedt_frames(mut r)
+        assert r.b.active==1 && bed_sel(r.b.editor.rows[1])==ui.doc.Selection {anchor:at,caret:at+2}
+        let .Some(home)=r.w.rect_of(r.b.editor.rows[1].field) else { assert false; return }
+        let y=home.y+bed_caret(r.b.editor.rows[1],at).y
+        assert y>=0.0 && y+r.b.editor.font.line<=200.0
+        bedt_type(mut r,"E")
+        assert bedt_text(r,1).len()==long.len()-1
+        bedt_sound(r)
+    }
+}
+
+test "editor follows changes made elsewhere and keeps focus" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","one"),("Text","two")],600.0,400.0)
+        let field=r.b.editor.rows[0].field
+        r.b.s.doc.blocks[1].text="two and more"
+        r.b.s.doc.blocks[0].text="oné"
+        r.b.reset=true
+        bedt_frames(mut r)
+        bedt_sound(r)
+        assert r.w.focused()==field && r.b.editor.rows[0].field==field
+        // Reordering keeps each block's caret and field with it.
+        let first=r.b.s.doc.blocks.try_remove(0)
+        if first is .Some(k) { r.b.s.doc.blocks.push(move k) }
+        r.b.active=1
+        r.b.reset=true
+        bedt_frames(mut r)
+        bedt_sound(r)
+        bedt_type(mut r,"!")
+        assert bedt_text(r,1)=="oné!"
+    }
+}
+
+test "editor restores the saved caret when the note changes" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","one")],600.0,400.0)
+        r.b.name="Other"
+        r.b.s=Session {path:"pad2",doc:Document {blocks:[Block {uid:.Some("b_0"),lang:"Text",text:"a👋b"}]}}
+        r.b.store.cursor=3
+        r.b.reset=true
+        bedt_frames(mut r)
+        bedt_type(mut r,"-")
+        assert bedt_text(r,0)=="a👋-b"
+    }
+}
+
+test "editor indents by the tab settings" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","ab\n\ncd")],600.0,400.0)
+        r.b.prefs.tab_width=2
+        bedt_key(mut r,.Right,ui.Mods {})
+        bedt_key(mut r,.Tab,ui.Mods {})
+        assert bedt_text(r,0)=="a b\n\ncd"
+        bedt_key(mut r,.Char {ch:'a'},ui.Mods {cmd:true})
+        bedt_key(mut r,.Tab,ui.Mods {})
+        assert bedt_text(r,0)=="  a b\n\n  cd"
+        bedt_key(mut r,.Tab,ui.Mods {shift:true})
+        bedt_key(mut r,.Tab,ui.Mods {shift:true})
+        assert bedt_text(r,0)=="a b\n\ncd"
+        r.b.prefs.indent="tabs"
+        bedt_key(mut r,.Tab,ui.Mods {})
+        assert bedt_text(r,0)=="\ta b\n\n\tcd"
+        bedt_key(mut r,.Down,ui.Mods {cmd:true})
+        bedt_key(mut r,.Enter,ui.Mods {})
+        assert bedt_text(r,0)=="\ta b\n\n\tcd\n\t"
+        bedt_sound(r)
+    }
+}
+
+test "editor drops an empty block and leaves app shortcuts alone" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","a"),("Text","")],600.0,400.0)
+        bui_editor_select(mut r.b,1,0,0)
+        bedt_frames(mut r)
+        bedt_key(mut r,.Backspace,ui.Mods {})
+        bedt_frames(mut r)
+        assert r.b.s.doc.blocks.len()==1 && bedt_text(r,0)=="a"
+        bedt_key(mut r,.Backspace,ui.Mods {})
+        bedt_type(mut r,"b")
+        assert r.b.s.doc.blocks.len()==1
+        assert bed_key(.Escape,ui.Mods {}).op=="" && bed_key(.Char {ch:'p'},ui.Mods {cmd:true}).op==""
+        assert bed_key(.Enter,ui.Mods {cmd:true}).op=="" && bed_key(.Up,ui.Mods {cmd:true,ctrl:true}).op==""
+    }
+}
+
+test "editor removes a picture's file with its placeholder" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","a\u{FFFC}b\u{FFFC}")],600.0,400.0)
+        r.b.s.doc.blocks[0].images=.Some(["one.png","two.png"])
+        bed_place(mut r.b,0,4,4,false)
+        bedt_key(mut r,.Backspace,ui.Mods {})
+        assert bedt_text(r,0)=="ab\u{FFFC}" && r.b.s.doc.blocks[0].images==.Some(["two.png"]) && inline_valid(r.b.s.doc.blocks[0])
+        bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true})
+        bedt_frames(mut r)
+        assert r.b.s.doc.blocks[0].images==.Some(["one.png","two.png"]) && inline_valid(r.b.s.doc.blocks[0])
+    }
+}
+
+test "editor pairs brackets when that is on" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","")],600.0,400.0)
+        r.b.prefs.auto_pair=true
+        bedt_type(mut r,"f(")
+        assert bedt_text(r,0)=="f()"
+        bedt_type(mut r,"x)")
+        assert bedt_text(r,0)=="f(x)" && bed_sel(r.b.editor.rows[0]).caret==4
+        bedt_type(mut r,"[")
+        bedt_key(mut r,.Backspace,ui.Mods {})
+        assert bedt_text(r,0)=="f(x)"
+        bedt_type(mut r," don't")
+        assert bedt_text(r,0)=="f(x) don't"
+    }
+}
+
+test "editor incremental layout matches a full one after random edits" {
+    let f=BEdFont {}
+    let text="one two three\r\n\n\ttab é 日本語日本語日本語\nlast line of plain words here"
+    let lines:Vec<BEdLine> = []
+    bed_layout(text,0,text.len(),100.0,f,mut lines)
+    let parts=["","x","\n","two words ","\r\n","é\t","long unbroken-word-that-wraps\nz","日本"]
+    let seed:u64=7
+    for _ in 0..1500 {
+        seed=(seed*1103515245+12345)%2147483648
+        let a=ui.doc.boundary(text,(seed/64)%(text.len()+1),.Before)
+        seed=(seed*1103515245+12345)%2147483648
+        let e=if seed/64%3==0 || text.len()<20 { a } else { ui.doc.boundary(text,std.num.min(text.len(),a+(seed/256)%12),.After) }
+        if e<a { continue }
+        let part=parts[(seed/4096)%8]
+        let next="${text[0..a]}$part${text[e..]}"
+        // Only edits the document would make: whole characters on both sides.
+        if ui.doc.boundary(next,a,.Before)!=a || ui.doc.boundary(next,a+part.len(),.Before)!=a+part.len() { continue }
+        text=move next
+        bed_relayout(mut lines,text,a,e-a,part.len(),100.0,f)
+        let whole:Vec<BEdLine> = []
+        bed_layout(text,0,text.len(),100.0,f,mut whole)
+        assert whole.len()==lines.len()
+        for k in 0..whole.len() {
+            assert whole[k].at==lines[k].at && whole[k].end==lines[k].end && whole[k].hard==lines[k].hard && whole[k].cs==lines[k].cs
+        }
+    }
+}
+
+test "editor colors use bytes and survive an edit" {
+    let toks=bed_colors("JSON","{\"é👋\": 12}")
+    assert toks.len()>=2 && toks[0].start==1 && toks[0].end==9
+    bed_shift(mut toks,3,0,2)
+    assert toks[0].end==11 && toks[1].start>=13
+    bed_shift(mut toks,0,14,0)
+    for t in toks { assert t.end>t.start }
+}
+
+test "editor undoes a run of deletions exactly" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","abcdéfgh")],600.0,400.0)
+        let _=bed_place(mut r.b,0,6,6,false)
+        for _ in 0..3 { bedt_key(mut r,.Backspace,ui.Mods {}) }
+        assert bedt_text(r,0)=="abfgh" && r.b.s.history.undo.len()==1
+        for _ in 0..2 { bedt_key(mut r,.Delete,ui.Mods {}) }
+        assert bedt_text(r,0)=="abh" && r.b.s.history.undo.len()==2
+        bedt_sound(r)
+        bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true})
+        bedt_frames(mut r)
+        assert bedt_text(r,0)=="abfgh"
+        bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true})
+        bedt_frames(mut r)
+        assert bedt_text(r,0)=="abcdéfgh"
+        for _ in 0..2 { bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true,shift:true}) }
+        bedt_frames(mut r)
+        assert bedt_text(r,0)=="abh"
+        bedt_sound(r)
+    }
+}

@@ -1,0 +1,654 @@
+namespace scratch
+
+// Layered drawing of a diagram union. `u` runs across the ranks and `v` along
+// them, whatever the direction. Nodes sit on even ranks. A connection owns a
+// place on every rank it passes and carries its label on an odd one, so no
+// line runs through a node and no two labels share a spot.
+
+const FMDIFF_EDGE_FONT:f64 = 12.0
+const FMDIFF_MAX_VERTS:u64 = 1800
+
+priv struct FmDiffVert {
+    node:u64 = FMDIFF_NONE
+    edge:u64 = FMDIFF_NONE
+    band:u64 = 0
+    // Extent across and along the ranks.
+    a:f64 = 10.0
+    b:f64 = 0.0
+    u:f64 = 0.0
+    up:Vec<u64> = []
+    down:Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct FmDiffHop { lo:u64, hi:u64, weak:bool }
+
+priv struct FmDiffLayout {
+    verts:Vec<FmDiffVert> = []
+    hops:Vec<FmDiffHop> = []
+    ranks:Vec<Vec<u64>> = []
+    // The places of each connection, from the lower rank to the higher.
+    chain:Vec<Vec<u64>> = []
+    flipped:Vec<bool> = []
+    // The place that carries an edge's label.
+    tag:Vec<u64> = []
+    top:Vec<f64> = []
+    deep:Vec<f64> = []
+    bands:u64 = 1
+    margin:f64 = 44.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+}
+
+// One node as drawn. `tx` and `ty` move the words off the middle.
+priv struct FmDiffFace { shape:FmShape = .Rect, lines:Vec<str> = [], tail:Vec<str> = [], x:f64 = 0.0, y:f64 = 0.0, w:f64 = 0.0, h:f64 = 0.0, tx:f64 = 0.0, ty:f64 = 0.0, layer:u64 = 0 }
+priv struct FmDiffGraph { direction:CanvasDir = .TD, nodes:Vec<FmDiffFace> = [], depth:f64 = 0.0 }
+
+priv struct FmDiffTag { lines:Vec<str> = [], tail:Vec<str> = [], ends:Vec<str> = [], w:f64 = 0.0, h:f64 = 0.0 }
+
+@derive(Copy)
+priv struct FmDiffFrame { group:u64, x:f64, y:f64, right:f64, bottom:f64 }
+
+priv fn fmdiff_tag(u:FmDiffUnion,e:FmDiffEdge)->FmDiffTag {
+    // The line can only reach a node, so say when it means the whole group.
+    let ends=if e.from_group!=FMDIFF_NONE || e.to_group!=FMDIFF_NONE { fmdiff_ends(u,e) } else { "" }
+    let t=FmDiffTag {lines:fmr_wrap(e.label,FMDIFF_EDGE_FONT,170.0),tail:fmr_wrap(e.was,10.5,170.0),ends:fmr_wrap(ends,10.5,170.0)}
+    let wide=0.0
+    for line in t.lines { wide=std.num.max(wide,canvas_text_width(line,FMDIFF_EDGE_FONT)) }
+    for line in t.tail { wide=std.num.max(wide,canvas_text_width(line,10.5)) }
+    for line in t.ends { wide=std.num.max(wide,canvas_text_width(line,10.5)) }
+    let badge=if e.mark is .Same { 0.0 } else { 19.0f64 }
+    if wide==0.0 && badge==0.0 { return t }
+    t.w=wide+badge+(if wide>0.0 { 12.0 } else { 0.0 })
+    t.h=std.num.max(badge,t.lines.len().to_f64()*16.0+(t.tail.len()+t.ends.len()).to_f64()*14.0+4.0)
+    t
+}
+
+priv fn fmdiff_face(n:FmDiffNode,state:bool,vertical:bool)->FmDiffFace {
+    let f=FmDiffFace {shape:n.item.shape}
+    if !fmf_silent(f.shape) { f.lines=fmr_wrap(n.item.label,13.0,178.0); f.tail=fmr_wrap(n.was,11.0,190.0) }
+    let wide=0.0
+    for line in f.lines { wide=std.num.max(wide,canvas_text_width(line,13.0)) }
+    for line in f.tail { wide=std.num.max(wide,canvas_text_width(line,11.0)) }
+    let (w,h,tx,ty)=fmf_box(f.shape,wide,fmdiff_tall(f),vertical)
+    f.w=w; f.h=h; f.tx=tx; f.ty=ty
+    // A choice in a state diagram is a mark, not a question.
+    if state && f.shape is .Diamond && wide==0.0 { f.w=36.0; f.h=36.0 }
+    f
+}
+priv fn fmdiff_tall(f:FmDiffFace)->f64 { f.lines.len().to_f64()*18.0+f.tail.len().to_f64()*15.0 }
+
+/// How far the outline lies from the middle on a side (0 top, 1 right,
+/// 2 bottom, 3 left), `off` along that side.
+priv fn fmdiff_reach(n:FmDiffFace,side:u8,off:f64)->f64 {
+    let p=fmf_port(n.shape,-n.w*0.5,-n.h*0.5,n.w,n.h,side,off)
+    match side { 0 => -p.y, 1 => p.x, 2 => p.y, _ => -p.x }
+}
+/// The side of a node that faces the ranks after it, or those before.
+priv fn fmdiff_facing(dir:CanvasDir,after:bool)->u8 {
+    match dir { .TD => if after { 2 } else { 0 }, .BT => if after { 0 } else { 2 }, .LR => if after { 1 } else { 3 }, .RL => if after { 3 } else { 1 } }
+}
+
+/// Diagnostics on the result mean the union does not fit in a drawing.
+priv fn fmdiff_draw(u:FmDiffUnion)->FolioComponent {
+    let bad=FolioComponent {diagnostics:["Too large to draw"]}
+    let vertical=u.direction is .TD | .BT
+    let g=FmDiffGraph {direction:u.direction}
+    let ranked=MerDiagram {}
+    for n in u.nodes {
+        g.nodes.push(fmdiff_face(n,u.state,vertical))
+        ranked.nodes.push(MerNode {id:n.item.id.clone(),label:"x"})
+        g.depth=std.num.max(g.depth,fmdiff_depth(u,n.item.group))
+    }
+    for e in u.edges { ranked.edges.push(MerEdge {from:e.from,to:e.to}) }
+    if !mer_layout(mut ranked) { return bad }
+    for k in 0..g.nodes.len() { g.nodes[k].layer=ranked.nodes[k].layer }
+    let tags:Vec<FmDiffTag>=[]
+    for e in u.edges { tags.push(fmdiff_tag(u,e)) }
+    let l=fmdiff_layers(u,g,tags) ?? return bad
+    l.margin=44.0+std.num.max(0.0,g.depth-1.0)*34.0
+    fmdiff_arrange(mut l,u)
+    let frames=fmdiff_frames(l,u,mut g)
+    let clash=false
+    for f in frames { if fmdiff_clash(u,g,frames,f) { clash=true } }
+    if clash {
+        // Give every group a strip of its own across the ranks, nested ones
+        // next to what surrounds them.
+        let strip:Vec<u64>=Vec.filled(u.groups.len()+1,FMDIFF_NONE)
+        let count=0u64
+        for n in u.nodes {
+            if n.item.group==FMDIFF_NONE { if strip[u.groups.len()]==FMDIFF_NONE { strip[u.groups.len()]=count; count+=1 }; continue }
+            let top=n.item.group
+            while u.groups[top].parent!=FMDIFF_NONE { top=u.groups[top].parent }
+            if strip[top]==FMDIFF_NONE { fmdiff_strips(u,top,mut strip,mut count) }
+        }
+        for v in mut l.verts {
+            let group=u.nodes[if v.node!=FMDIFF_NONE { v.node } else { u.edges[v.edge].from }].item.group
+            v.band=strip[if group==FMDIFF_NONE { u.groups.len() } else { group }]
+        }
+        l.bands=count
+        fmdiff_arrange(mut l,u)
+        frames=fmdiff_frames(l,u,mut g)
+    }
+    if l.w>16000.0 || l.h>16000.0 { return bad }
+    fmdiff_paint(u,g,l,tags,frames)
+}
+priv fn fmdiff_strips(u:FmDiffUnion,group:u64,mut strip:Vec<u64>,mut count:u64) {
+    strip[group]=count
+    count+=1
+    for k in 0..u.groups.len() { if u.groups[k].parent==group { fmdiff_strips(u,k,mut strip,mut count) } }
+}
+priv fn fmdiff_depth(u:FmDiffUnion,group:u64)->f64 {
+    let n=0.0f64
+    let at=group
+    while at!=FMDIFF_NONE { n+=1.0; at=u.groups[at].parent }
+    n
+}
+
+priv fn fmdiff_layers(u:FmDiffUnion,g:FmDiffGraph,tags:Vec<FmDiffTag>)->Option<FmDiffLayout> {
+    let l=FmDiffLayout {}
+    let vertical=g.direction is .TD | .BT
+    let last=0u64
+    for n in g.nodes { last=std.num.max(last,n.layer) }
+    for _ in 0..last*2+1 { l.ranks.push([]) }
+    for k in 0..g.nodes.len() {
+        let n=g.nodes[k]
+        l.verts.push(FmDiffVert {node:k,a:if vertical { n.w } else { n.h },b:if vertical { n.h } else { n.w }})
+        l.ranks[n.layer*2].push(k)
+    }
+    for i in 0..u.edges.len() {
+        let e=u.edges[i]
+        l.chain.push([])
+        l.flipped.push(false)
+        l.tag.push(FMDIFF_NONE)
+        let t=tags[i]
+        if e.from==e.to {
+            // A loop hangs off the far side. Widen both so chains stay straight.
+            l.verts[e.from].a+=2.0*(28.0+(if vertical { t.w } else { t.h }))
+            l.verts[e.from].b=std.num.max(l.verts[e.from].b,if vertical { t.h } else { t.w })
+            continue
+        }
+        let flip=g.nodes[e.from].layer>g.nodes[e.to].layer
+        l.flipped[i]=flip
+        let (a,b)=if flip { (e.to,e.from) } else { (e.from,e.to) }
+        let lo=g.nodes[a].layer*2
+        let hi=g.nodes[b].layer*2
+        if l.verts.len()+hi-lo>FMDIFF_MAX_VERTS { return .None }
+        let middle=lo+(hi-lo)/4*2+1
+        let path:Vec<u64>=[a]
+        for r in lo+1..hi {
+            let at=l.verts.len()
+            let v=FmDiffVert {edge:i}
+            if r==middle && t.w>0.0 {
+                v.a=if vertical { t.w } else { t.h }
+                v.b=if vertical { t.h } else { t.w }
+                l.tag[i]=at
+            }
+            l.verts.push(move v)
+            l.ranks[r].push(at)
+            path.push(at)
+        }
+        path.push(b)
+        for k in 1..path.len() {
+            let h=l.hops.len()
+            l.hops.push(FmDiffHop {lo:path[k-1],hi:path[k],weak:e.mark is .Removed})
+            l.verts[path[k-1]].down.push(h)
+            l.verts[path[k]].up.push(h)
+        }
+        l.chain[i]=move path
+    }
+    .Some(move l)
+}
+
+priv fn fmdiff_spots(l:FmDiffLayout)->Vec<u64> {
+    let out:Vec<u64>=Vec.filled(l.verts.len(),0)
+    for rank in l.ranks { for k in 0..rank.len() { out[rank[k]]=k } }
+    out
+}
+
+priv fn fmdiff_crossings(l:FmDiffLayout,spot:Vec<u64>)->u64 {
+    let count=0u64
+    for rank in l.ranks {
+        let ends:Vec<(u64,u64)>=[]
+        for v in rank { for h in l.verts[v].down { ends.push((spot[v],spot[l.hops[h].hi])) } }
+        for i in 0..ends.len() { for j in i+1..ends.len() {
+            if ends[i].0<ends[j].0 && ends[i].1>ends[j].1 || ends[i].0>ends[j].0 && ends[i].1<ends[j].1 { count+=1 }
+        } }
+    }
+    count
+}
+
+/// Order one rank by the average place of its neighbours, keeping strips and
+/// then groups together. Ties keep the authored order.
+priv fn fmdiff_sort(mut l:FmDiffLayout,u:FmDiffUnion,r:u64,spot:Vec<u64>,down:bool) {
+    let rank=l.ranks[r].clone()
+    let keys:Vec<(f64,f64,f64)>=[]
+    let sums:Vec<f64>=Vec.filled(u.groups.len(),0.0)
+    let sizes:Vec<f64>=Vec.filled(u.groups.len(),0.0)
+    let own:Vec<f64>=[]
+    for v in rank {
+        let list=if down { l.verts[v].up.clone() } else { l.verts[v].down.clone() }
+        let sum=0.0
+        for h in list { sum+=spot[if down { l.hops[h].lo } else { l.hops[h].hi }].to_f64() }
+        let mean=if list.is_empty() { spot[v].to_f64() } else { sum/list.len().to_f64() }
+        own.push(mean)
+        let g=fmdiff_vert_group(l,u,v)
+        if g!=FMDIFF_NONE { sums[g]+=mean; sizes[g]+=1.0 }
+    }
+    for k in 0..rank.len() {
+        let g=fmdiff_vert_group(l,u,rank[k])
+        // The small share of the index keeps two groups with one mean apart.
+        let team=if g==FMDIFF_NONE { own[k] } else { sums[g]/sizes[g]+(g+1).to_f64()*0.0001 }
+        keys.push((l.verts[rank[k]].band.to_f64(),team,own[k]))
+    }
+    for i in 1..rank.len() {
+        let k=i
+        while k>0 && fmdiff_before(keys[k],keys[k-1]) { keys.swap(k,k-1); rank.swap(k,k-1); k-=1 }
+    }
+    l.ranks[r]=move rank
+}
+priv fn fmdiff_vert_group(l:FmDiffLayout,u:FmDiffUnion,v:u64)->u64 { let n=l.verts[v].node; if n==FMDIFF_NONE { n } else { u.nodes[n].item.group } }
+priv fn fmdiff_before(a:(f64,f64,f64),b:(f64,f64,f64))->bool {
+    if a.0!=b.0 { return a.0<b.0 }
+    if a.1!=b.1 { return a.1<b.1 }
+    a.2<b.2
+}
+
+priv fn fmdiff_arrange(mut l:FmDiffLayout,u:FmDiffUnion) {
+    let n=l.ranks.len()
+    let best:Vec<Vec<u64>>=[]
+    let least=std.u64.MAX
+    for turn in 0..6u64 {
+        let down=turn%2==0
+        for k in 0..n {
+            let spot=fmdiff_spots(l)
+            fmdiff_sort(mut l,u,if down { k } else { n-1-k },spot,down)
+        }
+        let count=fmdiff_crossings(l,fmdiff_spots(l))
+        if count<least { least=count; best=l.ranks.clone() }
+        if count==0 { break }
+    }
+    l.ranks=move best
+    for v in mut l.verts { v.u=0.0 }
+    for band in 0..l.bands {
+        for turn in 0..11u64 {
+            let down=turn%2==1
+            for k in 0..n { fmdiff_pack(mut l,if down { k } else { n-1-k },band,down) }
+        }
+    }
+    // Stack the strips and move everything to the margin.
+    let at=l.margin
+    for band in 0..l.bands {
+        let low=std.f64.INFINITY
+        let high=-std.f64.INFINITY
+        for v in l.verts { if v.band==band { low=std.num.min(low,v.u-v.a*0.5); high=std.num.max(high,v.u+v.a*0.5) } }
+        if low>high { continue }
+        for v in mut l.verts { if v.band==band { v.u+=at-low } }
+        at+=high-low+l.margin+20.0
+    }
+    l.w=at-20.0
+    l.top.clear()
+    l.deep.clear()
+    let y=l.margin
+    for r in 0..n {
+        let deep=0.0
+        let slant=0.0
+        for v in l.ranks[r] {
+            deep=std.num.max(deep,l.verts[v].b)
+            for h in l.verts[v].up { slant=std.num.max(slant,std.f64.abs(l.verts[v].u-l.verts[l.hops[h].lo].u)) }
+        }
+        // Wide bends need depth, or they flatten out.
+        if r>0 { y+=std.num.min(58.0f64,28.0+slant*0.09) }
+        l.top.push(y)
+        l.deep.push(deep)
+        y+=deep
+    }
+    l.h=y+l.margin
+}
+
+priv fn fmdiff_wish(l:FmDiffLayout,v:u64,down:bool)->(f64,f64) {
+    let list=if down { l.verts[v].up.clone() } else { l.verts[v].down.clone() }
+    let firm:Vec<f64>=[]
+    let soft:Vec<f64>=[]
+    for h in list {
+        let hop=l.hops[h]
+        let other=if down { hop.lo } else { hop.hi }
+        if l.verts[other].band!=l.verts[v].band { continue }
+        if hop.weak { soft.push(l.verts[other].u) } else { firm.push(l.verts[other].u) }
+    }
+    // Removed connections follow. What still exists keeps its line straight.
+    // Long lines hold together best, so they bend at their ends only.
+    let chain=l.verts[v].node==FMDIFF_NONE
+    let (use,weight)=if firm.is_empty() { (move soft,if chain { 4.0f64 } else { 1.0 }) } else { (move firm,if chain { 40.0f64 } else { 24.0 }) }
+    if use.is_empty() { return (l.verts[v].u,0.5) }
+    use.sort_by { (a:f64,b:f64)->Ordering => if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+    let m=use.len()/2
+    (if use.len()%2==1 { use[m] } else { (use[m-1]+use[m])*0.5 },weight)
+}
+
+/// Move a rank as close to its neighbours as order and spacing allow, by
+/// merging runs that would overlap into blocks at their weighted mean.
+priv fn fmdiff_pack(mut l:FmDiffLayout,r:u64,band:u64,down:bool) {
+    let row:Vec<u64>=[]
+    for v in l.ranks[r] { if l.verts[v].band==band { row.push(v) } }
+    let offset:Vec<f64>=[]
+    let mean:Vec<f64>=[]
+    let mass:Vec<f64>=[]
+    let size:Vec<u64>=[]
+    let run=0.0
+    for k in 0..row.len() {
+        if k>0 {
+            let a=l.verts[row[k-1]]
+            let b=l.verts[row[k]]
+            run+=(a.a+b.a)*0.5+(if a.node!=FMDIFF_NONE && b.node!=FMDIFF_NONE { 48.0 } else { 20.0 })
+        }
+        offset.push(run)
+        let (want,weight)=fmdiff_wish(l,row[k],down)
+        mean.push(want-run)
+        mass.push(weight)
+        size.push(1)
+        while mean.len()>1 && mean[mean.len()-2]>mean[mean.len()-1] {
+            let i=mean.len()-1
+            let both=mass[i-1]+mass[i]
+            mean[i-1]=(mean[i-1]*mass[i-1]+mean[i]*mass[i])/both
+            mass[i-1]=both
+            size[i-1]+=size[i]
+            mean.truncate(i)
+            mass.truncate(i)
+            size.truncate(i)
+        }
+    }
+    let k=0u64
+    for i in 0..mean.len() { for _ in 0..size[i] { l.verts[row[k]].u=mean[i]+offset[k]; k+=1 } }
+}
+
+/// Layout coordinates to the page.
+priv fn fmdiff_at(l:FmDiffLayout,dir:CanvasDir,u:f64,v:f64)->MerPoint {
+    match dir {
+        .TD => MerPoint {x:fmr_n(u),y:fmr_n(v)}, .BT => MerPoint {x:fmr_n(u),y:fmr_n(l.h-v)},
+        .LR => MerPoint {x:fmr_n(v),y:fmr_n(u)}, .RL => MerPoint {x:fmr_n(l.h-v),y:fmr_n(u)},
+    }
+}
+
+/// Place the nodes, then the frame around each group.
+priv fn fmdiff_frames(l:FmDiffLayout,u:FmDiffUnion,mut g:FmDiffGraph)->Vec<FmDiffFrame> {
+    for r in 0..l.ranks.len() {
+        for v in l.ranks[r] {
+            let id=l.verts[v].node
+            if id==FMDIFF_NONE { continue }
+            let p=fmdiff_at(l,g.direction,l.verts[v].u,l.top[r]+l.deep[r]*0.5)
+            g.nodes[id].x=p.x-g.nodes[id].w*0.5
+            g.nodes[id].y=p.y-g.nodes[id].h*0.5
+        }
+    }
+    // Inner frames first, so an outer one can go around them.
+    let boxes:Vec<FmDiffFrame>=[]
+    for k in 0..u.groups.len() { boxes.push(FmDiffFrame {group:k,x:std.f64.INFINITY,y:std.f64.INFINITY,right:0.0,bottom:0.0}) }
+    for id in 0..u.nodes.len() {
+        let n=g.nodes[id]
+        if u.nodes[id].item.group!=FMDIFF_NONE { fmdiff_hold(mut boxes[u.nodes[id].item.group],n.x,n.y,n.x+n.w,n.y+n.h) }
+    }
+    let out:Vec<FmDiffFrame>=[]
+    let depth=g.depth
+    while depth>0.0 {
+        for k in 0..u.groups.len() {
+            if fmdiff_depth(u,k)!=depth || boxes[k].right<=0.0 { continue }
+            let f=boxes[k]
+            out.push(f)
+            if u.groups[k].parent!=FMDIFF_NONE { fmdiff_hold(mut boxes[u.groups[k].parent],f.x,f.y,f.right,f.bottom) }
+        }
+        depth-=1.0
+    }
+    out.reverse()
+    out
+}
+priv fn fmdiff_hold(mut f:FmDiffFrame,x:f64,y:f64,right:f64,bottom:f64) {
+    f.x=std.num.min(f.x,x-14.0)
+    f.y=std.num.min(f.y,y-32.0)
+    f.right=std.num.max(f.right,right+14.0)
+    f.bottom=std.num.max(f.bottom,bottom+14.0)
+}
+priv fn fmdiff_clash(u:FmDiffUnion,g:FmDiffGraph,frames:Vec<FmDiffFrame>,f:FmDiffFrame)->bool {
+    for o in frames { if !fmdiff_inside(u.groups,o.group,f.group) && !fmdiff_inside(u.groups,f.group,o.group) && o.x<f.right && o.right>f.x && o.y<f.bottom && o.bottom>f.y { return true } }
+    for k in 0..u.nodes.len() {
+        let n=g.nodes[k]
+        if !fmdiff_inside(u.groups,u.nodes[k].item.group,f.group) && n.x-4.0<f.right && n.x+n.w+4.0>f.x && n.y-4.0<f.bottom && n.y+n.h+4.0>f.y { return true }
+    }
+    false
+}
+
+/// Where an edge leaves its node: spread by where the other ends lie, with an
+/// end that can run straight kept in the middle.
+priv fn fmdiff_port(l:FmDiffLayout,g:FmDiffGraph,v:u64,hop:u64,down:bool)->f64 {
+    let list=if down { l.verts[v].down.clone() } else { l.verts[v].up.clone() }
+    if list.len()<2 { return 0.0 }
+    let far:Vec<(f64,u64)>=[]
+    for h in list { far.push((l.verts[if down { l.hops[h].hi } else { l.hops[h].lo }].u,h)) }
+    let mine=0u64
+    let pivot=(far.len()-1).to_f64()*0.5
+    far.sort_by { (a:(f64,u64),b:(f64,u64))->Ordering => if a.0<b.0 { .Less } else if a.0>b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for k in 0..far.len() {
+        if far[k].1==hop { mine=k }
+        if std.f64.abs(far[k].0-l.verts[v].u)<1.0 { pivot=k.to_f64() }
+    }
+    let n=g.nodes[l.verts[v].node]
+    let vertical=g.direction is .TD | .BT
+    let room=(if vertical { n.w } else { n.h })*(if n.shape is .Diamond | .Circle | .DoubleCircle | .Ellipse | .Triangle | .FlipTriangle { 0.2 } else { 0.32 })
+    let step=std.num.min(16.0,room/std.num.max(1.0,std.num.max(pivot,(far.len()-1).to_f64()-pivot)))
+    (mine.to_f64()-pivot)*step
+}
+
+/// Whether an end may slide along the side without leaving the shape.
+priv fn fmdiff_flat_side(n:FmDiffFace)->bool { n.shape is .Rect | .Rounded | .Subprocess | .Divided | .Window | .LinedRect | .TagRect | .DataStore | .Browser | .Console }
+
+/// Path data, then the first and last point.
+priv fn fmdiff_route(l:FmDiffLayout,g:FmDiffGraph,i:u64)->(str,MerPoint,MerPoint) {
+    let path=l.chain[i]
+    let dir=g.direction
+    let vertical=dir is .TD | .BT
+    let first=l.verts[path[0]]
+    let last=l.verts[path[path.len()-1]]
+    let ends=[0u64,0]
+    for h in first.down { if l.hops[h].hi==path[1] { ends[0]=h } }
+    for h in last.up { if l.hops[h].lo==path[path.len()-2] { ends[1]=h } }
+    let lo=g.nodes[first.node]
+    let hi=g.nodes[last.node]
+    let from=fmdiff_port(l,g,path[0],ends[0],true)
+    let to=fmdiff_port(l,g,path[path.len()-1],ends[1],false)
+    let r=lo.layer*2
+    // Straight pieces, as a start and an end on each rank passed.
+    let us:Vec<f64>=[first.u+from]
+    let hold=0u64
+    let vs:Vec<(f64,f64)>=[]
+    let edge=l.top[r]+l.deep[r]*0.5+fmdiff_reach(lo,fmdiff_facing(dir,true),from)
+    vs.push((edge,std.num.max(edge,l.top[r]+l.deep[r])))
+    for k in 1..path.len()-1 {
+        // Nothing to go around on an empty rank.
+        if l.deep[r+k]<=0.0 { continue }
+        if path[k]==l.tag[i] { hold=us.len() }
+        us.push(l.verts[path[k]].u)
+        vs.push((l.top[r+k],l.top[r+k]+l.deep[r+k]))
+    }
+    let end=hi.layer*2
+    edge=l.top[end]+l.deep[end]*0.5-fmdiff_reach(hi,fmdiff_facing(dir,false),to)
+    us.push(last.u+to)
+    vs.push((std.num.min(edge,l.top[end]),edge))
+    // Drop steps too small to read as a turn, working out from the label.
+    if us.len()>2 {
+        if hold==0 { hold=us.len()/2 }
+        for k in hold+1..us.len()-1 { if std.f64.abs(us[k]-us[k-1])<9.0 { us[k]=us[k-1] } }
+        for n in 1..hold { let k=hold-n; if std.f64.abs(us[k]-us[k+1])<9.0 { us[k]=us[k+1] } }
+        let z=us.len()-1
+        if fmdiff_flat_side(lo) && std.f64.abs(us[0]-us[1])<7.0 { us[0]=us[1] }
+        if fmdiff_flat_side(hi) && std.f64.abs(us[z]-us[z-1])<7.0 { us[z]=us[z-1] }
+    }
+    let points:Vec<MerPoint>=[]
+    for k in 0..us.len() {
+        points.push(fmdiff_at(l,dir,us[k],vs[k].0))
+        points.push(fmdiff_at(l,dir,us[k],vs[k].1))
+    }
+    if l.flipped[i] { points.reverse() }
+    let d="M,${points[0].x},${points[0].y}"
+    for k in 1..points.len() {
+        let p=points[k-1]
+        let q=points[k]
+        if p.x==q.x && p.y==q.y { continue }
+        if k%2==1 || vertical && p.x==q.x || !vertical && p.y==q.y { d.push(",L,${q.x},${q.y}"); continue }
+        if vertical { let y=fmr_n((p.y+q.y)*0.5); d.push(",C,${p.x},$y,${q.x},$y,${q.x},${q.y}") }
+        else { let x=fmr_n((p.x+q.x)*0.5); d.push(",C,$x,${p.y},$x,${q.y},${q.x},${q.y}") }
+    }
+    (d,points[0],points[points.len()-1])
+}
+
+priv fn fmdiff_badge(mut ui:FolioComponent,x:f64,y:f64,m:FmDiffMark) {
+    if m is .Same { return }
+    let hue=fmdiff_hue(m)
+    fm_draw(mut ui,"circle","x=$x y=$y r=7.5 fill=paper stroke=$hue thick=1.4","")
+    let sign=match m {
+        .Added => "M,${x-3.5},$y,L,${x+3.5},$y,M,$x,${y-3.5},L,$x,${y+3.5}",
+        .Removed => "M,${x-3.5},$y,L,${x+3.5},$y",
+        _ => "M,${x-3.8},${y+1.0},C,${x-1.6},${y-4.6},${x+1.6},${y+4.6},${x+3.8},${y-1.0}",
+    }
+    fm_draw(mut ui,"path","d=$sign stroke=$hue thick=1.7","")
+}
+
+priv fn fmdiff_paint_node(mut ui:FolioComponent,g:FmDiffGraph,k:u64,m:FmDiffMark) {
+    let f=g.nodes[k]
+    let s=f.shape
+    let x=fmr_n(f.x)
+    let y=fmr_n(f.y)
+    let w=fmr_n(f.w)
+    let h=fmr_n(f.h)
+    let cx=fmr_n(f.x+f.w*0.5)
+    let cy=fmr_n(f.y+f.h*0.5)
+    let hue=fmdiff_hue(m)
+    let stroke=match m { .Same => "stroke=muted/38 thick=1.15", .Removed => "stroke=red/80 thick=1.7 dash=5,4", .Added => "stroke=green thick=1.7", .Changed => "stroke=orange thick=1.7" }
+    let fill=match m { .Same => "fill=surface", .Removed => "fill=red/6", .Added => "fill=green/11", .Changed => "fill=orange/11" }
+    let paint="$fill $stroke"
+    if s is .Start | .Junction { fm_draw(mut ui,"circle","x=$cx y=$cy r=${w*0.5} fill=$hue","") }
+    else if s is .Fork { fm_rect(mut ui,x,y,w,h,"radius=3 fill=$hue") }
+    else if s is .Text { if !(m is .Same) { fm_rect(mut ui,x,y,w,h,"radius=5 $paint") } }
+    else if s is .Brace | .BraceRight | .Braces { fm_draw(mut ui,"path","d=${fmf_braces(s,x,y,w,h)} $stroke","") }
+    else if s is .Circle | .DoubleCircle | .Framed | .Crossed {
+        fm_draw(mut ui,"circle","x=$cx y=$cy r=${w*0.5} $paint","")
+        if s is .Framed { fm_draw(mut ui,"circle","x=$cx y=$cy r=6 fill=$hue","") }
+        if s is .DoubleCircle { fm_draw(mut ui,"circle","x=$cx y=$cy r=${w*0.5-5.0} $stroke","") }
+    }
+    else if s is .Rounded | .Stadium { fm_rect(mut ui,x,y,w,h,"radius=${if s is .Stadium { h*0.5 } else { 13.0 }} $paint") }
+    else if fmdiff_flat_side(f) { fm_rect(mut ui,x,y,w,h,"radius=${if s is .Rect { 7u64 } else { 3 }} $paint") }
+    else {
+        let words:Vec<str>=[]
+        for n in fmf_outline(s,x,y,w,h) { words.push("$n") }
+        fm_draw(mut ui,"path","points=${std.text.join(words,",")} closed=true $paint","")
+    }
+    let detail=fmf_detail(s,x,y,w,h)
+    if !detail.is_empty() { fm_draw(mut ui,"path","d=$detail $stroke","") }
+    let tx=fmr_n(cx+f.tx)
+    let top=cy+f.ty-fmdiff_tall(f)*0.5
+    let ink=if m is .Removed { "muted" } else { "text" }
+    for line in f.lines { fm_label(mut ui,tx,fmr_n(top+9.0),line,"size=13 weight=semibold color=$ink"); top+=18.0 }
+    for line in f.tail { fm_label(mut ui,tx,fmr_n(top+7.5),line,"size=11 weight=regular color=orange"); top+=15.0 }
+    // On the outline, up and to the right, wherever that is for the shape.
+    let side=fmr_n(f.w*(if s is .Diamond | .Circle | .DoubleCircle | .Ellipse | .Triangle | .Cloud | .Bang { 0.3 } else { 0.5 })-3.0)
+    let p=if f.w<40.0 { MerPoint {x:x+w+5.0,y:y-5.0} } else { fmf_port(s,x,y,w,h,0,cx+side) }
+    fmdiff_badge(mut ui,fmr_n(p.x),fmr_n(p.y+(if f.w<40.0 { 0.0 } else { 3.0 })),m)
+}
+
+/// Circle and cross ends. `out` points away from the node.
+priv fn fmdiff_end(mut ui:FolioComponent,p:MerPoint,side:u8,kind:u8,paint:str) {
+    if kind<2 { return }
+    let (dx,dy)=match side { 0 => (0.0f64,-1.0f64), 1 => (1.0f64,0.0f64), 2 => (0.0f64,1.0f64), _ => (-1.0f64,0.0f64) }
+    let x=fmr_n(p.x+dx*5.0)
+    let y=fmr_n(p.y+dy*5.0)
+    if kind==2 { fm_draw(mut ui,"circle","x=$x y=$y r=4 fill=paper $paint thick=1.6",""); return }
+    fm_draw(mut ui,"path","d=M,${x-4.0},${y-4.0},L,${x+4.0},${y+4.0},M,${x+4.0},${y-4.0},L,${x-4.0},${y+4.0} $paint thick=1.8","")
+}
+
+priv fn fmdiff_paint_tag(mut ui:FolioComponent,e:FmDiffEdge,t:FmDiffTag,p:MerPoint) {
+    if t.w<=0.0 { return }
+    let text=!t.lines.is_empty() || !t.tail.is_empty() || !t.ends.is_empty()
+    let left=p.x-t.w*0.5
+    if text { fm_rect(mut ui,fmr_n(left),fmr_n(p.y-t.h*0.5),fmr_n(t.w),fmr_n(t.h),"fill=paper radius=6") }
+    let shift=0.0f64
+    if !(e.mark is .Same) {
+        fmdiff_badge(mut ui,fmr_n(if text { left+9.5 } else { p.x }),p.y,e.mark)
+        shift=9.5
+    }
+    let x=fmr_n(p.x+shift)
+    let y=p.y-(t.lines.len().to_f64()*16.0+(t.tail.len()+t.ends.len()).to_f64()*14.0)*0.5
+    let color=if e.mark is .Added { "green" } else if e.mark is .Changed { "text" } else { "muted" }
+    for line in t.lines { fm_label(mut ui,x,fmr_n(y+8.0),line,"size=12 weight=medium color=$color"); y+=16.0 }
+    for line in t.tail { fm_label(mut ui,x,fmr_n(y+7.0),line,"size=10.5 weight=regular color=orange"); y+=14.0 }
+    for line in t.ends { fm_label(mut ui,x,fmr_n(y+7.0),line,"size=10.5 weight=regular color=muted"); y+=14.0 }
+}
+
+priv fn fmdiff_paint(u:FmDiffUnion,g:FmDiffGraph,l:FmDiffLayout,tags:Vec<FmDiffTag>,frames:Vec<FmDiffFrame>)->FolioComponent {
+    let vertical=g.direction is .TD | .BT
+    let (w,h)=if vertical { (l.w,l.h) } else { (l.h,l.w) }
+    let ui=fm_canvas(w.ceil(),h.ceil())
+    for f in frames {
+        let group=u.groups[f.group]
+        let paint=match group.mark { .Same => "fill=muted/4 stroke=muted/23 thick=1", .Removed => "fill=red/4 stroke=red/60 thick=1.2 dash=5,4", .Added => "fill=green/5 stroke=green/60 thick=1.2", .Changed => "fill=orange/5 stroke=orange/60 thick=1.2" }
+        fm_rect(mut ui,fmr_n(f.x),fmr_n(f.y),fmr_n(f.right-f.x),fmr_n(f.bottom-f.y),"radius=12 $paint")
+    }
+    let looped:Vec<f64>=Vec.filled(g.nodes.len(),0.0)
+    let spots:Vec<MerPoint>=[]
+    // Unchanged lines go down first, so a change is never covered by one.
+    for m in [FmDiffMark.Same,.Removed,.Changed,.Added] {
+        for i in 0..u.edges.len() {
+            let e=u.edges[i]
+            if e.mark!=m || e.from==e.to { continue }
+            let (d,first,last)=fmdiff_route(l,g,i)
+            fm_draw(mut ui,"path","d=$d ${fmdiff_line_style(e)}","")
+            let paint="stroke=${fmdiff_line_hue(e.mark)}"
+            fmdiff_end(mut ui,first,fmdiff_facing(g.direction,!l.flipped[i]),e.tail,paint)
+            fmdiff_end(mut ui,last,fmdiff_facing(g.direction,l.flipped[i]),e.head,paint)
+        }
+    }
+    for i in 0..u.edges.len() {
+        let e=u.edges[i]
+        if e.from!=e.to {
+            if l.tag[i]==FMDIFF_NONE { spots.push(MerPoint {x:0.0,y:0.0}); continue }
+            let r=g.nodes[l.verts[l.chain[i][0]].node].layer*2
+            for k in 0..l.chain[i].len() { if l.chain[i][k]==l.tag[i] { r+=k } }
+            spots.push(fmdiff_at(l,g.direction,l.verts[l.tag[i]].u,l.top[r]+l.deep[r]*0.5))
+            continue
+        }
+        let n=g.nodes[e.from]
+        let v=l.top[n.layer*2]+l.deep[n.layer*2]*0.5
+        let mid=l.verts[e.from].u
+        let flip=g.direction is .BT | .RL
+        let near=mid+fmdiff_reach(n,if vertical { 1 } else { 2 },if flip { 7.0 } else { -7.0 })
+        let side=mid+fmdiff_reach(n,if vertical { 1 } else { 2 },if flip { -7.0 } else { 7.0 })
+        let edge=mid+(if vertical { n.w } else { n.h })*0.5+22.0+looped[e.from]
+        let reach=side+(edge-side)/0.75
+        let a=fmdiff_at(l,g.direction,near,v-7.0)
+        let b=fmdiff_at(l,g.direction,reach,v-16.0)
+        let c=fmdiff_at(l,g.direction,reach,v+16.0)
+        let d=fmdiff_at(l,g.direction,side,v+7.0)
+        fm_draw(mut ui,"path","d=M,${a.x},${a.y},C,${b.x},${b.y},${c.x},${c.y},${d.x},${d.y} ${fmdiff_line_style(e)}","")
+        let size=if vertical { tags[i].w } else { tags[i].h }
+        spots.push(fmdiff_at(l,g.direction,edge+size*0.5,v))
+        looped[e.from]+=28.0+size
+    }
+    for k in 0..u.nodes.len() { fmdiff_paint_node(mut ui,g,k,u.nodes[k].mark) }
+    for i in 0..u.edges.len() { fmdiff_paint_tag(mut ui,u.edges[i],tags[i],spots[i]) }
+    for f in frames {
+        let group=u.groups[f.group]
+        let badge=if group.mark is .Same { 0.0 } else { 20.0f64 }
+        let size=std.num.clamp(12.0*(f.right-f.x-18.0-badge)/std.num.max(1.0f64,canvas_text_width(group.name,12.0)),8.0,12.0)
+        let tone=if group.mark is .Changed { "orange" } else { fmdiff_hue(group.mark) }
+        fm_label(mut ui,fmr_n(f.x+12.0+badge),fmr_n(f.y+15.0),group.name,"color=$tone weight=semibold halo=true anchor=left size=${fmr_n(size)}")
+        fmdiff_badge(mut ui,fmr_n(f.x+18.0),fmr_n(f.y+15.0),group.mark)
+    }
+    ui
+}
+
+priv fn fmdiff_line_hue(m:FmDiffMark)->str { match m { .Same => "muted/62", .Removed => "red/85", .Added => "green", .Changed => "orange" } }
+priv fn fmdiff_line_style(e:FmDiffEdge)->str {
+    let stroke=fmdiff_line_hue(e.mark)
+    let thick=if e.style is .Thick { "3" } else if e.mark is .Same { "1.5" } else { "1.9" }
+    let dash=if e.mark is .Removed { " dash=6,4" } else if e.style is .Dotted { " dash=2,4" } else { "" }
+    let arrow=if e.head==1 && e.tail==1 { " arrow=both" } else if e.head==1 { " arrow=end" } else if e.tail==1 { " arrow=start" } else { "" }
+    "stroke=$stroke thick=$thick$dash$arrow"
+}

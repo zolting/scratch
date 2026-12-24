@@ -1,0 +1,531 @@
+namespace scratch
+
+// Links between placed nodes. A link follows the lanes the layout kept for it,
+// or runs straight across when nothing is in the way. Otherwise, as after a node
+// was dragged, it searches for the shortest way round with few turns.
+
+/// How many boxes and lines all searches of one diagram may look at together.
+const FMF_MAX_SEARCH:u64 = 40000000
+
+@derive(Copy)
+priv struct FmfRect { x:f64, y:f64, w:f64, h:f64 }
+@derive(Copy)
+priv struct FmfEnds { a:MerPoint, b:MerPoint, from:u8, to:u8 }
+/// A cubic, or a straight line from a to d.
+@derive(Copy)
+priv struct FmfSeg { a:MerPoint, b:MerPoint, c:MerPoint, d:MerPoint, line:bool }
+@derive(Copy)
+priv struct FmfTrack { upright:bool, at:f64, low:f64, high:f64 }
+
+priv fn fmf_rect(f:FmFlow,node:u64,group:u64)->FmfRect {
+    if group!=std.u64.MAX { let c=f.clusters[group]; return FmfRect { x:c.x,y:c.y,w:c.w,h:c.h } }
+    let n=f.g.nodes[node]
+    FmfRect { x:n.x,y:n.y,w:n.w,h:n.h }
+}
+/// Which sides two boxes face each other with: 0 top, 1 right, 2 bottom, 3 left.
+priv fn fmf_sides(a:FmfRect,b:FmfRect,upright:bool)->(u8,u8) {
+    let down=b.y-a.y-a.h
+    let rise=a.y-b.y-b.h
+    let right=b.x-a.x-a.w
+    let left=a.x-b.x-b.w
+    let tall=std.num.max(down,rise)
+    let wide=std.num.max(right,left)
+    let along=if upright { tall>=14.0 || tall>=wide } else { !(wide>=14.0 || wide>=tall) }
+    if along { if down>=rise { (2,0) } else { (0,2) } } else if right>=left { (1,3) } else { (3,1) }
+}
+priv fn fmf_out(side:u8)->(f64,f64) { if side==0 { (0.0,-1.0) } else if side==1 { (1.0,0.0) } else if side==2 { (0.0,1.0) } else { (-1.0,0.0) } }
+
+/// Share each side between the links that use it, in the order of their far ends.
+priv fn fmf_ends(f:FmFlow)->Vec<FmfEnds> {
+    let none=std.u64.MAX
+    let zero=MerPoint { x:0.0,y:0.0 }
+    let out:Vec<FmfEnds>=[]
+    // (thing, side) of both ends of every link, and where the link heads next.
+    let keys:Vec<(u64,u8)>=[]
+    let aims:Vec<f64>=[]
+    let count=f.g.nodes.len()
+    for i in 0..f.links.len() {
+        let e=f.g.edges[i]
+        let l=f.links[i]
+        let ra=fmf_rect(f,e.from,l.from_group)
+        let rb=fmf_rect(f,e.to,l.to_group)
+        let (from,to)=fmf_sides(ra,rb,fmf_dir(f,l.home) is .TD | .BT)
+        out.push(FmfEnds { a:zero,b:zero,from:from,to:to })
+        let loose=l.hidden || e.from==e.to && l.from_group==l.to_group
+        let upright=from==0 || from==2
+        let n=l.via.len()
+        let far_a=if n>0 { l.via[0] } else { FmfVia { x:rb.x+rb.w*0.5,y:rb.y+rb.h*0.5,half:0.0,label:false } }
+        let far_b=if n>0 { l.via[n-1] } else { FmfVia { x:ra.x+ra.w*0.5,y:ra.y+ra.h*0.5,half:0.0,label:false } }
+        keys.push((if loose { none } else if l.from_group!=none { count+l.from_group } else { e.from },from))
+        keys.push((if loose { none } else if l.to_group!=none { count+l.to_group } else { e.to },to))
+        aims.push(if upright { far_a.x } else { far_a.y })
+        aims.push(if upright { far_b.x } else { far_b.y })
+    }
+    let done:Vec<bool>=Vec.filled(keys.len(),false)
+    for i in 0..keys.len() {
+        if done[i] || keys[i].0==none { continue }
+        let list:Vec<u64>=[]
+        for j in i..keys.len() {
+            if keys[j]!=keys[i] { continue }
+            done[j]=true
+            let k=list.len()
+            list.push(j)
+            while k>0 && aims[list[k-1]]>aims[j]+0.01 { list.swap(k-1,k); k-=1 }
+        }
+        let (thing,side)=keys[i]
+        let r=if thing>=count { fmf_rect(f,0,thing-count) } else { fmf_rect(f,thing,none) }
+        let upright=side==0 || side==2
+        let long=if upright { r.w } else { r.h }
+        let mid=if upright { r.x+r.w*0.5 } else { r.y+r.h*0.5 }
+        let n=list.len().to_f64()
+        let pitch=std.num.min(20.0,std.num.max(3.0,(long-20.0)/n))
+        for k in 0..list.len() {
+            let at=mid+(k.to_f64()-(n-1.0)*0.5)*pitch
+            let aim=aims[list[k]]
+            // A lone link that is almost straight becomes straight.
+            if list.len()==1 && std.f64.abs(aim-mid)<=std.num.min(9.0,long*0.2) { at=aim }
+            let p=fmf_port(if thing>=count { .Rect } else { f.looks[thing].shape },r.x,r.y,r.w,r.h,side,at)
+            let link=list[k]/2
+            let mark=if list[k]%2==0 { f.links[link].tail } else { f.links[link].head }
+            let (dx,dy)=fmf_out(side)
+            let gap=if mark==2 { 9.5 } else if mark==3 { 5.0 } else { 1.0 }
+            p.x+=dx*gap
+            p.y+=dy*gap
+            if list[k]%2==0 { out[link].a=p } else { out[link].b=p }
+        }
+    }
+    out
+}
+
+// ---- Curves ----
+
+priv fn fmf_straight(a:MerPoint,b:MerPoint)->FmfSeg { FmfSeg { a:a,b:a,c:b,d:b,line:true } }
+/// The main coordinate of a point.
+priv fn fmf_main(p:MerPoint,upright:bool)->f64 { if upright { p.y } else { p.x } }
+priv fn fmf_cross(p:MerPoint,upright:bool)->f64 { if upright { p.x } else { p.y } }
+priv fn fmf_spot(cross:f64,main:f64,upright:bool)->MerPoint { if upright { MerPoint { x:cross,y:main } } else { MerPoint { x:main,y:cross } } }
+
+/// From one end to the other through the lanes. `curve`: 0 smooth, 1 straight, 2 stepped.
+priv fn fmf_sweep(e:FmfEnds,l:FmLink,vias:Vec<FmfVia>)->Vec<FmfSeg> {
+    let upright=e.from==0 || e.from==2
+    let sign=if e.from==1 || e.from==2 { 1.0 } else { -1.0 }
+    let a=fmf_main(e.a,upright)
+    let b=fmf_main(e.b,upright)
+    let out:Vec<FmfSeg>=[]
+    if l.curve==1 {
+        let at=e.a
+        for v in vias { let p=MerPoint { x:v.x,y:v.y }; out.push(fmf_straight(at,p)); at=p }
+        out.push(fmf_straight(at,e.b))
+        return out
+    }
+    // Leave and arrive squarely, past the rest of the rank.
+    let pts:Vec<MerPoint>=[e.a]
+    let gap=(b-a)*sign
+    let stub=std.num.max(0.0,std.num.min(9.0,gap*0.25))
+    let first=if vias.is_empty() { b } else { fmf_main(MerPoint { x:vias[0].x,y:vias[0].y },upright)-sign*vias[0].half }
+    let last=if vias.is_empty() { a } else { let v=vias[vias.len()-1]; fmf_main(MerPoint { x:v.x,y:v.y },upright)+sign*v.half }
+    let leave=a
+    if l.gated && (l.leave-a)*sign>0.0 && (first-l.leave)*sign>4.0 { leave=l.leave }
+    pts.push(fmf_spot(fmf_cross(e.a,upright),leave,upright))
+    for v in vias {
+        let p=MerPoint { x:v.x,y:v.y }
+        pts.push(fmf_spot(fmf_cross(p,upright),fmf_main(p,upright)-sign*v.half,upright))
+        pts.push(fmf_spot(fmf_cross(p,upright),fmf_main(p,upright)+sign*v.half,upright))
+    }
+    let enter=b-sign*stub
+    if l.gated && (enter-l.enter)*sign>0.0 && (l.enter-last)*sign>4.0 { enter=l.enter }
+    if (enter-leave)*sign<0.0 { enter=b }
+    pts.push(fmf_spot(fmf_cross(e.b,upright),enter,upright))
+    pts.push(e.b)
+    for i in 1..pts.len() {
+        let p=pts[i-1]
+        let q=pts[i]
+        if std.f64.abs(p.x-q.x)+std.f64.abs(p.y-q.y)<0.05 { continue }
+        if i%2==1 || std.f64.abs(fmf_cross(p,upright)-fmf_cross(q,upright))<0.6 { out.push(fmf_straight(p,q)); continue }
+        let mid=(fmf_main(p,upright)+fmf_main(q,upright))*0.5
+        let u=fmf_spot(fmf_cross(p,upright),mid,upright)
+        let v=fmf_spot(fmf_cross(q,upright),mid,upright)
+        if l.curve==2 { out.push(fmf_straight(p,u)); out.push(fmf_straight(u,v)); out.push(fmf_straight(v,q)) }
+        else { out.push(FmfSeg { a:p,b:u,c:v,d:q,line:false }) }
+    }
+    out
+}
+/// Points through lanes only make sense while they keep going forward.
+priv fn fmf_forward(e:FmfEnds,l:FmLink)->bool {
+    let upright=e.from==0 || e.from==2
+    let sign=if e.from==1 || e.from==2 { 1.0 } else { -1.0 }
+    let at=fmf_main(e.a,upright)
+    for v in l.via {
+        let m=if upright { v.y } else { v.x }
+        if (m-sign*v.half-at)*sign< -0.5 { return false }
+        at=m+sign*v.half
+    }
+    (fmf_main(e.b,upright)-at)*sign>= -0.5
+}
+/// Corners cut into quarter turns.
+priv fn fmf_rounded(pts:Vec<MerPoint>,curve:u8)->Vec<FmfSeg> {
+    let out:Vec<FmfSeg>=[]
+    let at=pts[0]
+    for i in 1..pts.len()-1 {
+        let p=pts[i-1]
+        let q=pts[i]
+        let r=pts[i+1]
+        let back=std.f64.hypot(p.x-q.x,p.y-q.y)
+        let on=std.f64.hypot(r.x-q.x,r.y-q.y)
+        let k=if curve==0 { std.num.min(12.0,std.num.min(back,on)*0.5) } else { 0.0 }
+        if back<0.05 || on<0.05 { continue }
+        let u=MerPoint { x:q.x+(p.x-q.x)*k/back,y:q.y+(p.y-q.y)*k/back }
+        let v=MerPoint { x:q.x+(r.x-q.x)*k/on,y:q.y+(r.y-q.y)*k/on }
+        out.push(fmf_straight(at,u))
+        if k>0.0 { out.push(FmfSeg { a:u,b:MerPoint { x:u.x+(q.x-u.x)*0.66,y:u.y+(q.y-u.y)*0.66 },c:MerPoint { x:v.x+(q.x-v.x)*0.66,y:v.y+(q.y-v.y)*0.66 },d:v,line:false }) }
+        at=v
+    }
+    out.push(fmf_straight(at,pts[pts.len()-1]))
+    out
+}
+priv fn fmf_points(segs:Vec<FmfSeg>)->Vec<MerPoint> {
+    let out:Vec<MerPoint>=[]
+    for s in segs {
+        if out.is_empty() { out.push(s.a) }
+        if s.line { out.push(s.d); continue }
+        for i in 1..13 {
+            let t=i.to_f64()/12.0
+            let u=1.0-t
+            let k0=u*u*u
+            let k1=3.0*u*u*t
+            let k2=3.0*u*t*t
+            let k3=t*t*t
+            out.push(MerPoint { x:k0*s.a.x+k1*s.b.x+k2*s.c.x+k3*s.d.x,y:k0*s.a.y+k1*s.b.y+k2*s.c.y+k3*s.d.y })
+        }
+    }
+    out
+}
+priv fn fmf_path(segs:Vec<FmfSeg>)->str {
+    let first=segs[0].a
+    let d="M,${fmf_n(first.x)},${fmf_n(first.y)}"
+    for s in segs {
+        if s.line { d.push(",L,${fmf_n(s.d.x)},${fmf_n(s.d.y)}") }
+        else { d.push(",C,${fmf_n(s.b.x)},${fmf_n(s.b.y)},${fmf_n(s.c.x)},${fmf_n(s.c.y)},${fmf_n(s.d.x)},${fmf_n(s.d.y)}") }
+    }
+    d
+}
+
+// ---- Obstacles ----
+
+priv fn fmf_cuts(a:MerPoint,b:MerPoint,r:FmfRect)->bool {
+    if std.num.max(a.x,b.x)<=r.x || std.num.min(a.x,b.x)>=r.x+r.w || std.num.max(a.y,b.y)<=r.y || std.num.min(a.y,b.y)>=r.y+r.h { return false }
+    let t0=0.0
+    let t1=1.0
+    let dx=b.x-a.x
+    let dy=b.y-a.y
+    for side in [(-dx,a.x-r.x),(dx,r.x+r.w-a.x),(-dy,a.y-r.y),(dy,r.y+r.h-a.y)] {
+        if side.0==0.0 { if side.1<=0.0 { return false }; continue }
+        let t=side.1/side.0
+        if side.0<0.0 { t0=std.num.max(t0,t) } else { t1=std.num.min(t1,t) }
+    }
+    t0<t1
+}
+/// Nodes and subgraphs a link must stay out of. Its own ends come last.
+priv fn fmf_obstacles(f:FmFlow,i:u64)->Vec<FmfRect> {
+    let none=std.u64.MAX
+    let e=f.g.edges[i]
+    let l=f.links[i]
+    let out:Vec<FmfRect>=[]
+    let in_a=if l.from_group!=none { l.from_group } else { f.looks[e.from].parent }
+    let in_b=if l.to_group!=none { l.to_group } else { f.looks[e.to].parent }
+    for c in 0..f.clusters.len() { if !fmf_ancestor(f,c,in_a) && !fmf_ancestor(f,c,in_b) { out.push(fmf_rect(f,0,c)) } }
+    for k in 0..f.g.nodes.len() {
+        if k==e.from && l.from_group==none || k==e.to && l.to_group==none { continue }
+        // What sits in an end's own subgraph is behind its border.
+        if l.from_group!=none && fmf_ancestor(f,l.from_group,f.looks[k].parent) || l.to_group!=none && fmf_ancestor(f,l.to_group,f.looks[k].parent) { continue }
+        out.push(fmf_rect(f,k,none))
+    }
+    out.push(fmf_rect(f,e.from,l.from_group))
+    out.push(fmf_rect(f,e.to,l.to_group))
+    out
+}
+priv fn fmf_hits(pts:Vec<MerPoint>,walls:[FmfRect])->bool {
+    for r in walls {
+        let near=FmfRect { x:r.x-3.0,y:r.y-3.0,w:r.w+6.0,h:r.h+6.0 }
+        for i in 1..pts.len() { if fmf_cuts(pts[i-1],pts[i],near) { return true } }
+    }
+    false
+}
+priv fn fmf_blocked(pts:Vec<MerPoint>,walls:Vec<FmfRect>)->bool { fmf_hits(pts,walls.view_of()[0..walls.len()-2]) }
+
+// ---- Search ----
+
+priv struct FmfHeap { items:Vec<(f64,u64)> = [] }
+priv fn fmf_heap_push(mut h:FmfHeap,cost:f64,at:u64) {
+    let i=h.items.len()
+    h.items.push((cost,at))
+    while i>0 {
+        let up=(i-1)/2
+        if h.items[up].0<=h.items[i].0 { break }
+        h.items.swap(up,i)
+        i=up
+    }
+}
+priv fn fmf_heap_pop(mut h:FmfHeap)->(f64,u64) {
+    let top=h.items[0]
+    let last=h.items.len()-1
+    h.items.swap(0,last)
+    h.items.truncate(last)
+    let i=0u64
+    loop {
+        let low=i
+        for k in [i*2+1,i*2+2] { if k<last && h.items[k].0<h.items[low].0 { low=k } }
+        if low==i { break }
+        h.items.swap(low,i)
+        i=low
+    }
+    top
+}
+/// Sorted values between the edges of the page, without near duplicates.
+priv fn fmf_lanes(move raw:Vec<f64>,low:f64,high:f64)->Vec<f64> {
+    raw.sort_by { (a:f64,b:f64)->std.Ordering => if a<b { .Less } else if a>b { .Greater } else { .Equal } }
+    let out:Vec<f64>=[]
+    for v in raw { if v>=low && v<=high && (out.is_empty() || v-out[out.len()-1]>0.4) { out.push(v) } }
+    out
+}
+priv fn fmf_nearest(v:Vec<f64>,x:f64)->u64 {
+    let best=0u64
+    for i in 0..v.len() { if std.f64.abs(v[i]-x)<std.f64.abs(v[best]-x) { best=i } }
+    best
+}
+/// The way round, as corner points, or nothing when there is none.
+priv fn fmf_detour(e:FmfEnds,walls:Vec<FmfRect>,w:f64,h:f64,mut tracks:Vec<FmfTrack>,mut budget:u64)->Vec<MerPoint> {
+    let none=std.u64.MAX
+    let (ax,ay)=fmf_out(e.from)
+    let (bx,by)=fmf_out(e.to)
+    let start=MerPoint { x:e.a.x+ax*13.0,y:e.a.y+ay*13.0 }
+    let goal=MerPoint { x:e.b.x+bx*13.0,y:e.b.y+by*13.0 }
+    let shut:Vec<FmfRect>=[]
+    for r in walls {
+        let wide=FmfRect { x:r.x-7.0,y:r.y-7.0,w:r.w+14.0,h:r.h+14.0 }
+        let held=false
+        for p in [start,goal] { if p.x>wide.x && p.x<wide.x+wide.w && p.y>wide.y && p.y<wide.y+wide.h { held=true } }
+        if !held { shut.push(wide) }
+    }
+    let xs:Vec<f64>=[start.x,goal.x]
+    let ys:Vec<f64>=[start.y,goal.y]
+    for r in shut { xs.push(r.x-4.0); xs.push(r.x+r.w+4.0); ys.push(r.y-4.0); ys.push(r.y+r.h+4.0) }
+    // Leave a gap beside links that are already there.
+    for t in tracks { if t.upright { xs.push(t.at-9.0); xs.push(t.at+9.0) } else { ys.push(t.at-9.0); ys.push(t.at+9.0) } }
+    xs=fmf_lanes(move xs,4.0,w-4.0)
+    ys=fmf_lanes(move ys,4.0,h-4.0)
+    if xs.is_empty() || ys.is_empty() || xs.len()*ys.len()>90000 { return [] }
+    let n=xs.len()
+    let from=fmf_nearest(ys,start.y)*n+fmf_nearest(xs,start.x)
+    let to=fmf_nearest(ys,goal.y)*n+fmf_nearest(xs,goal.x)
+    // Two states per crossing: arrived sideways or upright.
+    let cost:Vec<f64>=Vec.filled(n*ys.len()*2,1000000000.0)
+    let before:Vec<u64>=Vec.filled(n*ys.len()*2,none)
+    let heap=FmfHeap {}
+    let first=from*2+(if ax==0.0 { 1 } else { 0 })
+    let last_way=if bx==0.0 { 1u64 } else { 0 }
+    cost[first]=0.0
+    fmf_heap_push(mut heap,0.0,first)
+    let found=none
+    while !heap.items.is_empty() {
+        let work=4*(shut.len()+tracks.len()+4)
+        if budget<work { budget=0; return [] }
+        budget-=work
+        let (guess,state)=fmf_heap_pop(mut heap)
+        let cell=state/2
+        let way=state%2
+        let ix=cell%n
+        let iy=cell/n
+        let here=MerPoint { x:xs[ix],y:ys[iy] }
+        let rest=std.f64.abs(here.x-xs[to%n])+std.f64.abs(here.y-ys[to/n])
+        if guess>cost[state]+rest+0.01 { continue }
+        if cell==to { found=state; break }
+        for move_ in 0..4 {
+            if move_==0 && ix==0 || move_==1 && ix+1==n || move_==2 && iy==0 || move_==3 && iy+1==ys.len() { continue }
+            let next=if move_==0 { cell-1 } else if move_==1 { cell+1 } else if move_==2 { cell-n } else { cell+n }
+            let turn=if move_<2 { 0u64 } else { 1 }
+            let there=MerPoint { x:xs[next%n],y:ys[next/n] }
+            let open=true
+            for r in shut { if fmf_cuts(here,there,r) { open=false; break } }
+            if !open { continue }
+            let step=std.f64.abs(there.x-here.x)+std.f64.abs(there.y-here.y)
+            let price=cost[state]+step+(if turn!=way { 30.0 } else { 0.0 })
+            if next==to && turn!=last_way { price+=30.0 }
+            for t in tracks {
+                if t.upright!=(turn==1) { continue }
+                let at=if t.upright { here.x } else { here.y }
+                if std.f64.abs(t.at-at)>5.0 { continue }
+                let low=std.num.max(t.low,if t.upright { std.num.min(here.y,there.y) } else { std.num.min(here.x,there.x) })
+                let high=std.num.min(t.high,if t.upright { std.num.max(here.y,there.y) } else { std.num.max(here.x,there.x) })
+                if high>low { price+=(high-low)*2.0+20.0 }
+            }
+            let target=next*2+turn
+            if price+0.001<cost[target] {
+                cost[target]=price
+                before[target]=state
+                fmf_heap_push(mut heap,price+std.f64.abs(there.x-xs[to%n])+std.f64.abs(there.y-ys[to/n]),target)
+            }
+        }
+    }
+    if found==none { return [] }
+    let back:Vec<MerPoint>=[e.b,goal]
+    let at=found
+    while at!=none { let c=at/2; back.push(MerPoint { x:xs[c%n],y:ys[c/n] }); at=before[at] }
+    back.push(start)
+    back.push(e.a)
+    back.reverse()
+    // Keep only the corners.
+    let out:Vec<MerPoint>=[]
+    for p in back {
+        let k=out.len()
+        if k>0 && std.f64.abs(out[k-1].x-p.x)<0.5 && std.f64.abs(out[k-1].y-p.y)<0.5 { continue }
+        if k>1 && (std.f64.abs(out[k-1].x-p.x)<0.5 && std.f64.abs(out[k-2].x-p.x)<0.5 || std.f64.abs(out[k-1].y-p.y)<0.5 && std.f64.abs(out[k-2].y-p.y)<0.5) { out[k-1]=p; continue }
+        out.push(p)
+    }
+    for i in 1..out.len() {
+        let p=out[i-1]
+        let q=out[i]
+        let upright=std.f64.abs(p.x-q.x)<std.f64.abs(p.y-q.y)
+        tracks.push(FmfTrack { upright:upright,at:if upright { p.x } else { p.y },low:if upright { std.num.min(p.y,q.y) } else { std.num.min(p.x,q.x) },high:if upright { std.num.max(p.y,q.y) } else { std.num.max(p.x,q.x) } })
+    }
+    out
+}
+
+priv struct FmfRoute { segs:Vec<FmfSeg> = [], label:MerPoint = MerPoint { x:0.0,y:0.0 }, placed:bool = false }
+
+/// A loop on the right in a tall diagram, or below in a wide one.
+priv fn fmf_loop(f:FmFlow,i:u64)->FmfRoute {
+    let e=f.g.edges[i]
+    let l=f.links[i]
+    let n=f.g.nodes[e.from]
+    let rank=0.0f64
+    for k in 0..i { if f.g.edges[k].from==e.from && f.g.edges[k].to==e.from { rank+=1.0 } }
+    let right=fmf_dir(f,f.looks[e.from].parent) is .TD | .BT
+    let long=if right { n.h } else { n.w }
+    let mid=if right { n.y+n.h*0.5 } else { n.x+n.w*0.5 }
+    let half=std.num.min(long*0.26,11.0+rank*5.0)
+    let far=30.0+rank*12.0
+    let side:u8=if right { 1 } else { 2 }
+    let a=fmf_port(f.looks[e.from].shape,n.x,n.y,n.w,n.h,side,mid-half)
+    let b=fmf_port(f.looks[e.from].shape,n.x,n.y,n.w,n.h,side,mid+half)
+    let u=if right { MerPoint { x:n.x+n.w+far,y:mid-half-9.0 } } else { MerPoint { x:mid-half-9.0,y:n.y+n.h+far } }
+    let v=if right { MerPoint { x:n.x+n.w+far,y:mid+half+9.0 } } else { MerPoint { x:mid+half+9.0,y:n.y+n.h+far } }
+    if right { b.x+=1.0 } else { b.y+=1.0 }
+    let out=far*0.75+5.0
+    let at=if right { MerPoint { x:n.x+n.w+out+l.lw*0.5,y:mid } } else { MerPoint { x:mid,y:n.y+n.h+out+l.lh*0.5 } }
+    FmfRoute { segs:[FmfSeg { a:a,b:u,c:v,d:b,line:false }],label:at,placed:true }
+}
+
+priv fn fmf_overlap(x:f64,y:f64,w:f64,h:f64,r:FmfRect)->f64 {
+    let a=std.num.min(x+w,r.x+r.w)-std.num.max(x,r.x)
+    let b=std.num.min(y+h,r.y+r.h)-std.num.max(y,r.y)
+    if a>0.0 && b>0.0 { a*b } else { 0.0 }
+}
+priv fn fmf_along(pts:Vec<MerPoint>,part:f64)->MerPoint {
+    let whole=0.0
+    for i in 1..pts.len() { whole+=std.f64.hypot(pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y) }
+    let left=whole*part
+    for i in 1..pts.len() {
+        let step=std.f64.hypot(pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y)
+        if left<=step && step>0.0 { return MerPoint { x:pts[i-1].x+(pts[i].x-pts[i-1].x)*left/step,y:pts[i-1].y+(pts[i].y-pts[i-1].y)*left/step } }
+        left-=step
+    }
+    pts[pts.len()-1]
+}
+
+priv fn fmf_clear(e:FmfEnds,l:FmLink,vias:Vec<FmfVia>,walls:Vec<FmfRect>,marks:Vec<FmfRect>)->bool {
+    let line=fmf_points(fmf_sweep(e,l,vias))
+    !line.is_empty() && !fmf_blocked(line,walls) && !fmf_hits(line,marks)
+}
+/// Lanes that turn out not to be needed only add wiggles: drop all of them, or
+/// level those that almost agree and drop the ones that can go.
+priv fn fmf_calm(e:FmfEnds,l:FmLink,vias:Vec<FmfVia>,walls:Vec<FmfRect>,marks:Vec<FmfRect>)->Vec<FmfVia> {
+    let few=[v for v in vias if v.label]
+    if few.len()==vias.len() { return few }
+    if fmf_clear(e,l,few,walls,marks) { return few }
+    let upright=e.from==0 || e.from==2
+    let out=vias.clone()
+    let i=0u64
+    while i<out.len() {
+        let low=if upright { out[i].x } else { out[i].y }
+        let high=low
+        let sum=low
+        let j=i+1
+        while j<out.len() && !out[i].label && !out[j].label {
+            let at=if upright { out[j].x } else { out[j].y }
+            if std.num.max(high,at)-std.num.min(low,at)>16.0 { break }
+            low=std.num.min(low,at)
+            high=std.num.max(high,at)
+            sum+=at
+            j+=1
+        }
+        let mean=sum/(j-i).to_f64()
+        for k in i..j { if j>i+1 { if upright { out[k].x=mean } else { out[k].y=mean } } }
+        i=j
+    }
+    if !fmf_clear(e,l,out,walls,marks) { out=vias.clone() }
+    if out.len()>12 { return out }
+    let k=0u64
+    while k<out.len() {
+        if out[k].label { k+=1; continue }
+        let less:Vec<FmfVia>=[]
+        for m in 0..out.len() { if m!=k { less.push(out[m]) } }
+        if fmf_clear(e,l,less,walls,marks) { out=less } else { k+=1 }
+    }
+    out
+}
+
+priv fn fmf_routes(f:FmFlow)->Vec<FmfRoute> {
+    let ends=fmf_ends(f)
+    let out:Vec<FmfRoute>=[]
+    let tracks:Vec<FmfTrack>=[]
+    let budget=FMF_MAX_SEARCH
+    let taken:Vec<FmfRect>=[]
+    for n in f.g.nodes { taken.push(FmfRect { x:n.x,y:n.y,w:n.w,h:n.h }) }
+    // Where labels are going to be, and whose they are.
+    let marks:Vec<FmfRect>=[]
+    let owner:Vec<u64>=[]
+    for i in 0..f.links.len() {
+        let l=f.links[i]
+        for v in l.via { if v.label { marks.push(FmfRect { x:v.x-l.lw*0.5,y:v.y-l.lh*0.5,w:l.lw,h:l.lh }); owner.push(i) } }
+    }
+    for i in 0..f.links.len() {
+        let l=f.links[i]
+        let e=f.g.edges[i]
+        if l.hidden { out.push(FmfRoute {}); continue }
+        if e.from==e.to && l.from_group==l.to_group { out.push(fmf_loop(f,i)); continue }
+        let walls=fmf_obstacles(f,i)
+        let route=FmfRoute {}
+        let vias:Vec<FmfVia>=if fmf_forward(ends[i],l) { l.via.clone() } else { [] }
+        route.segs=fmf_sweep(ends[i],l,vias)
+        if vias.len()>0 {
+            let others=marks.clone()
+            for m in 0..others.len() { if owner[m]==i { others[m]=FmfRect { x:-99.0,y:-99.0,w:1.0,h:1.0 } } }
+            vias=fmf_calm(ends[i],l,vias,walls,others)
+            route.segs=fmf_sweep(ends[i],l,vias)
+        }
+        if fmf_blocked(fmf_points(route.segs),walls) {
+            let around=fmf_detour(ends[i],walls,f.g.width,f.g.height,mut tracks,mut budget)
+            if around.len()>1 { route.segs=fmf_rounded(around,l.curve); vias=[] }
+        }
+        for v in vias { if v.label { route.label=MerPoint { x:v.x,y:v.y }; route.placed=true } }
+        if route.placed { taken.push(FmfRect { x:route.label.x-l.lw*0.5,y:route.label.y-l.lh*0.5,w:l.lw,h:l.lh }) }
+        out.push(move route)
+    }
+    // Labels without a lane take the clearest spot on their line.
+    for i in 0..out.len() {
+        let l=f.links[i]
+        if out[i].placed || l.lw==0.0 || out[i].segs.is_empty() { continue }
+        let pts=fmf_points(out[i].segs)
+        let least=1000000000.0
+        for part in [0.5f64,0.42,0.58,0.34,0.66,0.26,0.74,0.18,0.82] {
+            let p=fmf_along(pts,part)
+            p.x=std.num.clamp(p.x,std.num.min(l.lw*0.5+2.0,f.g.width*0.5),std.num.max(f.g.width-l.lw*0.5-2.0,f.g.width*0.5))
+            let hit=std.f64.abs(part-0.5)
+            for r in taken { hit+=fmf_overlap(p.x-l.lw*0.5,p.y-l.lh*0.5,l.lw,l.lh,r) }
+            if hit<least { least=hit; out[i].label=p }
+        }
+        taken.push(FmfRect { x:out[i].label.x-l.lw*0.5,y:out[i].label.y-l.lh*0.5,w:l.lw,h:l.lh })
+    }
+    out
+}

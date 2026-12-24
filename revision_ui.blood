@@ -1,0 +1,379 @@
+namespace scratch
+
+// Native AppKit version browser: version and block selectors, a read-only
+// snapshot preview, a line diff against the current buffer, and restore
+// actions. All document mutation happens through revision.blood helpers and
+// stays inside the existing undo history.
+
+priv fn revision_preview_text(doc: Document) -> str {
+    let out = ""
+    for i in 0..doc.blocks.len() {
+        if i > 0 { out.push("\n\n") }
+        out.push("∞∞∞")
+        out.push(doc.blocks[i].lang)
+        out.push("\n")
+        out.push(doc.blocks[i].text)
+    }
+    out
+}
+
+/// Bounded line diff. Returns an empty string when both texts are identical.
+priv fn revision_diff(older: str, newer: str) -> str {
+    if older == newer { return "" }
+    let a = older.split("\n")
+    let b = newer.split("\n")
+    let n = a.len()
+    let m = b.len()
+    if n == 0 || m == 0 || n > 800 || m > 800 || n * m > 80000 {
+        let out = ""
+        for line in a {
+            out.push("- ")
+            out.push(line)
+            out.push("\n")
+        }
+        for line in b {
+            out.push("+ ")
+            out.push(line)
+            out.push("\n")
+        }
+        return out
+    }
+    let width = m + 1
+    let dp = Vec.filled((n + 1) * width, 0u64)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            if a[i] == b[j] {
+                dp[i * width + j] = dp[(i + 1) * width + j + 1] + 1
+            } else {
+                let down = dp[(i + 1) * width + j]
+                let right = dp[i * width + j + 1]
+                dp[i * width + j] = if down >= right { down } else { right }
+            }
+        }
+    }
+    let out = ""
+    let x: u64 = 0
+    let y: u64 = 0
+    while x < n && y < m {
+        if a[x] == b[y] {
+            out.push("  ")
+            out.push(a[x].clone())
+            out.push("\n")
+            x += 1
+            y += 1
+        } else if dp[(x + 1) * width + y] >= dp[x * width + y + 1] {
+            out.push("- ")
+            out.push(a[x].clone())
+            out.push("\n")
+            x += 1
+        } else {
+            out.push("+ ")
+            out.push(b[y].clone())
+            out.push("\n")
+            y += 1
+        }
+    }
+    while x < n {
+        out.push("- ")
+        out.push(a[x].clone())
+        out.push("\n")
+        x += 1
+    }
+    while y < m {
+        out.push("+ ")
+        out.push(b[y].clone())
+        out.push("\n")
+        y += 1
+    }
+    out
+}
+
+priv fn revision_block_title(block: Block) -> str {
+    let preview: str = block.text.trim().clone()
+    if block.lang == "Image" {
+        if preview.is_empty() { return "Image · (empty)" }
+        return "Image · $preview"
+    }
+    if preview.is_empty() { return "${block.lang} · (empty)" }
+    let line_end = preview.find("\n") ?? preview.len()
+    let first: str = preview[0..line_end].clone()
+    if first.is_empty() { return "${block.lang} · (empty)" }
+    let limit = if first.len() > 48 { first.floor_char_boundary(48) } else { first.len() }
+    "${block.lang} · ${first[0..limit]}"
+}
+
+priv fn revision_ui_time(formatter: u64, at: i64) -> str needs { Mac } {
+    if at <= 0 || formatter == 0 { return "local" }
+    let seconds = at.to_f64() / 1000000000.0
+    let date = Mac.number(Mac.cls(c"NSDate"), Mac.sel(c"dateWithTimeIntervalSince1970:"), seconds)
+    if date == 0 { return "local" }
+    let text = Mac.one(formatter, Mac.sel(c"stringFromDate:"), date)
+    if text == 0 { return "local" }
+    read_string(text)
+}
+
+priv fn revision_columns(left: u64, right: u64, title: u64, width: f64, height: f64) needs { Mac } {
+    let column = (width - 54.0) * 0.5
+    frame(left, 20.0, 52.0, column, height - 140.0)
+    frame(right, 34.0 + column, 52.0, width - 54.0 - column, height - 140.0)
+    frame(title, 34.0 + column, height - 80.0, width - 54.0 - column, 18.0)
+}
+
+priv fn revision_ui_text_view(root: u64, x: f64, y: f64, width: f64, height: f64) -> u64 needs { Mac } {
+    let scroll = make(c"NSScrollView")
+    set(scroll, c"setHasVerticalScroller:", 1)
+    set(scroll, c"setAutohidesScrollers:", 1)
+    set(scroll, c"setDrawsBackground:", 1)
+    set(scroll, c"setBackgroundColor:", ink(c"textBackgroundColor"))
+    set(scroll, c"setBorderType:", 1)
+    frame(scroll, x, y, width, height)
+    attach(root, scroll)
+    let view = make(c"NSTextView")
+    frame(view, 0.0, 0.0, width - 16.0, height)
+    set(view, c"setAutoresizingMask:", 2)
+    set(view, c"setEditable:", 0)
+    set(view, c"setSelectable:", 1)
+    set(view, c"setRichText:", 0)
+    set(view, c"setDrawsBackground:", 1)
+    set(view, c"setBackgroundColor:", ink(c"textBackgroundColor"))
+    set(view, c"setTextColor:", ink(c"labelColor"))
+    set(view, c"setFont:", Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"monospacedSystemFontOfSize:weight:"), 12.0, 0.0))
+    set(view, c"setHorizontallyResizable:", 0)
+    set(view, c"setVerticallyResizable:", 1)
+    Mac.size(view, Mac.sel(c"setTextContainerInset:"), 8.0, 8.0)
+    let container = get(view, c"textContainer")
+    Mac.size(container, Mac.sel(c"setContainerSize:"), width - 16.0, 10000000.0)
+    set(container, c"setWidthTracksTextView:", 1)
+    set(scroll, c"setDocumentView:", view)
+    view
+}
+
+priv fn revision_ui_refresh(base: str, name: str, meta: RevisionMeta, version_index: u64,
+    block_popup: u64, preview_view: u64, diff_view: u64, current: Document) -> Option<Document> needs { Mac, std.sys.Fs } {
+    call(block_popup, c"removeAllItems")
+    if meta.entries.len() == 0 {
+        set(preview_view, c"setString:", ns("No saved versions."))
+        set(diff_view, c"setString:", ns(""))
+        set(block_popup, c"setEnabled:", 0)
+        return .None
+    }
+    let count = meta.entries.len()
+    let vi = if version_index < count { version_index } else { 0 }
+    let entry = meta.entries[count - 1 - vi].clone()
+    let loaded = revision_read_snapshot(base, name, entry)
+    let ok = loaded.is_some()
+    let doc = loaded ?? blank()
+    if !ok {
+        set(preview_view, c"setString:", ns("This snapshot is unavailable or corrupt."))
+        set(diff_view, c"setString:", ns(""))
+        set(block_popup, c"setEnabled:", 0)
+        return .None
+    }
+    let old_text = revision_preview_text(doc)
+    let new_text = revision_preview_text(current)
+    set(preview_view, c"setString:", ns(old_text))
+    let change_text = revision_diff(old_text, new_text)
+    let shown_diff = if change_text.is_empty() { "No differences from current buffer." } else { change_text }
+    set(diff_view, c"setString:", ns(shown_diff))
+    Mac.two(preview_view, Mac.sel(c"scrollRangeToVisible:"), 0, 0)
+    Mac.two(diff_view, Mac.sel(c"scrollRangeToVisible:"), 0, 0)
+    set(block_popup, c"setEnabled:", 1)
+    for i in 0..doc.blocks.len() {
+        let title = "${i + 1}. ${revision_block_title(doc.blocks[i])}"
+        set(block_popup, c"addItemWithTitle:", ns(title))
+    }
+    if doc.blocks.len() > 0 { set(block_popup, c"selectItemAtIndex:", 0) }
+    .Some(doc)
+}
+
+priv fn revision_browse(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    if !revision_context_ok(d.base, d.name) {
+        status(d, "Versions require a library buffer")
+        return
+    }
+    let loaded = revision_load_meta(d.base, d.name)
+    if !loaded.ok {
+        status(d, "Version metadata is unreadable")
+        return
+    }
+    if !loaded.present || loaded.meta.entries.len() == 0 {
+        status(d, "No versions saved for ${d.name}")
+        return
+    }
+    let meta = loaded.meta
+    let base = d.base.clone()
+    let name = d.name.clone()
+    let current = s.doc.clone()
+
+    let window = Mac.init_window(get(Mac.cls(c"NSPanel"), c"alloc"),
+        Mac.sel(c"initWithContentRect:styleMask:backing:defer:"), 0.0, 0.0, 960.0, 640.0, 15, 2, false)
+    Mac.size(window, Mac.sel(c"setContentMinSize:"), 780.0, 390.0)
+    set(window, c"setReleasedWhenClosed:", 0)
+    set(window, c"setTitle:", ns("Versions · ${d.name}"))
+    call(window, c"center")
+    let root = get(window, c"contentView")
+
+    let formatter = make(c"NSDateFormatter")
+    set(formatter, c"setDateFormat:", ns("yyyy-MM-dd HH:mm:ss"))
+    let locale = Mac.one(Mac.cls(c"NSLocale"), Mac.sel(c"localeWithLocaleIdentifier:"), ns("en_US_POSIX"))
+    if locale != 0 { set(formatter, c"setLocale:", locale) }
+
+    let version_label = label(root, "Version")
+    frame(version_label, 20.0, 616.0, 220.0, 16.0)
+    let block_label = label(root, "Block in version")
+    frame(block_label, 352.0, 616.0, 220.0, 16.0)
+    let version_popup = make(c"NSPopUpButton")
+    bind_control(version_popup)
+    frame(version_popup, 20.0, 586.0, 318.0, 28.0)
+    attach(root, version_popup)
+    let block_popup = make(c"NSPopUpButton")
+    bind_control(block_popup)
+    frame(block_popup, 352.0, 586.0, 300.0, 28.0)
+    attach(root, block_popup)
+    let compare = button(root, "Diagram Diff", "Compare the first changed diagram with its current version")
+    frame(compare, 660.0, 586.0, 108.0, 28.0)
+    set(compare, c"setAutoresizingMask:", 8)
+
+    let preview_label = label(root, "Snapshot preview")
+    set(preview_label, c"setFont:", font(13.0, 0.2))
+    frame(preview_label, 20.0, 560.0, 260.0, 18.0)
+    let diff_label = label(root, "Diff · selected version → current buffer")
+    set(diff_label, c"setFont:", font(13.0, 0.2))
+    frame(diff_label, 486.0, 560.0, 360.0, 18.0)
+    let preview = revision_ui_text_view(root, 20.0, 52.0, 452.0, 500.0)
+    let diff = revision_ui_text_view(root, 486.0, 52.0, 454.0, 500.0)
+
+    let restore_btn = button(root, "Restore Version", "Replace this buffer with the selected version")
+    frame(restore_btn, 20.0, 12.0, 138.0, 30.0)
+    let block_btn = button(root, "Restore Block", "Insert the selected block at its original position")
+    frame(block_btn, 164.0, 12.0, 124.0, 30.0)
+    let replace_btn = button(root, "Replace Block", "Replace the current block at the same position")
+    frame(replace_btn, 294.0, 12.0, 124.0, 30.0)
+    let close_btn = button(root, "Close", "Close the version browser")
+    set(close_btn, c"setKeyEquivalent:", ns("\u{1b}"))
+    frame(close_btn, 850.0, 12.0, 90.0, 30.0)
+    let stage = revision_stage(root, d.night)
+    let note = label(root, if meta.enabled { "Automatic versions on" } else { "Automatic versions off" })
+    frame(note, 440.0, 17.0, 390.0, 20.0)
+
+    for i in 0..meta.entries.len() {
+        let entry = meta.entries[meta.entries.len() - 1 - i]
+        let when = revision_ui_time(formatter, entry.at)
+        let kind = if entry.automatic { "auto" } else { "manual" }
+        let title = "#${entry.id} · $kind · $when · ${entry.blocks} blocks"
+        set(version_popup, c"addItemWithTitle:", ns(title))
+    }
+    for control in [version_label, block_label, version_popup, block_popup, preview_label] {
+        set(control, c"setAutoresizingMask:", 8)
+    }
+    set(close_btn, c"setAutoresizingMask:", 1)
+    set(note, c"setAutoresizingMask:", 2)
+    let left = get(preview, c"enclosingScrollView")
+    let right = get(diff, c"enclosingScrollView")
+    let size = bounds(root)
+    revision_columns(left, right, diff_label, size.w, size.h)
+    revision_stage_layout(stage, size.w, size.h)
+    set(version_popup, c"selectItemAtIndex:", 0)
+    let initial = revision_ui_refresh(base, name, meta, 0, block_popup, preview, diff, current)
+    let shown_ok = initial.is_some()
+    let shown_doc = initial ?? blank()
+    set(note, c"setStringValue:", ns("Ready"))
+
+    set(window, c"makeKeyAndOrderFront:", 0)
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let mode = ns("kCFRunLoopDefaultMode")
+    let done = false
+    while !done && flag(window, c"isVisible") {
+        let choice=get(block_popup,c"indexOfSelectedItem")
+        let available=shown_ok && choice<shown_doc.blocks.len() && (shown_doc.blocks[choice].lang=="Mermaid" || shown_doc.blocks[choice].lang=="Folio")
+        set(compare,c"setEnabled:",if available || stage.open { 1 } else { 0 })
+        let area = bounds(root)
+        if area.w != size.w || area.h != size.h {
+            size = area
+            revision_columns(left, right, diff_label, area.w, area.h)
+            revision_stage_layout(stage, area.w, area.h)
+            revision_stage_draw(mut stage)
+        }
+        revision_stage_tick(mut stage)
+        let until = Mac.number(Mac.cls(c"NSDate"), Mac.sel(c"dateWithTimeIntervalSinceNow:"), if stage.playing { 0.008 } else { 0.05 })
+        let ev = Mac.event(app, Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), std.u64.MAX, until, mode, true)
+        if ev == 0 {
+            if !flag(window, c"isVisible") { break }
+            continue
+        }
+        let kind = get(ev, c"type")
+        if kind == 15 && (get(ev, c"subtype") & 65535) == 317 {
+            let sender = get(ev, c"data1")
+            if sender == version_popup {
+                let vi = get(version_popup, c"indexOfSelectedItem")
+                let next = revision_ui_refresh(base, name, meta, vi, block_popup, preview, diff, current)
+                shown_ok = next.is_some()
+                shown_doc = next ?? blank()
+                set(note, c"setStringValue:", ns("Ready"))
+                // The blocks changed with the version, so the drawing has to be chosen again.
+                if stage.open { revision_stage_close(mut stage); revision_diagram_mode(false, compare, [left, right, preview_label, diff_label]) }
+            } else if sender == compare && stage.open {
+                revision_stage_close(mut stage)
+                revision_diagram_mode(false, compare, [left, right, preview_label, diff_label])
+                set(note, c"setStringValue:", ns("Ready"))
+            } else if sender == compare && available || sender == block_popup && stage.open {
+                let error = if available { revision_stage_open(mut stage, shown_doc, current, choice) } else { "Choose a Mermaid or Folio block" }
+                if !error.is_empty() { revision_stage_close(mut stage) }
+                revision_diagram_mode(error.is_empty(), compare, [left, right, preview_label, diff_label])
+                set(note, c"setStringValue:", ns(if error.is_empty() { "Ready" } else { error }))
+            } else if sender == block_popup {
+                set(note, c"setStringValue:", ns("Ready"))
+            } else if stage.open && (sender == stage.mode || sender == stage.replay) {
+                revision_stage_action(mut stage, sender)
+            } else if sender == restore_btn {
+                let vi = get(version_popup, c"indexOfSelectedItem")
+                if vi < meta.entries.len() {
+                    let entry = meta.entries[meta.entries.len() - 1 - vi].clone()
+                    let loaded_doc = revision_read_snapshot(base, name, entry)
+                    if loaded_doc is .Some(doc) {
+                        let id = entry.id
+                        if revision_restore_version(mut d, mut s, doc, id) {
+                            done = true
+                        } else {
+                            set(note, c"setStringValue:", ns("Version already matches this buffer"))
+                        }
+                    } else {
+                        set(note, c"setStringValue:", ns("Snapshot is unreadable"))
+                    }
+                }
+            } else if sender == block_btn || sender == replace_btn {
+                let bi = get(block_popup, c"indexOfSelectedItem")
+                if !shown_ok {
+                    set(note, c"setStringValue:", ns("Snapshot is unreadable"))
+                } else if bi >= shown_doc.blocks.len() {
+                    set(note, c"setStringValue:", ns("Choose a block first"))
+                } else {
+                    let block = shown_doc.blocks[bi].clone()
+                    let replace = sender == replace_btn
+                    if replace && bi >= s.doc.blocks.len() {
+                        set(note, c"setStringValue:", ns("No block to replace at that position"))
+                    } else {
+                        let _ = revision_restore_block_action(mut d, mut s, block, bi, replace)
+                        done = true
+                    }
+                }
+            } else if sender == close_btn {
+                done = true
+            }
+        } else {
+            let ev_window = get(ev, c"window")
+            if ev_window == 0 || ev_window == window { auxiliary_send(window, app, ev) { w, h => revision_columns(left, right, diff_label, w, h); revision_stage_layout(stage, w, h) } }
+        }
+    }
+    if flag(window, c"isVisible") { set(window, c"orderOut:", 0) }
+    if d.window != 0 {
+        let _ = Mac.one(d.window, Mac.sel(c"makeKeyAndOrderFront:"), 0)
+        if d.panes.len() > 0 && d.panes[d.active].editor != 0 {
+            let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), pane_responder(d.panes[d.active]))
+        }
+    }
+}

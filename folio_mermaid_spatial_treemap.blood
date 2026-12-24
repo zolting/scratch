@@ -1,0 +1,296 @@
+namespace scratch
+
+// Treemap: nested tiles whose areas follow their values.
+
+const FMP_ROWS:u64 = 240
+/// Past this many rows, tiles keep names and drop values.
+const FMP_VALUED:u64 = 160
+const FMP_DEPTH:u64 = 8
+const FMP_MAP_W:f64 = 720.0
+const FMP_MAP_H:f64 = 440.0
+const FMP_MAP_HEAD:f64 = 25.0
+
+@derive(Copy)
+priv struct FmpPlace { row:u64, value:f64 }
+priv struct FmpRow {
+    name:str
+    leaf:bool
+    value:f64 = 0.0
+    // Row number of the section above plus one; 0 at the top.
+    under:u64 = 0
+    depth:u64 = 0
+    ink:str = "accent"
+    box:FmxBox = FmxBox { x:0.0,y:0.0,w:0.0,h:0.0 }
+    shown:bool = false
+    headed:bool = false
+}
+
+// ---- Numbers ----
+
+priv fn fmp_grouped(digits:str)->str {
+    let out=""
+    for i in 0..digits.len() {
+        if i>0 && (digits.len()-i)%3==0 { out.push(",") }
+        out.push(digits[i..i+1])
+    }
+    out
+}
+/// `places` decimals of a number of zero or more.
+priv fn fmp_fixed(v:f64,places:u64,group:bool)->str {
+    let p=places
+    let ten=1.0f64
+    for _ in 0..p { ten*=10.0 }
+    // Past fifteen digits the decimals mean nothing.
+    while p>0 && v*ten>=1000000000000000.0 { p-=1; ten/=10.0 }
+    let n=(v*ten+0.5).floor().to_u64()
+    let scale=ten.to_u64()
+    let whole="${n/scale}"
+    let out=if group { fmp_grouped(whole) } else { whole }
+    if p>0 {
+        let part="${n%scale}"
+        while part.len()<p { part="0$part" }
+        out.push(".$part")
+    }
+    out
+}
+priv fn fmp_trim(text:str)->str {
+    if !text.contains(".") { return text.clone() }
+    let end=text.len()
+    while text.byte(end-1)=='0' { end-=1 }
+    if text.byte(end-1)=='.' { end-=1 }
+    text[0..end].clone()
+}
+/// Mermaid's valueFormat: an optional `$`, `,` and precision, then `f`, `%`,
+/// `d` or nothing. `$0,0` is its own spelling of `$,`. Others read as `,`.
+priv fn fmp_value(v:f64,spec:str)->str {
+    let t=if spec=="$0,0" { "$," } else if spec.is_empty() { "," } else { spec.clone() }
+    let i=0u64
+    let money=t.starts_with("$")
+    if money { i=1 }
+    let group=i<t.len() && t.byte(i)==','
+    if group { i+=1 }
+    let places=7u64
+    let bad=false
+    if i<t.len() && t.byte(i)=='.' {
+        let from=i+1
+        i=from
+        while i<t.len() && fp_digit(t.byte(i)) { i+=1 }
+        if i!=from+1 || t.byte(from)>'6' { bad=true } else { places=(t.byte(from)-'0').to_u64() }
+    }
+    let kind=t[i..].clone()
+    let body=match kind {
+        "f" => fmp_fixed(v,std.num.min(places,6),group),
+        "%" => "${fmp_fixed(v*100.0,std.num.min(places,6),group)}%",
+        "d" => fmp_fixed(v,0,group),
+        "" => {
+            if places<7 { bad=true }
+            if v>0.0 && v<0.000001 { "<0.000001" } else { fmp_trim(fmp_fixed(v,6,group)) }
+        }
+        _ => { bad=true; "" }
+    }
+    if bad { return fmp_value(v,",") }
+    if money { "$$$body" } else { body }
+}
+
+// ---- Reading ----
+
+/// `:::name`, checked and left to the theme.
+priv fn fmp_class(mut s:FmpScan)->bool {
+    fmp_skip(mut s,false)
+    if !mer_at(s.text,s.at,":::") { return true }
+    s.at+=3
+    !fmp_word(mut s).is_empty()
+}
+
+priv fn fmp_rows(mut doc:FmpDoc,mut s:FmpScan)->Vec<FmpRow> {
+    let rows:Vec<FmpRow>=[]
+    // Open sections: indent and row.
+    let open:Vec<(u64,u64)>=[]
+    let shape="A row looks like \"Section\" or \"Item\": 42."
+    while true {
+        fmp_skip(mut s,true)
+        if s.at>=s.text.len() { return rows }
+        let from=s.at
+        while from>0 && fmx_space(s.text.byte(from-1)) { from-=1 }
+        if from>0 && s.text.byte(from-1)!='\n' && !rows.is_empty() { doc.error=fmp_bad(s,"Put each row on its own line."); return rows }
+        let indent=s.at-from
+        let quote=fmp_peek(s)
+        if quote!='"' && quote!='\'' {
+            let start=s.at
+            let key=fmp_word(mut s)
+            if fmp_caption(mut doc,mut s,key) { if !doc.error.is_empty() { return rows }; continue }
+            if key=="classDef" {
+                fmp_skip(mut s,false)
+                if fmp_word(mut s).is_empty() { doc.error="A class looks like classDef big fill:#f96."; return rows }
+                let _=fmp_tail(mut s)
+                continue
+            }
+            s.at=start
+            doc.error=fmp_bad(s,shape)
+            return rows
+        }
+        let line=s.at
+        let name=fmp_quote(mut s,false) ?? { doc.error=fmp_bad(s,"A quote is missing."); return rows }
+        let row=FmpRow { name:fmp_words(name),leaf:false }
+        fmp_skip(mut s,false)
+        if !mer_at(s.text,s.at,":::") && (fmp_take(mut s,':') || fmp_take(mut s,',')) {
+            fmp_skip(mut s,false)
+            let start=s.at
+            while s.at<s.text.len() && (fp_digit(s.text.byte(s.at)) || s.text.byte(s.at)==',' || s.text.byte(s.at)=='.') { s.at+=1 }
+            row.leaf=true
+            let digits=s.text[start..s.at].clone()
+            row.value=fmx_number(digits.replace(",","")) ?? { s.at=line; doc.error=fmp_bad(s,"An item needs a number of zero or more."); return rows }
+        }
+        if !fmp_class(mut s) || !fmp_line(s).is_empty() && fmp_line(s)!=";" { s.at=line; doc.error=fmp_bad(s,shape); return rows }
+        let _=fmp_tail(mut s)
+        while !open.is_empty() && open[open.len()-1].0>=indent { open.truncate(open.len()-1) }
+        if !open.is_empty() { row.under=open[open.len()-1].1+1; row.depth=rows[row.under-1].depth+1 }
+        if row.depth>=FMP_DEPTH { doc.error="A treemap nests up to $FMP_DEPTH levels."; return rows }
+        if rows.len()>=FMP_ROWS { doc.error="A treemap holds up to $FMP_ROWS rows."; return rows }
+        if !row.leaf { open.push((indent,rows.len())) }
+        rows.push(row)
+    }
+    rows
+}
+
+// ---- Layout ----
+
+/// Squarified tiles, largest first: a strip takes tiles while they get squarer.
+priv fn fmp_tiles(mut rows:Vec<FmpRow>,under:u64,area:FmxBox,gap:f64) {
+    let list:Vec<FmpPlace>=[]
+    let rest=0.0f64
+    for i in 0..rows.len() { if rows[i].under==under && rows[i].value>0.0 { list.push(FmpPlace { row:i,value:rows[i].value }); rest+=rows[i].value } }
+    if list.is_empty() || area.w<=0.0 || area.h<=0.0 { return }
+    list.sort_by { (a:FmpPlace,b:FmpPlace)->Ordering => if a.value!=b.value { if a.value>b.value { .Less } else { .Greater } } else { a.row.cmp(b.row) } }
+    // The gap sits between tiles, so the area grows by one before tiles shrink.
+    let x=area.x-gap*0.5
+    let y=area.y-gap*0.5
+    let w=area.w+gap
+    let h=area.h+gap
+    let i=0u64
+    while i<list.len() {
+        let side=std.num.min(w,h)
+        let scale=w*h/rest
+        let sum=0.0f64
+        let worst=std.f64.INFINITY
+        let j=i
+        while j<list.len() {
+            let grown=sum+list[j].value
+            let deep=grown*scale/side
+            let long=list[i].value*scale/deep
+            let short=list[j].value*scale/deep
+            let next=std.num.max(std.num.max(long/deep,deep/long),std.num.max(short/deep,deep/short))
+            if next>worst { break }
+            worst=next
+            sum=grown
+            j+=1
+        }
+        // Rounding can stop a strip before its first tile.
+        if j==i { sum=list[i].value; j=i+1 }
+        let deep=if j==list.len() { std.num.max(w,h) } else { std.num.min(std.num.max(w,h),sum*scale/side) }
+        let at=0.0f64
+        for k in i..j {
+            let long=side*list[k].value/sum
+            let b=if w>=h { FmxBox { x:x,y:y+at,w:deep,h:long } } else { FmxBox { x:x+at,y:y,w:long,h:deep } }
+            at+=long
+            let gx=std.num.min(gap,b.w*0.3)
+            let gy=std.num.min(gap,b.h*0.3)
+            rows[list[k].row].box=FmxBox { x:b.x+gx*0.5,y:b.y+gy*0.5,w:b.w-gx,h:b.h-gy }
+            rows[list[k].row].shown=true
+            rest-=list[k].value
+        }
+        if w>=h { x+=deep; w-=deep } else { y+=deep; h-=deep }
+        i=j
+        if w<=0.0 || h<=0.0 || rest<=0.0 { break }
+    }
+    for k in list {
+        let row=k.row
+        if rows[row].leaf || !rows[row].shown { continue }
+        let b=rows[row].box
+        rows[row].headed=b.w>=44.0 && b.h>=FMP_MAP_HEAD+18.0
+        let pad=if rows[row].headed { 5.0 } else { std.num.min(2.0f64,std.num.min(b.w,b.h)*0.1) }
+        let head=if rows[row].headed { FMP_MAP_HEAD } else { pad }
+        fmp_tiles(mut rows,row+1,FmxBox { x:b.x+pad,y:b.y+head,w:b.w-pad*2.0,h:b.h-head-pad },std.num.max(1.5f64,gap-1.0))
+    }
+}
+
+/// Every branch keeps one hue. A lone root passes the hues to its sections.
+priv fn fmp_branches(mut rows:Vec<FmpRow>) {
+    let tops=0u64
+    for r in rows { if r.depth==0 { tops+=1 } }
+    let base=if tops==1 { 1u64 } else { 0u64 }
+    let next=0u64
+    for i in 0..rows.len() {
+        if rows[i].depth<base { rows[i].ink="muted" }
+        else if rows[i].depth==base { if !rows[i].leaf && rows[i].value>0.0 { rows[i].ink=fmx_hue(next%8); next+=1 } }
+        else { rows[i].ink=rows[rows[i].under-1].ink.clone() }
+    }
+}
+
+/// The name in as many lines as fit, or "" when a cut would leave nothing to read.
+priv fn fmp_fit(name:str,size:f64,w:f64,h:f64)->str {
+    let most=(h/(size*1.32)).floor()
+    if name.is_empty() || most<1.0 || w<size*1.6 { return "" }
+    let widest=0.0f64
+    for word in name.replace("\n"," ").replace("<br>"," ").replace("<br/>"," ").split(" ") { widest=std.num.max(widest,canvas_text_width(word,size)) }
+    // A word that needs breaking is cut once instead.
+    let out=fmx_wrap(name,size,w,if widest>w { 1 } else { most.to_u64() })
+    if out.ends_with("…") && out.len()<7 { "" } else { out }
+}
+
+priv fn fmp_treemap(mut doc:FmpDoc,mut s:FmpScan)->FmResult {
+    let rows=fmp_rows(mut doc,mut s)
+    if !doc.error.is_empty() { return fm_fail(doc.error) }
+    if rows.is_empty() { return fm_fail("Add rows such as \"Item\": 42.") }
+    // Children follow their section, so sums settle in one pass from the end.
+    let sum=0.0f64
+    let back=rows.len()
+    while back>0 {
+        back-=1
+        if rows[back].under>0 { rows[rows[back].under-1].value+=rows[back].value } else { sum+=rows[back].value }
+    }
+    if !(sum>0.0) { return fm_fail("A treemap needs at least one value above zero.") }
+    fmp_branches(mut rows)
+    let head=fmx_wrap(doc.title,15.0,FMP_MAP_W-4.0,3)
+    let y=if head.is_empty() { 2.0 } else { fmx_rows(head)*FMX_HEAD_LINE+10.0 }
+    fmp_tiles(mut rows,0,FmxBox { x:2.0,y:y,w:FMP_MAP_W-4.0,h:FMP_MAP_H },6.0)
+    let ui=fm_canvas(FMP_MAP_W,fmx_at(y+FMP_MAP_H+2.0))
+    fmx_heading(mut ui,head)
+    let valued=doc.values && rows.len()<=FMP_VALUED
+    for r in rows {
+        let b=r.box
+        if !r.shown || b.w<0.3 || b.h<0.3 { continue }
+        let round=std.num.min(if r.leaf { 4.0 } else { 7.0 },std.num.min(b.w,b.h)*0.25)
+        let paint=if r.leaf { "${r.ink}/26" } else if r.ink=="muted" { "surface" } else { "${r.ink}/12" }
+        fm_rect(mut ui,fmx_at(b.x),fmx_at(b.y),fmx_at(b.w),fmx_at(b.h),"fill=$paint radius=${fmx_at(round)}")
+        let value=if valued { fmp_value(r.value,doc.format) } else { "" }
+        if !r.leaf {
+            if !r.headed { continue }
+            let room=b.w-18.0
+            let need=if value.is_empty() { 0.0 } else { canvas_text_width(value,12.0)+12.0 }
+            if need>room*0.6 { need=0.0 }
+            let name=fmp_fit(fmp_name(r.name),FMX_SIZE,room-need,18.0)
+            if !name.is_empty() { fm_label(mut ui,fmx_at(b.x+9.0),fmx_at(b.y+13.0),name,"size=13 weight=600 color=text anchor=left") }
+            if need>0.0 { fm_label(mut ui,fmx_at(b.x+b.w-9.0),fmx_at(b.y+13.0),value,"size=12 color=text anchor=right") }
+            continue
+        }
+        let size=if b.w>=150.0 && b.h>=90.0 { 16.0 } else if b.w>=70.0 && b.h>=30.0 { 13.0 } else { 11.0 }
+        let pad=if size>12.0 { 9.0 } else { 5.0 }
+        let tall=size*1.32
+        let small=size-1.0
+        let room=b.h-pad*1.4
+        let shown=!value.is_empty() && canvas_text_width(value,small)<=b.w-pad*2.0 && room>=tall+small*1.4
+        let high=if shown { room-small*1.4 } else { room }
+        let name=fmp_fit(r.name,size,b.w-pad*2.0,high)
+        // Smaller words beat cut ones.
+        if size>11.0 && (name.is_empty() || name.ends_with("…")) {
+            let whole=fmp_fit(r.name,11.0,b.w-pad*2.0,high)
+            if !whole.is_empty() && !whole.ends_with("…") { name=whole; size=11.0; tall=size*1.32 }
+        }
+        // The name decides what a tile is; a value alone would not say.
+        if name.is_empty() { continue }
+        fm_label(mut ui,fmx_at(b.x+pad),fmx_at(b.y+pad*0.7),name,"size=$size weight=500 color=text anchor=top-left")
+        if shown { fm_label(mut ui,fmx_at(b.x+pad),fmx_at(b.y+pad*0.7+fmx_rows(name)*tall+1.0),value,"size=$small color=text anchor=top-left") }
+    }
+    FmResult { ui:ui,title:if doc.title.is_empty() { "Treemap" } else { fmp_name(doc.title) } }
+}

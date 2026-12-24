@@ -1,0 +1,285 @@
+namespace scratch
+
+priv fn reload_buffers(mut d: Desk) needs { Mac, std.sys.Fs } {
+    d.outline.tree_folders.clear()
+    d.names = enumerate_library(d.base, mut d.outline.tree_folders)
+    d.outline.tree_dirty = true
+    d.outline.first = std.u64.MAX
+    call(d.buffers, c"removeAllItems")
+    for name in d.names { set(d.buffers, c"addItemWithTitle:", ns(name)) }
+    let menu = get(d.buffers, c"menu")
+    set(menu, c"addItem:", get(Mac.cls(c"NSMenuItem"), c"separatorItem"))
+    for title in ["New buffer…", "Import Heynote…"] {
+        let it = make(c"NSMenuItem")
+        bind_control(it)
+        set(it, c"setTag:", if title == "New buffer…" { 101 } else { 102 })
+        set(it, c"setTitle:", ns(title))
+        set(menu, c"addItem:", it)
+    }
+    set(d.buffers, c"selectItemWithTitle:", ns(d.name))
+}
+
+priv fn switch_to(mut d: Desk, mut s: Session, name: str) -> bool needs { Mac, std.sys.Fs } {
+    if name == d.name { return true }
+    if !flush(mut d, mut s) { return false }
+    let next = Session { path: buffer_path(d.base, name), doc: blank() }
+    let result = load(mut next)
+    if !result.ok && !offer_recovery(mut next) {
+        status(d, result.error)
+        return false
+    }
+    activate_tab(mut d, mut s, move next, name)
+    if !d.projects.busy && !d.projects.book.items.is_empty() { proj_refresh(mut d,mut s) }
+    true
+}
+
+/// Language of an imported document that carries no block markers of its own.
+priv fn imported_language(path: str) -> str {
+    let ext=std.text.ascii_lower_str(path)
+    if ext.ends_with(".folio") { return "Folio" }
+    if ext.ends_with(".mmd") || ext.ends_with(".mermaid") { return "Mermaid" }
+    if markdown_file(path) { "Markdown" } else { "Text" }
+}
+
+priv fn new_buffer(mut d: Desk, mut s: Session, importing: bool) needs { Mac, std.sys.Fs } {
+    if !flush(mut d, mut s) { return }
+    let doc = blank()
+    let suggested = ""
+    let source = ""
+    let imported = ""
+    if importing {
+        let panel = get(Mac.cls(c"NSOpenPanel"), c"openPanel")
+        set(panel, c"setTitle:", ns("Import a Heynote or text file"))
+        set(panel, c"setPrompt:", ns("Import"))
+        if get(panel, c"runModal") != 1 { return }
+        let url = get(panel, c"URL")
+        let path = read_string(get(url, c"path"))
+        source = path.clone()
+        suggested = read_string(get(get(url, c"URLByDeletingPathExtension"), c"lastPathComponent"))
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => { alert("Cannot import file", "Cannot read the selected file."); return }
+            std.Malformed { .. } => {
+                alert("Cannot import file", "Choose a readable UTF-8 text file.")
+                return
+            }
+        }
+        doc = import_heynote(raw)
+        if doc.metadata.is_none() && doc.blocks.len()==1 && doc.blocks[0].lang=="Text" {
+            doc.blocks[0].lang=imported_language(path)
+        }
+        if doc.metadata.is_some() { imported = move raw }
+    }
+    let project=proj_folder(d)
+    if !project.is_empty() { suggested="$project/$suggested" }
+    let .Some(name)=library_prompt(LibraryPromptSpec {title:if importing { "Import as new buffer" } else { "New buffer" },informative:"",initial:suggested.clone(),placeholder:"Name or Folder/Name",accessibility:"Buffer name",button:"Create"}) else { return }
+    // Retain original tag lengths only if attachments will be collapsed.
+    let expanded: Option<Document> = if !imported.is_empty() && imported.contains("<∞img;") { .Some(doc.clone()) } else { .None }
+    if importing && safe_name(name) && !d.names.contains(name) {
+        if imported_language(source)!="Text" && doc.blocks.len()==1 && doc.blocks[0].lang==imported_language(source) {
+            markdown_import_images(mut doc.blocks[0],d.base,source)
+        }
+        import_inline(mut doc, d.base, source)
+    }
+    let error = create_buffer(d.base, name, doc)
+    if !error.is_empty() { alert("Cannot create buffer", error); return }
+    reload_buffers(mut d)
+    if proj_visit(mut d, mut s, name) && !imported.is_empty() {
+        if expanded is .Some(original) { restore_source_selection(mut d, s.doc, imported, original) }
+        else { restore_source_selection(mut d, s.doc, imported, doc) }
+    }
+}
+
+priv fn choose_buffer(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let i = get(d.buffers, c"indexOfSelectedItem")
+    set(d.buffers, c"selectItemWithTitle:", ns(d.name))
+    if i < d.names.len() {
+        let name = d.names[i].clone()
+        let _ = proj_visit(mut d, mut s, name)
+    } else {
+        let importing = i == d.names.len() + 2
+        new_buffer(mut d, mut s, importing)
+    }
+}
+
+priv fn cycle_buffer(mut d: Desk, mut s: Session, backwards: bool) needs { Mac, std.sys.Fs } {
+    let i = get(d.buffers, c"indexOfSelectedItem")
+    let n = d.names.len()
+    let next = if backwards { (i + n - 1) % n } else { (i + 1) % n }
+    let name = d.names[next].clone()
+    let _ = proj_visit(mut d, mut s, name)
+}
+
+priv fn library_search(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let needle = get(d.search, c"stringValue")
+    if get(needle, c"length") == 0 {
+        show_find(mut d, true)
+        status(d, "Enter a query, then press ⌥⌘G")
+        return
+    }
+    if !flush(mut d, mut s) { return }
+    let n = d.names.len()
+    let current = get(d.buffers, c"indexOfSelectedItem")
+    let skipped = false
+    let probe = literal_probe(read_string(needle))
+    for step in 1..n {
+        let name = d.names[(current + step) % n].clone()
+        let other = Session { path: buffer_path(d.base, name), doc: blank() }
+        if !read_snapshot(mut other).ok { skipped = true; continue }
+        for i in 0..other.doc.blocks.len() {
+            if other.doc.blocks[i].lang == "Image" || !might_contain(other.doc.blocks[i].text, probe) { continue }
+            let pool = Mac.pool()
+            defer Mac.drain(pool)
+            let text = ns(other.doc.blocks[i].text)
+            let hit = Mac.find(text, Mac.sel(c"rangeOfString:options:range:"), needle, 1, 0, get(text, c"length"))
+            if hit.length == 0 { continue }
+            if proj_owner(d,name)!=d.projects.book.active {
+                workspace_visit(mut d)
+                let nested=d.workspace.navigating
+                d.workspace.navigating=true
+                let ok=proj_visit(mut d,mut s,name)
+                d.workspace.navigating=nested
+                if !ok { return }
+                workspace_visit(mut d)
+                if s.disk!=other.disk || i>=s.doc.blocks.len() { status(d,"Note changed. Search again."); return }
+            } else {
+                prepare_editing(mut other)
+                activate_tab(mut d, mut s, move other, name)
+            }
+            go_to_block(mut d, mut s, i)
+            focus(mut d, i, hit.start, hit.length)
+            position(d)
+            status(d, "Match in $name")
+            return
+        }
+    }
+    status(d, if skipped { "No match in readable buffers" } else { "No match in other buffers" })
+}
+
+@derive(std.Json)
+priv struct Bookmark {
+    find: FindOptions = FindOptions {}
+    previews: Option<bool> = .None
+    library: Option<bool> = .None
+    open: Option<Vec<str>> = .None
+    collapsed: Option<bool> = .None
+    size: Option<f64> = .None
+    name: str
+    index: u64
+    cursor: u64
+}
+
+priv fn remember(d: Desk) needs { Mac, std.sys.Fs } {
+    let names: Vec<str> = []
+    for tab in d.tabs { names.push(tab.name.clone()) }
+    let mark = Bookmark {
+        find: d.find_options,
+        previews: .Some(d.previews), library: .Some(d.outline.library), open: .Some(move names), collapsed: .Some(d.outline.collapsed), size: .Some(d.point_size)
+        name: d.name.clone(), index: d.active, cursor: selected(d.panes[d.active].editor).start
+    }
+    // Position is a preference, independent of the atomic note commit.
+    std.sys.Fs.write_atomic("${d.base}.position", std.json.encode(mark)) ?? ()
+    tree_save(d)
+}
+
+priv fn restore(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${d.base}.position") ?? ""
+    let mark: Bookmark = std.json.decode(raw) ?? Bookmark { name: "Scratchpad", index: 0, cursor: 0 }
+    let index: u64 = 0
+    let cursor: u64 = 0
+    if d.names.contains(mark.name) {
+        if mark.name != d.name {
+            let next = Session { path: buffer_path(d.base, mark.name), doc: blank() }
+            if load(mut next).ok {
+                s = move next
+                d.name = mark.name.clone()
+                set(d.buffers, c"selectItemWithTitle:", ns(d.name))
+            }
+        }
+        if d.name == mark.name && mark.index < s.doc.blocks.len() {
+            index = mark.index
+            cursor = safe_cursor(s.doc.blocks[index].text, mark.cursor)
+        }
+    }
+    if mark.open is .Some(names) {
+        for name in names {
+            if d.names.contains(name) { let _ = ensure_tab(mut d, name) }
+        }
+    }
+    d.find_options = mark.find
+    update_find_options(d)
+    d.previews = mark.previews ?? true
+    d.outline.library = mark.library ?? false
+    set(d.outline.heading, c"selectItemAtIndex:", if d.outline.library { 1 } else { 0 })
+    d.outline.collapsed = mark.collapsed ?? false
+    d.point_size = std.num.clamp(mark.size ?? d.point_size, 11.0, 30.0)
+    tree_restore(mut d)
+    note_recent(mut d.outline, d.name)
+    let active_name = d.name.clone()
+    let _ = ensure_tab(mut d, active_name)
+    reset_views(mut d, s.doc, index, cursor)
+    position(d)
+}
+
+priv fn export_buffer(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    let images = false
+    for b in s.doc.blocks {
+        if b.lang == "Image" || b.images.is_some() { images = true }
+        if b.text.starts_with("∞∞∞") || b.text.contains("\n∞∞∞") {
+            alert("Cannot export this buffer", "A line starts with the Heynote block delimiter ∞∞∞. Remove it before exporting.")
+            return
+        }
+    }
+    let panel = get(Mac.cls(c"NSSavePanel"), c"savePanel")
+    set(panel, c"setNameFieldStringValue:", ns("${leaf_name(d.name)}.txt"))
+    set(panel, c"setTitle:", ns("Export Heynote text"))
+    if images { set(panel, c"setMessage:", ns("Images will be copied into a hidden .images folder alongside this file.")) }
+    if get(panel, c"runModal") != 1 { return }
+    let path = read_string(get(get(panel, c"URL"), c"path"))
+    if path == d.base || path.starts_with("${d.base}.") {
+        alert("Choose another destination", "Export outside your Scratch library.")
+        return
+    }
+    let raw: Option<str> = if images {
+        if expand_inline(s.doc, d.base, path) is .Some(expanded) { export_positions(d, s.doc, expanded) }
+        else { .None }
+    } else { export_editor(d, s.doc) }
+    let .Some(content) = raw else { alert("Cannot export buffer", "Check that the images are available and the folder is writable."); return }
+    std.sys.Fs.write_atomic(path, content) catch {
+        std.sys.IoError { .. } => { alert("Export failed", "Cannot write $path"); return }
+    }
+    status(d, "Exported ${d.name}")
+}
+
+priv fn rename_buffer(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    if d.name == "Scratchpad" { status(d, "Scratchpad is the permanent home buffer"); return }
+    if !flush(mut d, mut s) { return }
+    let .Some(name)=library_prompt(LibraryPromptSpec {title:"Rename or move buffer",informative:"Use Folder/Name to move this buffer into a folder.",initial:d.name.clone(),placeholder:"Folder/Name",accessibility:"Buffer name",button:"Save"}) else { return }
+    if name == d.name { return }
+    if library_destination_problem(d.base, name).is_empty() && !library_confirm_move(d, d.name, name) { return }
+    if !safe_name(name) || prepare_folder(d.base, name).is_empty() {
+        alert("Cannot move buffer", "Check the folder and buffer names.")
+        return
+    }
+    let path = buffer_path(d.base, name)
+    let manager = get(Mac.cls(c"NSFileManager"), c"defaultManager")
+    if (Mac.three(manager, Mac.sel(c"moveItemAtPath:toPath:error:"), ns(s.path), ns(path), 0) & 1) == 0 {
+        alert("Cannot move buffer", "Check for a duplicate name or a locked file.")
+        return
+    }
+    for t in mut d.tabs {
+        if t.name != d.name { continue }
+        t.name = name.clone()
+        set(t.select, c"setTitle:", ns(name))
+        set(t.select, c"setToolTip:", ns(name))
+        set(t.close, c"setToolTip:", ns("Close $name"))
+    }
+    move_library_state(mut d,mut s,d.name.clone(),name)
+    change_bookmark(mut d.outline, d.name, name)
+    tree_save(d)
+    d.name = move name
+    s.path = move path
+    refresh_stamp(mut s)
+    reload_buffers(mut d)
+    d.width = 0.0
+}

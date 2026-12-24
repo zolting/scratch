@@ -1,0 +1,389 @@
+namespace scratch
+
+const PACTT_SECRET:str = "PRIVATE-NOTE-TEXT"
+
+priv fn pactt_b(id:str,text:str)->PactBlock { PactBlock {id:id.clone(),hash:text.clone(),lang:"Text"} }
+priv fn pactt_n(name:str,uid:str,stamp:str,blocks:Vec<PactBlock>)->PactNote {
+    PactNote {name:name.clone(),uid:uid.clone(),stamp:stamp.clone(),sig:"s-$stamp",blocks:blocks.clone()}
+}
+priv fn pactt_write(base:str,name:str,doc:Document) needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(buffer_path(base,name),encode_document(doc)) catch { std.sys.IoError { .. } => { assert false } }
+}
+priv fn pactt_doc(texts:Vec<str>)->Document needs { Mac } {
+    let doc=Document {blocks:[]}
+    for t in texts { doc.blocks.push(Block {lang:"Text",text:t.clone()}) }
+    ag_ensure(mut doc)
+    move doc
+}
+/// Two projects and a loose note, with Trip open on its Plan.
+priv fn pactt_open(base:str)->(Desk,Session) needs { Mac,std.sys.Fs } {
+    let d=build_desk()
+    d.base=base.clone()
+    let home=pactt_doc(["home"])
+    pactt_write(base,"Scratchpad",home)
+    assert create_buffer(base,"Trip/Plan",pactt_doc(["plan $PACTT_SECRET"])).is_empty()
+    assert create_buffer(base,"Trip/Rates",pactt_doc(["12","second"])).is_empty()
+    assert create_buffer(base,"Other/Loose",pactt_doc(["loose"])).is_empty()
+    d.projects.loaded=true
+    d.projects.book.items=[Project {id:"p_trip",folder:"Trip"},Project {id:"p_other",folder:"Other"}]
+    d.projects.book.active="p_trip"
+    reload_buffers(mut d)
+    let s=Session {path:base.clone(),doc:blank()}
+    assert load(mut s).ok
+    reset_views(mut d,s.doc,0,0)
+    assert switch_to(mut d,mut s,"Trip/Plan")
+    (move d,move s)
+}
+priv fn pactt_drain(mut d:Desk) needs { Mac,std.sys.Fs } {
+    while pact_unit(mut d) {}
+    pact_strip(mut d)
+}
+priv fn pactt_read(base:str,name:str)->Document needs { std.sys.Fs } {
+    let s=Session {path:buffer_path(base,name),doc:blank()}
+    assert read_snapshot(mut s).ok
+    s.doc.clone()
+}
+/// Come back to Trip as if the last visit was `ago` seconds earlier.
+priv fn pactt_return(mut d:Desk,mut s:Session,ago:u64) needs { Mac,std.sys.Fs } {
+    proj_activity_flush(mut d)
+    let (saved,bad)=pact_load(d.base,"p_trip")
+    assert !bad
+    let .Some(v)=saved else { assert false; return }
+    let visit=v.clone()
+    visit.at-=ago
+    assert pact_store(d.base,visit)
+    proj_arrive(mut d,mut s)
+}
+priv fn pactt_shut(d:Desk) needs { Mac } { call(d.window,c"close"); call(d.window,c"release") }
+priv fn pactt_propose(mut d:Desk,name:str,index:u64,text:str) needs { std.sys.Fs } {
+    let doc=pactt_read(d.base,name)
+    let next=doc.clone()
+    next.blocks[index].text=text.clone()
+    d.agents.pending.push(AgProposal {id:"p-${d.agents.pending.len()+1}",title:"Use the new rate",agent:"Codex",buffer:name.clone(),
+        uid:doc.uid.clone() ?? "",revision:ag_revision(doc),delta:ag_delta(doc,next)})
+}
+
+test "project activity counts block changes and ignores new identities" {
+    let old:Vec<PactBlock> = [pactt_b("","a"),pactt_b("","b")]
+    let (none,quiet)=pact_blocks(old,[pactt_b("1","a"),pactt_b("2","b")])
+    assert ag_counts_total(none)==0 && quiet.is_empty()
+    let (legacy,_)=pact_blocks(old,[pactt_b("","a"),pactt_b("","B")])
+    assert legacy.edited==1 && ag_counts_total(legacy)==1
+    let from:Vec<PactBlock> = [pactt_b("1","a"),pactt_b("2","b"),pactt_b("3","c")]
+    let (c,touches)=pact_blocks(from,[pactt_b("3","c"),pactt_b("1","A"),pactt_b("4","d")])
+    assert c.edited==1 && c.added==1 && c.removed==1 && c.moved==1
+    assert touches.len()==4
+}
+
+test "project activity follows renames and never treats a reused path as an edit" {
+    let one:Vec<PactBlock> = [pactt_b("1","a")]
+    let old:Vec<PactNote> = [pactt_n("Plan","d_1","x",one),pactt_n("Rates","d_2","y",one),pactt_n("Same","d_3","z",one)]
+    let now:Vec<PactNote> = [pactt_n("Plan","d_9","x2",one),pactt_n("Costs","d_2","y",one),pactt_n("Same","d_3","z2",one)]
+    let c=pact_compare(old,now)
+    assert c.len()==3
+    assert c[0].kind=="new" && c[0].name=="Plan"
+    assert c[1].kind=="renamed" && c[1].was=="Rates" && pact_change_text(c[1])=="Renamed from Rates"
+    assert c[2].kind=="gone" && c[2].name=="Plan" && c[2].uid=="d_1"
+    // Details that were never recorded are reported as unknown.
+    let blind:Vec<PactNote> = [PactNote {name:"Plan",uid:"d_1",stamp:"x"}]
+    assert pact_compare(blind,blind).is_empty()
+    let vague=pact_compare(blind,[pactt_n("Plan","d_1","x2",one)])
+    assert vague.len()==1 && !vague[0].known && pact_change_text(vague[0])=="Edited"
+}
+
+test "project activity finds edits made while away without storing note text" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        assert d.activity.stage==PACT_LOAD && d.activity.now.is_empty()
+        pactt_drain(mut d)
+        assert d.activity.since==0 && d.activity.now.len()==2
+        assert d.activity.changes.is_empty() && d.activity.text.is_empty()
+        proj_leave(mut d,mut s)
+        assert d.activity.id.is_empty()
+        proj_activity_flush(mut d)
+        let raw=std.sys.Fs.read_text(pact_path(d.base,"p_trip")) ?? ""
+        assert raw.contains("Rates") && !raw.contains(PACTT_SECRET) && !raw.contains("Loose")
+
+        // Nothing changed, so nothing is read or shown.
+        pactt_return(mut d,mut s,2000000)
+        pactt_drain(mut d)
+        assert d.activity.ready && d.activity.queue.is_empty() && d.activity.changes.is_empty() && d.activity.text.is_empty()
+
+        let rates=pactt_read(d.base,"Trip/Rates")
+        rates.blocks[0].text="13 per copy"
+        pactt_write(d.base,"Trip/Rates",rates)
+        let loose=pactt_read(d.base,"Other/Loose")
+        loose.blocks[0].text="edited elsewhere"
+        pactt_write(d.base,"Other/Loose",loose)
+        pactt_return(mut d,mut s,0)
+        // Arriving only queues the file.
+        assert !d.activity.ready && d.activity.now.is_empty() && proj_activity_delay(d,1.0)<0.1
+        pactt_drain(mut d)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].name=="Rates" && d.activity.changes[0].counts.edited==1
+        assert d.activity.text=="1 note changed in the 3 weeks since your last visit"
+        assert !flag(d.activity.root,c"isHidden")
+
+        // Hopping to another project does not use up an unanswered strip.
+        assert switch_to(mut d,mut s,"Trip/Plan")
+        s.doc.blocks[0].text="edited during this visit"
+        s.dirty=true
+        assert save(mut s).ok
+        proj_leave(mut d,mut s)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].name=="Rates"
+        assert d.activity.text=="1 note changed in the 3 weeks since your last visit"
+
+        proj_activity_dismiss(mut d,s)
+        assert d.activity.text.is_empty() && flag(d.activity.root,c"isHidden") && d.activity.changes.len()==1
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.changes.is_empty()
+    }
+}
+
+test "project activity stays quiet after a short absence and survives a folder rename" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        proj_leave(mut d,mut s)
+        let rates=pactt_read(d.base,"Trip/Rates")
+        rates.blocks[0].text="13 per copy"
+        pactt_write(d.base,"Trip/Rates",rates)
+        pactt_return(mut d,mut s,3600)
+        pactt_drain(mut d)
+        assert d.activity.changes.len()==1 && d.activity.text.is_empty()
+        proj_leave(mut d,mut s)
+        assert switch_to(mut d,mut s,"Scratchpad")
+        for leaf in ["Plan","Rates"] { assert create_buffer(d.base,"Tour/$leaf",pactt_read(d.base,"Trip/$leaf")).is_empty() }
+        d.projects.book.items[0].folder="Tour"
+        reload_buffers(mut d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.since>0 && d.activity.changes.is_empty()
+
+        // The same holds when the project is renamed while it is open.
+        for leaf in ["Plan","Rates"] { assert create_buffer(d.base,"Voyage/$leaf",pactt_read(d.base,"Tour/$leaf")).is_empty() }
+        d.projects.book.items[0].folder="Voyage"
+        reload_buffers(mut d)
+        proj_leave(mut d,mut s)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.now.len()==2 && d.activity.changes.is_empty()
+    }
+}
+
+test "project activity keeps an unseen comparison and leaves a damaged record alone" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        proj_leave(mut d,mut s)
+        let rates=pactt_read(d.base,"Trip/Rates")
+        rates.blocks[0].text="13 per copy"
+        pactt_write(d.base,"Trip/Rates",rates)
+        // Switching away before the files are read must not hide the change.
+        proj_arrive(mut d,mut s)
+        assert !d.activity.ready
+        proj_leave(mut d,mut s)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.changes.len()==1
+
+        let path=pact_path(d.base,"p_trip")
+        std.sys.write_text(path,"{\"version\":9}")?
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.trouble && d.activity.changes.is_empty()
+        proj_leave(mut d,mut s)
+        proj_activity_flush(mut d)
+        assert (std.sys.Fs.read_text(path) ?? "")=="{\"version\":9}"
+        proj_activity_forget(mut d,"p_trip")
+        assert revision_kind(path)==0
+        proj_activity_forget(mut d,"../lib")
+        assert revision_kind(d.base)==2
+    }
+}
+
+test "project proposals apply once to the previewed note and undo cleanly" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        pactt_propose(mut d,"Trip/Rates",0,"14")
+        pactt_propose(mut d,"Other/Loose",0,"changed")
+        assert pact_pending(d)==["p-1"]
+        pact_strip(mut d)
+        assert d.activity.text=="1 proposal to review"
+
+        // The note moves on after the preview: nothing is applied.
+        let view=pact_view_proposal(d,s,"p-1")
+        assert view.accept && view.note=="Trip/Rates"
+        let rates=pactt_read(d.base,"Trip/Rates")
+        rates.blocks[1].text="a newer second block"
+        pactt_write(d.base,"Trip/Rates",rates)
+        let late=pact_apply(mut d,mut s,"p-1",view.revision)
+        assert late.state=="refresh" && s.doc.blocks[0].text=="12" && d.agents.pending.len()==2
+
+        let again=pact_view_proposal(d,s,"p-1")
+        assert again.accept && again.deck.newer
+        d.projects.book.items[0].archived=true
+        assert pact_apply(mut d,mut s,"p-1",again.revision).state=="error" && s.doc.blocks[0].text=="12"
+        d.projects.book.items[0].archived=false
+        let done=pact_apply(mut d,mut s,"p-1",again.revision)
+        assert done.state=="applied" && d.name=="Trip/Rates"
+        assert s.doc.blocks[0].text=="14" && s.doc.blocks[1].text=="a newer second block"
+        assert pactt_read(d.base,"Trip/Rates").blocks[0].text=="14"
+        assert d.agents.pending.len()==1 && pact_pending(d).is_empty()
+        assert pact_apply(mut d,mut s,"p-1",again.revision).state=="refresh"
+        assert ag_undo_latest(mut d,mut s) && s.doc.blocks[0].text=="12" && s.doc.blocks[1].text=="a newer second block"
+    }
+}
+
+test "project changes show earlier text only from a version the user kept" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        let doc=Document {blocks:[Block {lang:"Math",text:"12",alias:.Some("rate")},Block {lang:"Folio",text:"# Costs\n\nRate: {@rate}"}]}
+        ag_ensure(mut doc)
+        pactt_write(d.base,"Trip/Rates",doc)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        proj_leave(mut d,mut s)
+        let next=doc.clone()
+        next.blocks[0].text="14"
+        next.blocks.push(Block {lang:"Text",text:"new",uid:.Some("b_new")})
+        pactt_write(d.base,"Trip/Rates",next)
+        d.projects.book.items[0].refs=[ProjectRef {note:"Trip/Rates",uid:doc.uid.clone() ?? "",block:doc.blocks[0].uid.clone() ?? ""}]
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.changes.len()==1
+        let c=d.activity.changes[0].clone()
+        let bare=pact_view_change(d,s,c)
+        assert bare.notice.contains("No saved version") && bare.detail.contains("1 pinned in the brief")
+        let text=agr_test_pages(bare.deck)
+        assert text.contains("Folio pages that may read differently") && text.contains("@rate") && text.contains("Now: 14")
+        assert !text.contains("12")
+        // Looking never creates a version.
+        assert !revision_sidecar_present(d.base,"Trip/Rates")
+
+        let meta=RevisionMeta {name:"Trip/Rates"}
+        assert revision_capture(mut meta,d.base,"Trip/Rates",doc,false,1).ok
+        let full=pact_view_change(d,s,c)
+        assert full.notice.contains("version you kept")
+        assert full.deck.before.blocks[0].text=="12" && full.deck.plan.text_edited==1 && full.deck.plan.added==1
+    }
+}
+
+test "project activity strip takes editor room and the window reviews in place" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        let before=Mac.rect(d.scroll,Mac.sel(c"frame"))
+        pactt_propose(mut d,"Trip/Rates",0,"14")
+        pactt_propose(mut d,"Trip/Rates",1,"third")
+        pact_strip(mut d)
+        proj_activity_layout(mut d)
+        let after=Mac.rect(d.scroll,Mac.sel(c"frame"))
+        let strip=Mac.rect(d.activity.root,Mac.sel(c"frame"))
+        assert after.h==before.h-PACT_STRIP && strip.y==after.y+after.h && strip.w==after.w
+
+        let ui=pact_window(d)
+        defer { call(ui.window,c"close"); call(ui.window,c"release") }
+        pact_fill(mut ui,d,s)
+        assert ui.items.len()==2 && !flag(ui.accept,c"isHidden") && flag(ui.accept,c"isEnabled") && flag(ui.undo,c"isHidden")
+        let page:str=read_string(get(ui.view,c"string"))
+        assert page.contains("14")
+        assert !pact_press(mut ui,mut d,mut s,PACW_ACCEPT,0)
+        assert s.doc.blocks[0].text=="14" && ui.items.len()==1 && !flag(ui.undo,c"isHidden")
+        assert !pact_press(mut ui,mut d,mut s,PACW_UNDO,0)
+        assert s.doc.blocks[0].text=="12" && flag(ui.undo,c"isHidden")
+        assert !pact_press(mut ui,mut d,mut s,PACW_REJECT,0)
+        assert ui.items.is_empty() && s.doc.blocks[1].text=="second" && flag(ui.accept,c"isHidden")
+        pact_strip(mut d)
+        assert d.activity.text.is_empty() && flag(d.activity.root,c"isHidden")
+        assert pact_press(mut ui,mut d,mut s,PACW_DONE,0)
+    }
+}
+
+priv fn pactt_frame(view:u64)->Rect needs { Mac } { Mac.rect(view,Mac.sel(c"frame")) }
+priv fn pactt_apart(a:Rect,b:Rect)->bool { a.x+a.w<=b.x || b.x+b.w<=a.x || a.y+a.h<=b.y || b.y+b.h<=a.y }
+
+test "project activity controls never overlap at any window width" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        // Enough text for several pages, and every button showing at once.
+        pactt_propose(mut d,"Trip/Rates",0,std.text.repeat("A line of the proposal.\n",900))
+        d.activity.changes=[PactChange {kind:"gone",name:"Old"}]
+        let ui=pact_window(d)
+        defer { call(ui.window,c"close"); call(ui.window,c"release") }
+        pact_fill(mut ui,d,s)
+        assert ui.heads.len()==2 && ui.shown.deck.pages.len()>1 && !flag(ui.next,c"isHidden")
+        for width in [640.0f64,720.0f64,859.0f64,860.0f64,980.0f64,1600.0f64] {
+            for undo in [0u64,1u64] {
+                for text in ["Short.","The note changed on disk while this preview was open, so nothing was applied. Save or reload the note, then check the updated preview and accept again."] {
+                    Mac.size(ui.window,Mac.sel(c"setContentSize:"),width,if width<700.0 { 480.0 } else { 620.0 })
+                    set(ui.undo,c"setHidden:",1-undo)
+                    pact_say(ui,text)
+                    let shown:Vec<Rect> = []
+                    for v in [ui.heading,ui.subtitle,ui.list,ui.split,ui.title,ui.detail,ui.notice,ui.card,ui.back,ui.next,ui.place,ui.undo,ui.reject,ui.accept,ui.open,ui.done] {
+                        if !flag(v,c"isHidden") { shown.push(pactt_frame(v)) }
+                    }
+                    let area=bounds(ui.root)
+                    assert area.w==width
+                    for i in 0..shown.len() {
+                        assert shown[i].x>=0.0 && shown[i].y>=0.0 && shown[i].x+shown[i].w<=area.w && shown[i].y+shown[i].h<=area.h
+                        for j in i+1..shown.len() { assert pactt_apart(shown[i],shown[j]) }
+                    }
+                    assert pactt_frame(ui.card).h>=90.0
+                }
+            }
+        }
+        // Settled buttons give their room back.
+        pact_select(mut ui,d,s,1)
+        assert flag(ui.accept,c"isHidden") && flag(ui.next,c"isHidden") && flag(ui.card,c"isHidden")
+
+        // A narrow strip says less instead of trailing off.
+        d.activity.since=1
+        d.activity.arrived=2000000
+        pact_strip(mut d)
+        let full=Mac.rect(d.scroll,Mac.sel(c"frame"))
+        frame(d.scroll,full.x,full.y,300.0,400.0)
+        proj_activity_layout(mut d)
+        let brief:str=read_string(get(d.activity.label,c"stringValue"))
+        assert brief=="1 changed · 1 to review"
+        assert pactt_apart(pactt_frame(d.activity.label),pactt_frame(d.activity.review))
+        assert pactt_apart(pactt_frame(d.activity.review),pactt_frame(d.activity.close))
+        frame(d.scroll,full.x,full.y,900.0,400.0)
+        proj_activity_layout(mut d)
+        let whole:str=read_string(get(d.activity.label,c"stringValue"))
+        assert whole==d.activity.text
+    }
+}

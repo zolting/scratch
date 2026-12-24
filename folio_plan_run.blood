@@ -1,0 +1,500 @@
+namespace scratch
+
+// Compiled search for ::solve. Each expression is parsed once into a flat graph
+// whose nodes keep their last value. A node is recalculated only when a value it
+// depends on moves. Short decimals use exact i64 arithmetic. Everything else
+// goes through the page evaluator, so both paths give the page's answers.
+
+const FPL_MAX_NODES:u64 = 4096
+const FPL_MAX_NEST:u64 = 512
+const FPL_MAX_TABLES:u64 = 16
+const FPL_MAX_COMBOS:u64 = 250000
+const FPL_MAX_WORK:u64 = 8000000
+const FPL_SMALL:i64 = 1000000000000000 // 15 digits, see fpl_quotient
+
+@derive(Copy, Eq)
+priv enum FplOp { Fixed, Add, Sub, Mul, Div, Equal, Unequal, Less, AtMost, More, AtLeast, Negate, Abs, Ceil, Floor, Round, If, General, Fail }
+
+@derive(Copy, Eq)
+priv enum FplState { Empty, Small, Flag, Value }
+
+/// Exactly m * 10^e, with |m| below FPL_SMALL and e from -12 to 0.
+@derive(Copy)
+priv struct FplNum { m:i64 = 0, e:i64 = 0 }
+
+priv struct FplNode {
+    op:FplOp = .Fixed
+    a:u64 = 0
+    b:u64 = 0
+    c:u64 = 0
+    kids:u64 = 0
+    level:u64 = 0 // Innermost varied value this reads. 0 is constant.
+    tick:u64 = 0
+    state:FplState = .Empty
+    num:FplNum = FplNum {}
+    flag:bool = false
+    value:FeVal = FeVal {}
+    shape:FeNode = FeNode {} // The same operation reading its operands from $0, $1 and $2.
+}
+
+priv struct FplVar {
+    name:str
+    cells:Vec<FeCell>
+    small:Vec<Option<FplNum>> = []
+    node:u64 = 0
+}
+
+priv struct FplGoal { expr:str, least:bool = false, line:u64 = 0 }
+
+priv struct FplSearch {
+    st:FeState
+    nodes:Vec<FplNode> = []
+    vars:Vec<FplVar> = []
+    needs:Vec<FplGoal> = []
+    need_at:Vec<u64> = []
+    tried:Vec<u64> = []
+    passed:Vec<u64> = []
+    goals:Vec<FplGoal> = []
+    goal_at:Vec<u64> = []
+    when:Vec<u64> = []
+    tick:u64 = 1
+    work:u64 = 0
+    checked:u64 = 0
+    feasible:u64 = 0
+    ties:u64 = 0
+    pick:Vec<u64> = []
+    best:Vec<u64> = []
+    score:Vec<FeDec> = []
+    score_small:Vec<Option<FplNum>> = []
+    line:u64 = 0
+    expr:str = ""
+    // Compile state.
+    names:Map<str,u64>
+    env:Vec<(str,u64)> = []
+    env_id:u64 = 0
+    env_next:u64 = 0
+    path:Vec<str> = []
+    nest:u64 = 0
+}
+
+priv fn fpl_abs(n:i64)->i64 { if n<0 { 0-n } else { n } }
+
+priv fn fpl_scale(m:i64,by:i64)->Option<i64> {
+    let out=m
+    for _ in 0..by.to_u64() {
+        out=out*10
+        if fpl_abs(out)>=FPL_SMALL { return .None }
+    }
+    .Some(out)
+}
+
+priv fn fpl_num(m:i64,e:i64)->Option<FplNum> {
+    if fpl_abs(m)>=FPL_SMALL || e< -12 || e>0 { .None } else { .Some(FplNum {m,e}) }
+}
+
+priv fn fpl_small(d:FeDec)->Option<FplNum> {
+    if d.digits.len()>15 || d.exp< -12 || d.exp>15 { return .None }
+    let m:i64=0
+    let i=d.digits.len()
+    while i>0 { i-=1; m=m*10+d.digits[i].to_i64() }
+    if d.neg { m=0-m }
+    if d.exp<=0 { return fpl_num(m,d.exp) }
+    fpl_num(fpl_scale(m,d.exp) ?? return .None,0)
+}
+
+priv fn fpl_dec(n:FplNum)->FeDec {
+    let digits:Vec<u8>=[]
+    let m=fpl_abs(n.m)
+    let exp=n.e
+    while m>0 && m%10==0 { m=m/10; exp+=1 }
+    if m==0 { return FeDec {} }
+    while m>0 { digits.push((m%10).to_u8()); m=m/10 }
+    FeDec { neg:n.m<0,digits:move digits,exp:exp }
+}
+
+/// Both numbers on one exponent.
+priv fn fpl_align(a:FplNum,b:FplNum)->Option<(i64,i64,i64)> {
+    if a.e==b.e { return .Some((a.m,b.m,a.e)) }
+    if a.e>b.e { return .Some((fpl_scale(a.m,a.e-b.e) ?? return .None,b.m,b.e)) }
+    .Some((a.m,fpl_scale(b.m,b.e-a.e) ?? return .None,a.e))
+}
+
+/// Round a/b to a whole number. With both sides below 10^15, a quotient that is
+/// not whole or half is further from one than 34-digit rounding can move it, so
+/// this equals rounding the decimal quotient.
+priv fn fpl_quotient(top:i64,bottom:i64,op:FplOp)->i64 {
+    let a=if bottom<0 { 0-top } else { top }
+    let b=fpl_abs(bottom)
+    let low=a/b
+    if low*b>a { low-=1 }
+    let rest=a-low*b
+    if rest==0 || op==.Floor { return low }
+    if op==.Ceil { return low+1 }
+    if rest*2>b || (rest*2==b && low%2!=0) { low+1 } else { low }
+}
+
+/// Exact results only. Anything else is left to the page evaluator.
+priv fn fpl_math(op:FplOp,a:FplNum,b:FplNum)->Option<FplNum> {
+    if op==.Mul {
+        if a.m!=0 && fpl_abs(b.m)>=FPL_SMALL/fpl_abs(a.m) { return .None }
+        return fpl_num(a.m*b.m,a.e+b.e)
+    }
+    let .Some((x,y,e))=fpl_align(a,b) else { return .None }
+    if op==.Add { return fpl_num(x+y,e) }
+    if op==.Sub { return fpl_num(x-y,e) }
+    if y==0 { return .None }
+    let places:i64=0
+    while places<=6 {
+        if x%y==0 { return fpl_num(x/y,0-places) }
+        x=fpl_scale(x,1) ?? return .None
+        places+=1
+    }
+    .None
+}
+
+priv fn fpl_ordered(op:FplOp,x:i64,y:i64)->bool {
+    match op { .Equal => x==y, .Unequal => x!=y, .Less => x<y, .AtMost => x<=y, .More => x>y, _ => x>=y }
+}
+
+// Compile
+
+priv fn fpl_node(mut s:FplSearch,move n:FplNode)->u64 fails { FeFail } {
+    if s.nodes.len()>=FPL_MAX_NODES { fail fe_error("This plan reads too many calculations (limit $FPL_MAX_NODES steps).") }
+    s.nodes.push(move n)
+    s.nodes.len()-1
+}
+
+/// Store a finished value in the quickest form that holds it exactly.
+priv fn fpl_store(mut s:FplSearch,i:u64,move v:FeVal) {
+    s.nodes[i].tick=s.tick
+    if v.shape==.Scalar {
+        if v.cells[0] is .Flag {value} { s.nodes[i].flag=value; s.nodes[i].state=.Flag; return }
+        if v.cells[0] is .Num {value} {
+            if fpl_small(value) is .Some(n) { s.nodes[i].num=n; s.nodes[i].state=.Small; return }
+        }
+    }
+    s.nodes[i].value=move v
+    s.nodes[i].state=.Value
+}
+
+priv fn fpl_fixed(mut s:FplSearch,move v:FeVal)->u64 fails { FeFail } {
+    let i=fpl_node(mut s,FplNode {})?
+    fpl_store(mut s,i,move v)
+    i
+}
+
+/// A problem that counts only if the search reaches it, as on the page.
+priv fn fpl_bad(mut s:FplSearch,text:str)->u64 fails { FeFail } {
+    fpl_node(mut s,FplNode { op:.Fail,shape:FeNode { text:text.clone() } })?
+}
+
+priv fn fpl_name(mut s:FplSearch,bindings:Vec<FolioBinding>,name:str)->u64 fails { FeFail } {
+    let k=s.env.len()
+    while k>0 { k-=1; if s.env[k].0==name { return s.env[k].1 } }
+    for v in s.vars { if v.name==name { return v.node } }
+    let key="${s.env_id}:$name"
+    if s.names.lookup(key) is .Some(hit) { return hit }
+    let at=bindings.len()
+    while at>0 && bindings[at-1].name!=name { at-=1 }
+    if at==0 { return fpl_bad(mut s,"There’s no value named ‘$name’.")? }
+    if s.path.contains(name) { return fpl_bad(mut s,"‘$name’ depends on itself.")? }
+    if s.path.len()>=LINKED_MAX_REF_DEPTH { return fpl_bad(mut s,"‘$name’ is more than $LINKED_MAX_REF_DEPTH definitions deep.")? }
+    s.path.push(name.clone())
+    let out=fpl_compile(mut s,bindings,bindings[at-1].expr)?
+    s.path.truncate(s.path.len()-1)
+    s.names.insert(move key,out)
+    out
+}
+
+priv fn fpl_compile(mut s:FplSearch,bindings:Vec<FolioBinding>,expr:str)->u64 fails { FeFail } {
+    let problem=""
+    let tree=try { fe_parse(expr)? } catch { FeFail {text,..} => { problem=text.clone(); FeNode {} } }
+    if !problem.is_empty() { return fpl_bad(mut s,problem)? }
+    fpl_tree(mut s,bindings,tree)?
+}
+
+priv fn fpl_tree(mut s:FplSearch,bindings:Vec<FolioBinding>,n:FeNode)->u64 fails { FeFail } {
+    s.nest+=1
+    if s.nest>FPL_MAX_NEST { fail fe_error("This plan is nested too deeply.") }
+    let out=fpl_tree_node(mut s,bindings,n)?
+    s.nest-=1
+    out
+}
+
+priv fn fpl_tree_node(mut s:FplSearch,bindings:Vec<FolioBinding>,n:FeNode)->u64 fails { FeFail } {
+    if n.kind==.Number { return fpl_fixed(mut s,fe_scalar(FeCell.Num {value:n.num.clone()}))? }
+    if n.kind==.Text { return fpl_fixed(mut s,fe_scalar(FeCell.Text {value:n.text.clone()}))? }
+    if n.kind==.Flag { return fpl_fixed(mut s,fe_scalar(FeCell.Flag {value:n.text=="true"}))? }
+    if n.kind==.Unknown { return fpl_bad(mut s,"A value it reads needs an answer.")? }
+    if n.kind==.Name { return fpl_name(mut s,bindings,n.text)? }
+    if n.kind==.With {
+        let fresh:Vec<(str,u64)>=[]
+        for i in 0..n.names.len() {
+            let known=false
+            for b in bindings { if b.name==n.names[i] { known=true } }
+            if !known { return fpl_bad(mut s,"There’s no value named ‘${n.names[i]}’ to change.")? }
+            fresh.push((n.names[i].clone(),fpl_tree(mut s,bindings,n.kids[i+1])?))
+        }
+        let depth=s.env.len()
+        let id=s.env_id
+        for pair in move fresh { s.env.push(move pair) }
+        s.env_next+=1
+        s.env_id=s.env_next
+        let out=fpl_tree(mut s,bindings,n.kids[0])?
+        s.env.truncate(depth)
+        s.env_id=id
+        return out
+    }
+    let at:Vec<u64>=[]
+    let level:u64=0
+    let shape=FeNode { kind:n.kind,text:n.text.clone(),slug:n.slug.clone() }
+    for i in 0..n.kids.len() {
+        let k=fpl_tree(mut s,bindings,n.kids[i])?
+        level=std.num.max(level,s.nodes[k].level)
+        at.push(k)
+        shape.kids.push(FeNode { kind:.Name,text:"$$$i" })
+    }
+    let op:FplOp=.General
+    if n.kind==.Math || n.kind==.Compare {
+        op=match n.text {
+            "+" => .Add, "-" => .Sub, "*" => .Mul, "/" => .Div,
+            "==" => .Equal, "!=" => .Unequal, "<" => .Less, "<=" => .AtMost, ">" => .More, _ => .AtLeast,
+        }
+    } else if n.kind==.Negate { op=.Negate }
+    else if n.kind==.Call && at.len()==1 {
+        op=match n.text { "abs" => .Abs, "ceil" => .Ceil, "floor" => .Floor, "round" => .Round, _ => .General }
+    } else if n.kind==.Call && at.len()==3 && n.text=="if" { op=.If }
+    if at.len()>3 { return fpl_bad(mut s,"${n.text} has too many values in parentheses.")? }
+    fpl_node(mut s,FplNode {
+        op:op,level:level,kids:at.len(),shape:move shape,
+        a:if at.len()>0 { at[0] } else { 0 },b:if at.len()>1 { at[1] } else { 0 },c:if at.len()>2 { at[2] } else { 0 },
+    })?
+}
+
+// Evaluate
+
+priv fn fpl_value(s:FplSearch,i:u64)->FeVal {
+    match s.nodes[i].state {
+        .Small => fe_scalar(FeCell.Num {value:fpl_dec(s.nodes[i].num)}),
+        .Flag => fe_scalar(FeCell.Flag {value:s.nodes[i].flag}),
+        _ => s.nodes[i].value.clone(),
+    }
+}
+
+priv fn fpl_spend(mut s:FplSearch,n:u64) fails { FeFail } {
+    s.work+=n
+    if s.work>FPL_MAX_WORK { fail FeFail { kind:"limit",text:"This search is too much work. Narrow a range or add a larger step." } }
+}
+
+priv fn fpl_run(mut s:FplSearch,doc:Document,i:u64) fails { FeFail } {
+    let op=s.nodes[i].op
+    if op==.Fixed { return }
+    if s.nodes[i].tick>s.when[s.nodes[i].level] { return }
+    fpl_spend(mut s,1)?
+    if op==.Fail { fail fe_error(s.nodes[i].shape.text) }
+    let a=s.nodes[i].a
+    let b=s.nodes[i].b
+    if op==.General {
+        for k in 0..s.nodes[i].kids { fpl_run(mut s,doc,if k==0 { a } else if k==1 { b } else { s.nodes[i].c })? }
+        return fpl_general(mut s,doc,i)?
+    }
+    if op==.If { return fpl_if(mut s,doc,i)? }
+    // Rounding a quotient never needs its 34 digits.
+    if (op==.Ceil || op==.Floor || op==.Round) && s.nodes[a].op==.Div {
+        let x=s.nodes[a].a
+        let y=s.nodes[a].b
+        fpl_run(mut s,doc,x)?
+        fpl_run(mut s,doc,y)?
+        if s.nodes[x].state==.Small && s.nodes[y].state==.Small && s.nodes[y].num.m!=0 {
+            if fpl_align(s.nodes[x].num,s.nodes[y].num) is .Some((m,n,_)) {
+                return fpl_set(mut s,i,FplNum {m:fpl_quotient(m,n,op)})
+            }
+        }
+    }
+    fpl_run(mut s,doc,a)?
+    if s.nodes[i].kids==1 {
+        if s.nodes[a].state==.Small {
+            let n=s.nodes[a].num
+            if op==.Negate { return fpl_set(mut s,i,FplNum {m:0-n.m,e:n.e}) }
+            if op==.Abs { return fpl_set(mut s,i,FplNum {m:fpl_abs(n.m),e:n.e}) }
+            if n.e==0 { return fpl_set(mut s,i,n) }
+            if fpl_scale(1,0-n.e) is .Some(unit) { return fpl_set(mut s,i,FplNum {m:fpl_quotient(n.m,unit,op)}) }
+        }
+        return fpl_general(mut s,doc,i)?
+    }
+    fpl_run(mut s,doc,b)?
+    if s.nodes[a].state==.Small && s.nodes[b].state==.Small {
+        let x=s.nodes[a].num
+        let y=s.nodes[b].num
+        if op==.Add || op==.Sub || op==.Mul || op==.Div {
+            if fpl_math(op,x,y) is .Some(n) { return fpl_set(mut s,i,n) }
+        } else if fpl_align(x,y) is .Some((m,n,_)) {
+            s.nodes[i].flag=fpl_ordered(op,m,n)
+            s.nodes[i].state=.Flag
+            s.nodes[i].tick=s.tick
+            return
+        }
+    }
+    fpl_general(mut s,doc,i)?
+}
+
+priv fn fpl_set(mut s:FplSearch,i:u64,n:FplNum) {
+    s.nodes[i].num=n
+    s.nodes[i].state=.Small
+    s.nodes[i].tick=s.tick
+}
+
+/// Only the chosen branch runs, so the other may be invalid for this choice.
+priv fn fpl_if(mut s:FplSearch,doc:Document,i:u64) fails { FeFail } {
+    let a=s.nodes[i].a
+    let b=s.nodes[i].b
+    let c=s.nodes[i].c
+    fpl_run(mut s,doc,a)?
+    if s.nodes[a].state==.Flag {
+        let from=if s.nodes[a].flag { b } else { c }
+        fpl_run(mut s,doc,from)?
+        if s.nodes[from].state==.Small { return fpl_set(mut s,i,s.nodes[from].num) }
+        let v=fpl_value(s,from)
+        fpl_spend(mut s,v.cells.len())?
+        fpl_store(mut s,i,move v)
+        return
+    }
+    let yes=false
+    let no=false
+    if s.nodes[a].state==.Value {
+        for cell in s.nodes[a].value.cells { if cell is .Flag {value} { if value { yes=true } else { no=true } } }
+    }
+    if yes { fpl_run(mut s,doc,b)? }
+    if no { fpl_run(mut s,doc,c)? }
+    fpl_general(mut s,doc,i)?
+}
+
+/// Run one operation in the page evaluator with its operands already known.
+priv fn fpl_general(mut s:FplSearch,doc:Document,i:u64) fails { FeFail } {
+    s.st.changed.clear()
+    s.st.changes.clear()
+    let cells:u64=0
+    for k in 0..s.nodes[i].kids {
+        let v=fpl_value(s,if k==0 { s.nodes[i].a } else if k==1 { s.nodes[i].b } else { s.nodes[i].c })
+        cells=std.num.max(cells,std.num.max(v.cells.len(),v.keys.len()))
+        s.st.changed.push("$$$k")
+        s.st.changes.push(move v)
+    }
+    // Weights keep a unit near 50 ns, so the limit means the same for any plan.
+    let each:u64=match s.nodes[i].op { .Div => 120, .Mul => 25, _ => 8 }
+    fpl_spend(mut s,20+cells*each)?
+    s.st.steps=0
+    s.st.depth=0
+    let none:Vec<FolioBinding>=[]
+    let shape=s.nodes[i].shape.clone()
+    let out=fe_eval_node(mut s.st,doc,none,shape)?
+    if s.st.tables.len()>FPL_MAX_TABLES { fail fe_error("This plan reads too many tables (limit $FPL_MAX_TABLES).") }
+    fpl_store(mut s,i,move out)
+}
+
+// Search
+
+priv fn fpl_need(mut s:FplSearch,doc:Document,r:u64)->bool fails { FeFail } {
+    s.line=s.needs[r].line
+    if s.expr!=s.needs[r].expr { s.expr=s.needs[r].expr.clone() }
+    let at=s.need_at[r]
+    fpl_run(mut s,doc,at)?
+    if s.nodes[at].state!=.Flag { fail fe_error("‘${s.expr}’ must be true or false. Compare two values, such as minutes <= 90.") }
+    s.tried[r]=s.tried[r]+1
+    if s.nodes[at].flag { s.passed[r]=s.passed[r]+1 }
+    s.nodes[at].flag
+}
+
+priv fn fpl_leaf(mut s:FplSearch,doc:Document) fails { FeFail } {
+    s.feasible+=1
+    let first=s.score.is_empty()
+    let better=first
+    let same=!first
+    for g in 0..s.goals.len() {
+        s.line=s.goals[g].line
+        if s.expr!=s.goals[g].expr { s.expr=s.goals[g].expr.clone() }
+        let at=s.goal_at[g]
+        fpl_run(mut s,doc,at)?
+        let quick:Option<FplNum>=if s.nodes[at].state==.Small { .Some(s.nodes[at].num) } else { .None }
+        if quick.is_none() {
+            let number=s.nodes[at].state==.Value && s.nodes[at].value.shape==.Scalar && s.nodes[at].value.cells[0] is .Num {..}
+            if !number { fail fe_error("‘${s.expr}’ needs to be a single number.") }
+        }
+        // A better earlier goal decides. Later goals are still checked.
+        if !same { continue }
+        let order:i64=0
+        let done=false
+        if quick is .Some(x) && s.score_small[g] is .Some(y) {
+            if fpl_align(x,y) is .Some((m,n,_)) { order=if m<n { -1 } else if m>n { 1 } else { 0 }; done=true }
+        }
+        if !done { order=fe_dec_compare(fpl_number(s,at),s.score[g]) }
+        if s.goals[g].least { order=0-order }
+        if order!=0 { same=false; better=order>0 }
+    }
+    if same { s.ties+=1; return }
+    if !better { return }
+    s.ties=0
+    s.score.clear()
+    s.score_small.clear()
+    for g in 0..s.goals.len() {
+        let at=s.goal_at[g]
+        s.score.push(fpl_number(s,at))
+        s.score_small.push(if s.nodes[at].state==.Small { .Some(s.nodes[at].num) } else { .None })
+    }
+    s.best=s.pick.clone()
+}
+
+priv fn fpl_number(s:FplSearch,at:u64)->FeDec {
+    if s.nodes[at].state==.Small { return fpl_dec(s.nodes[at].num) }
+    if s.nodes[at].value.cells[0] is .Num {value} { value.clone() } else { FeDec {} }
+}
+
+/// Try every value at this depth. A failed requirement skips everything below.
+priv fn fpl_walk(mut s:FplSearch,doc:Document,depth:u64) fails { FeFail } {
+    if depth==s.vars.len() { s.checked+=1; return fpl_leaf(mut s,doc)? }
+    let node=s.vars[depth].node
+    for k in 0..s.vars[depth].cells.len() {
+        fpl_spend(mut s,1)?
+        s.when[depth+1]=s.tick
+        s.tick+=1
+        s.pick[depth]=k
+        if s.vars[depth].small[k] is .Some(n) { fpl_set(mut s,node,n) }
+        else { let v=fe_scalar(s.vars[depth].cells[k].clone()); fpl_store(mut s,node,move v) }
+        let ok=true
+        for r in 0..s.needs.len() {
+            if s.nodes[s.need_at[r]].level!=depth+1 { continue }
+            if !fpl_need(mut s,doc,r)? { ok=false; break }
+        }
+        if ok { fpl_walk(mut s,doc,depth+1)? }
+    }
+}
+
+priv fn fpl_search(mut s:FplSearch,doc:Document,bindings:Vec<FolioBinding>) fails { FeFail } {
+    s.when.push(0)
+    for i in 0..s.vars.len() {
+        s.when.push(0)
+        s.pick.push(0)
+        let small:Vec<Option<FplNum>>=[]
+        for c in s.vars[i].cells { small.push(if c is .Num {value} { fpl_small(value) } else { .None }) }
+        s.vars[i].small=move small
+        s.vars[i].node=fpl_node(mut s,FplNode {level:i+1})?
+    }
+    for r in 0..s.needs.len() {
+        s.line=s.needs[r].line
+        s.expr=s.needs[r].expr.clone()
+        let at=fpl_compile(mut s,bindings,s.needs[r].expr)?
+        s.need_at.push(at)
+        s.tried.push(0)
+        s.passed.push(0)
+    }
+    for g in 0..s.goals.len() {
+        s.line=s.goals[g].line
+        s.expr=s.goals[g].expr.clone()
+        let at=fpl_compile(mut s,bindings,s.goals[g].expr)?
+        s.goal_at.push(at)
+    }
+    for r in 0..s.needs.len() {
+        if s.nodes[s.need_at[r]].level==0 && !fpl_need(mut s,doc,r)? { return }
+    }
+    fpl_walk(mut s,doc,0)?
+}

@@ -1,0 +1,694 @@
+namespace scratch
+
+// On-device image utilities: Vision text recognition, nondestructive crop and
+// PNG export for the active standalone Image block or inline image. Originals
+// are never overwritten; crop saves a fresh attachment slice and records one
+// ordinary per-tab undo entry through the block history.
+
+const VISION_TAG_EXTRACT: u64 = 1060
+const VISION_TAG_CROP: u64 = 1061
+const VISION_TAG_EXPORT: u64 = 1062
+const VISION_MAX_TEXT: u64 = 1048576
+
+@derive(Copy)
+priv struct VisionPixels {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+@derive(Copy)
+priv struct VisionBox {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+priv struct VisionSource {
+    index: u64
+    inline_pos: Option<u64>
+    leaf: str
+    path: str
+}
+
+priv struct VisionLine {
+    x: f64
+    top: f64
+    text: str
+}
+
+priv struct VisionCropState {
+    root: u64
+    panel: u64
+    image_view: u64
+    dim_bottom: u64
+    dim_top: u64
+    dim_left: u64
+    dim_right: u64
+    border: u64
+    title: u64
+    hint: u64
+    size_label: u64
+    cancel: u64
+    crop: u64
+    panel_w: f64
+    panel_h: f64
+    stage_x: f64
+    stage_y: f64
+    stage_w: f64
+    stage_h: f64
+    pixels_w: u64
+    pixels_h: u64
+    box: VisionBox
+    old_box: VisionBox
+    start_x: f64
+    start_y: f64
+    dragging: bool
+    applied: bool
+    cancelled: bool
+}
+
+priv fn vision_ceil(value: f64) -> u64 {
+    if value <= 0.0 { return 0 }
+    let cut = value.to_u64()
+    if cut.to_f64() < value { cut + 1 } else { cut }
+}
+
+/// Resolve the image the active context points at: the active Image block,
+/// or the inline image at the caret/selection in the active text block.
+priv fn vision_active_source(d: Desk, s: Session) -> Option<VisionSource> needs { Mac } {
+    let i = d.active
+    if i >= s.doc.blocks.len() || i >= d.panes.len() { return .None }
+    let block = s.doc.blocks[i]
+    let inline_pos: Option<u64> = .None
+    let leaf = ""
+    if block.lang == "Image" {
+        leaf = block.text.clone()
+    } else {
+        if block.images.is_none() { return .None }
+        let editor = d.panes[i].editor
+        if editor == 0 { return .None }
+        let r = selected(editor)
+        let pos = r.start
+        let found = inline_at(editor, pos)
+        if found.is_empty() && r.length == 0 && pos > 0 {
+            pos -= 1
+            found = inline_at(editor, pos)
+        }
+        if found.is_empty() { return .None }
+        inline_pos = .Some(pos)
+        leaf = found
+    }
+    if !attach_safe_leaf(leaf) { return .None }
+    let path = attach_read_path(d.base, leaf)
+    if path.is_empty() { return .None }
+    .Some(VisionSource { index: i, inline_pos, leaf, path })
+}
+
+/// Recognize text on device through Vision. Returns uppercase/lowercase text
+/// in reading order (top-to-bottom, left-to-right), bounded to one MiB.
+priv fn vision_ocr_data(png: u64) -> Option<str> needs { Mac } {
+    if png == 0 { return .None }
+    if vision_recognize(png,0) is .Some(text) { return .Some(text) }
+    // The fast recognizer uses a separate model and works on systems
+    // without an available accurate language model.
+    vision_recognize(png,1)
+}
+
+priv fn vision_recognize(png:u64,level:u64)->Option<str> needs { Mac } {
+    let request_cls = Mac.cls(c"VNRecognizeTextRequest")
+    let handler_cls = Mac.cls(c"VNImageRequestHandler")
+    if request_cls == 0 || handler_cls == 0 { return .None }
+    let request_alloc = Mac.get(request_cls, Mac.sel(c"alloc"))
+    let request = Mac.get(request_alloc, Mac.sel(c"init"))
+    if request == 0 {
+        return .None
+    }
+    set(request, c"setRecognitionLevel:", level)
+    set(request, c"setUsesLanguageCorrection:", 1)
+    if level==0 && (Mac.one(request, Mac.sel(c"respondsToSelector:"), Mac.sel(c"setAutomaticallyDetectsLanguage:")) & 1) != 0 {
+        set(request, c"setAutomaticallyDetectsLanguage:", 1)
+    }
+    let options = get(Mac.cls(c"NSDictionary"), c"dictionary")
+    let handler_alloc = Mac.get(handler_cls, Mac.sel(c"alloc"))
+    let handler = if options != 0 { Mac.pair(handler_alloc, Mac.sel(c"initWithData:options:"), png, options) } else { 0 }
+    if handler == 0 {
+        call(request, c"release")
+        return .None
+    }
+    let requests = Mac.one(Mac.cls(c"NSArray"), Mac.sel(c"arrayWithObject:"), request)
+    let ok = if requests != 0 {
+        Mac.pair(handler, Mac.sel(c"performRequests:error:"), requests, 0)
+    } else { 0 }
+    if ok == 0 {
+        call(handler, c"release")
+        call(request, c"release")
+        return .None
+    }
+    let results = get(request, c"results")
+    if results == 0 {
+        call(handler, c"release")
+        call(request, c"release")
+        return .None
+    }
+    let lines: Vec<VisionLine> = []
+    let count = get(results, c"count")
+    for i in 0..count {
+        let observation = Mac.one(results, Mac.sel(c"objectAtIndex:"), i)
+        if observation == 0 { continue }
+        let candidates = Mac.one(observation, Mac.sel(c"topCandidates:"), 1)
+        if candidates == 0 || get(candidates, c"count") == 0 { continue }
+        let candidate = Mac.one(candidates, Mac.sel(c"objectAtIndex:"), 0)
+        if candidate == 0 { continue }
+        let string = get(candidate, c"string")
+        if string == 0 { continue }
+        let line = read_string(string)
+        if line.is_empty() { continue }
+        let box = Mac.rect(observation, Mac.sel(c"boundingBox"))
+        lines.push(VisionLine { x: box.x, top: box.y + box.h, text: line })
+    }
+    call(handler, c"release")
+    call(request, c"release")
+    lines.sort_by(|a, b| {
+        if a.top > b.top + 0.01 { .Less }
+        else if a.top < b.top - 0.01 { .Greater }
+        else if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else { .Equal }
+    })
+    let out = ""
+    for line in lines {
+        let separator: u64 = if out.is_empty() { 0 } else { 1 }
+        if out.len() + separator + line.text.len() > VISION_MAX_TEXT {
+            if out.is_empty() {
+                let cut = line.text.floor_char_boundary(std.num.min(line.text.len(), VISION_MAX_TEXT))
+                out.push(line.text[0..cut])
+            }
+            break
+        }
+        if separator != 0 { out.push("\n") }
+        out.push(line.text)
+    }
+    if out.trim().is_empty() { .None } else { .Some(out) }
+}
+
+priv fn vision_ocr_path(path: str) -> Option<str> needs { Mac, std.sys.Fs } {
+    let png = read_picture(path)
+    if png == 0 { return .None }
+    vision_ocr_data(png)
+}
+
+priv fn vision_copy_text(text: str) -> bool needs { Mac } {
+    let pasteboard = get(Mac.cls(c"NSPasteboard"), c"generalPasteboard")
+    if pasteboard == 0 { return false }
+    call(pasteboard, c"clearContents")
+    Mac.pair(pasteboard, Mac.sel(c"setString:forType:"), ns(text), ns("public.utf8-plain-text")) != 0
+}
+
+/// Insert recognized text as one new Text block immediately below the active
+/// block, recorded as a single ordinary history entry.
+priv fn vision_insert_text(mut d: Desk, mut s: Session, text: str) -> bool needs { Mac } {
+    if text.is_empty() || d.active >= s.doc.blocks.len() || d.active >= d.panes.len() { return false }
+    let at = d.active + 1
+    let block = Block { lang: "Text", text: text.clone(), created: .Some(creation_time()) }
+    s.doc.blocks.insert(at, block) ?? return false
+    record_owned_blocks(mut s.history, at, [], s.doc.blocks.slice(at, at + 1))
+    s.dirty = true
+    d.outline.first = std.u64.MAX
+    patch_rows(mut d, s.doc, "below", d.active, at, 0)
+    position(d)
+    status(d, "Inserted text from image")
+    true
+}
+
+priv fn vision_text_accessory(text: str) -> u64 needs { Mac } {
+    let root = make(c"NSView")
+    frame(root, 0.0, 0.0, 420.0, 220.0)
+    let scroll = make(c"NSScrollView")
+    frame(scroll, 0.0, 0.0, 420.0, 220.0)
+    set(scroll, c"setHasVerticalScroller:", 1)
+    set(scroll, c"setBorderType:", 2)
+    attach(root, scroll)
+    let alloc = Mac.get(Mac.cls(c"NSTextView"), Mac.sel(c"alloc"))
+    let view = Mac.rgba(alloc, Mac.sel(c"initWithFrame:"), 0.0, 0.0, 420.0, 220.0)
+    if view == 0 {
+        return root
+    }
+    call(view, c"autorelease")
+    set(view, c"setEditable:", 0)
+    set(view, c"setSelectable:", 1)
+    set(view, c"setRichText:", 0)
+    set(view, c"setAutoresizingMask:", 2)
+    set(view, c"setString:", ns(text))
+    set(scroll, c"setDocumentView:", view)
+    root
+}
+
+priv fn vision_extract_action(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let .Some(source) = vision_active_source(d, s) else {
+        status(d, "Select an image to extract text from")
+        return
+    }
+    let recognized = vision_ocr_path(source.path)
+    let .Some(text) = recognized else {
+        status(d, "No text found in image")
+        return
+    }
+    if text.trim().is_empty() {
+        status(d, "No text found in image")
+        return
+    }
+    let dialog = make(c"NSAlert")
+    set(dialog, c"setMessageText:", ns("Extracted Text"))
+    set(dialog, c"setInformativeText:", ns("Copy the recognized text or insert it as a new block below."))
+    let accessory = vision_text_accessory(text)
+    if accessory != 0 { set(dialog, c"setAccessoryView:", accessory) }
+    let _ = Mac.one(dialog, Mac.sel(c"addButtonWithTitle:"), ns("Copy Text"))
+    let _ = Mac.one(dialog, Mac.sel(c"addButtonWithTitle:"), ns("Insert as New Block"))
+    let _ = Mac.one(dialog, Mac.sel(c"addButtonWithTitle:"), ns("Cancel"))
+    let response = get(dialog, c"runModal")
+    if response == 1000 {
+        if vision_copy_text(text) { status(d, "Copied extracted text") }
+        else { status(d, "Cannot copy extracted text") }
+    } else if response == 1001 {
+        if !vision_insert_text(mut d, mut s, text) { status(d, "Cannot insert extracted text") }
+    }
+}
+
+priv fn vision_export_png(path: str, dest: str) -> bool needs { Mac, std.sys.Fs } {
+    if path.is_empty() || dest.is_empty() || has_nul(path) || has_nul(dest) || path == dest { return false }
+    let png = read_picture(path)
+    if png == 0 { return false }
+    Mac.pair(png, Mac.sel(c"writeToFile:atomically:"), ns(dest), 1) != 0
+}
+
+priv fn vision_export_action(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let .Some(source) = vision_active_source(d, s) else {
+        status(d, "Select an image to export")
+        return
+    }
+    if read_picture(source.path) == 0 {
+        alert("Cannot export image", "The selected image is unavailable.")
+        return
+    }
+    let panel = get(Mac.cls(c"NSSavePanel"), c"savePanel")
+    set(panel, c"setTitle:", ns("Export image as PNG"))
+    set(panel, c"setPrompt:", ns("Export"))
+    set(panel, c"setNameFieldStringValue:", ns("image.png"))
+    if (Mac.one(panel, Mac.sel(c"respondsToSelector:"), Mac.sel(c"setAllowedFileTypes:")) & 1) != 0 {
+        let types = Mac.one(Mac.cls(c"NSArray"), Mac.sel(c"arrayWithObject:"), ns("png"))
+        if types != 0 { set(panel, c"setAllowedFileTypes:", types) }
+    }
+    if get(panel, c"runModal") != 1 { return }
+    let chosen = read_string(get(get(panel, c"URL"), c"path"))
+    if chosen.is_empty() || has_nul(chosen) { return }
+    let dest = if chosen.ends_with(".png") || chosen.ends_with(".PNG") { chosen } else {
+        let appended = chosen.clone()
+        appended.push(".png")
+        appended
+    }
+    if dest == source.path {
+        alert("Cannot overwrite image", "Choose another destination to keep the original intact.")
+        return
+    }
+    if !vision_export_png(source.path, dest) {
+        alert("Export failed", "Cannot write $dest")
+        return
+    }
+    status(d, "Image exported")
+}
+
+priv fn vision_crop_pixels(width: u64, height: u64, box: VisionBox) -> Option<VisionPixels> {
+    if width == 0 || height == 0 { return .None }
+    let x0 = std.num.clamp(std.num.min(box.x0, box.x1), 0.0, 1.0)
+    let x1 = std.num.clamp(std.num.max(box.x0, box.x1), 0.0, 1.0)
+    let y0 = std.num.clamp(std.num.min(box.y0, box.y1), 0.0, 1.0)
+    let y1 = std.num.clamp(std.num.max(box.y0, box.y1), 0.0, 1.0)
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let left = std.num.min(width - 1, (x0 * width.to_f64()).to_u64())
+    let right = std.num.max(left + 1, std.num.min(width, vision_ceil(x1 * width.to_f64())))
+    let top = std.num.min(height - 1, ((1.0 - y1) * height.to_f64()).to_u64())
+    let bottom = std.num.max(top + 1, std.num.min(height, vision_ceil((1.0 - y0) * height.to_f64())))
+    if right <= left || bottom <= top { return .None }
+    .Some(VisionPixels { x: left, y: top, w: right - left, h: bottom - top })
+}
+
+/// Crop a validated PNG into a new PNG with exact pixel dimensions using
+/// CoreImage (loaded as a dependency of Vision) and AppKit. The source file
+/// is only read. Existing Mac service signatures cover every selector shape.
+priv fn vision_crop_png(path: str, crop: VisionPixels) -> u64 needs { Mac, std.sys.Fs } {
+    if path.is_empty() || crop.w == 0 || crop.h == 0 { return 0 }
+    let png = read_picture(path)
+    if png == 0 { return 0 }
+    let source_rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), png)
+    if source_rep == 0 { return 0 }
+    let source_w = get(source_rep, c"pixelsWide")
+    let source_h = get(source_rep, c"pixelsHigh")
+    if source_w == 0 || source_h == 0 || crop.x >= source_w || crop.y >= source_h ||
+        crop.w > source_w - crop.x || crop.h > source_h - crop.y {
+        return 0
+    }
+    let ci_cls = Mac.cls(c"CIImage")
+    let context_cls = Mac.cls(c"CIContext")
+    if ci_cls == 0 || context_cls == 0 { return 0 }
+    let ci_alloc = Mac.get(ci_cls, Mac.sel(c"alloc"))
+    let full = Mac.one(ci_alloc, Mac.sel(c"initWithData:"), png)
+    if full == 0 {
+        return 0
+    }
+    let rect_x = crop.x.to_f64()
+    let rect_y = (source_h - crop.y - crop.h).to_f64()
+    let rect_w = crop.w.to_f64()
+    let rect_h = crop.h.to_f64()
+    let cropped = Mac.rgba(full, Mac.sel(c"imageByCroppingToRect:"), rect_x, rect_y, rect_w, rect_h)
+    if cropped == 0 {
+        call(full, c"release")
+        return 0
+    }
+    let context = Mac.get(context_cls, Mac.sel(c"context"))
+    if context == 0 {
+        call(full, c"release")
+        return 0
+    }
+    let cg = Mac.init_window(context, Mac.sel(c"createCGImage:fromRect:"),
+        rect_x, rect_y, rect_w, rect_h, cropped, 0u64, false)
+    call(full, c"release")
+    if cg == 0 { return 0 }
+    defer Mac.release_image(cg)
+    let rep_alloc = Mac.get(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"alloc"))
+    let out_rep = Mac.one(rep_alloc, Mac.sel(c"initWithCGImage:"), cg)
+    if out_rep == 0 {
+        return 0
+    }
+    let out = Mac.pair(out_rep, Mac.sel(c"representationUsingType:properties:"), 4, 0)
+    call(out_rep, c"release")
+    if out == 0 { return 0 }
+    let canonical = attachment_png_data(out)
+    if canonical == 0 { return 0 }
+    let check = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), canonical)
+    if check == 0 || get(check, c"pixelsWide") != crop.w || get(check, c"pixelsHigh") != crop.h { return 0 }
+    canonical
+}
+
+/// Apply a freshly saved crop attachment to the captured standalone or inline
+/// occurrence as one undoable history change, leaving the original file alive.
+priv fn vision_apply_crop(mut d: Desk, mut s: Session, source: VisionSource, new_leaf: str) -> bool needs { Mac } {
+    if new_leaf.is_empty() || !attach_safe_leaf(new_leaf) { return false }
+    let i = source.index
+    if i >= s.doc.blocks.len() || i >= d.panes.len() { return false }
+    if source.inline_pos is .Some(pos) {
+        let editor = d.panes[i].editor
+        if editor == 0 || s.doc.blocks[i].images.is_none() { return false }
+        let old_ref = inline_ref_at(editor, pos)
+        if inline_file(old_ref) != source.leaf { return false }
+        let width = inline_width(old_ref)
+        set_inline_at(editor, pos, d.base, inline_ref(new_leaf, width))
+        call(editor, c"didChangeText")
+        changed(mut d, mut s)
+        sync_edit(mut d, mut s)
+        focus(mut d, i, pos + 1, 0)
+        return true
+    }
+    if s.doc.blocks[i].lang != "Image" || s.doc.blocks[i].text != source.leaf { return false }
+    let before = s.doc.blocks.slice(i, i + 1)
+    s.doc.blocks[i].text = new_leaf.clone()
+    record_owned_blocks(mut s.history, i, move before, s.doc.blocks.slice(i, i + 1))
+    s.dirty = true
+    let offset = scroll_offset(d)
+    if d.panes[i].root != 0 {
+        let image = attachment_image(d.base, new_leaf)
+        set(d.panes[i].image, c"setImage:", image)
+        d.panes[i].picture_width = (s.doc.blocks[i].width ?? 0).to_f64()
+        d.panes[i].height = pane_height(d.panes[i])
+        decorate(mut d.panes[i], s.doc,i, d.settings,d.base)
+    }
+    reflow(mut d, offset)
+    d.last_y = -1.0
+    outline_update(mut d, s.doc)
+    position(d)
+    status(d, "Unsaved changes")
+    true
+}
+
+priv fn vision_hit(view: u64, wx: f64, wy: f64) -> bool needs { Mac } {
+    if view == 0 { return false }
+    let size = bounds(view)
+    if size.w <= 0.0 || size.h <= 0.0 { return false }
+    let local = Mac.local(view, Mac.sel(c"convertRect:fromView:"), wx, wy, 0.0, 0.0, 0)
+    local.x >= 0.0 && local.x <= size.w && local.y >= 0.0 && local.y <= size.h
+}
+
+priv fn vision_local_point(view: u64, wx: f64, wy: f64) -> Size needs { Mac } {
+    if view == 0 { return Size { w: 0.0, h: 0.0 } }
+    let local = Mac.local(view, Mac.sel(c"convertRect:fromView:"), wx, wy, 0.0, 0.0, 0)
+    Size { w: local.x, h: local.y }
+}
+
+priv fn vision_crop_refresh(mut st: VisionCropState) needs { Mac } {
+    if st.panel == 0 { return }
+    let sx = st.stage_x + st.box.x0 * st.stage_w
+    let sy = st.stage_y + st.box.y0 * st.stage_h
+    let sw = std.num.max(0.0, (st.box.x1 - st.box.x0) * st.stage_w)
+    let sh = std.num.max(0.0, (st.box.y1 - st.box.y0) * st.stage_h)
+    let right = sx + sw
+    let top = sy + sh
+    let stage_right = st.stage_x + st.stage_w
+    let stage_top = st.stage_y + st.stage_h
+    frame(st.dim_bottom, st.stage_x, st.stage_y, st.stage_w, std.num.max(0.0, sy - st.stage_y))
+    frame(st.dim_top, st.stage_x, top, st.stage_w, std.num.max(0.0, stage_top - top))
+    frame(st.dim_left, st.stage_x, sy, std.num.max(0.0, sx - st.stage_x), sh)
+    frame(st.dim_right, right, sy, std.num.max(0.0, stage_right - right), sh)
+    frame(st.border, sx, sy, sw, sh)
+    let size_text = if vision_crop_pixels(st.pixels_w, st.pixels_h, st.box) is .Some(p) {
+        "${p.w} × ${p.h} px"
+    } else { "Drag over the image" }
+    set(st.size_label, c"setStringValue:", ns(size_text))
+}
+
+priv fn vision_crop_layout(mut st: VisionCropState) needs { Mac } {
+    if st.root == 0 || st.panel == 0 { return }
+    let content = get(st.root, c"superview")
+    let area = if content != 0 { bounds(content) } else { bounds(st.root) }
+    if area.w <= 0.0 || area.h <= 0.0 { return }
+    frame(st.root, 0.0, 0.0, area.w, area.h)
+    let panel_w = std.num.min(920.0, std.num.max(340.0, area.w - 32.0))
+    let panel_h = std.num.min(700.0, std.num.max(260.0, area.h - 32.0))
+    let panel_x = (area.w - panel_w) * 0.5
+    let panel_y = (area.h - panel_h) * 0.5
+    frame(st.panel, panel_x, panel_y, panel_w, panel_h)
+    st.panel_w = panel_w
+    st.panel_h = panel_h
+    frame(st.title, 18.0, panel_h - 38.0, panel_w - 36.0, 22.0)
+    frame(st.hint, 18.0, panel_h - 58.0, panel_w - 36.0, 18.0)
+    frame(st.size_label, 18.0, 18.0, 170.0, 18.0)
+    let crop_w = 112.0
+    frame(st.crop, panel_w - 18.0 - crop_w, 12.0, crop_w, 30.0)
+    frame(st.cancel, panel_w - 18.0 - crop_w - 10.0 - 86.0, 12.0, 86.0, 30.0)
+    let available_w = std.num.max(1.0, panel_w - 36.0)
+    let available_h = std.num.max(1.0, panel_h - 130.0)
+    let aspect = st.pixels_w.to_f64() / std.num.max(1.0, st.pixels_h.to_f64())
+    let fit_w = std.num.min(available_w, available_h * aspect)
+    let fit_h = fit_w / std.num.max(0.0001, aspect)
+    if fit_h > available_h {
+        fit_h = available_h
+        fit_w = fit_h * aspect
+    }
+    st.stage_w = std.num.max(1.0, fit_w)
+    st.stage_h = std.num.max(1.0, fit_h)
+    st.stage_x = (panel_w - st.stage_w) * 0.5
+    st.stage_y = 62.0 + (available_h - st.stage_h) * 0.5
+    frame(st.image_view, st.stage_x, st.stage_y, st.stage_w, st.stage_h)
+    vision_crop_refresh(mut st)
+}
+
+priv fn vision_crop_valid_apply(st: VisionCropState) -> bool {
+    let .Some(px) = vision_crop_pixels(st.pixels_w, st.pixels_h, st.box) else { return false }
+    !(px.x == 0 && px.y == 0 && px.w == st.pixels_w && px.h == st.pixels_h)
+}
+
+priv fn vision_crop_button(mut st: VisionCropState) needs { Mac } {
+    if vision_crop_valid_apply(st) {
+        st.applied = true
+    } else {
+        set(st.hint, c"setStringValue:", ns("Drag over the image to choose a smaller crop area."))
+    }
+}
+
+priv fn vision_crop_drag(mut st: VisionCropState, nx: f64, ny: f64) needs { Mac } {
+    if !st.dragging { return }
+    let x0 = std.num.clamp(std.num.min(st.start_x, nx), 0.0, 1.0)
+    let x1 = std.num.clamp(std.num.max(st.start_x, nx), 0.0, 1.0)
+    let y0 = std.num.clamp(std.num.min(st.start_y, ny), 0.0, 1.0)
+    let y1 = std.num.clamp(std.num.max(st.start_y, ny), 0.0, 1.0)
+    st.box = VisionBox { x0, y0, x1, y1 }
+    vision_crop_refresh(mut st)
+}
+
+priv fn vision_crop_action(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let .Some(source) = vision_active_source(d, s) else {
+        status(d, "Select an image to crop")
+        return
+    }
+    let png = read_picture(source.path)
+    if png == 0 { status(d, "Cannot open image for cropping"); return }
+    let rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), png)
+    if rep == 0 { status(d, "Cannot open image for cropping"); return }
+    let pixels_w = get(rep, c"pixelsWide")
+    let pixels_h = get(rep, c"pixelsHigh")
+    let image = attachment_image(d.base, source.leaf)
+    if pixels_w == 0 || pixels_h == 0 || image == 0 {
+        status(d, "Cannot open image for cropping")
+        return
+    }
+    let content = get(d.window, c"contentView")
+    if content == 0 { return }
+    let root = make(c"NSView")
+    attach(content, root)
+    let area = bounds(content)
+    frame(root, 0.0, 0.0, area.w, area.h)
+    background(root, Mac.rgba(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"), 0.0, 0.0, 0.0, 0.45), 0.0)
+    let panel = make(c"NSView")
+    attach(root, panel)
+    background(panel, themed(T_RAISED, if d.night { 0x2B2C32 } else { 0xFFFFFF }), 10.0)
+    let image_view = make(c"NSImageView")
+    set(image_view, c"setImageScaling:", 1)
+    set(image_view, c"setImageAlignment:", 0)
+    set(image_view, c"setImage:", image)
+    attach(panel, image_view)
+    let dim_color = Mac.rgba(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"), 0.0, 0.0, 0.0, 0.45)
+    let dim_bottom = make(c"NSView")
+    background(dim_bottom, dim_color, 0.0)
+    attach(panel, dim_bottom)
+    let dim_top = make(c"NSView")
+    background(dim_top, dim_color, 0.0)
+    attach(panel, dim_top)
+    let dim_left = make(c"NSView")
+    background(dim_left, dim_color, 0.0)
+    attach(panel, dim_left)
+    let dim_right = make(c"NSView")
+    background(dim_right, dim_color, 0.0)
+    attach(panel, dim_right)
+    let border = make(c"NSView")
+    set(border, c"setWantsLayer:", 1)
+    let border_layer = get(border, c"layer")
+    let clear = Mac.rgba(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"), 0.0, 0.0, 0.0, 0.0)
+    set(border_layer, c"setBackgroundColor:", get(clear, c"CGColor"))
+    Mac.scalar(border_layer, Mac.sel(c"setBorderWidth:"), 2.0)
+    set(border_layer, c"setBorderColor:", get(accent(d.night), c"CGColor"))
+    attach(panel, border)
+    let title = label(panel, "Crop Image")
+    set(title, c"setFont:", font(14.0, 0.25))
+    let hint = label(panel, "Drag over the image to choose an area. Crop saves a new copy; undo restores the original.")
+    let size_label = label(panel, "${pixels_w} × ${pixels_h} px")
+    let cancel = button(panel, "Cancel", "Cancel crop  Esc")
+    let crop = button(panel, "Crop Copy", "Save cropped copy  ↩")
+    let st = VisionCropState {
+        root, panel, image_view, dim_bottom, dim_top, dim_left, dim_right, border,
+        title, hint, size_label, cancel, crop,
+        panel_w: 1.0, panel_h: 1.0,
+        stage_x: 0.0, stage_y: 0.0, stage_w: 1.0, stage_h: 1.0,
+        pixels_w, pixels_h,
+        box: VisionBox { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 },
+        old_box: VisionBox { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 },
+        start_x: 0.0, start_y: 0.0,
+        dragging: false, applied: false, cancelled: false,
+    }
+    vision_crop_layout(mut st)
+    call(root, c"displayIfNeeded")
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let next = Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:")
+    let mode = ns("kCFRunLoopDefaultMode")
+    let date = Mac.cls(c"NSDate")
+    while !st.applied && !st.cancelled {
+        let pool = Mac.pool()
+        let until = Mac.number(date, Mac.sel(c"dateWithTimeIntervalSinceNow:"), 0.05)
+        let ev = Mac.event(app, next, std.u64.MAX, until, mode, true)
+        if ev != 0 {
+            let kind = get(ev, c"type")
+            if kind == 1 {
+                let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+                if vision_hit(st.cancel, point.w, point.h) {
+                    st.cancelled = true
+                } else if vision_hit(st.crop, point.w, point.h) {
+                    vision_crop_button(mut st)
+                } else if vision_hit(st.image_view, point.w, point.h) {
+                    let available = bounds(st.image_view)
+                    let local = vision_local_point(st.image_view, point.w, point.h)
+                    if available.w > 0.0 && available.h > 0.0 {
+                        st.dragging = true
+                        st.start_x = std.num.clamp(local.w / available.w, 0.0, 1.0)
+                        st.start_y = std.num.clamp(local.h / available.h, 0.0, 1.0)
+                        st.old_box = st.box
+                    }
+                }
+            } else if kind == 6 {
+                if st.dragging {
+                    let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+                    let available = bounds(st.image_view)
+                    let local = vision_local_point(st.image_view, point.w, point.h)
+                    if available.w > 0.0 && available.h > 0.0 {
+                        vision_crop_drag(mut st,
+                            std.num.clamp(local.w / available.w, 0.0, 1.0),
+                            std.num.clamp(local.h / available.h, 0.0, 1.0))
+                    }
+                }
+            } else if kind == 2 {
+                if st.dragging {
+                    st.dragging = false
+                    let valid = if vision_crop_pixels(st.pixels_w, st.pixels_h, st.box) is .Some(px) {
+                        px.w >= 2 && px.h >= 2
+                    } else { false }
+                    if !valid { st.box = st.old_box }
+                    vision_crop_refresh(mut st)
+                }
+            } else if kind == 10 {
+                let code = get(ev, c"keyCode") & 65535
+                if code == 53 { st.cancelled = true }
+                else if code == 36 || code == 76 { vision_crop_button(mut st) }
+            }
+            call(root, c"displayIfNeeded")
+        }
+        Mac.drain(pool)
+    }
+    call(root, c"removeFromSuperview")
+    if !st.applied || st.cancelled {
+        status(d, "Crop cancelled")
+        return
+    }
+    let .Some(crop_pixels) = vision_crop_pixels(st.pixels_w, st.pixels_h, st.box) else {
+        status(d, "Crop cancelled")
+        return
+    }
+    let cropped = vision_crop_png(source.path, crop_pixels)
+    if cropped == 0 {
+        alert("Cannot crop image", "The selected image could not be cropped.")
+        status(d, "Crop failed")
+        return
+    }
+    let new_leaf = attachment_save_png(d.base, cropped)
+    if new_leaf.is_empty() {
+        alert("Cannot save cropped image", "Check the library folder and available space.")
+        status(d, "Crop failed")
+        return
+    }
+    if !vision_apply_crop(mut d, mut s, source, new_leaf) {
+        alert("Cannot apply crop", "The selected image changed before the crop was saved.")
+        status(d, "Crop failed")
+    }
+}
+
+/// Menu entry for Extract Text from Image (1060), Crop Image (1061) and
+/// Export Image (1062). Called by the main loop on the active block context.
+priv fn vision_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    if d.window == 0 { return }
+    if tag != VISION_TAG_EXTRACT && tag != VISION_TAG_CROP && tag != VISION_TAG_EXPORT { return }
+    sync_edit(mut d, mut s)
+    match tag {
+        1060 => vision_extract_action(mut d, mut s),
+        1061 => vision_crop_action(mut d, mut s),
+        1062 => vision_export_action(mut d, mut s),
+        _ => (),
+    }
+}

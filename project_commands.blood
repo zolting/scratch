@@ -1,0 +1,532 @@
+namespace scratch
+
+priv fn proj_pick(titles:Vec<str>,current:u64,title:str,detail:str,button:str)->Option<u64> needs { Mac } {
+    if titles.is_empty() { alert(title,detail); return .None }
+    let dialog=workspace_alert(title,detail,[button.clone(),"Cancel"])
+    let list=workspace_picker(titles,current,title)
+    set(dialog,c"setAccessoryView:",list)
+    set(get(dialog,c"window"),c"setInitialFirstResponder:",list)
+    if get(dialog,c"runModal")!=1000 { return .None }
+    let i=get(list,c"indexOfSelectedItem")
+    if i<titles.len() { .Some(i) } else { .None }
+}
+
+priv fn proj_retire(mut d:Desk,mut s:Session,detach:bool) needs { Mac,std.sys.Fs } {
+    // A project that can't open must still be possible to archive or remove.
+    let id=if d.projects.book.active.is_empty() { d.projects.lost.clone() } else { d.projects.book.active.clone() }
+    let .Some(i)=proj_index(d,id) else { status(d,"Open a project first"); return }
+    let folder=d.projects.book.items[i].folder.clone()
+    let dialog=workspace_alert(if detach { "Remove project status from $folder?" } else { "Archive $folder?" },
+        if detach { "All notes and folders stay in the Library. Project references, automatic resume and project access grants will be removed." }
+        else { "Your notes and layout stay intact. This hides the project and revokes project access for agents." },
+        [if detach { "Remove Project Status" } else { "Archive" },"Cancel"])
+    if get(dialog,c"runModal")!=1000 || !proj_open(mut d,mut s,"") { return }
+    let backup=d.projects.book.items.clone()
+    if detach { let _=d.projects.book.items.try_remove(i) }
+    else {
+        d.projects.book.items[i].archived=true
+        d.projects.book.items[i].epoch+=1
+    }
+    if !proj_write(mut d) {
+        d.projects.book.items=move backup
+        status(d,"Project settings could not be saved. Access is unchanged.")
+        return
+    }
+    if detach { proj_activity_forget(mut d,id) }
+    if d.projects.lost==id { d.projects.lost="" }
+    proj_invalidate(mut d)
+    prg_sweep(mut d,true)
+    status(d,if detach { "$folder is now a regular folder" } else { "Archived $folder" })
+}
+
+priv fn proj_repath(name:str,old:str,next:str,folder:bool)->str {
+    if !folder && name==old { return next.clone() }
+    if folder && proj_contains(old,name) { return "$next${name[old.len()..name.len()]}" }
+    name.clone()
+}
+
+priv fn proj_remap_layout(mut layout:NamedLayout,old:str,next:str,folder:bool) {
+    layout.active=proj_repath(layout.active,old,next,folder)
+    layout.secondary=proj_repath(layout.secondary,old,next,folder)
+    for b in mut layout.buffers { b.name=proj_repath(b.name,old,next,folder) }
+}
+
+priv fn proj_remap(mut book:ProjectBook,old:str,next:str,folder:bool) {
+    if folder { proj_remap_layout(mut book.home,old,next,true) }
+    for p in mut book.items {
+        if folder && p.folder==old {
+            p.folder=next.clone()
+            for path in mut p.expanded { path=if path==old { next.clone() } else { proj_repath(path,old,next,true) } }
+        }
+        if !folder && proj_contains(p.folder,old) && !proj_contains(p.folder,next) { p.epoch+=1 }
+        for r in mut p.refs { r.note=proj_repath(r.note,old,next,folder) }
+        if folder { proj_remap_layout(mut p.layout,old,next,true) }
+    }
+}
+
+priv fn proj_moved(mut d:Desk,from:str,to:str) needs { Mac,std.sys.Fs } {
+    if d.projects.busy || d.projects.book.items.is_empty() { return }
+    proj_remap(mut d.projects.book,from,to,false)
+    if !proj_write(mut d) { d.projects.dirty=true; status(d,"Could not update project references") }
+    proj_invalidate(mut d)
+}
+
+priv fn proj_directory(base:str,folder:str)->bool needs { std.sys.Fs } {
+    if !proj_path_ok(folder) || !library_base_ok(base) { return false }
+    let root=buffers_dir(base)
+    if library_dir_status(root)!=1 { return false }
+    for part in folder.split("/") {
+        root.push("/"); root.push(part)
+        if library_dir_status(root)!=1 { return false }
+    }
+    true
+}
+
+/// Only the case of the last component changes, and no other entry has the
+/// new name. A case-sensitive volume can hold both.
+priv fn proj_recase(base:str,old:str,next:str)->bool needs { std.sys.Fs } {
+    if old==next || !std.text.eq_ignore_ascii_case(old,next) || tree_parent(old)!=tree_parent(next) { return false }
+    let parent=buffers_dir(base)
+    if !tree_parent(old).is_empty() { parent.push("/"); parent.push(tree_parent(old)) }
+    let count=0u64
+    for entry in std.sys.Fs.list(parent) ?? return false { if std.text.eq_ignore_ascii_case(entry.name,leaf_name(old)) { count+=1 } }
+    count==1 && proj_exact_folder(base,old)
+}
+
+/// Move everything this session keeps under a note's name. The file is
+/// already at `to`. The caller holds `busy`.
+priv fn proj_follow(mut d:Desk,mut s:Session,from:str,to:str) needs { Mac,std.sys.Fs } {
+    // A tab opened under the new name would leave two for the same note.
+    if tab_index(d,from).is_some() {
+        if tab_index(d,to) is .Some(other) { let _=remove_tab(mut d,if d.name==to { tab_index(d,from) ?? other } else { other },true) }
+    }
+    move_library_state(mut d,mut s,from,to)
+    change_bookmark(mut d.outline,from,to)
+    for tab in mut d.tabs {
+        if tab.name!=from { continue }
+        tab.name=to.clone()
+        set(tab.select,c"setTitle:",ns(to))
+        set(tab.select,c"setToolTip:",ns(to))
+        set(tab.close,c"setToolTip:",ns("Close $to"))
+    }
+    if d.name==from {
+        d.name=to.clone()
+        s.path=buffer_path(d.base,to)
+    }
+}
+
+priv fn proj_rename(mut d:Desk,mut s:Session,leaf:str)->bool needs { Mac,std.sys.Fs } {
+    let old=proj_folder(d)
+    if !safe_component(leaf) || old.is_empty() || !proj_directory(d.base,old) { return false }
+    let parent=tree_parent(old)
+    let next=if parent.is_empty() { leaf.clone() } else { "$parent/$leaf" }
+    if next==old { return true }
+    let recase=proj_recase(d.base,old,next)
+    if !proj_path_ok(next) || (!recase && library_folder_occupied(d.base,next)) { return false }
+    for name in d.names {
+        if proj_contains(old,name) && !safe_name(proj_repath(name,old,next,true)) { return false }
+    }
+    if !flush(mut d,mut s) || !proj_save_view(mut d,mut s) { return false }
+    let before=d.projects.book.clone()
+    proj_remap(mut d.projects.book,old,next,true)
+    let manager=get(Mac.cls(c"NSFileManager"),c"defaultManager")
+    let src=ns("${buffers_dir(d.base)}/$old")
+    let dst=ns("${buffers_dir(d.base)}/$next")
+    if !proj_valid(d.projects.book) || (Mac.three(manager,Mac.sel(c"moveItemAtPath:toPath:error:"),src,dst,0)&1)==0 {
+        d.projects.book=move before
+        return false
+    }
+    if !proj_write(mut d) {
+        if (Mac.three(manager,Mac.sel(c"moveItemAtPath:toPath:error:"),dst,src,0)&1)!=0 {
+            d.projects.book=move before
+            return false
+        }
+        d.projects.broken=true
+        alert("Project metadata could not be saved","Your notes are now in $next. The project list needs repair.")
+    }
+    if d.activity.folder==old { d.activity.folder=next.clone() }
+    d.projects.busy=true
+    let names=d.names.clone()
+    for name in names {
+        if !proj_contains(old,name) { continue }
+        let dest=proj_repath(name,old,next,true)
+        let here=d.name==name
+        proj_follow(mut d,mut s,name,dest)
+        if here { refresh_stamp(mut s) }
+    }
+    d.projects.busy=false
+    tree_save(d)
+    reload_buffers(mut d)
+    proj_invalidate(mut d)
+    true
+}
+
+// ---- Finding a moved folder ------------------------------------------------
+
+/// A note the project knows by ID, and the last name it had.
+priv struct ProjKnown { id:str, name:str }
+@derive(Copy)
+priv struct ProjMatch { exact:u64=0, total:u64=0 }
+
+priv fn proj_known_in(layout:NamedLayout,folder:str,mut out:Vec<ProjKnown>) {
+    for b in layout.buffers { if proj_contains(folder,b.name) && !b.id.is_empty() { out.push(ProjKnown {id:b.id.clone(),name:b.name.clone()}) } }
+    if proj_contains(folder,layout.secondary) && !layout.secondary_id.is_empty() { out.push(ProjKnown {id:layout.secondary_id.clone(),name:layout.secondary.clone()}) }
+}
+
+/// Every note under the project's folder that anything in the book can name.
+priv fn proj_known(d:Desk,s:Session,i:u64)->Vec<ProjKnown> {
+    let p=d.projects.book.items[i]
+    let all:Vec<ProjKnown> = []
+    proj_known_in(p.layout,p.folder,mut all)
+    if proj_contains(p.folder,d.name) && s.doc.uid is .Some(id) { all.push(ProjKnown {id:id.clone(),name:d.name.clone()}) }
+    for tab in d.tabs { if proj_contains(p.folder,tab.name) && !tab.uid.is_empty() { all.push(ProjKnown {id:tab.uid.clone(),name:tab.name.clone()}) } }
+    if !p.brief.is_empty() { all.push(ProjKnown {id:p.brief.clone(),name:"${p.folder}/Brief"}) }
+    if !p.inbox.is_empty() { all.push(ProjKnown {id:p.inbox.clone(),name:"${p.folder}/Inbox"}) }
+    proj_known_in(d.projects.book.home,p.folder,mut all)
+    for other in d.projects.book.items {
+        if other.id!=p.id { proj_known_in(other.layout,p.folder,mut all) }
+        for r in other.refs { if proj_contains(p.folder,r.note) && !r.uid.is_empty() { all.push(ProjKnown {id:r.uid.clone(),name:r.note.clone()}) } }
+    }
+    let seen:Set<str> = Set.new()
+    let out:Vec<ProjKnown> = []
+    for k in all { if seen.insert(k.id.clone()) { out.push(k.clone()) } }
+    out
+}
+
+/// Where each ID is now. A copied folder gives one ID several names.
+priv fn proj_places(catalog:WorkspaceCatalog)->Map<str,Vec<str>> {
+    let out:Map<str,Vec<str>> = Map.new()
+    for i in 0..catalog.ids.len() {
+        if catalog.ids[i].is_empty() { continue }
+        let names=out.lookup(catalog.ids[i]) ?? []
+        names.push(catalog.names[i].clone())
+        out.insert(catalog.ids[i].clone(),names)
+    }
+    out
+}
+
+/// Folders that hold the project's notes, and how many. Only IDs count, so a
+/// folder with the right file names and other contents is never listed. If any
+/// folder has the notes in their old places, its parents are left out.
+priv fn proj_candidates(d:Desk,i:u64,known:Vec<ProjKnown>,places:Map<str,Vec<str>>)->(Vec<str>,Vec<ProjMatch>) {
+    let p=d.projects.book.items[i]
+    let count:Map<str,ProjMatch> = Map.new()
+    for k in known {
+        let seen:Set<str> = Set.new()
+        for name in places.lookup(k.id) ?? [] {
+            let folder=tree_parent(name)
+            while !folder.is_empty() {
+                let m=count.lookup(folder) ?? ProjMatch {}
+                if seen.insert(folder.clone()) { m.total+=1 }
+                if name==proj_repath(k.name,p.folder,folder,true) { m.exact+=1 }
+                count.insert(folder.clone(),m)
+                folder=tree_parent(folder)
+            }
+        }
+    }
+    let exact=false
+    let folders:Vec<str> = []
+    let matches:Vec<ProjMatch> = []
+    for f in d.outline.tree_folders {
+        if f==p.folder || !proj_path_ok(f) { continue }
+        let taken=false
+        for q in d.projects.book.items { if q.id!=p.id && (q.folder==f || proj_contains(q.folder,f) || proj_contains(f,q.folder)) { taken=true; break } }
+        let m=count.lookup(f) ?? ProjMatch {}
+        if taken || (!known.is_empty() && m.total==0) { continue }
+        if m.exact>0 { exact=true }
+        folders.push(f.clone())
+        matches.push(m)
+    }
+    if !exact { return (move folders,move matches) }
+    let kept:Vec<str> = []
+    let best:Vec<ProjMatch> = []
+    for j in 0..folders.len() { if matches[j].exact>0 { kept.push(folders[j].clone()); best.push(matches[j]) } }
+    (move kept,move best)
+}
+
+/// Current name of a note last seen as `name`. Empty when its ID is gone or
+/// more than one other note has it.
+priv fn proj_place(name:str,id:str,old:str,next:str,places:Map<str,Vec<str>>,names:Set<str>)->str {
+    let moved=proj_repath(name,old,next,true)
+    if id.is_empty() { return if names.contains(moved) && !names.contains(name) { moved } else { "" } }
+    let found=places.lookup(id) ?? []
+    if found.contains(moved) { return moved }
+    if found.contains(name) { return name.clone() }
+    if found.len()==1 { found[0].clone() } else { "" }
+}
+
+priv fn proj_relocate_layout(mut layout:NamedLayout,old:str,next:str,places:Map<str,Vec<str>>,names:Set<str>) {
+    let was=layout.active.clone()
+    let active=""
+    for b in mut layout.buffers {
+        if !proj_contains(old,b.name) { continue }
+        let to=proj_place(b.name,b.id,old,next,places,names)
+        if b.name==was && active.is_empty() { active=to.clone() }
+        b.absent=to.is_empty()
+        b.name=if to.is_empty() { proj_repath(b.name,old,next,true) } else { to }
+    }
+    if proj_contains(old,was) { layout.active=if active.is_empty() { proj_repath(was,old,next,true) } else { active } }
+    if proj_contains(old,layout.secondary) {
+        let to=proj_place(layout.secondary,layout.secondary_id,old,next,places,names)
+        layout.secondary=if to.is_empty() { proj_repath(layout.secondary,old,next,true) } else { to }
+    }
+}
+
+/// Point a project at the folder its notes are in now. No file moves. Notes
+/// follow their IDs, and one that can't be found stays listed as missing.
+/// Returns why nothing changed, or an empty string.
+priv fn proj_relocate(mut d:Desk,mut s:Session,id:str,next:str)->str needs { Mac,std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    reload_buffers(mut d)
+    let .Some(i)=proj_index(d,id) else { return "This project is no longer in the library." }
+    let old=d.projects.book.items[i].folder.clone()
+    if next==old || !d.outline.tree_folders.contains(next) || !proj_directory(d.base,next) { return "Choose another folder in this library." }
+    let known=proj_known(d,s,i)
+    let catalog=WorkspaceCatalog {}
+    workspace_scan(d,s,mut catalog)
+    let places=proj_places(catalog)
+    let (folders,_)=proj_candidates(d,i,known,places)
+    if !folders.contains(next) { return "That folder doesn’t hold this project’s notes, or it belongs to another project." }
+    let names:Set<str> = Set.new()
+    for name in d.names { let _=names.insert(name.clone()) }
+    // Unsaved text may only follow the exact file it was typed into.
+    if s.dirty {
+        if !proj_contains(old,d.name) || names.contains(d.name) { if !flush(mut d,mut s) { return "Save the current note first." } }
+        else {
+            let to=proj_place(d.name,s.doc.uid.clone() ?? "",old,next,places,names)
+            if to.is_empty() || s.disk.is_none() || workspace_stamp(d,to)!=s.disk { return "“${d.name}” has unsaved changes and its file is different now. Save a copy of it first." }
+        }
+    }
+
+    // Which name each note had, and has now. IDs decide first. The rest of the
+    // folder keeps its relative paths, except where a new note took a known name.
+    let from:Vec<str> = []
+    let to:Vec<str> = []
+    let taken:Set<str> = Set.new()
+    let owned:Set<str> = Set.new()
+    for k in known {
+        let _=owned.insert(k.name.clone())
+        let now=proj_place(k.name,k.id,old,next,places,names)
+        if now.is_empty() || now==k.name || names.contains(k.name) || from.contains(k.name) || !taken.insert(now.clone()) { continue }
+        from.push(k.name.clone()); to.push(now)
+    }
+    for name in d.names {
+        if !proj_contains(next,name) { continue }
+        let was=proj_repath(name,next,old,true)
+        if names.contains(was) || owned.contains(was) || !taken.insert(name.clone()) { continue }
+        from.push(was); to.push(name.clone())
+    }
+
+    let before=d.projects.book.clone()
+    proj_relocate_layout(mut d.projects.book.home,old,next,places,names)
+    for p in mut d.projects.book.items {
+        proj_relocate_layout(mut p.layout,old,next,places,names)
+        for r in mut p.refs {
+            if !proj_contains(old,r.note) { continue }
+            let now=proj_place(r.note,r.uid,old,next,places,names)
+            r.note=if now.is_empty() { proj_repath(r.note,old,next,true) } else { now }
+        }
+        if p.id!=id { continue }
+        p.folder=next.clone()
+        for path in mut p.expanded { path=if path==old { next.clone() } else { proj_repath(path,old,next,true) } }
+    }
+    let good=proj_valid(d.projects.book)
+    if !good || !proj_write(mut d) {
+        d.projects.book=move before
+        return if !good { "Projects cannot be nested. Choose another folder." }
+            else if d.projects.conflict { "The project list changed outside Scratch. Resolve that first." }
+            else { "The project list could not be saved. Check that the library is writable." }
+    }
+
+    d.projects.busy=true
+    for j in 0..from.len() { proj_follow(mut d,mut s,from[j],to[j]) }
+    if d.name!="Scratchpad" && !s.dirty && !names.contains(d.name) { let _=switch_to(mut d,mut s,"Scratchpad") }
+    // The layout still lists these as missing.
+    let t=d.tabs.len()
+    while t>0 {
+        t-=1
+        let name=d.tabs[t].name.clone()
+        if name!=d.name && proj_contains(old,name) && !names.contains(name) { let _=remove_tab(mut d,t,true) }
+    }
+    d.projects.busy=false
+    if d.projects.lost==id { d.projects.lost="" }
+    if d.activity.folder==old { d.activity.folder=next.clone() }
+    tree_save(d)
+    reload_buffers(mut d)
+    proj_invalidate(mut d)
+    if s.dirty { let _=save_editor(mut d,mut s,false) }
+    if d.projects.book.active==id {
+        if proj_owner(d,d.name)==id { if !proj_save_view(mut d,mut s) { d.projects.dirty=true } }
+        else {
+            d.projects.busy=true
+            if !proj_restore_view(mut d,mut s,id) { d.projects.book.active=""; let _=proj_restore_view(mut d,mut s,"") }
+            d.projects.busy=false
+            if !proj_write(mut d) { d.projects.dirty=true }
+        }
+        proj_refresh(mut d,mut s)
+    }
+    prg_sweep(mut d,true)
+    ""
+}
+
+/// The folder is there, but every note the project remembers is gone. Starting
+/// again takes an explicit choice, because it replaces the project's Brief.
+priv fn proj_restart(mut d:Desk,mut s:Session,id:str)->bool needs { Mac,std.sys.Fs } {
+    let .Some(i)=proj_index(d,id) else { return false }
+    let brief=d.projects.book.items[i].brief.clone()
+    d.projects.book.items[i].brief=""
+    d.projects.fresh=id.clone()
+    let ok=proj_open(mut d,mut s,id)
+    d.projects.fresh=""
+    if !ok && d.projects.book.items[i].brief.is_empty() { d.projects.book.items[i].brief=move brief }
+    ok
+}
+
+/// Locate Folder…, for `want`, the open project, the one that just failed to
+/// open, or any other whose folder is missing.
+priv fn proj_locate(mut d:Desk,mut s:Session,want:str) needs { Mac,std.sys.Fs } {
+    if d.projects.broken || d.projects.busy { return }
+    reload_buffers(mut d)
+    let id=want.clone()
+    if id.is_empty() {
+        let ids:Vec<str> = []
+        let titles:Vec<str> = []
+        for p in d.projects.book.items {
+            if p.id!=d.projects.lost && proj_present(d,p.folder) { continue }
+            ids.push(p.id.clone()); titles.push(p.folder.clone())
+        }
+        if ids.contains(d.projects.book.active) || ids.is_empty() { id=d.projects.book.active.clone() }
+        else if ids.contains(d.projects.lost) { id=d.projects.lost.clone() }
+        else if ids.len()==1 { id=ids[0].clone() }
+        else {
+            let .Some(k)=proj_pick(titles,0,"Locate Folder","These projects can’t find their folders. Choose one to repair.","Continue") else { return }
+            id=ids[k].clone()
+        }
+    }
+    let .Some(i)=proj_index(d,id) else { status(d,"All project folders are in place"); return }
+    let folder=d.projects.book.items[i].folder.clone()
+    let title=leaf_name(folder)
+    let known=proj_known(d,s,i)
+    let catalog=WorkspaceCatalog {}
+    workspace_scan(d,s,mut catalog)
+    let (folders,matches)=proj_candidates(d,i,known,proj_places(catalog))
+    if folders.is_empty() {
+        if !proj_present(d,folder) {
+            alert("No folder has notes from $title","Move the folder back into this library, then choose Locate Folder… again. The project and its layout are kept.\n\n${buffers_dir(d.base)}")
+        } else if d.projects.lost==id {
+            let used=library_buffer_path_occupied(d.base,"$folder/Brief")
+            let dialog=workspace_alert("The notes in $title are missing or replaced",
+                if used { "Put the original notes back in Finder, or use the note now called “Brief” as this project’s Brief. The missing notes stay listed." }
+                else { "Put the original notes back in Finder, or start again with a new Brief. The missing notes stay listed." },
+                ["Keep Project Closed",if used { "Use Current Brief" } else { "New Brief" }])
+            if get(dialog,c"runModal")==1001 { let _=proj_restart(mut d,mut s,id) }
+        } else { status(d,"No other folder has notes from $title") }
+        return
+    }
+    let titles:Vec<str> = []
+    let best=0u64
+    for j in 0..folders.len() {
+        let m=matches[j]
+        titles.push(if known.is_empty() { folders[j].clone() } else { "${folders[j]} · ${m.total} of ${known.len()} known notes" })
+        if m.exact>matches[best].exact || (m.exact==matches[best].exact && m.total>matches[best].total) { best=j }
+    }
+    let detail=if known.is_empty() { "Scratch has no record of the notes in this project, so check the folder yourself. No files will move." }
+        else { "Scratch matched these folders by the notes inside them. No files will move." }
+    let .Some(j)=proj_pick(titles,best,"Locate $title",detail,"Use Folder") else { return }
+    let error=proj_relocate(mut d,mut s,id,folders[j])
+    if !error.is_empty() { alert("Cannot use this folder",error); return }
+    let .Some(k)=proj_index(d,id) else { return }
+    if d.projects.book.active!=id && !d.projects.book.items[k].archived && !proj_open(mut d,mut s,id) { return }
+    status(d,"$title now uses ${folders[j]}")
+}
+
+priv fn proj_action(mut d:Desk,mut s:Session,tag:u64) needs { Mac,std.sys.Fs } {
+    if d.projects.broken { alert("Projects unavailable","Check the .projects file beside your Scratchpad. No project settings have been overwritten."); return }
+    // Going somewhere else never has to wait for an answer.
+    if !proj_resolve(mut d,mut s) && tag!=6103 && tag!=6111 && tag!=6112 && tag!=6116 { return }
+    let id=d.projects.book.active.clone()
+    if id.is_empty() && ((tag>=6105 && tag<=6107) || tag==6110 || tag==6113) { status(d,"Open a project first"); return }
+    match tag {
+        6100 => {
+            let .Some(folder)=library_prompt(LibraryPromptSpec { title:"New Project",informative:"Start with a Brief. Scratch will remember your tabs and layout.",initial:"",placeholder:"Project name",accessibility:"Project name",button:"Create" }) else { return }
+            if proj_path_ok(folder) && library_folder_occupied(d.base,folder) {
+                if get(workspace_alert("Use the existing folder?","Keep all notes in $folder and give it a project layout.",["Use Folder","Cancel"]),c"runModal")!=1000 { return }
+            }
+            proj_promote(mut d,mut s,folder)
+        }
+        6101 => {
+            let folders:Vec<str> = []
+            for f in d.outline.tree_folders {
+                let ok=proj_path_ok(f)
+                for p in d.projects.book.items {
+                    if p.folder==f || proj_contains(p.folder,f) || proj_contains(f,p.folder) { ok=false; break }
+                }
+                if ok { folders.push(f.clone()) }
+            }
+            if folders.is_empty() { status(d,"No unassigned folders available"); return }
+            let .Some(i)=proj_pick(folders,0,"Make Folder a Project","Your notes stay in the same folder.","Make Project") else { return }
+            proj_promote(mut d,mut s,folders[i])
+        }
+        6102 | 6104 => proj_retire(mut d,mut s,tag==6104)
+        6103 | 6111 => proj_palette(mut d,mut s,tag==6103)
+        6105 => { let _=proj_brief(mut d,mut s,id) }
+        6106 => { let _=proj_inbox(mut d,mut s,id) }
+        6107 => proj_activity(mut d,mut s)
+        6108 => proj_gather(mut d,mut s)
+        6109 => { let _=proj_undo_move(mut d,mut s) }
+        6110 => proj_refs(mut d,mut s)
+        6112 => { let _=proj_visit(mut d,mut s,"Scratchpad") }
+        6113 => {
+            let .Some(name)=library_prompt(LibraryPromptSpec { title:"Rename Project",informative:"The project folder will be renamed too.",initial:leaf_name(proj_folder(d)),placeholder:"Project name",accessibility:"Project name",button:"Rename" }) else { return }
+            if !proj_rename(mut d,mut s,name) { alert("Cannot rename project","Choose an unused folder name and check the library is writable.") }
+        }
+        6114 => proj_pin(mut d,mut s)
+        6115 => proj_activity_dismiss(mut d,s)
+        6116 => proj_sidebar_show(mut d,mut s)
+        6117 => {
+            let count=proj_relink(mut d,mut s)
+            status(d,if count==0 { "No missing notes reconnected" } else { "Reconnected $count notes" })
+        }
+        6118 => {
+            if id.is_empty() { status(d,"Open a project first"); return }
+            if get(workspace_alert("Revoke project access?","Agents with this project grant will lose access. Existing project proposals can only be dismissed.",["Revoke","Cancel"]),c"runModal")!=1000 { return }
+            if prg_revoke(mut d,id) && proj_write(mut d) { status(d,"Project access revoked") }
+            else { status(d,"Revoked for this session. Project settings could not be saved.") }
+        }
+        6119 => { let i=d.active; if !proj_source(mut d,mut s,i) { status(d,"Select a pinned excerpt in the Brief") } }
+        6120 => proj_locate(mut d,mut s,"")
+        _ => ()
+    }
+}
+
+priv fn proj_menu(menu:u64) needs { Mac } {
+    set(menu,c"setAutoenablesItems:",0)
+    action(menu,"Open Project…","",6111)
+    action(menu,"New Project…","",6100)
+    action(menu,"Open Scratchpad","",6112)
+    action(menu,"Show Projects","",6116)
+    set(menu,c"addItem:",get(Mac.cls(c"NSMenuItem"),c"separatorItem"))
+    action(menu,"Open Brief","",6105)
+    action(menu,"Open Inbox","",6106)
+    action(menu,"References…","",6110)
+    action(menu,"Activity…","",6107)
+    set(menu,c"addItem:",get(Mac.cls(c"NSMenuItem"),c"separatorItem"))
+    action(menu,"Pin Block to Brief…","",6114)
+    action(menu,"Open Excerpt Source","",6119)
+    action(menu,"Undo Project Move","",6109)
+    set(menu,c"addItem:",get(Mac.cls(c"NSMenuItem"),c"separatorItem"))
+    let create=submenu(menu,"Create Project From")
+    action(create,"Make Folder a Project…","",6101)
+    action(create,"Create Project from Blocks…","",6108)
+    let manage=submenu(menu,"Manage Project")
+    Mac.assoc_set(menu,Mac.sel(c"scratchManageMenu"),manage,0)
+    set(manage,c"setAutoenablesItems:",0)
+    action(manage,"Rename Project…","",6113)
+    action(manage,"Locate Folder…","",6120)
+    action(manage,"Reconnect Missing Notes","",6117)
+    action(manage,"Revoke Project Agent Access…","",6118)
+    set(manage,c"addItem:",get(Mac.cls(c"NSMenuItem"),c"separatorItem"))
+    action(manage,"Archive Project…","",6102)
+    action(manage,"Remove Project Status…","",6104)
+    action(menu,"Archived Projects…","",6103)
+}

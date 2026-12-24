@@ -1,0 +1,377 @@
+namespace scratch
+
+// Tiles, images and data tools for agents in the Blood UI. The pixel work,
+// limits and parsing are the ones in agent_data.blood. An edited image is
+// always a new attachment, and every change to a note is one undo step.
+
+/// An image in the open note: an Image block, or one inside text.
+priv struct BAgPic { i:u64, slot:Option<u64> = .None, leaf:str, path:str }
+
+/// Rows can lag the note after an edit made in the same turn.
+priv fn bag_rows(mut b:Bui) {
+    if b.reset || b.editor.rows.len()!=b.s.doc.blocks.len() { bui_editor_sync(mut b) }
+}
+/// The block named by `id` or `index`, or the active one.
+priv fn bag_block(b:Bui,a:std.json.Value)->Option<u64> {
+    let id=ag_str(a,"id")
+    if !id.is_empty() { return ag_index(b.s.doc,id) }
+    let i=if ag_data_explicit_target(a) { ag_num(a,"index",std.u64.MAX) } else { b.active }
+    if i<b.s.doc.blocks.len() { .Some(i) } else { .None }
+}
+
+// ---- Tiles -----------------------------------------------------------------
+
+priv fn bag_tile_plan(b:Bui,tokens:Vec<str>)->TilePlan {
+    tile_place(tokens,bui_blocks_width(b,b.width).to_f64(),bui_blocks_height(b,b.height).to_f64())
+}
+priv fn bag_tile(mut b:Bui,method:str,a:std.json.Value)->str needs { Mac } {
+    if method!="tile.inspect" {
+        let i=if method=="tile.layout" { b.active } else { ag_index(b.s.doc,ag_str(a,"id")) ?? return ag_err("Unknown tile ID") }
+        let mode=method[5..method.len()].clone()
+        if method=="tile.split" {
+            mode=match ag_str(a,"direction") {
+                "right" => "right"
+                "left" => "left"
+                "above" | "up" => "above"
+                "below" | "down" => "below"
+                "auto" => "auto"
+                _ => return ag_err("Use left, right, above, below or auto")
+            }
+        } else if method=="tile.layout" {
+            mode=ag_str(a,"mode")
+            if mode!="list" && mode!="resume" && mode!="grid" && mode!="main" && mode!="rows" && mode!="columns" { return ag_err("Invalid layout") }
+        }
+        let issue=bag_tile_change(mut b,mode,i,ag_str(a,"peer"),ag_num(a,"level",0),ag_num(a,"share",500))
+        if !issue.is_empty() { return ag_err(issue) }
+    }
+    let on=tile_enabled(b.s.doc)
+    let tokens:Vec<str> = if on { tile_tokens(b.s.doc,tile_ids(b.s.doc)) } else { [] }
+    let axes:Vec<str> = if on { bag_tile_plan(b,tokens).axes } else { [] }
+    ag_ok("{\"view\":\"${if on { "tiles" } else { "list" }}\",\"tokens\":${std.json.encode(tokens)},\"axes\":${std.json.encode(axes)},\"active\":${std.json.encode(bag_active_id(b))},\"revision\":${std.json.encode(ag_revision(b.s.doc))}}")
+}
+/// The rules of tile_change in tile_actions.blood, without its views.
+priv fn bag_tile_change(mut b:Bui,mode:str,i:u64,peer:str,level:u64,share:u64)->str needs { Mac } {
+    if i>=b.s.doc.blocks.len() || share<100 || share>900 { return "Invalid block or ratio" }
+    if mode=="list" && !tile_enabled(b.s.doc) { return "" }
+    if b.s.doc.blocks.len()>TILE_MAX { return "Tiled workspaces support up to 32 blocks. Use a smaller buffer." }
+    let split=mode=="right" || mode=="below" || mode=="left" || mode=="above" || mode=="auto"
+    if split && peer.is_empty() && b.s.doc.blocks.len()>=TILE_MAX { return "Maximum 32 tiles" }
+    let ids=tile_ids(b.s.doc)
+    let tokens=tile_tokens(b.s.doc,ids)
+    let anchor=ids[i].clone()
+    let made:Option<Block> = .None
+    if mode=="grid" || mode=="main" || mode=="columns" || mode=="rows" { tokens=tile_preset(ids,mode) }
+    else if mode=="list" { tokens.insert(0,"list") ?? return "Invalid layout" }
+    else if split {
+        let second=peer.clone()
+        if peer.is_empty() { second="b_${ag_uuid()}" }
+        else {
+            if peer==anchor || !ids.contains(peer) { return "Choose a different block ID" }
+            let rest:Vec<str> = []
+            for key in ids { if key!=peer { rest.push(key.clone()) } }
+            tokens=tile_reconcile(tokens,rest)
+        }
+        let place=for j in 0..tokens.len() { if tokens[j]==anchor { break j } } else { return "Anchor missing" }
+        let axis=if mode=="left" || mode=="right" { "right" } else { "below" }
+        if mode=="auto" {
+            let box=bag_tile_plan(b,tokens).boxes[place]
+            axis=if box.w>=2.0*TILE_MIN_W && (box.w>=box.h*1.4 || box.h<2.0*TILE_MIN_H) { "right" } else { "below" }
+        }
+        tokens.insert(if mode=="left" || mode=="above" { place } else { place+1 },second.clone()) ?? return "Invalid target"
+        tokens.insert(place+2,"$axis:$share") ?? return "Invalid target"
+        if peer.is_empty() { made=.Some(Block {uid:.Some(move second),text:"",lang:"Text",created:.Some(creation_time())}) }
+    } else if mode=="swap" {
+        let first=for j in 0..tokens.len() { if tokens[j]==anchor { break j } } else { return "Missing block" }
+        if !ids.contains(peer) { return "Choose a second block" }
+        let other=for j in 0..tokens.len() { if tokens[j]==peer { break j } } else { return "Missing second block" }
+        tokens.swap(first,other)
+    } else if mode=="rotate" || mode=="resize" {
+        let j=for n in 0..tokens.len() { if tokens[n]==anchor { break n } } else { return "Missing block" }
+        if level>=TILE_MAX { return "No such group" }
+        for _ in 0..=level { j=tile_parent(tokens,j) ?? return "No enclosing group at this level" }
+        let right=tokens[j].starts_with("right:")
+        if mode=="rotate" { right=!right }
+        let ratio=if mode=="rotate" { (tile_cut_token(tokens[j]) ?? return "Invalid split").permille } else { share }
+        tokens[j]="${if right { "right" } else { "below" }}:$ratio"
+    } else if mode!="resume" { return "Unknown layout mode" }
+    // Nothing above changed the note.
+    if made is .Some(block) {
+        b.s.doc.blocks.insert(i+1,block.clone()) ?? return "Cannot create tile"
+        record_block_change(mut b.s.history,i+1,[],[block.clone()],.Some(SplitHistory {before:b.s.doc.tiles.clone(),after:tokens.clone()}))
+        b.active=i+1
+        b.store.cursor=0
+    }
+    b.s.doc.tiles=.Some(move tokens)
+    b.blocks.zoom=""
+    bag_touch(mut b)
+    ""
+}
+
+// ---- Finding an image ------------------------------------------------------
+
+priv fn bag_pic_make(b:Bui,i:u64,slot:Option<u64>,leaf:str)->Option<BAgPic> needs { Mac } {
+    if !attach_safe_leaf(leaf) { return .None }
+    let path=attach_read_path(b.base,leaf)
+    if path.is_empty() { .None } else { .Some(BAgPic {i,slot,leaf:leaf.clone(),path:move path}) }
+}
+/// The image the caret is on in the active block. Images in text are found by
+/// their placeholder characters.
+priv fn bag_pic_selected(b:Bui)->Option<BAgPic> needs { Mac } {
+    let i=b.active
+    if i>=b.s.doc.blocks.len() { return .None }
+    let block=b.s.doc.blocks[i]
+    if block.lang=="Image" { return bag_pic_make(b,i,.None,block.text) }
+    let .Some(files)=block.images else { return .None }
+    if i>=b.editor.rows.len() || b.editor.rows[i].behind { return .None }
+    let sel=bed_sel(b.editor.rows[i])
+    let at=bed_low(sel)
+    if at>block.text.len() { return .None }
+    let slot=image_slots(block.text[0..at])
+    if !block.text[at..].starts_with("\u{FFFC}") {
+        if at!=bed_high(sel) || !block.text[0..at].ends_with("\u{FFFC}") { return .None }
+        slot-=1
+    }
+    if slot>=files.len() || files[slot].is_empty() { return .None }
+    bag_pic_make(b,i,.Some(slot),inline_file(files[slot]))
+}
+priv fn bag_pic(mut b:Bui,a:std.json.Value)->Option<BAgPic> needs { Mac } {
+    bag_rows(mut b)
+    if !ag_data_explicit_target(a) { return bag_pic_selected(b) }
+    let i=bag_block(b,a) ?? return .None
+    if b.s.doc.blocks[i].lang=="Image" { return bag_pic_make(b,i,.None,b.s.doc.blocks[i].text) }
+    if i==b.active && bag_pic_selected(b) is .Some(p) { return .Some(p) }
+    let .Some(files)=b.s.doc.blocks[i].images else { return .None }
+    for k in 0..files.len() { if !files[k].is_empty() { return bag_pic_make(b,i,.Some(k),inline_file(files[k])) } }
+    .None
+}
+priv fn bag_pic_missing(a:std.json.Value,want:str)->str {
+    ag_err(if ag_data_explicit_target(a) { "Unknown block or no image selected" } else { "Select an image to $want" })
+}
+/// Point one image at another file or width, as one undo step.
+priv fn bag_pic_set(mut b:Bui,p:BAgPic,leaf:str,width:Option<u64>) {
+    let before=b.s.doc.blocks.slice(p.i,p.i+1)
+    if p.slot is .Some(k) {
+        let files=b.s.doc.blocks[p.i].images.clone() ?? []
+        if k>=files.len() { return }
+        files[k]=inline_ref(leaf,width)
+        b.s.doc.blocks[p.i].images=.Some(move files)
+    } else {
+        b.s.doc.blocks[p.i].text=leaf.clone()
+        b.s.doc.blocks[p.i].width=width
+    }
+    if same_block(before[0],b.s.doc.blocks[p.i]) { return }
+    record_owned_blocks(mut b.s.history,p.i,move before,b.s.doc.blocks.slice(p.i,p.i+1))
+    bag_touch(mut b)
+}
+priv fn bag_pic_width(b:Bui,p:BAgPic)->Option<u64> {
+    if p.slot is .Some(k) { inline_width((b.s.doc.blocks[p.i].images.clone() ?? [])[k]) } else { b.s.doc.blocks[p.i].width }
+}
+/// AppKit draws at the scale of a screen, so measure the first result.
+priv fn bag_render(png:u64,w:u64,h:u64,strokes:Vec<PictureStroke>)->u64 needs { Mac } {
+    if png==0 || w==0 || h==0 { return 0 }
+    let scale=2.0
+    for _ in 0..2 {
+        let out=ag_data_draw_scaled(png,w,h,strokes,scale)
+        if out==0 { return 0 }
+        let (gw,gh)=ag_data_png_dims(out)
+        if gw==w && gh==h { return out }
+        scale=scale*gw.to_f64()/w.to_f64()
+        if scale<=0.0 || scale>8.0 { return 0 }
+    }
+    0
+}
+
+// ---- Image methods ---------------------------------------------------------
+
+const BAG_PNG_BAD:str = "png must be a valid base64 PNG up to 2 MiB"
+
+priv fn bag_data(mut b:Bui,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    match method {
+        "image.insert" => bag_image_insert(mut b,a)
+        "image.resize" => bag_image_resize(mut b,a)
+        "image.ocr" | "image.export" => bag_image_read(mut b,method,a)
+        "image.crop" | "image.annotate" => bag_image_draw(mut b,method,a)
+        "data.query" => bag_data_query(b,a)
+        "data.math" => bag_data_math(b,a)
+        "data.transform" => bag_data_transform(b,a)
+        _ => ag_err(BAG_UNSUPPORTED)
+    }
+}
+priv fn bag_image_insert(mut b:Bui,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let png=ag_data_png_from_text(ag_str(a,"png"))
+    if png==0 { return ag_err(BAG_PNG_BAD) }
+    if b.base.is_empty() || has_nul(b.base) { return ag_err("Open a library buffer before inserting an image") }
+    let .Some(target)=bag_block(b,a) else { return ag_err("Unknown target block ID or index") }
+    let (w,h)=ag_data_png_dims(png)
+    let leaf=attachment_save_png(b.base,png)
+    if leaf.is_empty() { return ag_err("Cannot save image attachment") }
+    let at=target+1
+    let id="b_${ag_uuid()}"
+    let block=capture_make_image_block(leaf)
+    block.uid=.Some(id.clone())
+    b.s.doc.blocks.insert(at,move block) ?? { let _=attach_remove(attachment_path(b.base,leaf)); return ag_err("Cannot insert image block") }
+    record_owned_blocks(mut b.s.history,at,[],b.s.doc.blocks.slice(at,at+1))
+    b.active=at
+    b.store.cursor=0
+    bag_touch(mut b)
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":$at,\"leaf\":${std.json.encode(leaf)},\"width\":$w,\"height\":$h,\"display_width\":0}")
+}
+priv fn bag_image_resize(mut b:Bui,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let given=ag_str(a,"png")
+    if !given.is_empty() {
+        let png=ag_data_png_from_text(given)
+        if png==0 { return ag_err(BAG_PNG_BAD) }
+        let (sw,sh)=ag_data_png_dims(png)
+        if sw==0 || sh==0 { return ag_err("Cannot read image dimensions") }
+        let w=ag_num(a,"width",0)
+        let h=ag_num(a,"height",0)
+        if w==0 && h==0 { return ag_err("width or height is required") }
+        if w>16384 || h>16384 { return ag_err("Target dimensions exceed image limits") }
+        if h==0 { h=std.num.max(1u64,(sh.to_f64()*w.to_f64()/sw.to_f64()+0.5).to_u64()) }
+        else if w==0 { w=std.num.max(1u64,(sw.to_f64()*h.to_f64()/sh.to_f64()+0.5).to_u64()) }
+        if w>16384 || h>16384 || w>40000000/h { return ag_err("Target dimensions exceed image limits") }
+        let out=if w==sw && h==sh { png } else { bag_render(png,w,h,[]) }
+        if out==0 { return ag_err("Cannot resize image") }
+        let text=ag_data_png_text(out)
+        if text.is_empty() { return ag_err("Resized image exceeds the 2 MiB PNG limit") }
+        return ag_ok("{\"png\":${std.json.encode(text)},\"width\":$w,\"height\":$h,\"source_width\":$sw,\"source_height\":$sh}")
+    }
+    if ag_get(a,"width") is .Null { return ag_err("width is required") }
+    let want=ag_num(a,"width",0)
+    let .Some(p)=bag_pic(mut b,a) else { return bag_pic_missing(a,"resize") }
+    let png=read_picture(p.path)
+    if png==0 { return ag_err("Cannot read image") }
+    let (w,h)=ag_data_png_dims(png)
+    let width:Option<u64> = if want==0 { .None } else { .Some(std.num.clamp(want,40u64,16384u64)) }
+    bag_pic_set(mut b,p,p.leaf,width)
+    ag_ok("{\"id\":${std.json.encode(b.s.doc.blocks[p.i].uid.clone() ?? "")},\"index\":${p.i},\"leaf\":${std.json.encode(p.leaf)},\"width\":$w,\"height\":$h,\"display_width\":${width ?? 0}}")
+}
+priv fn bag_image_read(mut b:Bui,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let given=ag_str(a,"png")
+    let from=""
+    let png=0u64
+    if !given.is_empty() {
+        png=ag_data_png_from_text(given)
+        if png==0 { return ag_err(BAG_PNG_BAD) }
+    } else {
+        let .Some(p)=bag_pic(mut b,a) else { return bag_pic_missing(a,if method=="image.ocr" { "read" } else { "export" }) }
+        png=read_picture(p.path)
+        if png==0 { return ag_err("Image is unavailable") }
+        from="\"id\":${std.json.encode(b.s.doc.blocks[p.i].uid.clone() ?? "")},\"index\":${p.i},\"leaf\":${std.json.encode(p.leaf)},"
+    }
+    if method=="image.ocr" {
+        let text=vision_ocr_data(png) ?? ""
+        if text.trim().is_empty() { return ag_err("No text found in image") }
+        return ag_ok("{\"text\":${std.json.encode(text)}}")
+    }
+    let text=ag_data_png_text(png)
+    if text.is_empty() { return ag_err("Image exceeds the 2 MiB PNG limit") }
+    let (w,h)=ag_data_png_dims(png)
+    ag_ok("{$from\"png\":${std.json.encode(text)},\"width\":$w,\"height\":$h}")
+}
+/// Crop or draw on an image. A PNG that was passed in comes straight back. One
+/// in the note becomes a new attachment, and the original file stays.
+priv fn bag_image_draw(mut b:Bui,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let crop=method=="image.crop"
+    let strokes:Vec<PictureStroke> = []
+    if !crop && !(ag_get(a,"strokes") is .Null) {
+        strokes=ag_data_parse_strokes(ag_get(a,"strokes")) ?? return ag_err("strokes must be a JSON string array of {points:[[x,y],...], color, width} within limits")
+    }
+    let given=ag_str(a,"png")
+    let found:Option<BAgPic> = .None
+    let png=0u64
+    if !given.is_empty() {
+        png=ag_data_png_from_text(given)
+        if png==0 { return ag_err(BAG_PNG_BAD) }
+    } else {
+        let .Some(p)=bag_pic(mut b,a) else { return bag_pic_missing(a,if crop { "crop" } else { "annotate" }) }
+        png=read_picture(p.path)
+        if png==0 { return ag_err("Cannot read image") }
+        found=.Some(move p)
+    }
+    let (sw,sh)=ag_data_png_dims(png)
+    if sw==0 || sh==0 { return ag_err("Cannot read image dimensions") }
+    let x=ag_num(a,"x",0)
+    let y=ag_num(a,"y",0)
+    let w=ag_num(a,"width",0)
+    let h=ag_num(a,"height",0)
+    let inside=w>0 && h>0 && x<sw && y<sh && w<=sw-x && h<=sh-y
+    let out=0u64
+    if crop {
+        if !inside { return ag_err(if w==0 || h==0 { "Crop width and height must be positive" } else { "Crop rectangle is outside the image bounds" }) }
+        out=ag_data_crop_png(png,x,y,w,h)
+    } else {
+        if strokes.is_empty() {
+            if w==0 || h==0 { return ag_err("Provide strokes JSON or a positive x/y/width/height rectangle") }
+            strokes.push(ag_data_rect_stroke(sw,sh,x,y,w,h,ag_data_color(ag_get(a,"color"),0xF42525)) ?? return ag_err("Annotation rectangle is outside the image bounds"))
+        }
+        w=sw
+        h=sh
+        out=bag_render(png,sw,sh,strokes)
+    }
+    if out==0 { return ag_err(if crop { "Cannot crop image" } else { "Cannot annotate image" }) }
+    let text=ag_data_png_text(out)
+    if text.is_empty() { return ag_err("The new image exceeds the 2 MiB PNG limit") }
+    let .Some(p)=found else { return ag_ok("{\"png\":${std.json.encode(text)},\"width\":$w,\"height\":$h}") }
+    if b.base.is_empty() || has_nul(b.base) { return ag_err("Open a library buffer before changing its images") }
+    let leaf=attachment_save_png(b.base,out)
+    if leaf.is_empty() { return ag_err("Cannot save the new image") }
+    let width=bag_pic_width(b,p)
+    bag_pic_set(mut b,p,leaf,width)
+    ag_ok("{\"id\":${std.json.encode(b.s.doc.blocks[p.i].uid.clone() ?? "")},\"index\":${p.i},\"leaf\":${std.json.encode(leaf)},\"width\":$w,\"height\":$h,\"display_width\":${width ?? 0},\"png\":${std.json.encode(text)}}")
+}
+
+// ---- Data ------------------------------------------------------------------
+
+/// Text passed in `key`, or the text of a block.
+priv fn bag_data_text(b:Bui,a:std.json.Value,key:str,mut out:str)->str {
+    if ag_data_given_text(a,key) is .Some(text) { out=text.clone(); return "" }
+    let .Some(i)=bag_block(b,a) else { return "Unknown block ID or index" }
+    if b.s.doc.blocks[i].lang=="Image" { return "Select a text block" }
+    out=b.s.doc.blocks[i].text.clone()
+    ""
+}
+priv fn bag_data_query(b:Bui,a:std.json.Value)->str needs { Mac } {
+    let query=ag_str(a,"query")
+    if query.trim().is_empty() { return ag_err("query is required") }
+    let source=""
+    let issue=bag_data_text(b,a,"json",mut source)
+    if !issue.is_empty() { return ag_err(issue) }
+    let r=querypad_run(source,query,ag_str(a,"params"))
+    if !r.ok { return ag_err(r.error) }
+    let tsv=try { querypad_to_tsv(r.table)? } catch { QuerypadError { message } => return ag_err(message) }
+    let rows:Vec<str> = []
+    for row in r.table.rows {
+        let cells:Vec<str> = []
+        for cell in row { cells.push(ag_data_cell_json(cell)) }
+        rows.push("[${std.text.join(cells,",")}]")
+    }
+    let out="{\"columns\":${std.json.encode(r.table.columns)},\"rows\":[${std.text.join(rows,",")}],\"row_count\":${r.table.rows.len()},\"column_count\":${r.table.columns.len()},\"tsv\":${std.json.encode(tsv)},\"preview\":${std.json.encode(querypad_preview(r.table))}}"
+    if out.len()>AG_DATA_REPLY_MAX { return ag_err("Query result is too large. Add LIMIT or select fewer columns.") }
+    ag_ok(out)
+}
+priv fn bag_data_math(b:Bui,a:std.json.Value)->str {
+    let text=""
+    let issue=bag_data_text(b,a,"text",mut text)
+    if !issue.is_empty() { return ag_err(issue) }
+    if text.trim().is_empty() { return ag_err("Expression is empty") }
+    let out=calculate_with_rates(text,ag_str(a,"rates"))
+    if out.starts_with("line ") || out.starts_with("rates: ") || out.starts_with("Expression sheet exceeds") { return ag_err(out) }
+    let encoded=std.json.encode(out)
+    ag_ok("{\"text\":$encoded,\"result\":$encoded}")
+}
+priv fn bag_data_transform(b:Bui,a:std.json.Value)->str needs { Mac } {
+    let .List {items}=ag_get(a,"steps") else { return ag_err("steps must be a JSON array of operation names") }
+    if items.len()==0 || items.len()>12 { return ag_err("Use 1–12 transformation steps") }
+    let steps:Vec<str> = []
+    for i in 0..items.len() { if items[i] is .Str { value } { steps.push(value.clone()) } else { return ag_err("Each step must be an operation name") } }
+    let text=""
+    let issue=bag_data_text(b,a,"text",mut text)
+    if !issue.is_empty() { return ag_err(issue) }
+    if text.len()>262144 { return ag_err("Input exceeds 256 KiB") }
+    let .Some(out)=transform_run(steps,text) else { return ag_err("This step cannot process the current input.") }
+    let encoded=std.json.encode(out)
+    ag_ok("{\"text\":$encoded,\"result\":$encoded,\"input_bytes\":${text.len()},\"output_bytes\":${out.len()}}")
+}

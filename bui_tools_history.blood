@@ -1,0 +1,267 @@
+namespace scratch
+
+// Versions of the open note: browse, compare and restore. Snapshots come from
+// revision.blood. A restore is queued as "restore-doc", so it is one undoable
+// step in the note's own history.
+
+priv struct BtVersion { id:u64, when:str, detail:str }
+/// state: 0 the same in the note, 1 changed since, 2 no longer in the note
+priv struct BtPast { title:str, state:u8 = 0, at:u64 = 0 }
+priv struct BtHistory {
+    name:str = ""
+    able:bool = true
+    trouble:str = ""
+    keep:bool = false                // Automatic versions are on.
+    entries:Vec<RevisionEntry> = []
+    versions:Vec<BtVersion> = []     // Newest first.
+    pick:u64 = 0
+    doc:Option<Document> = .None
+    view:str = "changes"
+    before:bool = false              // Compare with the version before it.
+    same:bool = false
+    added:u64 = 0
+    removed:u64 = 0
+    error:str = ""
+    lines:Vec<BtLine> = []
+    blocks:Vec<BtPast> = []
+    generation:u64 = 0
+}
+
+priv fn bt_history_load(mut b:Bui,pick:u64) needs { std.sys.Fs,Mac } {
+    let view=b.tools.history.view.clone()
+    let before=b.tools.history.before
+    b.tools.history=BtHistory {name:b.name.clone(),view,before,pick}
+    b.tools.page=0
+    if !revision_context_ok(b.base,b.name) { b.tools.history.able=false; return }
+    let loaded=revision_load_meta(b.base,b.name)
+    if !loaded.ok { b.tools.history.trouble="The version list for this note can’t be read."; return }
+    b.tools.history.keep=loaded.meta.enabled
+    let form=make(c"NSDateFormatter")
+    set(form,c"setDateStyle:",2)
+    set(form,c"setTimeStyle:",1)
+    set(form,c"setDoesRelativeDateFormatting:",1)
+    let n=loaded.meta.entries.len()
+    for i in 0..n {
+        let e=loaded.meta.entries[n-1-i]
+        let when=revision_ui_time(form,e.at)
+        b.tools.history.versions.push(BtVersion {
+            id:e.id,when:if when=="local" { "Version ${e.id}" } else { when }
+            detail:"${bt_plural(e.blocks,"block","blocks")} · ${if e.agent_start.is_some() { "Before an agent’s edits" } else if e.automatic { "Automatic" } else { "Saved by you" }}"
+        })
+        b.tools.history.entries.push(e.clone())
+    }
+    if b.tools.history.pick>=n { b.tools.history.pick=0 }
+    bt_history_pick(mut b)
+}
+priv fn bt_history_read(b:Bui,pick:u64)->Option<Document> needs { std.sys.Fs } {
+    let n=b.tools.history.entries.len()
+    if pick>=n { return .None }
+    revision_read_snapshot(b.base,b.tools.history.name,b.tools.history.entries[n-1-pick])
+}
+priv fn bt_history_pick(mut b:Bui) needs { std.sys.Fs } {
+    b.tools.history.generation=b.generation
+    b.tools.history.lines=[]
+    b.tools.history.blocks=[]
+    b.tools.history.error=""
+    b.tools.history.same=false
+    b.tools.history.doc=bt_history_read(b,b.tools.history.pick)
+    b.tools.page=0
+    let .Some(doc)=b.tools.history.doc else { return }
+    b.tools.history.same=bt_same_doc(doc,b.s.doc)
+    match b.tools.history.view {
+        "text" => b.tools.history.lines=bt_note_lines(bt_plain_lines(revision_preview_text(doc)))
+        "blocks" => b.tools.history.blocks=bt_past_blocks(doc,b.s.doc)
+        _ => {
+            // Read left to right in time: the earlier text is always the old side.
+            let now=revision_preview_text(doc)
+            let before=bt_history_before(b.tools.history)
+            let old=if before {
+                if bt_history_read(b,b.tools.history.pick+1) is .Some(prior) { revision_preview_text(prior) } else { "" }
+            } else { "" }
+            let diff=if before { pg_diff_compute(old,now) } else { pg_diff_compute(now,revision_preview_text(b.s.doc)) }
+            b.tools.history.error=diff.error.clone()
+            b.tools.history.added=diff.added
+            b.tools.history.removed=diff.removed
+            b.tools.history.lines=bt_note_lines(bt_diff_lines(diff))
+        }
+    }
+}
+/// The oldest version has none before it to compare with.
+priv fn bt_history_before(h:BtHistory)->bool { h.before && h.pick+1<h.versions.len() }
+/// Folding and preview state are not part of a version's content.
+priv fn bt_same_doc(a:Document,b:Document)->bool {
+    same_blocks(a.blocks,b.blocks) && a.metadata==b.metadata && a.source_name==b.source_name
+}
+priv fn bt_find_block(block:Block,index:u64,doc:Document)->Option<u64> {
+    if block.uid is .Some(id) {
+        for i in 0..doc.blocks.len() { if doc.blocks[i].uid is .Some(other) && other==id { return .Some(i) } }
+    }
+    if index<doc.blocks.len() && same_block(block,doc.blocks[index]) { return .Some(index) }
+    for i in 0..doc.blocks.len() { if same_block(block,doc.blocks[i]) { return .Some(i) } }
+    // Without IDs, a block in the same place and language is the best match.
+    if block.uid.is_none() && index<doc.blocks.len() && doc.blocks[index].uid.is_none() && doc.blocks[index].lang==block.lang { return .Some(index) }
+    .None
+}
+priv fn bt_past_blocks(old:Document,now:Document)->Vec<BtPast> {
+    let out:Vec<BtPast> = []
+    for i in 0..old.blocks.len() {
+        let title=revision_block_title(old.blocks[i])
+        if bt_find_block(old.blocks[i],i,now) is .Some(at) { out.push(BtPast {title,at,state:if same_block(old.blocks[i],now.blocks[at]) { 0 } else { 1 }}) }
+        else { out.push(BtPast {title,at:std.num.min(i,now.blocks.len()),state:2}) }
+    }
+    move out
+}
+/// The open note with a version's content. The note keeps its own identity.
+priv fn bt_restored(now:Document,old:Document)->Document {
+    let next=now.clone()
+    next.blocks=old.blocks.clone()
+    next.metadata=old.metadata.clone()
+    next.source_name=old.source_name.clone()
+    move next
+}
+/// One earlier block, put back over its current self or beside the others.
+priv fn bt_restored_block(now:Document,old:Document,i:u64)->Option<Document> {
+    if i>=old.blocks.len() { return .None }
+    let next=now.clone()
+    let block=old.blocks[i].clone()
+    if bt_find_block(block,i,now) is .Some(at) { next.blocks[at]=move block }
+    else { next.blocks.insert(std.num.min(i,now.blocks.len()),move block) ?? return .None }
+    .Some(move next)
+}
+
+priv fn bt_history_on(mut b:Bui,m:BMsg) needs { std.sys.Fs,Mac } {
+    // The note can change under the panel, from an agent or another window.
+    let moved=b.tools.history.name!=b.name || b.tools.history.generation!=b.generation
+    match m.op {
+        "tools-history-refresh" => {
+            if b.panel!="history" { return }
+            // Stay on the same version even if newer ones have been added.
+            let id=if b.tools.history.pick<b.tools.history.versions.len() { b.tools.history.versions[b.tools.history.pick].id } else { 0 }
+            bt_history_load(mut b,0)
+            for i in 0..b.tools.history.versions.len() { if b.tools.history.versions[i].id==id && i>0 { b.tools.history.pick=i; bt_history_pick(mut b); break } }
+        }
+        "tools-history-pick" => { b.tools.history.pick=m.i; bt_history_pick(mut b) }
+        "tools-history-view" => { b.tools.history.view=m.text.clone(); bt_history_pick(mut b) }
+        "tools-history-against" => { b.tools.history.before=m.i==1; bt_history_pick(mut b) }
+        "tools-history-restore" | "tools-history-block" => {
+            if moved { b.pending.push(bt_msg("tools-history-refresh",0)); b.tools.said="The note changed. Check this version again"; return }
+            let next:Option<Document> = if b.tools.history.doc is .Some(old) {
+                if m.op=="tools-history-block" { bt_restored_block(b.s.doc,old,m.i) } else { .Some(bt_restored(b.s.doc,old)) }
+            } else { .None }
+            let .Some(doc)=next else { return }
+            if bt_restore(mut b,doc) {
+                b.tools.said=if m.op=="tools-history-block" { "Block restored" } else { "Version restored" }
+                b.pending.push(bt_say("notice","${b.tools.said}. Undo brings the note back."))
+            }
+        }
+        "tools-history-save" => {
+            let loaded=revision_load_meta(b.base,b.name)
+            if !loaded.ok { b.tools.said="The version list for this note can’t be read"; return }
+            let meta=if loaded.present { loaded.meta.clone() } else { RevisionMeta {name:b.name.clone()} }
+            let done=revision_capture(mut meta,b.base,b.name,b.s.doc,false,revision_now_ns())
+            bt_history_load(mut b,0)
+            b.tools.said=if !done.ok { done.error.clone() } else if done.created { "Version saved" } else { "Nothing has changed since the last version" }
+        }
+        "tools-history-keep" => {
+            let loaded=revision_load_meta(b.base,b.name)
+            if !loaded.ok { b.tools.said="The version list for this note can’t be read"; return }
+            let meta=if loaded.present { loaded.meta.clone() } else { RevisionMeta {name:b.name.clone()} }
+            meta.enabled=!meta.enabled
+            if !revision_write_meta(b.base,b.name,meta) { b.tools.said="Could not change this setting"; return }
+            b.s.revision_base=b.base.clone()
+            b.s.revision_name=b.name.clone()
+            b.s.revision_enabled=meta.enabled
+            if meta.enabled {
+                let done=revision_capture(mut meta,b.base,b.name,b.s.doc,true,revision_now_ns())
+                if done.ok { let _=revision_save_undo(b.base,b.name,b.s.doc,b.s.history) }
+            }
+            bt_history_load(mut b,0)
+        }
+        _ => {}
+    }
+}
+
+priv fn bt_history(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let h=b.tools.history
+    bt_head(mut v,"History",b.name,b.tools.said,t) { mut v =>
+        if h.able && h.trouble.is_empty() {
+            bt_chip(mut v,"keep",if h.keep { "Automatic versions on" } else { "Automatic versions off" },h.keep,bt_msg("tools-history-keep",0),t)
+            bui_button(mut v,"save","Save version",bt_msg("tools-history-save",0),t,h.versions.is_empty())
+        }
+    }
+    if !h.able { bt_empty(mut v,"Versions are kept for library notes only","",t); return }
+    if !h.trouble.is_empty() { bt_empty(mut v,h.trouble,"The note itself is not affected.",t); return }
+    if h.versions.is_empty() { bt_empty(mut v,"No versions yet","Save one now, or turn on automatic versions for this note.",t); return }
+    bt_split(b,mut v,"history",b.width<700.0,bt_side(b))
+}
+priv fn bt_history_list(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let h=b.tools.history
+    v.scroll("versions",ui.Box {w:.Fill,h:.Fill,gap:1.0,pad:ui.Insets.xy(10.0,10.0)}) { mut v =>
+        for i in 0..h.versions.len() {
+            let e=h.versions[i]
+            bt_item(mut v,"version-${e.id}",e.when,e.detail,i==h.pick,bt_msg("tools-history-pick",i),t)
+        }
+    }
+}
+priv fn bt_history_detail(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let h=b.tools.history
+        bt_bar(mut v,"bar") { mut v =>
+            bt_chip(mut v,"changes","Changes",h.view=="changes",bt_say("tools-history-view","changes"),t)
+            bt_chip(mut v,"text","Full text",h.view=="text",bt_say("tools-history-view","text"),t)
+            bt_chip(mut v,"blocks","Blocks",h.view=="blocks",bt_say("tools-history-view","blocks"),t)
+            v.spacer("space",.Fill,.Fixed {pt:1.0})
+            if h.doc.is_some() && !h.same { bui_button(mut v,"restore","Restore version",bt_msg("tools-history-restore",0),t,true) }
+        }
+        bt_rule(mut v,"bar-rule",false,t)
+        if h.doc.is_none() { bt_empty(mut v,"This version can’t be read","Its file is missing or damaged. Other versions are not affected.",t); return }
+        if h.generation!=b.generation || h.name!=b.name {
+            v.col("stale",ui.Box {w:.Fill,h:.Fill,gap:10.0,align:.Center,justify:.Center}) { mut v =>
+                let st=v.style(ui.Style {font:ui.Font.aligned(13.0,0u8,.Center),color:.Some(t.muted)})
+                v.text_box("text","The note changed.",.Fill,.Hug,st)
+                bui_button(mut v,"refresh","Refresh",bt_msg("tools-history-refresh",0),t,true)
+            }
+            return
+        }
+        match h.view {
+            "text" => bt_lines(mut v,"text",h.lines,b.tools.page,false,t)
+            "blocks" => bt_history_blocks(b,mut v)
+            _ => bt_history_changes(b,mut v)
+        }
+}
+priv fn bt_history_changes(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let h=b.tools.history
+    v.row("against",ui.Box {w:.Fill,h:.Fixed {pt:40.0},gap:2.0,align:.Center,pad:ui.Insets.xy(16.0,0.0)}) { mut v =>
+        if h.pick+1<h.versions.len() {
+            bt_chip(mut v,"now","Since this version",!h.before,bt_msg("tools-history-against",0),t)
+            bt_chip(mut v,"before","In this version",h.before,bt_msg("tools-history-against",1),t)
+        } else { bt_text(mut v,"now","Since this version",.Hug,18.0,12.0,0,t.muted) }
+        let about=if h.lines.is_empty() { "" } else { bt_change_text(h.added,h.removed) }
+        let st=v.style(ui.Style {font:ui.Font.aligned(12.0,0u8,.Right),color:.Some(t.muted)})
+        v.text_box("about",about,.Fill,.Fixed {pt:18.0},st)
+    }
+    bt_rule(mut v,"against-rule",false,t)
+    if !h.error.is_empty() { bt_empty(mut v,"These can’t be compared",h.error,t) }
+    else if h.lines.is_empty() {
+        bt_empty(mut v,if bt_history_before(h) { "The text is the same as the version before" } else if h.same { "This version matches the note" } else { "The text matches the note" },"",t)
+    } else { bt_lines(mut v,"changes",h.lines,b.tools.page,true,t) }
+}
+priv fn bt_history_blocks(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let h=b.tools.history
+    let (from,to)=bt_window(h.blocks.len(),b.tools.page)
+    v.scroll("blocks-$from",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(16.0,8.0)}) { mut v =>
+        for i in from..to {
+            let p=h.blocks[i]
+            v.row_ix(i,ui.Box {w:.Fill,h:.Fixed {pt:40.0},gap:12.0,align:.Center}) { mut v =>
+                bt_text(mut v,"title","${i+1}. ${bt_line(p.title)}",.Fill,18.0,13.0,0,if p.state==0 { t.muted } else { t.text })
+                bt_text(mut v,"state",match p.state { 0u8 => "Unchanged", 1 => "Changed since", _ => "Not in the note" },.Hug,18.0,12.0,0,t.muted)
+                if p.state!=0 { bui_button(mut v,"restore",if p.state==1 { "Restore over block ${p.at+1}" } else { "Add back" },bt_msg("tools-history-block",i),t,false) }
+            }
+        }
+    }
+    bt_pager(mut v,h.blocks.len(),b.tools.page,t)
+}

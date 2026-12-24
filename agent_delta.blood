@@ -1,0 +1,335 @@
+namespace scratch
+
+// A proposal keeps only what it touches: the blocks it changes, their
+// neighbours and where new or moved blocks belong. Merging that delta into the
+// live buffer leaves every other block alone. Any doubt about a touched block
+// or its position becomes a conflict, and one conflict holds the whole change.
+
+const AG_DELTA_EDITS:u64 = 20000
+
+@derive(std.Json)
+priv struct AgEdit {
+    id:str
+    index:u64 = 0          // Position when proposed, for labels only.
+    prev:str = ""          // Direct neighbours when proposed.
+    next:str = ""
+    moved:bool = false
+    joined:bool = false    // Removed because its text joined the block above.
+    before:Option<Block> = .None
+    after:Option<Block> = .None
+}
+// Blocks to place, in order, between two blocks that stay where they are.
+// An empty neighbour is the edge of the buffer.
+@derive(std.Json)
+priv struct AgRun {
+    prev:str = ""
+    next:str = ""
+    ids:Vec<str>
+}
+@derive(std.Json)
+priv struct AgDelta {
+    edits:Vec<AgEdit> = []
+    runs:Vec<AgRun> = []
+}
+priv struct AgConflict {
+    edit:u64
+    reason:str
+    live:Option<u64> = .None
+}
+priv struct AgMerge {
+    ok:bool = false
+    doc:Document
+    conflicts:Vec<AgConflict> = []
+}
+@derive(Copy)
+priv struct AgCounts {
+    added:u64 = 0
+    edited:u64 = 0
+    removed:u64 = 0
+    moved:u64 = 0
+}
+
+priv fn ag_uid(b:Block)->str { b.uid.clone() ?? "" }
+
+/// Both documents must carry stable IDs. Common ends are skipped first, so a
+/// small change in a large buffer stays cheap.
+priv fn ag_delta(before:Document,after:Document)->AgDelta {
+    let n=before.blocks.len()
+    let m=after.blocks.len()
+    let first=0u64
+    while first<n && first<m && ag_equal(before.blocks[first],after.blocks[first]) { first+=1 }
+    let tail=0u64
+    while tail<n-first && tail<m-first && ag_equal(before.blocks[n-1-tail],after.blocks[m-1-tail]) { tail+=1 }
+    let out=AgDelta {}
+    if first==n-tail && first==m-tail { return move out }
+    let place:Map<str,u64> = Map.new()
+    for i in first..n-tail { place.insert(ag_uid(before.blocks[i]),i-first) }
+    let kept:Vec<bool> = Vec.filled(n-tail-first,false)
+    let origin:Vec<u64> = Vec.with_capacity(m-tail-first)
+    for j in first..m-tail {
+        let i=place.lookup(ag_uid(after.blocks[j])) ?? AG_REVIEW_NONE
+        if i!=AG_REVIEW_NONE { kept[i]=true }
+        origin.push(i)
+    }
+    let moved=agr_moved_after(origin)
+    let rewritten:Set<str> = Set.new()
+    let prev=if first==0 { "" } else { ag_uid(before.blocks[first-1]) }
+    let run:Vec<str> = []
+    for k in 0..origin.len() {
+        let new=after.blocks[first+k]
+        let id=ag_uid(new)
+        if origin[k]==AG_REVIEW_NONE {
+            out.edits.push(AgEdit {id:id.clone(),index:first+k,after:.Some(new.clone())})
+            run.push(move id)
+            continue
+        }
+        let i=first+origin[k]
+        let old=before.blocks[i]
+        let changed=!ag_equal(old,new)
+        if old.text!=new.text { let _=rewritten.insert(id.clone()) }
+        if changed || moved[k] {
+            out.edits.push(AgEdit {
+                id:id.clone(),index:i,moved:moved[k],
+                prev:if i==0 { "" } else { ag_uid(before.blocks[i-1]) },
+                next:if i+1==n { "" } else { ag_uid(before.blocks[i+1]) },
+                before:if changed { .Some(old.clone()) } else { .None },
+                after:if changed { .Some(new.clone()) } else { .None }
+            })
+        }
+        if moved[k] { run.push(move id); continue }
+        if !run.is_empty() {
+            out.runs.push(AgRun {prev:prev.clone(),next:id.clone(),ids:std.mem.replace(mut run,[])})
+        }
+        prev=move id
+    }
+    if !run.is_empty() {
+        out.runs.push(AgRun {prev,next:if tail==0 { "" } else { ag_uid(before.blocks[n-tail]) },ids:move run})
+    }
+    // A run of removals directly below a rewritten block is a merge.
+    let joined=false
+    for k in 0..kept.len() {
+        let old=before.blocks[first+k]
+        if kept[k] { joined=rewritten.contains(ag_uid(old)); continue }
+        out.edits.push(AgEdit {
+            id:ag_uid(old),index:first+k,joined,
+            prev:if first+k==0 { "" } else { ag_uid(before.blocks[first+k-1]) },
+            next:if first+k+1==n { "" } else { ag_uid(before.blocks[first+k+1]) },
+            before:.Some(old.clone())
+        })
+    }
+    move out
+}
+
+priv fn ag_counts(d:AgDelta)->AgCounts {
+    let c=AgCounts {}
+    for e in d.edits {
+        if e.moved { c.moved+=1 }
+        if e.before.is_none() && e.after.is_some() { c.added+=1 }
+        else if e.before.is_some() && e.after.is_none() { c.removed+=1 }
+        else if e.before.is_some() { c.edited+=1 }
+    }
+    c
+}
+priv fn ag_counts_total(c:AgCounts)->u64 { c.added+c.edited+c.removed+c.moved }
+
+priv fn ag_delta_size(d:AgDelta)->u64 {
+    let total=64u64
+    for e in d.edits {
+        total+=96+e.id.len()+e.prev.len()+e.next.len()
+        if e.before is .Some(b) { total+=block_size(b) }
+        if e.after is .Some(b) { total+=block_size(b) }
+    }
+    for r in d.runs {
+        total+=64+r.prev.len()+r.next.len()
+        for id in r.ids { total+=24+id.len() }
+    }
+    total
+}
+
+/// Everything a merge relies on is checked here, so a proposal read back from
+/// disk has the same guarantees as one built in memory.
+priv fn ag_delta_valid(d:AgDelta)->bool {
+    if d.edits.is_empty() || d.edits.len()>AG_DELTA_EDITS || d.runs.len()>d.edits.len() { return false }
+    let seen:Set<str> = Set.new()
+    let placed:Set<str> = Set.new()
+    let removed:Set<str> = Set.new()
+    for e in d.edits {
+        if !tile_leaf_valid(e.id) || !seen.insert(e.id.clone()) { return false }
+        if !ag_edge_ok(e.prev) || !ag_edge_ok(e.next) { return false }
+        if e.before is .Some(b) && !ag_block_ok(b,e.id) { return false }
+        if e.after is .Some(b) && !ag_block_ok(b,e.id) { return false }
+        if e.before.is_none() && e.after.is_none() && !e.moved { return false }
+        if e.moved && e.before.is_some()!=e.after.is_some() { return false }
+        if e.joined && (e.before.is_none() || e.after.is_some()) { return false }
+        if e.moved || e.before.is_none() { let _=placed.insert(e.id.clone()) }
+        else if e.after.is_none() { let _=removed.insert(e.id.clone()) }
+    }
+    let count=0u64
+    let gaps:Set<str> = Set.new()
+    for r in d.runs {
+        if r.ids.is_empty() || (r.prev==r.next && !r.prev.is_empty()) || !gaps.insert(r.prev.clone()) { return false }
+        if !ag_edge_ok(r.prev) || !ag_edge_ok(r.next) { return false }
+        if placed.contains(r.prev) || removed.contains(r.prev) || placed.contains(r.next) || removed.contains(r.next) { return false }
+        let here:Set<str> = Set.new()
+        for id in r.ids {
+            if !placed.contains(id) || !here.insert(id.clone()) { return false }
+            count+=1
+        }
+    }
+    if count!=placed.len() { return false }
+    let once:Set<str> = Set.new()
+    for r in d.runs { for id in r.ids { if !once.insert(id.clone()) { return false } } }
+    true
+}
+priv fn ag_edge_ok(id:str)->bool { id.is_empty() || tile_leaf_valid(id) }
+priv fn ag_block_ok(b:Block,id:str)->bool {
+    if b.uid!=.Some(id.clone()) || !inline_valid(b) { return false }
+    if b.lang=="Image" { if !attach_safe_leaf(b.text) { return false } }
+    else if !known_lang(b.lang) { return false }
+    if b.alias is .Some(name) && !linked_valid_alias(name) { return false }
+    if b.width is .Some(w) && w>100000 { return false }
+    if b.created is .Some(t) && t.len()>64 { return false }
+    if b.origin is .Some(t) && t.len()>4096 { return false }
+    true
+}
+
+/// Merge into the buffer as it is now. A block counts as untouched only when
+/// its text, language and details match what the author read. Folding is a view
+/// setting and never blocks a change.
+priv fn ag_merge(d:AgDelta,live:Document)->AgMerge {
+    let out=AgMerge {doc:Document {blocks:[]}}
+    let at:Map<str,u64> = Map.new()
+    for i in 0..live.blocks.len() {
+        let id=ag_uid(live.blocks[i])
+        if id.is_empty() { continue }
+        if at.contains(id) { out.conflicts.push(AgConflict {edit:AG_REVIEW_NONE,reason:"identity",live:.Some(i)}); return move out }
+        at.insert(move id,i)
+    }
+    let index:Map<str,u64> = Map.new()
+    let lifted:Vec<bool> = Vec.filled(live.blocks.len(),false)
+    let swaps:Vec<u64> = Vec.filled(live.blocks.len(),AG_REVIEW_NONE)
+    for k in 0..d.edits.len() {
+        let e=d.edits[k]
+        index.insert(e.id.clone(),k)
+        let here=at.lookup(e.id)
+        if e.before.is_none() && e.after.is_some() {
+            if here.is_some() { out.conflicts.push(AgConflict {edit:k,reason:"exists",live:here}) }
+            continue
+        }
+        let .Some(i)=here else {
+            // Both sides removed it. Nothing is left to protect.
+            if e.after.is_some() || e.moved { out.conflicts.push(AgConflict {edit:k,reason:"removed"}) }
+            continue
+        }
+        let now=live.blocks[i]
+        if e.before is .Some(old) && !same_block(now,old) {
+            let done=if e.after is .Some(new) { same_block(now,new) } else { false }
+            if !done { out.conflicts.push(AgConflict {edit:k,reason:"edited",live:here}); continue }
+        }
+        if e.moved || e.joined {
+            let above=if i==0 { "" } else { ag_uid(live.blocks[i-1]) }
+            let below=if i+1==live.blocks.len() { "" } else { ag_uid(live.blocks[i+1]) }
+            // An unnamed neighbour is a new block, never the edge.
+            let shifted=above!=e.prev || (i>0 && above.is_empty()) ||
+                (e.moved && (below!=e.next || (i+1<live.blocks.len() && below.is_empty())))
+            if shifted { out.conflicts.push(AgConflict {edit:k,reason:"moved",live:here}); continue }
+        }
+        if e.moved || e.after.is_none() { lifted[i]=true }
+        if e.after.is_some() { swaps[i]=k }
+    }
+    let starts:Map<str,u64> = Map.new()
+    for r in 0..d.runs.len() { starts.insert(d.runs[r].prev.clone(),r) }
+    if out.conflicts.is_empty() {
+        // Placement is safe only while both neighbours are still adjacent.
+        let used=0u64
+        let result:Vec<Block> = Vec.with_capacity(live.blocks.len()+d.edits.len())
+        let waiting=starts.lookup("")
+        let last=""
+        for i in 0..=live.blocks.len() {
+            let end=i==live.blocks.len()
+            if !end && lifted[i] { continue }
+            let id=if end { "" } else { ag_uid(live.blocks[i]) }
+            if waiting is .Some(r) {
+                let run=d.runs[r]
+                if run.next!=id || (!end && id.is_empty()) {
+                    out.conflicts.push(AgConflict {edit:index.lookup(run.ids[0]) ?? AG_REVIEW_NONE,reason:"position",live:if end { .None } else { .Some(i) }})
+                    return move out
+                }
+                used+=1
+                for key in run.ids {
+                    let e=d.edits[index.lookup(key) ?? 0]
+                    result.push(if at.lookup(key) is .Some(j) { ag_swap(live.blocks[j],e) } else { e.after.clone() ?? Block {lang:"Text",text:""} })
+                }
+            }
+            if end { break }
+            result.push(if swaps[i]==AG_REVIEW_NONE { live.blocks[i].clone() } else { ag_swap(live.blocks[i],d.edits[swaps[i]]) })
+            last=move id
+            waiting=if last.is_empty() { .None } else { starts.lookup(last) }
+        }
+        if used!=d.runs.len() {
+            // A neighbour is gone, so its position can no longer be known.
+            for r in d.runs {
+                if !r.prev.is_empty() && (at.lookup(r.prev) is .None) {
+                    out.conflicts.push(AgConflict {edit:index.lookup(r.ids[0]) ?? AG_REVIEW_NONE,reason:"position"})
+                }
+            }
+            if out.conflicts.is_empty() { out.conflicts.push(AgConflict {edit:AG_REVIEW_NONE,reason:"identity"}) }
+            return move out
+        }
+        out.doc.blocks=move result
+        ag_check_names(mut out,d,at)
+        if out.doc.blocks.is_empty() { out.conflicts.push(AgConflict {edit:0,reason:"empty"}) }
+    }
+    out.doc.tiles=live.tiles.clone()
+    out.doc.uid=live.uid.clone()
+    out.doc.metadata=live.metadata.clone()
+    out.doc.source_name=live.source_name.clone()
+    out.ok=out.conflicts.is_empty() && valid(out.doc)
+    move out
+}
+priv fn ag_swap(now:Block,e:AgEdit)->Block {
+    let .Some(new)=e.after else { return now.clone() }
+    let out=new.clone()
+    if e.before is .Some(old) && old.folded==new.folded { out.folded=now.folded }
+    if e.before is .Some(old) && old.preview==new.preview { out.preview=now.preview }
+    out
+}
+// Block names are unique within a buffer and formulas refer to them.
+priv fn ag_check_names(mut out:AgMerge,d:AgDelta,at:Map<str,u64>) {
+    let owner:Map<str,str> = Map.new()
+    let taken:Set<str> = Set.new()
+    for b in out.doc.blocks {
+        if b.alias is .Some(name) {
+            if owner.contains(name) { let _=taken.insert(name.clone()) } else { owner.insert(name.clone(),ag_uid(b)) }
+        }
+    }
+    if taken.is_empty() { return }
+    for k in 0..d.edits.len() {
+        if d.edits[k].after is .Some(b) && b.alias is .Some(name) && taken.contains(name) {
+            out.conflicts.push(AgConflict {edit:k,reason:"name",live:at.lookup(d.edits[k].id)})
+        }
+    }
+}
+
+priv fn ag_conflict_text(reason:str)->str {
+    match reason {
+        "removed" => "This block was removed after the proposal."
+        "edited" => "This block was edited after the proposal."
+        "moved" => "The blocks around this one changed after the proposal."
+        "position" => "The place where this block belongs changed after the proposal."
+        "name" => "Another block now uses this block’s name."
+        "exists" => "This block is already in the buffer."
+        "empty" => "Applying this would leave the buffer empty."
+        _ => "This buffer’s blocks can’t be matched to the proposal."
+    }
+}
+
+priv fn ag_counts_text(c:AgCounts,past:bool)->str {
+    let parts:Vec<str> = []
+    if c.added>0 { parts.push("${if past { "added" } else { "add" }} ${c.added} ${agr_plural(c.added,"block","blocks")}") }
+    if c.edited>0 { parts.push("${if past { "edited" } else { "edit" }} ${c.edited} ${agr_plural(c.edited,"block","blocks")}") }
+    if c.removed>0 { parts.push("${if past { "removed" } else { "remove" }} ${c.removed} ${agr_plural(c.removed,"block","blocks")}") }
+    if c.moved>0 { parts.push("${if past { "moved" } else { "move" }} ${c.moved} ${agr_plural(c.moved,"block","blocks")}") }
+    if parts.is_empty() { return "no changes" }
+    std.text.join(parts,", ")
+}

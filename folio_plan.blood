@@ -1,0 +1,454 @@
+namespace scratch
+
+// ::solve and ::scenario. Both compare the page as it is with the page after a
+// set of ::let edits. Planning is pure. Nothing changes until the caller applies
+// every edit in `changes` together.
+
+const FPL_MAX_BODY:u64 = 128
+const FPL_MAX_VARS:u64 = 4
+const FPL_MAX_NEEDS:u64 = 16
+const FPL_MAX_GOALS:u64 = 4
+const FPL_MAX_SETS:u64 = 32
+const FPL_MAX_SHOWN:u64 = 16
+const FPL_MAX_DOMAIN:u64 = 10000
+
+@derive(std.Json)
+priv struct FolioPlanRow {
+    kind:str // value, check, goal or compare
+    label:str
+    before:str = "" // Empty when the page has no answer yet.
+    after:str = ""
+}
+
+@derive(std.Json)
+priv struct FolioPlan {
+    kind:str = "" // solve or scenario
+    name:str = ""
+    title:str = ""
+    line:u64 = 0
+    end:u64 = 0 // One-based ::end line, 0 when it is missing.
+    summary:str = ""
+    error:str = ""
+    error_line:u64 = 0
+    rows:Vec<FolioPlanRow> = []
+    changes:Vec<FolioAction> = []
+    combinations:u64 = 0
+    checked:u64 = 0
+    ties:u64 = 0
+    work:u64 = 0
+}
+
+priv struct FplShown { label:str, expr:str, line:u64 }
+priv struct FplSet { def:u64, cell:FeCell, line:u64 }
+
+priv struct FplBody {
+    vars:Vec<(u64,Vec<FeCell>)> = []
+    sets:Vec<FplSet> = []
+    needs:Vec<FplGoal> = []
+    goals:Vec<FplGoal> = []
+    shown:Vec<FplShown> = []
+}
+
+/// The one-based ::end line for an opener, or 0. Another directive, or the end
+/// of the note, leaves the plan open so it can't swallow the rest of the page.
+priv fn folio_plan_end(lines:Vec<str>,row:u64)->u64 {
+    let i=row
+    while i<lines.len() && i<=row+FPL_MAX_BODY {
+        let text=lines[i].trim()
+        if text=="::end" { return i+1 }
+        if text.starts_with("::") { return 0 }
+        i+=1
+    }
+    0
+}
+
+/// Work out the plan opened on one-based line `row`. On any problem `error` is
+/// set and `changes` is empty.
+priv fn folio_plan(doc:Document,scope:FolioScope,row:u64)->FolioPlan {
+    let plan=FolioPlan {line:row,error_line:row}
+    let problem=""
+    try { fpl_plan(doc,scope,mut plan)? } catch {
+        FeFail {text,..} => { problem=if text.is_empty() { "A value it reads needs an answer." } else { text.clone() } }
+    }
+    if problem.is_empty() { plan.error_line=0 } else {
+        plan.error=move problem
+        plan.summary=""
+        plan.changes.clear()
+    }
+    plan
+}
+
+/// The block's text after every change, or .None if any line has moved on.
+priv fn folio_plan_text(doc:Document,plan:FolioPlan)->Option<str> {
+    if plan.changes.is_empty() || !plan.error.is_empty() { return .None }
+    let at=plan.changes[0].block
+    if at>=doc.blocks.len() { return .None }
+    let trial=Document {blocks:[doc.blocks[at].clone()]}
+    for a in plan.changes {
+        if a.block!=at { return .None }
+        let next=folio_replacement(trial,FolioAction {block:0,..a.clone()}) ?? return .None
+        trial.blocks[0].text=move next
+    }
+    .Some(trial.blocks[0].text.clone())
+}
+
+priv fn fpl_raw(c:FeCell)->str {
+    if c is .Text {value} { std.json.encode(value) } else { fe_cell_text(c) }
+}
+
+/// The definition a plan may change.
+priv fn fpl_target(scope:FolioScope,name:str)->u64 fails { FeFail } {
+    let .Some(at)=scope.names.lookup(name) else {
+        for d in scope.defs { if d.name==name { fail fe_error("‘$name’ has a problem: ${d.error}.") } }
+        fail fe_error("There’s no value named ‘$name’ to change. Add it with ::let.")
+    }
+    let def=scope.defs[at]
+    if def.kind!=5 && fc_holds(def)==0 { fail fe_error("‘$name’ is a calculation. Change a value it reads instead.") }
+    at
+}
+
+priv fn fpl_edit(scope:FolioScope,at:u64,c:FeCell)->str fails { FeFail } {
+    let def=scope.defs[at]
+    let (after,problem)=fc_set(scope.lines[def.line-1],def,fpl_raw(c))
+    if !problem.is_empty() { fail fe_error("$problem.") }
+    after
+}
+
+priv fn fpl_literal(s:str,from:u64)->(FeCell,u64) fails { FeFail } {
+    let lit=fp_literal(s,from)
+    if lit.kind==0 { fail fe_error("Expected a number, text in quotes, true or false in ‘$s’.") }
+    let raw=s[from..lit.end].clone()
+    if lit.kind==2 { return (FeCell.Text {value:fp_unquote(raw)},lit.end) }
+    if lit.kind==3 { return (FeCell.Flag {value:raw=="true"},lit.end) }
+    let .Some(value)=fe_dec_parse(raw) else { fail fe_error("‘$raw’ is too large.") }
+    (FeCell.Num {value:move value},lit.end)
+}
+
+priv fn fpl_bound(c:FeCell)->FplNum fails { FeFail } {
+    if c is .Num {value} { if fpl_small(value) is .Some(n) { return n } }
+    fail fe_error("A range needs numbers of up to 15 digits, such as 4..60 or 0.5..2 step 0.25.")
+}
+
+priv fn fpl_range(low:FplNum,high:FplNum,step:FplNum)->Vec<FeCell> fails { FeFail } {
+    let e=std.num.min(low.e,std.num.min(high.e,step.e))
+    let .Some(a)=fpl_scale(low.m,low.e-e) else { fail fe_error("This range has too many digits.") }
+    let .Some(b)=fpl_scale(high.m,high.e-e) else { fail fe_error("This range has too many digits.") }
+    let .Some(by)=fpl_scale(step.m,step.e-e) else { fail fe_error("This range has too many digits.") }
+    if by<=0 { fail fe_error("The step needs to be more than zero.") }
+    if a>b { fail fe_error("The range starts after it ends.") }
+    let count=((b-a)/by).to_u64()+1
+    if count>FPL_MAX_DOMAIN { fail fe_error("This range has $count values. The limit is $FPL_MAX_DOMAIN. Add a larger step.") }
+    let out:Vec<FeCell>=[]
+    for k in 0..count { out.push(FeCell.Num {value:fpl_dec(FplNum {m:a+k.to_i64()*by,e:e})}) }
+    out
+}
+
+priv fn fpl_unique(cells:Vec<FeCell>)->Vec<FeCell> {
+    let seen=Set.new<str>()
+    let out:Vec<FeCell>=[]
+    for c in cells { if seen.insert("${fe_cell_type(c)}${fe_cell_text(c)}") { out.push(c.clone()) } }
+    out
+}
+
+/// Values to try, in order: a range, a list, a column, or the declared choices.
+priv fn fpl_domain(doc:Document,scope:FolioScope,at:u64,text:str)->Vec<FeCell> fails { FeFail } {
+    let def=scope.defs[at]
+    let column=text.clone()
+    let out:Vec<FeCell>=[]
+    if text.is_empty() {
+        if def.kind==4 { out=fpl_range(FplNum {m:def.low},FplNum {m:def.high},FplNum {m:1})? }
+        else if def.kind==1 || def.kind==2 { for o in def.options { let (c,_)=fpl_literal(o.raw,0)?; out.push(move c) } }
+        else if def.kind==3 { column=def.from.clone() }
+        else { fail fe_error("Say which values to try, such as vary ${def.name} from 4..60.") }
+    } else if fp_literal(text,0).kind!=0 {
+        let (first,end)=fpl_literal(text,0)?
+        let i=fp_skip(text,end)
+        if text[i..].starts_with("..") {
+            let (last,stop)=fpl_literal(text,fp_skip(text,i+2))?
+            i=fp_skip(text,stop)
+            let step=FplNum {m:1}
+            if i<text.len() {
+                let word=fp_name(text,i)
+                if text[i..word]!="step" { fail fe_error("Unexpected ‘${text[i..]}’ after the range. Use step to skip values.") }
+                let (by,close)=fpl_literal(text,fp_skip(text,word))?
+                if fp_skip(text,close)<text.len() { fail fe_error("Unexpected text after the step.") }
+                step=fpl_bound(by)?
+            }
+            out=fpl_range(fpl_bound(first)?,fpl_bound(last)?,step)?
+            // The ends and the first step settle every value between them.
+            let _=fpl_edit(scope,at,out[0])?
+            let _=fpl_edit(scope,at,out[std.num.min(1u64,out.len()-1)])?
+            let _=fpl_edit(scope,at,out[out.len()-1])?
+            return out
+        }
+        out.push(move first)
+        while i<text.len() {
+            if text.byte(i)!=',' { fail fe_error("Separate the values to try with commas.") }
+            let (next,close)=fpl_literal(text,fp_skip(text,i+1))?
+            if out.len()>=FPL_MAX_DOMAIN { fail fe_error("Too many values to try (limit $FPL_MAX_DOMAIN).") }
+            out.push(move next)
+            i=fp_skip(text,close)
+        }
+    }
+    if out.is_empty() {
+        let st=FeState {index:scope.index}
+        let v=fe_eval(mut st,doc,scope.bindings,fe_parse(column)?)?
+        if v.shape!=.Column { fail fe_error("‘$column’ needs to be a range, a list or a column.") }
+        for c in v.cells { if c is .Bad {message} { fail fe_error(message) } }
+        if v.cells.is_empty() { fail fe_error("‘$column’ has no values to try.") }
+        out=v.cells.clone()
+    }
+    out=fpl_unique(out)
+    for c in out { let _=fpl_edit(scope,at,c)? }
+    out
+}
+
+/// `EXPR` or `"Label" = EXPR`.
+priv fn fpl_labelled(text:str,line:u64)->FplShown {
+    if text.starts_with("\"") {
+        let end=fp_string(text,0)
+        let i=fp_skip(text,end)
+        if end>0 && i<text.len() && text.byte(i)=='=' && !text[i..].starts_with("==") {
+            return FplShown {label:fp_clean(fp_unquote(text[0..end].clone())),expr:text[i+1..].trim().clone(),line}
+        }
+    }
+    FplShown {label:fp_clean(text),expr:text.clone(),line}
+}
+
+priv fn fpl_twice(name:str)->FeFail { fe_error("‘$name’ is changed twice in this plan.") }
+
+priv fn fpl_body(doc:Document,scope:FolioScope,mut plan:FolioPlan)->FplBody fails { FeFail } {
+    let out=FplBody {}
+    let solve=plan.kind=="solve"
+    let st=FeState {index:scope.index}
+    for i in plan.line..plan.end-1 {
+        let text=scope.lines[i].trim().clone()
+        if text.is_empty() { continue }
+        plan.error_line=i+1
+        let end=fp_name(text,0)
+        let word=text[0..end].clone()
+        let next=fp_skip(text,end)
+        let rest=text[next..].clone()
+        if end>0 && rest.starts_with("=") && !rest.starts_with("==") {
+            if solve { fail fe_error("A solve finds its values. Use vary $word from …, or put this line in a scenario.") }
+            let at=fpl_target(scope,word)?
+            for s in out.sets { if s.def==at { fail fpl_twice(word) } }
+            if out.sets.len()>=FPL_MAX_SETS { fail fe_error("Too many changes (limit $FPL_MAX_SETS).") }
+            st.steps=0
+            let v=fe_eval(mut st,doc,scope.bindings,fe_parse(rest[1..].trim())?)?
+            if v.shape!=.Scalar { fail fe_error("‘$word’ needs a single value.") }
+            if fpl_raw(v.cells[0]).len()>4096 { fail fe_error("The value for ‘$word’ is too long.") }
+            let _=fpl_edit(scope,at,v.cells[0])?
+            out.sets.push(FplSet {def:at,cell:v.cells[0].clone(),line:i+1})
+            continue
+        }
+        if (word=="require" || word=="compare" || solve && (word=="maximize" || word=="minimize")) && rest.is_empty() {
+            fail fe_error("Expected a calculation after $word.")
+        }
+        if word=="require" {
+            if out.needs.len()>=FPL_MAX_NEEDS { fail fe_error("Too many requirements (limit $FPL_MAX_NEEDS).") }
+            out.needs.push(FplGoal {expr:rest,line:i+1})
+        } else if word=="compare" {
+            if out.shown.len()>=FPL_MAX_SHOWN { fail fe_error("Too many comparisons (limit $FPL_MAX_SHOWN).") }
+            out.shown.push(fpl_labelled(rest,i+1))
+        } else if solve && (word=="maximize" || word=="minimize") {
+            if out.goals.len()>=FPL_MAX_GOALS { fail fe_error("Too many goals (limit $FPL_MAX_GOALS).") }
+            out.goals.push(FplGoal {expr:rest,least:word=="minimize",line:i+1})
+        } else if solve && word=="vary" {
+            let stop=fp_name(rest,0)
+            if stop==0 { fail fe_error("Expected a name after vary, such as vary seconds from 4..60.") }
+            let name=rest[0..stop].clone()
+            let tail=rest[stop..].trim().clone()
+            if !tail.is_empty() {
+                let from=fp_name(tail,0)
+                if tail[0..from]!="from" { fail fe_error("Expected from after $name, such as vary $name from 4..60.") }
+                tail=tail[from..].trim().clone()
+                if tail.is_empty() { fail fe_error("Expected values after from, such as 4..60.") }
+            }
+            let at=fpl_target(scope,name)?
+            for v in out.vars { if v.0==at { fail fpl_twice(name) } }
+            if out.vars.len()>=FPL_MAX_VARS { fail fe_error("Too many values to vary (limit $FPL_MAX_VARS).") }
+            out.vars.push((at,fpl_domain(doc,scope,at,tail)?))
+        } else {
+            fail fe_error(if solve { "Expected vary, require, maximize, minimize or compare." } else { "Expected name = value, require or compare." })
+        }
+    }
+    plan.error_line=plan.line
+    out
+}
+
+/// Another plan with this name, outside code fences.
+priv fn fpl_named_twice(scope:FolioScope,plan:FolioPlan)->bool {
+    let fence=MdFence {}
+    for i in 0..scope.lines.len() {
+        if md_fence_line(scope.lines[i],mut fence) || fence.ch!=0 || i+1==plan.line { continue }
+        let word=fp_word(scope.lines[i])
+        if word!="solve" && word!="scenario" { continue }
+        let from=fp_skip(scope.lines[i],word.len()+2)
+        if scope.lines[i][from..fp_name(scope.lines[i],from)]==plan.name { return true }
+    }
+    false
+}
+
+priv fn fpl_plan(doc:Document,scope:FolioScope,mut plan:FolioPlan) fails { FeFail } {
+    if plan.line==0 || plan.line>scope.lines.len() { fail fe_error("This plan is no longer on the page.") }
+    let line=scope.lines[plan.line-1].trim().clone()
+    let word=fp_word(line)
+    if word!="solve" && word!="scenario" { fail fe_error("Expected ::solve or ::scenario.") }
+    plan.kind=word.clone()
+    plan.end=folio_plan_end(scope.lines,plan.line)
+    let i=fp_skip(line,2+word.len())
+    let end=fp_name(line,i)
+    if end==i { fail fe_error("Expected a name after ::$word.") }
+    plan.name=line[i..end].clone()
+    plan.title=plan.name.clone()
+    i=fp_skip(line,end)
+    if i<line.len() {
+        let close=fp_string(line,i)
+        if close!=line.len() { fail fe_error("Expected a title in quotes, or nothing, after ‘${plan.name}’.") }
+        let title=fp_clean(fp_unquote(line[i..close].clone()))
+        if !title.is_empty() { plan.title=title }
+    }
+    if plan.end==0 { fail fe_error("Finish this plan with ::end within $FPL_MAX_BODY lines, before any other directive.") }
+    if fpl_named_twice(scope,plan) { fail fe_error("More than one plan is named ‘${plan.name}’.") }
+    let body=fpl_body(doc,scope,mut plan)?
+    if plan.kind=="solve" { return fpl_solve(doc,scope,body,mut plan)? }
+    if body.sets.is_empty() { fail fe_error("Add a change, such as seconds = 24.") }
+    fpl_finish(doc,scope,body,body.sets,mut plan)?
+}
+
+priv fn fpl_solve(doc:Document,scope:FolioScope,body:FplBody,mut plan:FolioPlan) fails { FeFail } {
+    if body.vars.is_empty() { fail fe_error("Add a value to vary, such as vary seconds from 4..60.") }
+    if body.goals.is_empty() { fail fe_error("Add a goal with maximize or minimize.") }
+    let s=FplSearch {st:FeState {index:scope.index},names:Map.new<str,u64>()}
+    let total:u64=1
+    for (at,cells) in body.vars {
+        total=total*cells.len()
+        if total>FPL_MAX_COMBOS { fail fe_error("This search has more than $FPL_MAX_COMBOS combinations. Narrow a range or add a larger step.") }
+        s.vars.push(FplVar {name:scope.defs[at].name.clone(),cells:cells.clone()})
+    }
+    plan.combinations=total
+    s.needs=body.needs.clone()
+    s.goals=body.goals.clone()
+    let failed:Option<FeFail>=.None
+    try { fpl_search(mut s,doc,scope.bindings)? } catch { FeFail {kind,text,placed} => { failed=.Some(FeFail {kind:kind.clone(),text:text.clone(),placed}) } }
+    plan.work=s.work
+    plan.checked=s.checked
+    if failed is .Some(f) {
+        if s.line>0 { plan.error_line=s.line }
+        if f.kind=="limit" || s.pick.len()<s.vars.len() { fail f.clone() }
+        // Ask the page evaluator, which names the definition at fault.
+        let trial=scope.bindings.clone()
+        let where=""
+        for v in 0..s.vars.len() {
+            let raw=fpl_raw(s.vars[v].cells[s.pick[v]])
+            fpl_bind(mut trial,s.vars[v].name,raw)
+            if !where.is_empty() { where.push(", ") }
+            where.push("${s.vars[v].name} = ${fp_clean(raw)}")
+        }
+        let v=folio_eval(doc,scope.index,trial,s.expr)
+        let why=if (v.kind=="error" || v.kind=="missing") && !v.text.is_empty() { v.text.clone() } else { f.text.clone() }
+        fail fe_error("Stopped at $where. $why")
+    }
+    if s.score.is_empty() {
+        let why=""
+        for r in 0..s.needs.len() {
+            if why.is_empty() && s.tried[r]>0 && s.passed[r]==0 { why=" None got past ‘${s.needs[r].expr}’."; plan.error_line=s.needs[r].line }
+        }
+        fail fe_error("No combination meets every requirement.$why")
+    }
+    let sets:Vec<FplSet>=[]
+    for v in 0..body.vars.len() {
+        sets.push(FplSet {def:body.vars[v].0,cell:s.vars[v].cells[s.best[v]].clone(),line:plan.line})
+    }
+    plan.ties=s.ties
+    fpl_finish(doc,scope,body,sets,mut plan)?
+    // The page must agree with the compiled search before anything is offered.
+    let g:u64=0
+    for r in plan.rows {
+        if r.kind!="goal" { continue }
+        if r.after!=fe_dec_text(s.score[g]) { fail fe_error("The search and the page disagree about ‘${r.label}’.") }
+        g+=1
+    }
+    let noun=if total==1 { "combination" } else { "combinations" }
+    plan.summary.push(" Best of $total $noun.")
+    if s.ties>0 { plan.summary.push(if s.ties==1 { " One other is equally good." } else { " ${s.ties} others are equally good." }) }
+}
+
+priv fn fpl_bind(mut bindings:Vec<FolioBinding>,name:str,raw:str) {
+    for i in 0..bindings.len() { if bindings[i].name==name { bindings[i].expr=raw.clone() } }
+}
+
+priv fn fpl_seen(v:FolioValue)->str { if fp_scalar(v) { fp_clean(v.text) } else { "" } }
+
+/// Compare before and after, then list the edits.
+priv fn fpl_finish(doc:Document,scope:FolioScope,body:FplBody,sets:Vec<FplSet>,mut plan:FolioPlan) fails { FeFail } {
+    let bindings=scope.bindings.clone()
+    for s in sets { fpl_bind(mut bindings,scope.defs[s.def].name,fpl_raw(s.cell)) }
+    let old=FeState {index:scope.index}
+    let new=FeState {index:scope.index}
+    let changed:Vec<str>=[]
+    for s in sets {
+        plan.error_line=s.line
+        let def=scope.defs[s.def]
+        let was=if def.kind==5 { "" } else { fp_clean(fp_unquote(def.expr)) }
+        let now=fp_clean(fe_cell_text(s.cell))
+        plan.rows.push(FolioPlanRow {kind:"value",label:def.name.clone(),before:was.clone(),after:now.clone()})
+        // 24 and 24.0 are the same answer, so leave the author's spelling.
+        if def.kind!=5 {
+            let (c,_)=fpl_literal(def.expr,0)?
+            if fe_cell_type(c)==fe_cell_type(s.cell) && fe_order(c,s.cell)==0 { continue }
+        }
+        let label=if was.is_empty() { "${def.name} = $now" } else { "${def.name} $was → $now" }
+        changed.push(label.clone())
+        plan.changes.push(FolioAction {
+            row:0,kind:"replace",block:scope.index,line:def.line,label:move label,
+            before:scope.lines[def.line-1].clone(),after:fpl_edit(scope,s.def,s.cell)?,detail:plan.title.clone(),
+        })
+    }
+    let broken=""
+    let broken_line:u64=0
+    for n in body.needs {
+        plan.error_line=n.line
+        let v=fe_cached(mut new,doc,scope.index,bindings,n.expr)
+        if v.kind=="error" || v.kind=="missing" { fail fe_error("‘${n.expr}’: ${v.text}") }
+        if v.kind!="bool" { fail fe_error("‘${n.expr}’ must be true or false. Compare two values, such as minutes <= 90.") }
+        if v.text!="true" && broken.is_empty() { broken=n.expr.clone(); broken_line=n.line }
+        plan.rows.push(FolioPlanRow {kind:"check",label:fp_clean(n.expr),before:fpl_seen(fe_cached(mut old,doc,scope.index,scope.bindings,n.expr)),after:v.text.clone()})
+    }
+    let results:Vec<str>=[]
+    for g in body.goals {
+        plan.error_line=g.line
+        let v=fe_cached(mut new,doc,scope.index,bindings,g.expr)
+        if v.kind!="number" { fail fe_error("‘${g.expr}’ needs to be a single number.") }
+        let was=fpl_seen(fe_cached(mut old,doc,scope.index,scope.bindings,g.expr))
+        results.push(fpl_moved(fp_clean(g.expr),was,v.text))
+        plan.rows.push(FolioPlanRow {kind:"goal",label:fp_clean(g.expr),before:was,after:v.text.clone()})
+    }
+    for c in body.shown {
+        plan.error_line=c.line
+        let v=fe_cached(mut new,doc,scope.index,bindings,c.expr)
+        if !fp_scalar(v) { fail fe_error("‘${c.expr}’: ${if v.text.is_empty() { "Expected one value to compare." } else { v.text.clone() }}") }
+        let was=fpl_seen(fe_cached(mut old,doc,scope.index,scope.bindings,c.expr))
+        let now=fpl_seen(v)
+        results.push(fpl_moved(c.label,was,now))
+        plan.rows.push(FolioPlanRow {kind:"compare",label:c.label.clone(),before:was,after:now})
+    }
+    if !broken.is_empty() { plan.error_line=broken_line; fail fe_error("These changes don’t meet ‘$broken’.") }
+    plan.summary=if changed.is_empty() { "The page already uses these values." } else { "${std.text.join(changed,", ")}." }
+    if !results.is_empty() { plan.summary.push(" ${std.text.join(results,", ")}.") }
+}
+
+/// Long decimals are shortened in the summary. Rows keep every digit.
+priv fn fpl_short(text:str)->str {
+    let dot=text.find(".") ?? return text.clone()
+    if text.len()-dot<=7 { return text.clone() }
+    let n=fe_dec_parse(text) ?? return text.clone()
+    let short=try { fe_dec_text(fe_dec_quantize(n,4,.Even)?) } catch { FeFail {..} => return text.clone() }
+    "about $short"
+}
+
+priv fn fpl_moved(label:str,was:str,now:str)->str {
+    let to=fpl_short(now)
+    if was==now { "$label stays $to" } else if was.is_empty() { "$label = $to" } else { "$label ${fpl_short(was)} → $to" }
+}

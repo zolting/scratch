@@ -1,0 +1,371 @@
+namespace scratch
+
+test "all themes fit compact, sidebar threshold and wide windows without overlapping controls" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let original = get(get(app, c"appearance"), c"retain")
+        let d = build_desk()
+        refresh_materials(mut d)
+        for title in ["Scratchpad", "Work/Internationalization", "Third"] {
+            set(d.buffers, c"addItemWithTitle:", ns(title))
+            let _ = ensure_tab(mut d, title)
+        }
+        let doc = Document { blocks: [
+            Block { lang: "JavaScript", text: "const n = 42" },
+            Block { lang: "Math", text: "a = 2\na + 1" },
+            Block { lang: "Markdown", text: "# Details", folded: .Some(true) }
+        ] }
+        reset_views(mut d, doc, 0, 2)
+        let editor = d.panes[0].editor
+        for name in theme_names() {
+            let step = Mac.pool()
+            defer Mac.drain(step)
+            preview_appearance(mut d, doc, name)
+            for w in [620.0f64, 849.0, 850.0, 900.0, 1440.0] {
+                let h = if w == 620.0 { 320.0 } else { 650.0 }
+                Mac.size(d.window, Mac.sel(c"setContentSize:"), w, h)
+                resize_layout(mut d, doc)
+                for visible in [true, false] {
+                    show_find(mut d, visible)
+                    let title = if flag(d.tab_scroll, c"isHidden") { d.buffers } else { d.tab_scroll }
+                    let r = Mac.rect(title, Mac.sel(c"frame"))
+                    let action = Mac.rect(d.find_toggle, Mac.sel(c"frame"))
+                    assert r.w > 0.0 && r.x + r.w <= action.x
+                    assert r.y + r.h / 2.0 == action.y + action.h / 2.0
+                    assert flag(d.find.root, c"isHidden") != visible
+                    assert d.outline.visible == (w >= 850.0)
+                    let bar = if visible { find_height(bounds(d.scroll).w, false) } else { 0.0 }
+                    assert bounds(d.scroll).h == h - 70.0 - bar
+                    assert bounds(d.panes[0].surface).w == bounds(editor).w - 16.0
+                    assert d.panes[0].editor == editor && selected(editor).start == 2
+                }
+            }
+        }
+        choose_appearance(mut d, "System")
+        set(app, c"setAppearance:", original)
+        if original != 0 { call(original, c"release") }
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "transparency previews, solid fallback and glass changes preserve live editor and palette" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let s = Session { path: "sample", doc: note("keep this editor"), loaded: true }
+        reset_views(mut d, s.doc, 0, 4)
+        let editor = d.panes[0].editor
+        let host = make(c"NSView")
+        let (slider, blur) = transparency_controls(host, d, d.settings)
+        set(slider, c"setIntegerValue:", 32)
+        preview_transparency(slider)
+        assert flag(d.window, c"isOpaque") == reduced_transparency()
+        assert flag(d.effect, c"isHidden")
+        if !reduced_transparency() {
+            let base = Mac.float_value(get(d.canvas, c"fillColor"), Mac.sel(c"alphaComponent"))
+            let paper = Mac.float_value(get(d.panes[0].surface, c"fillColor"), Mac.sel(c"alphaComponent"))
+            assert std.f64.abs((1.0 - base) * (1.0 - paper) - 0.32) < 0.001
+            assert Mac.float_value(d.window, Mac.sel(c"alphaValue")) == 1.0
+        }
+        set(blur, c"setState:", 1)
+        preview_transparency(blur)
+        assert flag(d.effect, c"isHidden") == reduced_transparency()
+        preview_transparency(Mac.one(host, Mac.sel(c"viewWithTag:"), TRANSPARENCY_RESET))
+        assert flag(d.window, c"isOpaque") && flag(d.effect, c"isHidden")
+        assert get(slider, c"integerValue") == 0
+        open_palette(mut d, 3)
+        for enabled in [true, false, true, false] {
+            d.settings.liquid_glass = enabled
+            refresh_materials(mut d)
+            resize_layout(mut d, s.doc)
+            assert (d.outline.glass != 0) == (enabled && glass_available())
+            assert (d.palette.glass != 0) == (enabled && glass_available())
+            assert get(d.outline.heading, c"window") == d.window
+            assert get(d.palette.input, c"window") == d.window
+        }
+        close_palette(mut d, s.doc)
+        for zen in [true, false] {
+            menu_action(mut d, mut s, 146)
+            assert d.zen == zen && d.outline.visible != zen
+            assert flag(d.status, c"isHidden") == zen
+            assert flag(d.logo, c"isHidden") == zen
+        }
+        assert d.panes[0].editor == editor && selected(editor).start == 4
+        assert !s.dirty && s.history.undo.is_empty()
+        d.settings.transparency = 150
+        d.settings.opaque_inactive = true
+        d.settings.background_blur = true
+        assert save_settings("sample.settings", d.settings)
+        let restored = load_settings("sample.settings")
+        assert restored.transparency == MAX_TRANSPARENCY && !restored.liquid_glass
+        assert restored.opaque_inactive && restored.background_blur
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "dragging a block across several rows keeps editors and consumes one undo slot" {
+    provide { Mac, TreeTestMac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let s = Session { path: "test", loaded: true, doc: Document { blocks: [
+            Block { lang: "Text", text: "first" },
+            Block { lang: "Text", text: "second", folded: .Some(true) },
+            Block { lang: "Text", text: "third" }
+        ] } }
+        reset_views(mut d, s.doc, 0, 3)
+        let editor = d.panes[0].editor
+        let scroll = Mac.rect(d.scroll, Mac.sel(c"frame"))
+        for kind in [1u64, 6, 2] {
+            let y = if kind == 1 { scroll.h - 24.0 } else { 42.0 }
+            let ev = TreeTestMac.mouse_event(Mac.cls(c"NSEvent"), Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                kind, scroll.x + 30.0, scroll.y + y, 0, 0.0, get(d.window, c"windowNumber"), 0, 0, 1, 1.0)
+            assert block_drag_event(mut d, mut s, ev, kind)
+            if kind == 6 { assert !flag(d.drag.marker, c"isHidden") }
+        }
+        assert d.drag.marker == 0 && d.active == 2 && s.dirty
+        assert s.history.undo.len() == 1 && s.history.bytes == HISTORY_ENTRY_OVERHEAD
+        assert d.panes[2].editor == editor && selected(editor).start == 3
+        assert s.doc.blocks[2].text == "first" && d.panes[0].folded
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "first" && d.panes[0].editor == editor && d.panes[1].folded
+        undo(mut d, mut s, true)
+        assert s.doc.blocks[2].text == "first" && d.panes[2].editor == editor
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "abbreviations preserve literal matches and never override new buffer names" {
+    let p = Palette { mode: 1 }
+    add_choice(mut p, "Toggle Focus Mode", 146)
+    add_choice(mut p, "Find in Other Buffers", 123)
+    filter_choices(mut p, "tfm")
+    assert p.matches == [0u64]
+    assert abbreviated("résumé", "éé")
+    p.mode = 0
+    filter_choices(mut p, "tfm")
+    assert p.matches.is_empty()
+}
+
+test "favorites and recent buffers persist and track moved or deleted names" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        d.base = "scratch"
+        d.name = "Work/Release"
+        note_recent(mut d.outline, "Scratchpad")
+        note_recent(mut d.outline, "Other")
+        note_recent(mut d.outline, "Work/Release")
+        toggle_favorite(mut d)
+        change_bookmark(mut d.outline, "Work/Release", "Personal/Release")
+        change_bookmark(mut d.outline, "Other", "")
+        tree_save(d)
+        d.outline.favorites.clear()
+        d.outline.recent.clear()
+        tree_restore(mut d)
+        d.name = "Today"
+        d.names = ["Today", "Scratchpad", "Personal/Release"]
+        let p = Palette {}
+        buffer_choices(mut p, d)
+        assert p.items.len() == 3
+        assert p.items[0].title == "Personal/Release" && p.items[0].tag == 147
+        assert p.items[1].title == "Scratchpad" && p.items[1].tag == 148
+        assert p.items[2].title == "Today"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "blur and tint cover the traffic lights and glass sidebar across live resize" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let doc = note("Continuous window background")
+        reset_views(mut d, doc, 0, 0)
+        let root = get(d.window, c"contentView")
+        let children = get(root, c"subviews")
+        let index = Mac.sel(c"indexOfObjectIdenticalTo:")
+        assert Mac.one(children, index, d.effect) < Mac.one(children, index, d.canvas)
+        assert Mac.one(children, index, d.canvas) < Mac.one(children, index, d.outline.panel)
+        d.settings.transparency = 32
+        for glass in [true, false] {
+            d.settings.liquid_glass = glass
+            refresh_materials(mut d)
+            for width in [1000.0f64, 849.0, 850.0, 620.0, 1100.0] {
+                Mac.size(d.window, Mac.sel(c"setContentSize:"), width, 510.0)
+                resize_step(mut d, doc, true)
+                let area = bounds(root)
+                // Enabling blur after a resize uses the same full-window frame.
+                for blur in [false, true] {
+                    d.settings.background_blur = blur
+                    update_backdrop(mut d, true)
+                    assert flag(d.effect, c"isHidden") == (!blur || reduced_transparency())
+                    for view in [d.canvas, d.effect] {
+                        if flag(view, c"isHidden") { continue }
+                        let r = Mac.rect(view, Mac.sel(c"frame"))
+                        assert r.x == 0.0 && r.y == 0.0 && r.w == area.w && r.h == area.h
+                    }
+                }
+                if !d.outline.visible { continue }
+                let editor = Mac.rect(d.scroll, Mac.sel(c"frame"))
+                let panel = bounds(d.outline.panel)
+                assert panel.w == editor.x && panel.h == area.h
+                if d.outline.glass != 0 {
+                    let r = Mac.rect(d.outline.glass, Mac.sel(c"frame"))
+                    assert r.x == 0.0 && r.y == 0.0 && r.w == panel.w && r.h == panel.h
+                    assert flag(d.outline.glass, c"clipsToBounds")
+                    assert Mac.float_value(d.outline.glass, Mac.sel(c"cornerRadius")) == 0.0
+                }
+            }
+        }
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "preferences search, history, material and independent theme selection" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let window = preferences_window()
+        defer call(window, c"release")
+        let root = get(window, c"contentView")
+        let tabs = pref_tabs(window)
+        let pages: Vec<u64> = []
+        for title in pref_titles() { pages.push(preference_page(tabs, title)) }
+        let glass = material_previews(pages[0], false)
+        pref_display(window, 0)
+        assert get(glass, c"state") == 0
+        pref_action(glass, PREF_GLASS)
+        assert get(glass, c"state") == 1 && get(pref_find(root, PREF_CLASSIC), c"state") == 0
+        let prefs = Settings { light_theme: "Ivory Gallery", dark_theme: "Merino Dark" }
+        let (mode, light, night) = theme_preferences(pages[4], prefs)
+        assert get(mode, c"indexOfSelectedItem") == 0
+        assert swatch_name(light) == "Ivory Gallery" && swatch_name(night) == "Merino Dark"
+        pref_search(window, "Abyssal")
+        assert read_string(get(pref_find(root, PREF_TITLE), c"stringValue")) == "Themes"
+        let abyss = pref_find(root, PREF_THEME + 3)
+        assert abyss != 0
+        pref_action(abyss, PREF_THEME + 3)
+        assert swatch_name(light) == "Ivory Gallery" && swatch_name(night) == "Abyssal Trench"
+        pref_go(window, false)
+        assert read_string(get(pref_find(root, PREF_TITLE), c"stringValue")) == "Appearance"
+        pref_go(window, true)
+        assert read_string(get(pref_find(root, PREF_TITLE), c"stringValue")) == "Themes"
+        pref_search(window, "brackets")
+        assert read_string(get(pref_find(root, PREF_TITLE), c"stringValue")) == "Editor"
+        pref_search(window, "not-a-setting")
+        assert !flag(pref_find(root, PREF_EMPTY), c"isHidden")
+        pref_search(window, "")
+        assert flag(pref_find(root, PREF_EMPTY), c"isHidden")
+        assert Mac.float_value(get(pref_find(root, PREF_TITLE), c"font"), Mac.sel(c"pointSize")) == 15.5
+        call(window, c"close")
+    }
+}
+
+test "presentation preferences normalize, salvage, and persist half points and independent materials" {
+    provide { std.sys.MemFs } {
+        let path = "prefs"
+        let before = Settings {
+            font_size: 12.5, light_theme: "Alpine Milk", dark_theme: "Merino Dark", motion: "Natural",
+            inactive_contrast: 51, compact: true, toolbar_transparency: .Some(0), sidebar_transparency: .Some(24), transparency: 33
+        }
+        assert save_settings(path, before)
+        let after = load_settings(path)
+        assert after.font_size == 12.5 && font_size_title(after.font_size) == "12.5"
+        assert after.light_theme == "Alpine Milk" && after.dark_theme == "Merino Dark"
+        assert after.compact && after.motion == "Natural" && after.inactive_contrast == 51
+        let levels = tint_levels(after, false)
+        assert levels.editor == 33 && levels.sidebar == 24 && levels.toolbar == 0
+        assert tint_levels(after, true).sidebar == 0 && tint_levels(after, true).editor == 0
+        std.sys.write_text(path, r#"{"font_size":"bad","light_theme":"Merino Dark","dark_theme":"Merino Dark","motion":"Off","toolbar_transparency":100,"transparency":19,"inactive_contrast":10}"#)?
+        let partial = load_settings(path)
+        assert partial.light_theme == "Light" && partial.dark_theme == "Merino Dark"
+        assert partial.motion == "Off" && partial.inactive_contrast == 40
+        assert tint_levels(partial, false).toolbar == MAX_TRANSPARENCY
+        assert tint_levels(partial, false).sidebar == 19
+    }
+}
+
+test "toolbar tint stays independent of editor and compact mode preserves selection" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let doc = Document { blocks: [Block { lang: "Markdown", text: "## Details" }, Block { lang: "Math", text: "4 + 2" }] }
+        reset_views(mut d, doc, 0, 3)
+        let e = d.panes[0].editor
+        let before = d.panes[0].height
+        d.settings.compact = true
+        d.settings.transparency = 12
+        d.settings.toolbar_transparency = .Some(55)
+        d.settings.sidebar_transparency = .Some(0)
+        update_backdrop(mut d, true)
+        refresh_live_editors(mut d, doc)
+        resize_layout(mut d, doc)
+        assert d.panes[0].editor == e && selected(e).start == 3
+        assert d.panes[0].height < before
+        assert outline_title("### Details") == "Details"
+        assert outline_title("pub fn example(value: str)") == "example"
+        assert outline_title("##literal") == "##literal"
+        assert outline_title("- [x] Complete") == "Complete"
+        if !reduced_transparency() {
+            let base = 1.0 - Mac.float_value(get(d.canvas, c"fillColor"), Mac.sel(c"alphaComponent"))
+            let editor = 1.0 - Mac.float_value(get(d.editor_tint, c"fillColor"), Mac.sel(c"alphaComponent"))
+            let paper = 1.0 - Mac.float_value(get(d.panes[0].surface, c"fillColor"), Mac.sel(c"alphaComponent"))
+            let toolbar = 1.0 - Mac.float_value(get(d.toolbar_tint, c"fillColor"), Mac.sel(c"alphaComponent"))
+            assert (base * editor * paper - 0.12).abs() < 0.001
+            assert (base * toolbar - 0.55).abs() < 0.001
+        }
+        motion_style("Off")
+        assert motion_time(0.5) == 0.0
+        motion_style("Snappy")
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "compact blocks cover a tall viewport on the first jump after a density change" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        Mac.size(d.window, Mac.sel(c"setContentSize:"), 1000.0, 1440.0)
+        let doc = Document { blocks: Vec.filled(500, Block { lang: "Text", text: "a" }) }
+        reset_views(mut d, doc, 0, 0)
+        d.settings.compact = true
+        refresh_live_editors(mut d, doc)
+        resize_layout(mut d, doc)
+        show_rows(mut d, doc, d.tops[230])
+        let top = scroll_offset(d)
+        let first = first_at(d.tops, top)
+        let last = first_at(d.tops, top + bounds(get(d.scroll, c"contentView")).h - 1.0)
+        assert first == 230 && last > first + 12
+        for i in first..=last { assert d.panes[i].root != 0 }
+        assert d.live.len() < 32
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "palette finds layout modes and agents by task and menu" {
+    let p=Palette {mode:1}
+    add_command_choice(mut p,"Columns",1124,"Layout")
+    add_command_choice(mut p,"New Tile Right",1126,"Layout")
+    add_command_choice(mut p,"Review Proposals…",1112,"Agents")
+    filter_choices(mut p,"tile columns")
+    assert p.matches.len()==1 && p.items[p.matches[0]].title=="Layout · Columns"
+    filter_choices(mut p,"split right")
+    assert p.matches.len()==1 && p.items[p.matches[0]].tag==1126
+    filter_choices(mut p,"agent review")
+    assert p.matches.len()==1 && p.items[p.matches[0]].tag==1112
+}

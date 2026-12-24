@@ -1,0 +1,242 @@
+namespace scratch
+
+/// Token colors in `token_color` order: string, keyword, number, comment, heading, key.
+priv fn bed_color(b:Bui,kind:TokenKind)->ui.Color {
+    let k:u64=match kind { .String => 0, .Keyword => 1, .Number => 2, .Comment => 3, .Heading => 4, .Key => 5 }
+    if b.syntax.len()==6 { return b.syntax[k] }
+    let night=b.t.bg.r+b.t.bg.g+b.t.bg.b<1.5
+    let rgb:[u32;6]=if night { [0x9ADBB7,0xFF948D,0xF4BF84,0x999EAD,0xC5ADFF,0x91C9FF] }
+        else { [0x197045,0xB8323E,0x8B541B,0x656476,0x7044AC,0x1E5CA3] }
+    ui.Color.from_rgb(rgb[k],1.0)
+}
+
+priv fn bed_ink(mut v:ui.View<BMsg>,text:str,x:f32,y:f32,w:f32,f:BEdFont,color:ui.Color) {
+    if text.is_empty() { return }
+    // A little spare width: a run that is a hair too narrow would be cut short.
+    let at=ui.Rect {x,y,w:w+f.size*2.0,h:f.line}
+    let _=v.paint_text(text,ui.PaintText {at,color,font:ui.Font.sized(f.size,f.face)})
+}
+
+/// Paint `a..e` of a line moved right by `dx`, one run for each color.
+priv fn bed_paint(b:Bui,mut v:ui.View<BMsg>,row:BEdRow,line:BEdLine,a:u64,e:u64,dx:f32,y:f32) {
+    let f=bed_md_font(row.font,line.md)
+    let text=row.book.doc.text
+    if line.whole {
+        // Right to left, the last character is the leftmost.
+        let wide:f32=0.0
+        for x in line.xs { wide=std.num.max(wide,x) }
+        bed_ink(mut v,text[a..e],dx,y,wide,f,b.t.text)
+        return
+    }
+    let lo:u64=0
+    let hi=row.toks.len()
+    while lo<hi { let mid=lo+(hi-lo)/2; if row.toks[mid].end<=a { lo=mid+1 } else { hi=mid } }
+    let at=a
+    while at<e {
+        let c=text.byte(at)
+        if c==9 || c==32 { at+=1; continue }
+        while lo<row.toks.len() && row.toks[lo].end<=at { lo+=1 }
+        let color=b.t.text
+        let end=e
+        if lo<row.toks.len() {
+            if row.toks[lo].start<=at { color=if line.md>0 && line.md<7 { b.t.text } else { bed_color(b,row.toks[lo].kind) }; end=std.num.min(e,row.toks[lo].end) }
+            else { end=std.num.min(e,row.toks[lo].start) }
+        }
+        let stop=at
+        while stop<end && text.byte(stop)!=9 { stop+=1 }
+        // Colors may name a byte inside a character while they wait for a refresh.
+        while stop<e && !text.is_char_boundary(stop) { stop+=1 }
+        if stop<=at { stop=std.num.min(e,at+1) }
+        bed_ink(mut v,text[at..stop],dx+bed_x(line,at,f),y,bed_x(line,stop,f)-bed_x(line,at,f),f,color)
+        at=stop
+    }
+}
+
+/// Spaces and tabs as quiet marks, for the whitespace setting.
+priv fn bed_paint_space(b:Bui,mut v:ui.View<BMsg>,row:BEdRow,line:BEdLine,x:f32,y:f32) {
+    if line.whole { return }
+    for p in line.at..line.end {
+        let c=row.book.doc.text.byte(p)
+        if c!=32 && c!=9 { continue }
+        bed_ink(mut v,if c==9 { "→" } else { "·" },x+bed_x(line,p,row.font),y,row.font.adv,row.font,b.t.subtle)
+    }
+}
+
+/// Where the caret is, in the row's own points.
+priv fn bed_caret(row:BEdRow,at:u64)->ui.Rect {
+    let l=bed_line_at(row.lines,at,row.trail)
+    let x=bed_x(row.lines[l],at,row.font)
+    // Spaces hang past the edge; the caret stays in sight.
+    let edge=if row.width>0.0 { std.num.min(x,std.num.max(0.0,row.width-row.gutter-2.0)) } else { x }
+    let h=bed_md_font(row.font,row.lines[l].md).line
+    ui.Rect {x:row.gutter+edge,y:bed_y(row,l),w:2.0,h:std.num.min(h,bed_y(row,l+1)-bed_y(row,l))}
+}
+
+/// One block's text. Its height is exact, so it never measures or scrolls.
+priv fn bui_editor(b:Bui,mut v:ui.View<BMsg>,i:u64) {
+    let block=b.s.doc.blocks[i]
+    // A draw can come between a change to the note and the next sync.
+    let known=i<b.editor.rows.len() && b.editor.rows.len()==b.s.doc.blocks.len()
+        && (if block.uid is .Some(id) { b.editor.rows[i].key==id || b.editor.rows[i].key.starts_with("b_pending_") } else { true })
+    if !known { v.col("editor",ui.Box {h:.Fixed {pt:bed_font(b).line}}) { mut _v => }; return }
+    let row=b.editor.rows[i]
+    let f=row.font
+    let high=bed_y(row,row.lines.len())
+    v.stack("editor",ui.Box {h:.Fixed {pt:high}}) { mut v =>
+        let on=i==b.active
+        let sel=bed_sel(row)
+        let lo=bed_low(sel)
+        let hi=bed_high(sel)
+        let to=std.num.min(row.to,row.lines.len())
+        let from=std.num.min(row.from,to)
+        if on && lo<hi {
+            for k in bed_pic_index(row,from)..bed_pic_index(row,to) {
+                let pic=row.pics[k]
+                if lo<pic.end && hi>pic.start && pic.size.h>0.0 {
+                    let at=ui.Rect {x:row.gutter-2.0,y:pic.y-2.0,w:pic.size.w+4.0,h:pic.size.h+4.0}
+                    let _=v.paint_rect(ui.PaintRect {at,fill:b.t.accent,radius:10.0})
+                }
+            }
+        }
+        if on && bui_many(b,i) { bui_many_paint(b,mut v,i,from,to) }
+        if on && lo<hi {
+            let fill=b.t.accent.scale_alpha(if b.editor.focused { 0.28 } else { 0.14 })
+            for l in from..to {
+                let line=row.lines[l]
+                if line.hidden || line.end<lo || line.at>=hi { continue }
+                let (x0,x1)=bed_span(line,std.num.max(lo,line.at),std.num.min(hi,line.end),f)
+                // A selected line break shows as a sliver after the text.
+                let more:f32=if line.hard && hi>line.end { f.adv*0.6 } else { 0.0 }
+                let _=v.paint_rect(ui.PaintRect {at:ui.Rect {x:row.gutter+x0,y:bed_y(row,l),w:x1-x0+more,h:std.num.min(bed_md_font(f,line.md).line,bed_y(row,l+1)-bed_y(row,l))},fill})
+            }
+        }
+        if row.gutter>0.0 {
+            let n:u64=1
+            for l in 0..to {
+                if l>=from && (l==0 || row.lines[l-1].hard) {
+                    let label="$n"
+                    let w=label.len().to_f32()*f.adv
+                    bed_ink(mut v,label,row.gutter-14.0-w,bed_y(row,l),w,f,b.t.subtle)
+                }
+                if row.lines[l].hard { n+=1 }
+            }
+        }
+        let marking=on && !b.editor.mark.is_empty()
+        let home=if on { bed_line_at(row.lines,sel.caret,row.trail) } else { 0 }
+        for l in from..to {
+            let y=bed_y(row,l)
+            let line=row.lines[l]
+            if line.hidden { continue }
+            if line.object { bed_ink(mut v,"[Image]",row.gutter,y,8.0*f.adv,f,b.t.muted); continue }
+            if marking && l==home && !line.whole {
+                // Text being composed isn't in the note yet. Show it in place.
+                let x=row.gutter+bed_x(line,sel.caret,f)
+                bed_paint(b,mut v,row,line,line.at,sel.caret,row.gutter,y)
+                bed_ink(mut v,b.editor.mark,x,y,b.editor.mark_w,f,b.t.text)
+                let _=v.paint_rect(ui.PaintRect {at:ui.Rect {x,y:y+f.line-3.0,w:b.editor.mark_w,h:1.0},fill:b.t.muted})
+                bed_paint(b,mut v,row,line,sel.caret,line.end,row.gutter+b.editor.mark_w,y)
+            } else {
+                if b.prefs.whitespace { bed_paint_space(b,mut v,row,line,row.gutter,y) }
+                bed_paint(b,mut v,row,line,line.at,line.end,row.gutter,y)
+            }
+        }
+        if on && b.editor.focused && (lo==hi || marking) {
+            let at=bed_caret(row,sel.caret)
+            let past:f32=if !marking { 0.0 } else { b.editor.mark_w*b.editor.mark_caret.to_f32()/b.editor.mark.len().to_f32() }
+            let pad=std.f32.round(at.h*0.12)
+            let _=v.paint_rect(ui.PaintRect {at:ui.Rect {x:at.x+past-1.0,y:at.y+pad,w:2.0,h:at.h-pad*2.0},fill:b.t.accent,radius:1.0})
+        }
+        bed_draw_pics(b,mut v,row,from,to)
+        // The field carries the text for routing and screen readers. The row
+        // paints it, because the framework only paints single-line editing.
+        let unseen=v.style(ui.Style {
+            font:ui.Font.sized(0.0,f.face),pad:ui.Insets.zero(),bg:.Some(ui.Color.clear()),hover_bg:.Some(ui.Color.clear())
+            pressed_bg:.Some(ui.Color.clear()),color:.Some(ui.Color.clear())
+        })
+        v.editor_in_styled("text-${row.serial}","${block.lang} block ${i+1}",.Fill,.Fill,unseen,row.book,row.pane)
+        v.on_input(|move e| bed_event(b,i,move e))
+    }
+}
+
+/// The text position under a point, and whether it trails a wrapped line.
+priv fn bed_hit(row:BEdRow,x:f32,y:f32)->(u64,bool) {
+    let l=bed_line_y(row,y)
+    let k=bed_pic_index(row,l)
+    if k<row.pics.len() && row.pics[k].line==l {
+        let pic=row.pics[k]
+        if y>=pic.y && y<pic.y+pic.size.h {
+            if x-row.gutter<pic.size.w*0.5 { return (pic.start,false) }
+            return (pic.end,!row.lines[l].hard)
+        }
+    }
+    let line=row.lines[l]
+    let at=bed_at_x(line,x-row.gutter,row.font)
+    (at,!line.hard && at==line.end)
+}
+
+/// Turn framework input into messages. This runs inside a draw, so it only
+/// reads; `bui_editor_on` does the work once routing is over.
+priv fn bed_event(b:Bui,i:u64,move e:ui.InputEvent)->ui.Reply<BMsg> {
+    let row=b.editor.rows[i]
+    match move e.kind {
+        .Down {button,clicks} => {
+            if !(button is .Left) || e.mods.ctrl { return .Pass }
+            let (at,trail)=bed_hit(row,e.x,e.y)
+            let n=std.num.clamp(clicks.to_u64(),1,3)
+            .Send(BMsg {op:"editor-down",i,j:n*4+(if e.mods.shift { 1 } else { 0 })+(if trail { 2 } else { 0 }),value:"$at"})
+        }
+        .Move => {
+            if b.editor.drag==0 || i!=b.active { return .Pass }
+            let (at,trail)=bed_hit(row,e.x,e.y)
+            .Send(BMsg {op:"editor-drag",i,j:if trail { 2 } else { 0 },value:"$at"})
+        }
+        .Up {button:_} => if b.editor.drag!=0 { .Send(BMsg {op:"editor-up",i}) } else { .Pass }
+        .Cancel => if b.editor.drag!=0 { .Send(BMsg {op:"editor-up",i}) } else { .Pass }
+        .Key {key,repeat:_} => {
+            let m=bed_key(key,e.mods)
+            if m.op.is_empty() { return .Pass }
+            m.i=i
+            .Send(move m)
+        }
+        .Text {text} => .Send(BMsg {op:"editor-text",i,text:move text})
+        .Composing {text,caret} => .Send(BMsg {op:"editor-mark",i,j:caret,text:move text})
+        .Focus => .Send(BMsg {op:"editor-focus",i})
+        .Blur => .Send(BMsg {op:"editor-blur",i})
+        _ => .Pass
+    }
+}
+
+/// The command for a key, or an empty one for keys the app or framework owns.
+/// Moves and deletions carry their unit: g character, w word, l line edge,
+/// v vertical, p page, a paragraph, d document. `j` is 1 forward + 2 extend.
+priv fn bed_key(key:ui.KeyIn,mods:ui.Mods)->BMsg {
+    let more:u64=if mods.shift { 2 } else { 0 }
+    let bare=!mods.cmd && !mods.opt && !mods.ctrl
+    if !mods.ctrl {
+        let unit=if mods.cmd && mods.opt { "" } else if mods.cmd { "d" } else if mods.opt { "a" } else { "v" }
+        if !unit.is_empty() && key is .Up { return BMsg {op:"editor-move",j:more,value:unit} }
+        if !unit.is_empty() && key is .Down { return BMsg {op:"editor-move",j:more+1,value:unit} }
+        if key is .PageUp { return BMsg {op:"editor-move",j:more,value:"p"} }
+        if key is .PageDown { return BMsg {op:"editor-move",j:more+1,value:"p"} }
+    }
+    if mods.ctrl && !mods.cmd && !mods.opt && key is .Char {ch} {
+        if ch=='p' { return BMsg {op:"editor-move",j:more,value:"v"} }
+        if ch=='n' { return BMsg {op:"editor-move",j:more+1,value:"v"} }
+    }
+    if bare && key is .Enter { return BMsg {op:"editor-newline"} }
+    if bare && key is .Tab { return BMsg {op:"editor-tab",j:if mods.shift { 1 } else { 0 }} }
+    if bare && key is .Space { return BMsg {op:"editor-text",text:" "} }
+    if bare && key is .Char {ch} && ch>=32 && ch!=127 { return BMsg {op:"editor-text",text:std.text.from_scalar(ch)} }
+    match ui.edit_key(key,mods) {
+        .Move {unit,right,extend} => BMsg {op:"editor-move",j:(if right { 1 } else { 0 })+(if extend { 2 } else { 0 }),value:bed_unit(unit)}
+        .Delete {unit,right} => BMsg {op:"editor-erase",j:if right { 1 } else { 0 },value:bed_unit(unit)}
+        .SelectAll => BMsg {op:"editor-all"}
+        .Copy => BMsg {op:"editor-copy"}
+        .Cut => BMsg {op:"editor-cut"}
+        .Paste => BMsg {op:"editor-paste"}
+        .Undo => BMsg {op:"editor-undo"}
+        .Redo => BMsg {op:"editor-redo"}
+        .Pass => BMsg {op:""}
+    }
+}
+priv fn bed_unit(u:ui.CaretUnit)->str { match u { .Grapheme => "g", .Word => "w", .Line => "l" } }

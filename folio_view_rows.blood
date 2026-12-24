@@ -1,0 +1,506 @@
+namespace scratch
+
+const FV_HIDDEN: str = "Hidden answer"
+
+/// Answers hidden by a recall view elsewhere on the same page.
+priv struct FvMask {
+    block: u64
+    section: str
+    field: str
+    keys: Vec<str>
+}
+
+priv fn fv_literal(value: FolioValue) -> Option<str> {
+    match value.kind {
+        "number" | "bool" => .Some(value.text.clone()),
+        "string" => .Some(std.json.encode(value.text.clone())),
+        _ => .None,
+    }
+}
+
+priv fn fv_check(value: FolioValue, expr: str) fails { FvError } {
+    if value.kind == "missing" {
+        fail FvError { missing: true, message: if value.text.is_empty() { "an answer" } else { value.text.clone() } }
+    }
+    if value.kind == "error" {
+        fail FvError { message: if value.text.is_empty() { "Cannot resolve $expr" } else { value.text.clone() } }
+    }
+}
+
+/// Resolves every override in the caller before evaluating dependents.
+priv fn fv_override(doc: Document, index: u64, bindings: Vec<FolioBinding>, changes: Vec<FvAssign>, depth: u64) -> Vec<FolioBinding> {
+    let out = bindings.clone()
+    for change in changes {
+        let value = fv_eval_at(doc, index, bindings, change.expr, depth + 1)
+        out.push(FolioBinding { name: change.name.clone(), expr: fv_literal(value) ?? change.expr.clone() })
+    }
+    out
+}
+
+priv fn fv_eval_at(doc: Document, index: u64, bindings: Vec<FolioBinding>, raw: str, depth: u64) -> FolioValue {
+    let expr = fv_unwrap(raw)
+    if depth > 8 { return FolioValue { text: "Too many nested scenarios" } }
+    if fv_find(expr, " with ", 0) is .Some(at) {
+        let changes = try { fv_assigns(expr[at + 6..])? } catch { FvError { message, .. } => {
+            return FolioValue { text: message }
+        } }
+        return fv_eval_at(doc, index, fv_override(doc, index, bindings, changes, depth), expr[0..at], depth + 1)
+    }
+    folio_eval(doc, index, bindings, expr)
+}
+
+priv fn fv_cached(mut st:FeState,doc:Document,index:u64,bindings:Vec<FolioBinding>,raw:str)->FolioValue {
+    let expr=fv_unwrap(raw)
+    if fv_find(expr," with ",0).is_some() { return fv_eval_at(doc,index,bindings,expr,0) }
+    fe_cached(mut st,doc,index,bindings,expr)
+}
+
+priv fn fv_eval(mut st:FeState,doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str) -> FolioValue fails { FvError } {
+    let value = fv_cached(mut st,doc,index,bindings,expr)
+    fv_check(value, expr)?
+    value
+}
+
+priv fn fv_rows(mut st:FeState,doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str) -> FolioValue fails { FvError } {
+    let value = fv_eval(mut st,doc, index, bindings, expr)?
+    if value.kind != "rows" && value.kind != "row" { fail FvError { message: "$expr does not contain rows" } }
+    if value.keys.len() < value.rows.len() { fail FvError { message: "$expr has rows without an origin" } }
+    for row in value.rows {
+        if row.len() != value.fields.len() { fail FvError { message: "$expr has uneven rows" } }
+    }
+    value
+}
+
+priv fn fv_field(value: FolioValue, name: str) -> u64 fails { FvError } {
+    for i in 0..value.fields.len() { if value.fields[i] == name { return i } }
+    fail FvError { message: "There is no field named $name" }
+}
+
+priv fn fv_masks(doc: Document, index: u64, bindings: Vec<FolioBinding>) -> Vec<FvMask> {
+    let st=FeState {index}
+    let out: Vec<FvMask> = []
+    if index >= doc.blocks.len() || !doc.blocks[index].text.contains(" as recall") { return out }
+    let lines = fv_lines(doc.blocks[index].text)
+    let literal = fv_literal_lines(lines)
+    for i in 0..lines.len() {
+        if literal[i] || !lines[i].starts_with("::show ") { continue }
+        let rest = lines[i][7..].trim().clone()
+        let at = fv_find(rest, " as recall", 0) ?? continue
+        let using = fv_find(rest, " with ", at) ?? continue
+        let options = fv_assigns(rest[using + 6..]) ?? continue
+        let value = fv_rows(mut st,doc, index, bindings, rest[0..at]) ?? continue
+        let source = fv_source_at(doc, index, bindings, rest[0..at], 0)
+        for option in options {
+            if option.name == "answer" {
+                out.push(FvMask { block: source.block, section: source.section.clone(),
+                    field: option.expr.clone(), keys: value.keys.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn fv_masked(masks: Vec<FvMask>, source: FvSource, field: str, key: str) -> bool {
+    if !source.found { return false }
+    for mask in masks {
+        if mask.block == source.block && mask.section == source.section && mask.field == field && mask.keys.contains(key) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fv_reveal(mut out: FvOut, row: u64, label: str, block: u64, line: u64, detail: str) {
+    out.actions.push(FolioAction { row, label: label.clone(), kind: "reveal", block, line, detail: detail.clone() })
+}
+
+/// Rows read as labeled lines, which wrap well in a narrow tile.
+priv fn fv_table_rows(mut out: FvOut, doc: Document, value: FolioValue, source: FvSource, masks: Vec<FvMask>, origins: Vec<str>) {
+    let lines = fv_row_lines(doc, source)
+    let shown = 0u64
+    for r in 0..value.rows.len() {
+        if shown >= FV_MAX_ROWS || out.bytes > FV_MAX_BYTES {
+            out.diagnostics.push("Showing $shown of ${value.rows.len()} rows")
+            let _ = fv_push(mut out, "")
+            let _ = fv_push(mut out, "Showing $shown of ${value.rows.len()} rows.")
+            break
+        }
+        let line = fv_row_line(lines, value.keys[r])
+        let text = "- "
+        let row = out.lines.len() + 1
+        for c in 0..value.fields.len() {
+            if c > 0 { text.push(" · ") }
+            let cell = value.rows[r][c]
+            let name = value.fields[c]
+            let hidden = fv_masked(masks, source, origins[c], value.keys[r])
+            if hidden { fv_reveal(mut out, row, FV_HIDDEN, source.block, line, cell) }
+            let shown_cell = if hidden { FV_HIDDEN } else if fv_plain(cell).is_empty() { "—" } else { cell.clone() }
+            if c == 0 {
+                text.push(fv_strong(if fv_number(cell) { "$name $cell" } else { shown_cell }))
+            } else {
+                text.push("${fv_escape(name)} ${fv_escape(shown_cell)}")
+            }
+        }
+        let _ = fv_push(mut out, text)
+        if source.found { fv_jump(mut out, row, "", source.block, line) }
+        shown += 1
+    }
+    if value.rows.is_empty() { let _ = fv_push(mut out, "No matching rows.") }
+}
+
+priv fn fv_header(expr: str) -> str {
+    let text = expr.trim()
+    let end = text.len()
+    let start = end
+    while start > 0 && linked_is_ident_part(text.byte(start - 1)) { start -= 1 }
+    if start == 0 || (start < end && text.byte(start - 1) == '.') { return text[start..].clone() }
+    text.clone()
+}
+
+/// Field whose cells an expression passes through unchanged.
+priv fn fv_origin_field(bindings: Vec<FolioBinding>, raw: str, depth: u64) -> str {
+    let expr = fv_unwrap(raw)
+    if fv_ident_end(expr, 0) == expr.len() {
+        if depth > 16 { return "" }
+        for k in 0..bindings.len() {
+            let binding = bindings[bindings.len() - 1 - k]
+            if binding.name == expr { return fv_origin_field(bindings, binding.expr, depth + 1) }
+        }
+        return ""
+    }
+    let name = fv_header(expr)
+    if name == expr { "" } else { name }
+}
+
+priv fn fv_table(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, rest: str, masks: Vec<FvMask>) fails { FvError } {
+    let parts = fv_split(rest, ",")
+    if parts.len() == 1 {
+        let value = fv_eval(mut out.evaluator,doc, index, bindings, parts[0])?
+        if value.kind == "rows" || value.kind == "row" {
+            let rows = fv_rows(mut out.evaluator,doc, index, bindings, parts[0])?
+            fv_table_rows(mut out, doc, rows, fv_source_at(doc, index, bindings, parts[0], 0), masks, rows.fields)
+            return
+        }
+    }
+    let table = FolioValue { kind: "rows" }
+    let columns: Vec<FolioValue> = []
+    let origins: Vec<str> = []
+    let source = FvSource {}
+    let ready = false
+    for part in parts {
+        if part.is_empty() { fail FvError { message: "A table column is empty" } }
+        let value = fv_eval(mut out.evaluator,doc, index, bindings, part)?
+        if value.kind == "rows" || value.kind == "row" { fail FvError { message: "$part needs a field name" } }
+        if value.kind == "column" {
+            if value.keys.len() != value.values.len() { fail FvError { message: "$part has values without an origin" } }
+            let from = fv_source_at(doc, index, bindings, part, 0)
+            if !ready {
+                table.keys = value.keys.clone()
+                source = from
+                ready = true
+            } else if table.keys != value.keys || source.found != from.found || source.block != from.block || source.section != from.section {
+                fail FvError { message: "Table columns must come from the same rows" }
+            }
+        }
+        table.fields.push(fv_header(part))
+        origins.push(fv_origin_field(bindings, part, 0))
+        columns.push(value)
+    }
+    if !ready { fail FvError { message: "A table needs at least one column of rows" } }
+    for r in 0..table.keys.len() {
+        let row: Vec<str> = []
+        for column in columns {
+            row.push(if column.kind == "column" { column.values[r].clone() } else { column.text.clone() })
+        }
+        table.rows.push(row)
+    }
+    fv_table_rows(mut out, doc, table, source, masks, origins)
+}
+
+priv fn fv_sum(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str, source_row: u64) fails { FvError } {
+    if expr.trim().is_empty() { fail FvError { message: "Choose a column to total" } }
+    let total = fv_eval(mut out.evaluator,doc, index, bindings, "sum($expr)")?
+    if total.kind != "number" { fail FvError { message: "A total needs numbers" } }
+    let name = fv_header(expr)
+    let row = fv_push(mut out, "${fv_strong("Total $name")} ${fv_escape(total.text)}")
+    let (line, _) = fv_definition(doc.blocks[index].text, name)
+    let detail = "sum($expr)"
+    let parts = fv_cached(mut out.evaluator,doc,index,bindings,expr)
+    if parts.kind == "column" && parts.values.len() <= 12 { detail = std.text.join(parts.values, " + ") }
+    out.actions.push(FolioAction { row, label: total.text.clone(), kind: "jump", block: index,
+        line: if line > 0 { line } else { source_row }, detail })
+}
+
+priv fn fv_plot(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, rest: str) fails { FvError } {
+    let .Some(by) = fv_find(rest, " by ", 0) else { fail FvError { message: "A plot needs a field after by" } }
+    let expr = rest[0..by].trim().clone()
+    let tail = rest[by + 4..].trim().clone()
+    let end = fv_ident_end(tail, 0)
+    let axis = tail[0..end].clone()
+    if axis.is_empty() { fail FvError { message: "A plot needs a field after by" } }
+    tail = tail[end..].trim().clone()
+    let marked = false
+    let low = 0.0
+    let high = 0.0
+    let range = ""
+    if tail.starts_with("mark ") {
+        tail = tail[5..].trim().clone()
+        let stop = tail.find(" ") ?? tail.len()
+        range = tail[0..stop].clone()
+        let ends = range.split("..")
+        if ends.len() != 2 || !fv_digits(ends[0]) || !fv_digits(ends[1]) { fail FvError { message: "Use mark 26..28 to highlight a range" } }
+        low = std.num.parse_f64(ends[0]) ?? 0.0
+        high = std.num.parse_f64(ends[1]) ?? 0.0
+        if low > high { fail FvError { message: "The marked range runs backward" } }
+        marked = true
+        tail = tail[stop..].trim().clone()
+    }
+    let labels: Vec<str> = []
+    while !tail.is_empty() {
+        if tail.byte(0) != 34 || labels.len() == 2 { fail FvError { message: "Unexpected text after the plot" } }
+        let stop = 1u64
+        while stop < tail.len() && tail.byte(stop) != 34 { stop += if tail.byte(stop) == 92 { 2 } else { 1 } }
+        if stop >= tail.len() { fail FvError { message: "A plot label is missing its closing quote" } }
+        let .Some(label) = fv_unquote(tail[0..stop + 1]) else { fail FvError { message: "A plot label is invalid" } }
+        labels.push(label)
+        tail = tail[stop + 1..].trim().clone()
+    }
+    let field = fv_header(expr)
+    if field == expr { fail FvError { message: "Choose a field to plot, such as @data.value" } }
+    let base = expr[0..expr.len() - field.len() - 1].clone()
+    let ys = fv_eval(mut out.evaluator,doc, index, bindings, expr)?
+    let xs = fv_eval(mut out.evaluator,doc, index, bindings, "$base.$axis")?
+    if ys.kind != "column" || xs.kind != "column" || ys.keys != xs.keys || ys.keys.len() != ys.values.len() || xs.values.len() != ys.values.len() {
+        fail FvError { message: "A plot needs two fields from the same rows" }
+    }
+    let count = ys.values.len()
+    if count == 0 { fail FvError { message: "There are no points to plot" } }
+    if count > FV_MAX_ROWS { fail FvError { message: "Plots support up to 512 points. Select a smaller range" } }
+    let points: Vec<f64> = []
+    let least = 0u64
+    let most = 0u64
+    for i in 0..count {
+        if !fv_number(ys.values[i]) { fail FvError { message: "$field needs a number in every row" } }
+        points.push(std.num.parse_f64(ys.values[i]) ?? 0.0)
+        if points[i] < points[least] { least = i }
+        if points[i] > points[most] { most = i }
+    }
+    let in_mark: Vec<bool> = []
+    for i in 0..count {
+        let inside = false
+        if marked {
+            if !fv_number(xs.values[i]) { fail FvError { message: "$axis needs numbers to mark a range" } }
+            let x = std.num.parse_f64(xs.values[i]) ?? 0.0
+            inside = x >= low && x <= high
+        }
+        in_mark.push(inside)
+    }
+    let source = fv_source_at(doc, index, bindings, expr, 0)
+    let lines = fv_row_lines(doc, source)
+    let unit = if labels.len() == 2 { labels[1].clone() } else { "" }
+    let title = if labels.is_empty() || fv_plain(labels[0]).is_empty() { field.clone() } else { labels[0].clone() }
+    if !unit.is_empty() { title.push(" ($unit)") }
+    let _ = fv_push(mut out, fv_strong(title))
+    let _ = fv_push(mut out, "")
+    let step = (count + FV_SPARK_WIDTH - 1) / FV_SPARK_WIDTH
+    let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let middle = (points[least] + points[most]) / 2.0
+    let spark = ""
+    let strong = false
+    let i = 0u64
+    while i < count {
+        // A bucket shows its furthest point so a brief dip never vanishes.
+        let pick = i
+        let bright = false
+        for k in i..std.num.min(count, i + step) {
+            if std.f64.abs(points[k] - middle) > std.f64.abs(points[pick] - middle) { pick = k }
+            if in_mark[k] { bright = true }
+        }
+        if bright != strong { spark.push("**"); strong = bright }
+        let level = if points[most] == points[least] { 3u64 } else {
+            ((points[pick] - points[least]) / (points[most] - points[least]) * 7.0 + 0.5).to_u64()
+        }
+        spark.push(bars[std.num.min(level, 7u64)])
+        i += step
+    }
+    if strong { spark.push("**") }
+    let spark_row = fv_push(mut out, spark)
+    out.figures.push(FolioFigure {row:spark_row,ys:points.clone(),marked:in_mark.clone(),caption:title.clone()})
+    let _ = fv_push(mut out, "")
+    let range_text = "$axis ${xs.values[0]}–${xs.values[count - 1]}"
+    let row = fv_push(mut out, "${fv_escape(range_text)} · low ${ys.values[least]} at ${fv_escape("$axis ${xs.values[least]}")} · high ${ys.values[most]} at ${fv_escape("$axis ${xs.values[most]}")}")
+    if source.found {
+        fv_jump(mut out, row, "low ${ys.values[least]}", source.block, fv_row_line(lines, ys.keys[least]))
+        fv_jump(mut out, row, "high ${ys.values[most]}", source.block, fv_row_line(lines, ys.keys[most]))
+    }
+    if step > 1 {
+        let _ = fv_push(mut out, "")
+        let _ = fv_push(mut out, "Each bar covers up to $step points and shows the most extreme one.")
+    }
+    if marked {
+        let _ = fv_push(mut out, "")
+        let any = false
+        for i in 0..count {
+            if !in_mark[i] { continue }
+            any = true
+            let suffix = if unit.is_empty() { "" } else { " $unit" }
+            let at = fv_push(mut out, "- ${fv_strong("$axis ${xs.values[i]}")} · ${fv_escape("${ys.values[i]}$suffix")}")
+            if source.found { fv_jump(mut out, at, "", source.block, fv_row_line(lines, ys.keys[i])) }
+        }
+        if !any { let _ = fv_push(mut out, "No points in the marked range $range.") }
+    }
+}
+
+priv fn fv_stamp(fixed: bool, ms: i64, seconds: bool) -> str {
+    if fixed { fv_clock(ms, seconds) } else { fv_elapsed(ms, seconds) }
+}
+
+priv fn fv_timeline(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str, field: str, options: Vec<FvAssign>, masks: Vec<FvMask>) fails { FvError } {
+    let value = fv_rows(mut out.evaluator,doc, index, bindings, expr)?
+    let unit = fv_unit(field)
+    let at = fv_field(value, field)?
+    if unit == 0 { fail FvError { message: "Name the duration field seconds, minutes or hours" } }
+    let anchor = ""
+    let ending = false
+    for option in options {
+        if (option.name != "end" && option.name != "start") || !anchor.is_empty() {
+            fail FvError { message: "A timeline takes one start or end" }
+        }
+        anchor = option.expr.clone()
+        ending = option.name == "end"
+    }
+    if value.rows.is_empty() { let _ = fv_push(mut out, "No matching rows."); return }
+    let spans: Vec<i64> = []
+    let total: i64 = 0
+    let seconds = unit == 1
+    for row in value.rows {
+        let span = fv_duration(row[at], unit)?
+        if span % 60000 != 0 { seconds = true }
+        spans.push(span)
+        total += span
+        if total > 366 * FV_DAY_MS { fail FvError { message: "A timeline can cover at most a year" } }
+    }
+    let now: i64 = 0
+    if !anchor.is_empty() {
+        let limit = fv_eval(mut out.evaluator,doc, index, bindings, anchor)?
+        let .Some(time) = fv_time(limit.text) else { fail FvError { message: "Use a time such as 20:00 for the timeline" } }
+        if time % 60000 != 0 { seconds = true } else if unit == 1 && total % 60000 == 0 {
+            seconds = false
+            for span in spans { if span % 60000 != 0 { seconds = true } }
+        }
+        now = if ending { time - total } else { time }
+    }
+    let fixed = !anchor.is_empty()
+    let _ = fv_push(mut out, "**${fv_stamp(fixed, now, seconds)} – ${fv_stamp(fixed, now + total, seconds)}** · ${fv_span(total)}")
+    let _ = fv_push(mut out, "")
+    let source = fv_source_at(doc, index, bindings, expr, 0)
+    let lines = fv_row_lines(doc, source)
+    for r in 0..value.rows.len() {
+        if r >= FV_MAX_ROWS || out.bytes > FV_MAX_BYTES {
+            out.diagnostics.push("Showing $r of ${value.rows.len()} timeline rows")
+            let _ = fv_push(mut out, "")
+            let _ = fv_push(mut out, "Showing $r of ${value.rows.len()} rows.")
+            break
+        }
+        let row = out.lines.len() + 1
+        let line = fv_row_line(lines, value.keys[r])
+        let text = "- **${fv_stamp(fixed, now, seconds)}** · ${fv_span(spans[r])}"
+        for c in 0..value.fields.len() {
+            if c == at || fv_plain(value.rows[r][c]).is_empty() { continue }
+            text.push(" · ")
+            if fv_masked(masks, source, value.fields[c], value.keys[r]) {
+                text.push(FV_HIDDEN)
+                fv_reveal(mut out, row, FV_HIDDEN, source.block, line, value.rows[r][c])
+            } else { text.push(fv_escape(value.rows[r][c])) }
+        }
+        let _ = fv_push(mut out, text)
+        if source.found { fv_jump(mut out, row, "", source.block, line) }
+        now += spans[r]
+    }
+    if ending {
+        let (line, label) = fv_definition(doc.blocks[index].text, anchor)
+        let row = fv_push(mut out, "- **${fv_stamp(fixed, now, seconds)}** · ${fv_escape(if label.is_empty() { "End" } else { label })}")
+        if line > 0 { fv_jump(mut out, row, "", index, line) }
+    }
+}
+
+priv fn fv_recall(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str, options: Vec<FvAssign>, masks: Vec<FvMask>) fails { FvError } {
+    let prompt = ""
+    let answer = ""
+    for option in options {
+        if option.name == "prompt" { prompt = option.expr.clone() }
+        else if option.name == "answer" { answer = option.expr.clone() }
+        else { fail FvError { message: "Practice cards take a prompt and an answer" } }
+    }
+    if prompt.is_empty() || answer.is_empty() { fail FvError { message: "Practice cards need a prompt and an answer" } }
+    let value = fv_rows(mut out.evaluator,doc, index, bindings, expr)?
+    if value.rows.is_empty() { let _ = fv_push(mut out, "Nothing to practice for this choice."); return }
+    let source = fv_source_at(doc, index, bindings, expr, 0)
+    let target = fv_field(value, answer)?
+    let literal = fv_unquote(prompt)
+    let offset: i64 = 0
+    let field = prompt.clone()
+    if prompt.starts_with("previous.") { offset = -1; field = prompt[9..].clone() }
+    if prompt.starts_with("next.") { offset = 1; field = prompt[5..].clone() }
+    let column = if literal.is_some() { 0 } else { fv_field(value, field)? }
+    // Neighbors come from the original order, before any filter.
+    let all = if offset != 0 && source.found { fv_rows(mut out.evaluator,doc, index, bindings, source.base)? } else { value }
+    if literal.is_none() && offset != 0 { column = fv_field(all, field)? }
+    let lines = fv_row_lines(doc, source)
+    let count = value.rows.len()
+    for r in 0..count {
+        if r >= FV_MAX_ROWS || out.bytes > FV_MAX_BYTES {
+            out.diagnostics.push("Showing $r of $count cues")
+            let _ = fv_push(mut out, "Showing $r of $count cues.")
+            break
+        }
+        let shown = ""
+        let key = value.keys[r].clone()
+        if literal is .Some(text) { shown = fv_escape(text) }
+        else if offset == 0 {
+            shown = if fv_masked(masks, source, field, key) { FV_HIDDEN } else { fv_escape(value.rows[r][column]) }
+        } else {
+            let here = std.u64.MAX
+            for k in 0..all.keys.len() { if all.keys[k] == key { here = k; break } }
+            let near = if offset < 0 {
+                if here == 0 || here == std.u64.MAX { std.u64.MAX } else { here - 1 }
+            } else if here == std.u64.MAX { here } else { here + 1 }
+            if near >= all.rows.len() { shown = if offset < 0 { "First line" } else { "Last line" } }
+            else if fv_masked(masks, source, field, all.keys[near]) { shown = if offset < 0 { "Your previous line" } else { "Your next line" } }
+            else { shown = fv_escape(all.rows[near][column]) }
+        }
+        if r > 0 { let _ = fv_push(mut out, "") }
+        let _ = fv_push(mut out, "**${r + 1} of $count**")
+        let _ = fv_push(mut out, "")
+        let _ = fv_push(mut out, "> $shown")
+        let _ = fv_push(mut out, "")
+        let row = fv_push(mut out, "Reveal")
+        fv_reveal(mut out, row, "Reveal", source.block, fv_row_line(lines, key), value.rows[r][target])
+    }
+}
+
+priv fn fv_board(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str, field: str, masks: Vec<FvMask>) fails { FvError } {
+    let value = fv_rows(mut out.evaluator,doc, index, bindings, expr)?
+    let at = fv_field(value, field)?
+    let source = fv_source_at(doc, index, bindings, expr, 0)
+    let groups: Vec<str> = []
+    for row in value.rows { if !groups.contains(row[at]) { groups.push(row[at].clone()) } }
+    for group in groups {
+        if out.bytes > FV_MAX_BYTES { out.diagnostics.push("Some groups are not shown"); break }
+        let part = FolioValue { kind: "rows" }
+        for c in 0..value.fields.len() { if c != at { part.fields.push(value.fields[c].clone()) } }
+        for r in 0..value.rows.len() {
+            if value.rows[r][at] != group { continue }
+            let row: Vec<str> = []
+            for c in 0..value.fields.len() { if c != at { row.push(value.rows[r][c].clone()) } }
+            part.rows.push(row)
+            part.keys.push(value.keys[r].clone())
+        }
+        if !out.lines.is_empty() { let _ = fv_push(mut out, "") }
+        let title = if fv_plain(group).is_empty() { "No $field" } else { group.clone() }
+        let _ = fv_push(mut out, "${fv_strong(title)} · ${part.rows.len()}")
+        let _ = fv_push(mut out, "")
+        fv_table_rows(mut out, doc, part, source, masks, part.fields)
+    }
+    if groups.is_empty() { let _ = fv_push(mut out, "No matching rows.") }
+}

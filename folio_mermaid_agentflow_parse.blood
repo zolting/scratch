@@ -1,0 +1,708 @@
+namespace scratch
+
+// Reads agentflow source into nodes, flows and links. The rules follow
+// Mermaid 13's own grammar and model builder: a node joins the first flow that
+// closes around a mention of it, `global` keeps it out, `@{ … }` holds YAML and
+// there are three links. Metadata is text to draw. Nothing in it ever runs.
+
+const FMAF_NONE:u64 = std.u64.MAX
+const FMAF_MAX_ITEMS:u64 = 200
+const FMAF_MAX_LINKS:u64 = 256
+const FMAF_MAX_DEPTH:u64 = 16
+const FMAF_MAX_LABEL:u64 = 400
+const FMAF_MAX_KEYS:u64 = 64
+
+@derive(Copy, Eq)
+priv enum FmafKind { Task, Tool, Input, Decision, Refdoc, Action, Connector, Flow }
+@derive(Copy, Eq)
+priv enum FmafTie { Sequence, Failure, Reference }
+@derive(Copy, Eq)
+priv enum FmafDir { Down, Up, Right, Left }
+
+priv struct FmafPair { key:str, value:str }
+
+/// A node, connector or flow. Geometry is filled in by the layout.
+priv struct FmafItem {
+    id:str
+    label:str
+    labeled:bool = false
+    kind:FmafKind = .Task
+    // The line that names it, counted from the header.
+    line:u64 = 0
+    meta:Vec<FmafPair> = []
+    // Flows only.
+    dir:Option<FmafDir> = .None
+    nodes:Vec<u64> = []
+    collapsed:bool = false
+    // The flow around it, after `global` and the containment rules.
+    parent:u64 = std.u64.MAX
+    member:bool = false
+    shared:bool = false
+    // Inside a collapsed flow, or the id Mermaid reserves.
+    hidden:bool = false
+    words:FmbText = FmbText {}
+    note:FmbText = FmbText {}
+    loops:f64 = 0.0
+    x:f64 = 0.0
+    y:f64 = 0.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+}
+
+priv struct FmafLink {
+    id:str = ""
+    from:u64
+    to:u64
+    tie:FmafTie = .Sequence
+    label:str = ""
+    meta:Vec<FmafPair> = []
+    // Where it is drawn, once collapsed flows have taken in their contents.
+    a:u64 = std.u64.MAX
+    b:u64 = std.u64.MAX
+}
+
+/// An open `flow` or `global` block.
+priv struct FmafOpen { item:u64, line:u64, listed:Vec<u64> = [], dir:Option<FmafDir> = .None }
+
+priv struct FmafDoc {
+    s:str
+    at:u64 = 0
+    // Line of `seen`, so that asking for a line stays linear overall.
+    line:u64 = 1
+    seen:u64 = 0
+    error:str = ""
+    title:str = ""
+    dir:FmafDir = .Down
+    items:Vec<FmafItem> = []
+    links:Vec<FmafLink> = []
+    flows:Vec<u64> = []
+    open:Vec<FmafOpen> = []
+    names:Map<str,u64>
+    named:Map<str,u64>
+    unnamed:u64 = 0
+}
+
+priv fn fmaf_line(mut d:FmafDoc)->u64 {
+    while d.seen<d.at && d.seen<d.s.len() { if d.s.byte(d.seen)==10 { d.line+=1 }; d.seen+=1 }
+    d.line
+}
+priv fn fmaf_stop(mut d:FmafDoc,message:str) {
+    if d.error.is_empty() { let n=fmaf_line(mut d); d.error="Line $n: $message" }
+}
+
+// ---- Characters ----
+
+/// Compares bytes, so it is safe inside a character of several bytes.
+priv fn fmaf_at(s:str,at:u64,mark:str)->bool {
+    if at>s.len() || s.len()-at<mark.len() { return false }
+    for i in 0..mark.len() { if s.byte(at+i)!=mark.byte(i) { return false } }
+    true
+}
+
+priv fn fmaf_blank(s:str,at:u64)->u64 {
+    let i=at
+    while i<s.len() && s.byte(i)<=32 && s.byte(i)!=10 { i+=1 }
+    i
+}
+/// Past blanks, line breaks, semicolons and comments.
+priv fn fmaf_gap(s:str,at:u64)->u64 {
+    let i=at
+    while i<s.len() {
+        if s.byte(i)<=32 || s.byte(i)==';' { i+=1 }
+        else if fmaf_at(s,i,"%%{") { i=(s.find_from("}%%",i) ?? s.len()-3)+3 }
+        else if fmaf_at(s,i,"%%") { i=s.find_from("\n",i) ?? s.len() }
+        else { break }
+    }
+    i
+}
+priv fn fmaf_ends(s:str,at:u64)->bool { at>=s.len() || s.byte(at)==10 || s.byte(at)==';' || fmaf_at(s,at,"%%") }
+/// A keyword is a whole word, so `ending` and `flow-1` stay ids.
+priv fn fmaf_word(s:str,at:u64,word:str)->bool { fmaf_at(s,at,word) && (at+word.len()>=s.len() || s.byte(at+word.len())<=32 || s.byte(at+word.len())==';' || fmaf_at(s,at+word.len(),"%%")) }
+
+/// End of the id at `at`. A dash joins an id unless a link follows it.
+priv fn fmaf_id(s:str,at:u64)->u64 {
+    let i=at
+    while i<s.len() {
+        let c=s.byte(i)
+        let next=if i+1<s.len() { s.byte(i+1) } else { 10u8 }
+        if fmaf_at(s,i,":::") || fmaf_at(s,i,"%%") { break }
+        let ok=if c=='-' { next!='-' && next!='.' && next!='>' }
+            else if c=='&' { next>32 }
+            else { mer_ident_char(c) || c=='.' || c=='/' || c==',' || c==':' || c=='!' || c=='?' || c=='*' || c=='+' || c=='#' || c=='$' || c=='%' || c==39 || c==96 || c==92 }
+        if !ok { break }
+        i+=1
+    }
+    i
+}
+priv fn fmaf_dir(word:str)->Option<FmafDir> {
+    match word { "TB" | "TD" | "v" | "BR" => .Some(.Down), "BT" | "^" => .Some(.Up), "LR" | ">" => .Some(.Right), "RL" | "<" => .Some(.Left), _ => .None }
+}
+
+/// Label text up to one of two closers. Quotes protect every bracket.
+priv fn fmaf_text(mut d:FmafDoc,from:u64,close:str,other:str)->(str,u64) {
+    let i=from
+    let out=""
+    while i<d.s.len() {
+        if fmaf_at(d.s,i,close) { return (fmaf_words(out),i+close.len()) }
+        if !other.is_empty() && fmaf_at(d.s,i,other) { return (fmaf_words(out),i+other.len()) }
+        let c=d.s.byte(i)
+        if c=='"' {
+            let end=d.s.find_from("\"",i+1) ?? FMAF_NONE
+            if end==FMAF_NONE { break }
+            out.push(d.s[i+1..end])
+            i=end+1
+            continue
+        }
+        if fmaf_at(d.s,i,"%%") && !fmaf_at(d.s,i,"%%{") { i=d.s.find_from("\n",i) ?? d.s.len(); continue }
+        let next=i+1
+        while next<d.s.len() && !d.s.is_char_boundary(next) { next+=1 }
+        out.push(d.s[i..next])
+        i=next
+    }
+    fmaf_stop(mut d,"Label needs a closing '$close'.")
+    ("",d.s.len())
+}
+priv fn fmaf_words(raw:str)->str {
+    let text=raw.clone()
+    if text.contains("<") { for tag in ["<b>","</b>","<i>","</i>","<strong>","</strong>","<em>","</em>"] { text=text.replace(tag,"") } }
+    fmb_words(text)
+}
+
+// ---- Metadata ----
+
+priv fn fmaf_get(meta:Vec<FmafPair>,key:str)->str {
+    for p in meta { if p.key==key { return p.value.clone() } }
+    ""
+}
+priv fn fmaf_put(mut meta:Vec<FmafPair>,key:str,value:str) {
+    if key=="__proto__" || key=="constructor" || key=="prototype" { return }
+    for p in mut meta { if p.key==key { p.value=value.clone(); return } }
+    if meta.len()<FMAF_MAX_KEYS { meta.push(FmafPair {key:key.clone(),value:value.clone()}) }
+}
+
+/// End of a quoted scalar: the closing quote, or FMAF_NONE.
+priv fn fmaf_quote(s:str,at:u64)->u64 {
+    let q=s.byte(at)
+    let i=at+1
+    while i<s.len() {
+        let c=s.byte(i)
+        if q=='"' && c==92 { i+=2; continue }
+        if c==q {
+            if q==39 && i+1<s.len() && s.byte(i+1)==39 { i+=2; continue }
+            return i
+        }
+        i+=1
+    }
+    FMAF_NONE
+}
+priv fn fmaf_scalar(s:str,at:u64,end:u64)->str {
+    let raw=s[at+1..end].clone()
+    let text=if s.byte(at)==39 { raw.replace("''","'") } else { mer_unescape(raw) }
+    if !text.contains("\n") { return text }
+    let parts:Vec<str>=[]
+    for row in text.split("\n") { if !row.trim().is_empty() { parts.push(row.trim().clone()) } }
+    std.text.join(parts," ")
+}
+
+/// The YAML that agentflow metadata uses: scalars, block text, and lists or maps read as text.
+priv fn fmaf_yaml(body:str)->(Vec<FmafPair>,str) {
+    let out:Vec<FmafPair>=[]
+    let block=body.contains("\n")
+    let i=0u64
+    while i<body.len() {
+        let c=body.byte(i)
+        if c<=32 || c==',' { i+=1; continue }
+        if c=='#' { i=body.find_from("\n",i) ?? body.len(); continue }
+        let row=i
+        while row>0 && body.byte(row-1)!=10 { row-=1 }
+        let indent=if row==0 { 0 } else { i-row }
+        let key=""
+        if c=='"' || c==39 {
+            let end=fmaf_quote(body,i)
+            if end==FMAF_NONE { return (move out,"A metadata key needs a closing quote.") }
+            key=fmaf_scalar(body,i,end)
+            i=fmaf_blank(body,end+1)
+            if i>=body.len() || body.byte(i)!=':' { return (move out,"Expected ':' after '$key' in the metadata.") }
+        } else {
+            let end=i
+            while end<body.len() && body.byte(end)!=':' && body.byte(end)!=10 && (block || body.byte(end)!=',') { end+=1 }
+            key=body[i..end].trim().clone()
+            if end>=body.len() || body.byte(end)!=':' {
+                if block { return (move out,"Write metadata as 'key: value', not '${fmb_short(key,40)}'.") }
+                fmaf_put(mut out,key,"")
+                i=end
+                continue
+            }
+            i=end
+        }
+        i=fmaf_blank(body,i+1)
+        let value=""
+        if i<body.len() && (body.byte(i)=='"' || body.byte(i)==39) {
+            let end=fmaf_quote(body,i)
+            if end==FMAF_NONE { return (move out,"The value of '$key' needs a closing quote.") }
+            value=fmaf_scalar(body,i,end)
+            i=fmaf_blank(body,end+1)
+            if i<body.len() && body.byte(i)!=',' && body.byte(i)!=10 && body.byte(i)!='#' { return (move out,"Unexpected text after the value of '$key'.") }
+        } else if i<body.len() && (body.byte(i)=='[' || body.byte(i)=='{') {
+            let depth=0u64
+            while i<body.len() {
+                let b=body.byte(i)
+                if b=='"' || b==39 {
+                    let end=fmaf_quote(body,i)
+                    if end==FMAF_NONE { break }
+                    value.push(fmaf_scalar(body,i,end))
+                    i=end+1
+                    continue
+                }
+                let next=i+1
+                while next<body.len() && !body.is_char_boundary(next) { next+=1 }
+                if b=='[' || b=='{' { depth+=1 } else if b==']' || b=='}' { depth-=1 } else { value.push(body[i..next]) }
+                i=next
+                if depth==0 { break }
+            }
+            if depth>0 { return (move out,"The list in '$key' needs a closing bracket.") }
+            value=std.text.join(fg_words(value.replace("\n"," "))," ")
+        } else if block {
+            let end=body.find_from("\n",i) ?? body.len()
+            value=body[i..end].trim().clone()
+            value=value[0..value.find(" #") ?? value.len()].trim().clone()
+            i=end
+            let folded=value.starts_with(">")
+            if value.is_empty() || value.starts_with("|") || folded {
+                let kept=!value.is_empty() && !folded
+                let rows:Vec<str>=[]
+                while i<body.len() {
+                    let stop=body.find_from("\n",i+1) ?? body.len()
+                    let text=body[i+1..stop]
+                    let deep=fmaf_blank(text,0)
+                    if deep<text.len() && deep<=indent && !(value.is_empty() && deep==indent && fmaf_at(text,deep,"- ")) { break }
+                    let bare=text.trim()
+                    if value.is_empty() && bare.starts_with("- ") { bare=bare[2..].trim() }
+                    if !bare.is_empty() { rows.push(if value.is_empty() { fmb_unquote(bare) } else { bare.clone() }) }
+                    i=stop
+                }
+                value=std.text.join(rows,if kept { "\n" } else if folded { " " } else { ", " })
+            } else {
+                if value.ends_with(",") { value=value[0..value.len()-1].trim().clone() }
+                if value.contains(": ") { return (move out,"Quote the value of '$key', or put each setting on its own line.") }
+            }
+        } else {
+            let end=body.find_from(",",i) ?? body.len()
+            value=body[i..end].trim().clone()
+            i=end
+        }
+        fmaf_put(mut out,key,value)
+    }
+    (move out,"")
+}
+
+/// Reads `@{ … }` at the cursor.
+priv fn fmaf_meta(mut d:FmafDoc)->Vec<FmafPair> {
+    let i=d.at+2
+    let depth=1u64
+    let quote=false
+    while i<d.s.len() {
+        let c=d.s.byte(i)
+        if quote { if c==92 { i+=1 } else if c=='"' { quote=false } }
+        else if c=='"' { quote=true }
+        else if c=='{' { depth+=1 }
+        else if c=='}' { depth-=1; if depth==0 { break } }
+        i+=1
+    }
+    if i>=d.s.len() { fmaf_stop(mut d,if quote { "Metadata needs a closing quote." } else { "Metadata needs a closing '}'." }); return [] }
+    let (out,error)=fmaf_yaml(d.s[d.at+2..i])
+    if !error.is_empty() { fmaf_stop(mut d,error) }
+    d.at=i+1
+    move out
+}
+
+// ---- Shapes ----
+
+const FMAF_SHAPES:str = " rect proc process rectangle squareRect note rounded event roundedRect state stadium terminal pill fr-rect subprocess subproc framed-rectangle subroutine cyl db database cylinder circle circ diam decision diamond question hex hexagon prepare lean-r lean-right in-out lean-l lean-left out-in trap-b priority trapezoid-bottom trapezoid trap-t manual trapezoid-top inv-trapezoid dbl-circ double-circle doublecircle notch-rect card notched-rectangle lin-rect lined-rectangle lined-process lin-proc shaded-process sm-circ start small-circle fr-circ stop framed-circle fork join hourglass collate brace comment brace-l bolt com-link lightning-bolt doc document delay half-rounded-rectangle h-cyl das horizontal-cylinder lin-cyl disk lined-cylinder curv-trap curved-trapezoid display div-rect div-proc divided-rectangle divided-process tri extract triangle win-pane internal-storage window-pane f-circ junction filled-circle notch-pent loop-limit notched-pentagon flip-tri manual-file flipped-triangle sl-rect manual-input sloped-rectangle docs documents st-doc stacked-document st-rect procs processes stacked-rectangle bow-rect stored-data bow-tie-rectangle cross-circ summary crossed-circle tag-doc tagged-document tag-rect tagged-rectangle tag-proc tagged-process flag paper-tape odd lin-doc lined-document datastore data-store folder directory bucket console browser person bang cloud text brace-r braces choice composite icon anchor task tool input refdoc action round ellipse "
+
+/// Every shape Mermaid knows is accepted. Those outside agentflow's six are drawn as a task.
+priv fn fmaf_shape(name:str)->Option<FmafKind> {
+    match name {
+        "tool" | "subroutine" | "subprocess" | "subproc" | "framed-rectangle" => .Some(.Tool),
+        "input" | "lean-right" => .Some(.Input),
+        "decision" | "diamond" => .Some(.Decision),
+        "refdoc" | "lin-doc" | "lined-document" => .Some(.Refdoc),
+        "action" | "hexagon" | "hex" => .Some(.Action),
+        _ => if !name.is_empty() && !name.contains(" ") && FMAF_SHAPES.contains(" $name ") && std.text.lower(name)==name { .Some(.Task) } else { .None },
+    }
+}
+
+/// `[…]`, `{…}` and the rest: opening mark, two closers, and the kind it stands for.
+priv fn fmaf_bracket(s:str,at:u64)->(str,str,str,FmafKind) {
+    for (open,close,other,kind) in [
+        ("[[","]]","",FmafKind.Tool),("[(",")]","",FmafKind.Task),("[/","/]","\\]",FmafKind.Input),("[\\","\\]","/]",FmafKind.Task),
+        ("[","]","",FmafKind.Task),("(((",")))","",FmafKind.Task),("((","))","",FmafKind.Task),("([","])","",FmafKind.Task),
+        ("(-","-)","",FmafKind.Task),("(",")","",FmafKind.Task),("{{","}}","",FmafKind.Action),("{","}","",FmafKind.Decision),(">","]","",FmafKind.Task)
+    ] { if fmaf_at(s,at,open) { return (open.clone(),close.clone(),other.clone(),kind) } }
+    ("","","",.Task)
+}
+
+// ---- Statements ----
+
+priv fn fmaf_touch(mut d:FmafDoc,id:str)->u64 {
+    if d.names.lookup(id) is .Some(found) { return found }
+    if id.len()>128 { fmaf_stop(mut d,"Id is longer than 128 bytes."); return FMAF_NONE }
+    if d.items.len()>=FMAF_MAX_ITEMS { fmaf_stop(mut d,"More than $FMAF_MAX_ITEMS nodes and flows. Split this into smaller diagrams."); return FMAF_NONE }
+    let line=fmaf_line(mut d)
+    d.items.push(FmafItem {id:id.clone(),label:id.clone(),line})
+    d.names.insert(id.clone(),d.items.len()-1)
+    d.items.len()-1
+}
+priv fn fmaf_list(mut d:FmafDoc,item:u64) {
+    if item==FMAF_NONE || d.open.is_empty() { return }
+    let k=d.open.len()-1
+    if !d.open[k].listed.contains(item) { d.open[k].listed.push(item) }
+}
+priv fn fmaf_title(mut d:FmafDoc,item:u64,label:str) {
+    if label.len()>FMAF_MAX_LABEL { fmaf_stop(mut d,"Label is longer than $FMAF_MAX_LABEL bytes."); return }
+    if !d.items[item].labeled { d.items[item].line=fmaf_line(mut d) }
+    d.items[item].labeled=true
+    d.items[item].label=if label.is_empty() { d.items[item].id.clone() } else { label.clone() }
+}
+priv fn fmaf_apply(mut d:FmafDoc,item:u64,meta:Vec<FmafPair>) {
+    let plain=!(d.items[item].kind is .Flow | .Connector)
+    for p in meta {
+        if p.key=="shape" && plain {
+            let .Some(kind)=fmaf_shape(p.value) else { fmaf_stop(mut d,"No such shape: '${fmb_short(p.value,40)}'. Use task, tool, input, decision, refdoc or action."); return }
+            d.items[item].kind=kind
+        }
+        if p.key=="label" && plain && !p.value.is_empty() { fmaf_title(mut d,item,fmaf_words(p.value)) }
+        fmaf_put(mut d.items[item].meta,p.key,p.value)
+    }
+}
+
+/// One node with its shape, class and metadata. FMAF_NONE names a link, or an error.
+priv fn fmaf_node(mut d:FmafDoc)->u64 {
+    let end=fmaf_id(d.s,d.at)
+    if end==d.at { fmaf_stop(mut d,"Expected a node near '${mer_snippet(d.s,d.at)}'."); return FMAF_NONE }
+    let id=d.s[d.at..end].clone()
+    let next=fmaf_blank(d.s,end)
+    let data=fmaf_at(d.s,next,"@{")
+    if data && !d.names.contains(id) {
+        if d.named.lookup(id) is .Some(link) {
+            d.at=next
+            let meta=fmaf_meta(mut d)
+            for p in meta { fmaf_put(mut d.links[link].meta,p.key,p.value) }
+            return FMAF_NONE
+        }
+    }
+    let item=fmaf_touch(mut d,id)
+    if item==FMAF_NONE { return item }
+    let _=fmaf_line(mut d)
+    d.at=end
+    // A blank may come before a bracket, except `>`, which would start a link.
+    let from=if next<d.s.len() && d.s.byte(next)!='>' { next } else { end }
+    if fmaf_at(d.s,from,"[|") {
+        let bar=d.s.find_from("|",from+2) ?? d.s.len()
+        let (label,past)=fmaf_text(mut d,std.num.min(bar+1,d.s.len()),"]","")
+        if !d.error.is_empty() { return FMAF_NONE }
+        fmaf_title(mut d,item,label)
+        if !(d.items[item].kind is .Flow | .Connector) { d.items[item].kind=.Task }
+        d.at=past
+    } else {
+        let (open,close,other,kind)=fmaf_bracket(d.s,from)
+        if !open.is_empty() {
+            let (label,past)=fmaf_text(mut d,from+open.len(),close,other)
+            if !d.error.is_empty() { return FMAF_NONE }
+            // A slanted box is an input only when both sides lean the same way.
+            if open=="[/" && fmaf_at(d.s,past-2,"\\]") { kind=.Task }
+            if !(d.items[item].kind is .Flow) { fmaf_title(mut d,item,label) }
+            if !(d.items[item].kind is .Flow | .Connector) { d.items[item].kind=kind }
+            d.at=past
+        }
+    }
+    if fmaf_at(d.s,d.at,":::") { d.at=fmaf_id(d.s,d.at+3) }
+    while fmaf_at(d.s,fmaf_blank(d.s,d.at),"@{") {
+        d.at=fmaf_blank(d.s,d.at)
+        let meta=fmaf_meta(mut d)
+        if d.error.is_empty() { fmaf_apply(mut d,item,meta) }
+        if !d.error.is_empty() { return FMAF_NONE }
+    }
+    fmaf_list(mut d,item)
+    item
+}
+priv fn fmaf_group(mut d:FmafDoc)->Vec<u64> {
+    let out:Vec<u64>=[]
+    while d.error.is_empty() {
+        let item=fmaf_node(mut d)
+        if item!=FMAF_NONE { out.push(item) }
+        let next=fmaf_blank(d.s,d.at)
+        if !fmaf_at(d.s,next,"&") { break }
+        d.at=fmaf_blank(d.s,next+1)
+    }
+    move out
+}
+
+/// `--` or more, then `>` or `x`. Returns the end, or FMAF_NONE.
+priv fn fmaf_arrow(s:str,at:u64)->u64 {
+    let i=at
+    while i<s.len() && s.byte(i)=='-' { i+=1 }
+    if i>=at+2 && i<s.len() && (s.byte(i)=='>' || s.byte(i)=='x') { i+1 } else { FMAF_NONE }
+}
+
+/// The link at the cursor, if any. It may start on the next line.
+priv fn fmaf_link(mut d:FmafDoc)->Option<FmafLink> {
+    let at=mer_skip_ws(d.s,d.at)
+    let link=FmafLink {from:0,to:0}
+    let i=at
+    while i<d.s.len() && d.s.byte(i)>32 && d.s.byte(i)!='"' && d.s.byte(i)!='@' && d.s.byte(i)!=';' { i+=1 }
+    if i>at && fmaf_at(d.s,i,"@") && fmaf_at(d.s,mer_skip_ws(d.s,i+1),"-") { link.id=d.s[at..i].clone(); at=mer_skip_ws(d.s,i+1) }
+    if !fmaf_at(d.s,at,"-") {
+        if fmaf_at(d.s,at,"==") || fmaf_at(d.s,at,"<-") || fmaf_at(d.s,at,"~~") { d.at=at; fmaf_stop(mut d,"Agentflow has three links: '-->', '--x' and '-.-'.") }
+        return .None
+    }
+    d.at=at
+    let end=fmaf_arrow(d.s,at)
+    if end!=FMAF_NONE { if d.s.byte(end-1)=='x' { link.tie=.Failure } }
+    else if fmaf_at(d.s,at,"-.") {
+        end=at+1
+        while end<d.s.len() && d.s.byte(end)=='.' { end+=1 }
+        if !fmaf_at(d.s,end,"-") || fmaf_at(d.s,end,"->") { fmaf_stop(mut d,"Agentflow has three links: '-->', '--x' and '-.-'."); return .None }
+        end+=1
+        link.tie=.Reference
+    } else {
+        // `-- text -->`: the end says which link it is.
+        let k=at+2
+        let text=""
+        let from=k
+        while k<d.s.len() && d.s.byte(k)!=10 {
+            if d.s.byte(k)=='"' {
+                let stop=d.s.find_from("\"",k+1) ?? break
+                text.push(d.s[from..k])
+                text.push(d.s[k+1..stop])
+                k=stop+1
+                from=k
+                continue
+            }
+            end=fmaf_arrow(d.s,k)
+            if end!=FMAF_NONE || fmaf_at(d.s,k,"--") { break }
+            k+=1
+        }
+        if !fmaf_at(d.s,at,"--") || end==FMAF_NONE { fmaf_stop(mut d,"Agentflow has three links: '-->', '--x' and '-.-'. A label goes in the middle, as in '-- yes -->'."); return .None }
+        text.push(d.s[from..k])
+        link.label=fmaf_words(text)
+        if d.s.byte(end-1)=='x' { link.tie=.Failure }
+    }
+    d.at=mer_skip_ws(d.s,end)
+    if fmaf_at(d.s,d.at,"|") {
+        let (label,past)=fmaf_text(mut d,d.at+1,"|","")
+        link.label=label
+        d.at=mer_skip_ws(d.s,past)
+    }
+    if link.label.len()>FMAF_MAX_LABEL { fmaf_stop(mut d,"Label is longer than $FMAF_MAX_LABEL bytes.") }
+    .Some(link)
+}
+
+priv fn fmaf_chain(mut d:FmafDoc) {
+    let from=fmaf_group(mut d)
+    while d.error.is_empty() {
+        let link=fmaf_link(mut d) ?? break
+        if !d.error.is_empty() { return }
+        let to=fmaf_group(mut d)
+        if !d.error.is_empty() { return }
+        let first=true
+        for a in from {
+            for b in to {
+                if d.links.len()>=FMAF_MAX_LINKS { fmaf_stop(mut d,"More than $FMAF_MAX_LINKS links. Split this into smaller diagrams."); return }
+                // Only the first link of a fan-out keeps the id.
+                if first && !link.id.is_empty() && !d.named.contains(link.id) { d.named.insert(link.id.clone(),d.links.len()) }
+                d.links.push(FmafLink {id:if first { link.id.clone() } else { "" },from:a,to:b,tie:link.tie,label:link.label.clone()})
+                first=false
+            }
+        }
+        from=move to
+    }
+    if d.error.is_empty() { d.at=fmaf_blank(d.s,d.at); if !fmaf_ends(d.s,d.at) { fmaf_stop(mut d,"Unexpected '${mer_snippet(d.s,d.at)}'.") } }
+}
+
+/// The id, title and metadata after `flow` or `connector`.
+priv fn fmaf_head(mut d:FmafDoc,flow:bool)->u64 {
+    d.at=fmaf_blank(d.s,d.at)
+    let id=""
+    while !fmaf_ends(d.s,d.at) && d.s.byte(d.at)!='[' && !fmaf_at(d.s,d.at,"@{") {
+        if d.s.byte(d.at)=='"' {
+            let end=d.s.find_from("\"",d.at+1) ?? FMAF_NONE
+            if end==FMAF_NONE { fmaf_stop(mut d,"The name needs a closing quote."); return FMAF_NONE }
+            id.push(d.s[d.at+1..end])
+            d.at=end+1
+            continue
+        }
+        let next=d.at+1
+        while next<d.s.len() && !d.s.is_char_boundary(next) { next+=1 }
+        id.push(d.s[d.at..next])
+        d.at=next
+    }
+    id=id.trim().clone()
+    if id.is_empty() {
+        if !flow { fmaf_stop(mut d,"A connector needs a name."); return FMAF_NONE }
+        id="subGraph${d.unnamed}"
+    }
+    if flow { d.unnamed+=1 }
+    let item=fmaf_touch(mut d,id)
+    if item==FMAF_NONE { return item }
+    let kind:FmafKind=if flow { .Flow } else { .Connector }
+    if d.items[item].kind!=kind && !(d.items[item].kind is .Flow) {
+        // The container or service replaces a node that had its id.
+        d.items[item].kind=kind
+        d.items[item].line=fmaf_line(mut d)
+        d.items[item].labeled=false
+        d.items[item].label=if id.starts_with("subGraph") { "" } else { id }
+        if !flow { d.items[item].meta.clear() }
+    }
+    if fmaf_at(d.s,d.at,"[") {
+        let (label,past)=fmaf_text(mut d,d.at+1,"]","")
+        if !d.error.is_empty() { return FMAF_NONE }
+        if !label.is_empty() { fmaf_title(mut d,item,label) }
+        d.at=past
+    }
+    if fmaf_at(d.s,fmaf_blank(d.s,d.at),"@{") {
+        d.at=fmaf_blank(d.s,d.at)
+        let meta=fmaf_meta(mut d)
+        if d.error.is_empty() { fmaf_apply(mut d,item,meta) }
+    }
+    d.at=fmaf_blank(d.s,d.at)
+    if !fmaf_ends(d.s,d.at) { fmaf_stop(mut d,"Unexpected '${mer_snippet(d.s,d.at)}'.") }
+    item
+}
+
+priv fn fmaf_close(mut d:FmafDoc) {
+    let .Ok(block)=(try d.open.pop()) else { fmaf_stop(mut d,"This 'end' closes nothing."); return }
+    if block.item==FMAF_NONE {
+        for n in block.listed { d.items[n].shared=true }
+        return
+    }
+    let flow=block.item
+    for n in block.listed {
+        if n==flow || d.items[n].member { continue }
+        d.items[n].member=true
+        d.items[flow].nodes.push(n)
+    }
+    if block.dir.is_some() { d.items[flow].dir=block.dir }
+    if !d.flows.contains(flow) { d.flows.push(flow) }
+    fmaf_list(mut d,flow)
+}
+
+/// The rest of a statement that has no native counterpart, such as `classDef`.
+priv fn fmaf_pass(mut d:FmafDoc) {
+    while !fmaf_ends(d.s,d.at) {
+        if d.s.byte(d.at)=='"' { d.at=(d.s.find_from("\"",d.at+1) ?? d.s.len()-1)+1 } else { d.at+=1 }
+    }
+}
+
+priv fn fmaf_header(mut d:FmafDoc) {
+    if fmaf_at(d.s,0,"---\n") { d.at=(d.s.find_from("\n---",3) ?? 0)+4 }
+    d.at=fmaf_gap(d.s,d.at)
+    // Lines count from the header, whatever comes before it.
+    d.seen=d.at
+    let word=std.text.lower(d.s[d.at..fmaf_id(d.s,d.at)])
+    if word!="agentflow" && word!="agentflow-beta" { fmaf_stop(mut d,"Expected 'agentflow' and an optional direction."); return }
+    d.at=fmaf_blank(d.s,d.at+word.len())
+    if fmaf_ends(d.s,d.at) { return }
+    let end=d.at
+    while !fmaf_ends(d.s,end) && d.s.byte(end)>32 { end+=1 }
+    let .Some(dir)=fmaf_dir(d.s[d.at..end]) else { fmaf_stop(mut d,"Expected TB, BT, LR or RL after 'agentflow'."); return }
+    d.dir=dir
+    d.at=fmaf_blank(d.s,end)
+    if !fmaf_ends(d.s,d.at) { fmaf_stop(mut d,"Unexpected '${mer_snippet(d.s,d.at)}' after the direction.") }
+}
+
+priv fn fmaf_parse(source:str)->FmafDoc {
+    // Pushed, not cloned into the field: the result must own its text.
+    let d=FmafDoc {s:"",names:Map.new(),named:Map.new()}
+    d.s.push(source.replace("\r\n","\n"))
+    fmaf_header(mut d)
+    while d.error.is_empty() {
+        d.at=fmaf_gap(d.s,d.at)
+        if d.at>=d.s.len() { break }
+        if fmaf_word(d.s,d.at,"flow") || fmaf_word(d.s,d.at,"global") {
+            let flow=d.s.byte(d.at)=='f'
+            if d.open.len()>=FMAF_MAX_DEPTH { fmaf_stop(mut d,"Flows are nested more than $FMAF_MAX_DEPTH deep."); break }
+            let line=fmaf_line(mut d)
+            d.at+=if flow { 4 } else { 6 }
+            let item=FMAF_NONE
+            if flow { item=fmaf_head(mut d,true) }
+            else { d.at=fmaf_blank(d.s,d.at); if !fmaf_ends(d.s,d.at) { fmaf_stop(mut d,"'global' takes no name.") } }
+            d.open.push(FmafOpen {item,line})
+        } else if fmaf_word(d.s,d.at,"end") {
+            d.at+=3
+            fmaf_close(mut d)
+        } else if fmaf_word(d.s,d.at,"connector") {
+            d.at+=9
+            let item=fmaf_head(mut d,false)
+            fmaf_list(mut d,item)
+        } else if fmaf_word(d.s,d.at,"direction") && fmaf_dir(mer_first_word(d.s[fmaf_blank(d.s,d.at+9)..])).is_some() {
+            // At the top level the header decides, as in Mermaid.
+            let at=fmaf_blank(d.s,d.at+9)
+            if !d.open.is_empty() { let k=d.open.len()-1; d.open[k].dir=fmaf_dir(mer_first_word(d.s[at..])) }
+            fmaf_pass(mut d)
+        } else if fmaf_at(d.s,d.at,"accTitle") && fmaf_at(d.s,fmaf_blank(d.s,d.at+8),":") {
+            let end=d.s.find_from("\n",d.at) ?? d.s.len()
+            d.title=d.s[fmaf_blank(d.s,d.at+8)+1..end].trim().clone()
+            d.at=end
+        } else if fmaf_at(d.s,d.at,"accDescr") && fmaf_at(d.s,fmaf_blank(d.s,d.at+8),":") {
+            d.at=d.s.find_from("\n",d.at) ?? d.s.len()
+        } else if fmaf_at(d.s,d.at,"accDescr") && fmaf_at(d.s,fmaf_blank(d.s,d.at+8),"{") {
+            let end=d.s.find_from("}",d.at) ?? FMAF_NONE
+            if end==FMAF_NONE { fmaf_stop(mut d,"accDescr needs a closing '}'."); break }
+            d.at=end+1
+        } else if fmaf_word(d.s,d.at,"style") || fmaf_word(d.s,d.at,"classDef") || fmaf_word(d.s,d.at,"class") || fmaf_word(d.s,d.at,"linkStyle") || fmaf_word(d.s,d.at,"click") {
+            fmaf_pass(mut d)
+        } else { fmaf_chain(mut d) }
+    }
+    if d.error.is_empty() && !d.open.is_empty() {
+        let o=d.open[d.open.len()-1]
+        d.error=if o.item==FMAF_NONE { "Line ${o.line}: 'global' needs a closing 'end'." } else { "Line ${o.line}: Flow '${fmb_short(d.items[o.item].label,40)}' needs a closing 'end'." }
+    }
+    if d.error.is_empty() { fmaf_settle(mut d) }
+    d
+}
+
+// ---- Containment ----
+
+/// Who holds whom, what a collapsed flow hides, and where each link then ends.
+priv fn fmaf_settle(mut d:FmafDoc) {
+    let into:Vec<u64>=Vec.filled(d.items.len(),FMAF_NONE)
+    for flow in d.flows { d.items[flow].collapsed=fmaf_get(d.items[flow].meta,"view")=="collapsed" }
+    for flow in d.flows {
+        if !d.items[flow].collapsed || into[flow]!=FMAF_NONE { continue }
+        // Everything inside goes with it, the contents of folded flows included.
+        let stack:Vec<u64>=[flow]
+        let seen=Set.new<u64>()
+        while !stack.is_empty() {
+            let at=stack[stack.len()-1]
+            stack.truncate(stack.len()-1)
+            if !seen.insert(at) { continue }
+            for n in d.items[at].nodes { if n!=flow && !d.items[n].shared { into[n]=flow; stack.push(n) } }
+        }
+    }
+    for k in 0..d.flows.len() {
+        let flow=d.flows[d.flows.len()-1-k]
+        if into[flow]!=FMAF_NONE { continue }
+        for n in d.items[flow].nodes.clone() {
+            if d.items[n].shared { continue }
+            // Two flows that name each other: the nesting that closes the loop is dropped.
+            let up=flow
+            while up!=FMAF_NONE && up!=n { up=d.items[up].parent }
+            if up==FMAF_NONE { d.items[n].parent=flow }
+        }
+    }
+    for i in 0..d.items.len() {
+        // Mermaid keeps this id for itself unless something declares it.
+        let kept=d.items[i].id=="connectors" && !(d.items[i].kind is .Flow | .Connector)
+        d.items[i].hidden=into[i]!=FMAF_NONE || kept
+        if !kept && into[i]==FMAF_NONE { into[i]=i }
+        if kept { into[i]=FMAF_NONE }
+    }
+    for e in mut d.links {
+        let a=into[e.from]
+        let b=into[e.to]
+        if a==FMAF_NONE || b==FMAF_NONE || a==b && e.from!=e.to { continue }
+        e.a=a
+        e.b=b
+    }
+}

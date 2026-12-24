@@ -1,0 +1,182 @@
+namespace scratch
+
+priv struct Session {
+    path: str
+    doc: Document
+    loaded: bool = false
+    watching: bool = false
+    ancestor: Option<Document> = .None
+    disk: Option<std.sys.Stat> = .None
+    /// Only the ID read from or written to this file. Preparing the editor
+    /// can assign a temporary ID without changing the file.
+    disk_uid: str = ""
+    dirty: bool = false
+    save_blocked: bool = false
+    history: History = History {}
+    revision_base: str = ""
+    revision_name: str = ""
+    revision_enabled: bool = false
+    agent_generation: Option<u64> = .None
+}
+
+priv fn load(mut s: Session) -> Reply needs { std.sys.Fs } {
+    if s.loaded { return success(0) }
+    let result = read_snapshot(mut s)
+    if result.ok { prepare_editing(mut s) }
+    result
+}
+
+priv fn prepare_editing(mut s: Session) needs { std.sys.Fs } {
+    remember_ancestor(mut s)
+    revision_on_load(mut s)
+}
+
+/// Search, reference views and exports only need a validated document and
+/// its disk stamp. Do not clone it or deserialize the per-buffer undo log.
+priv fn read_snapshot(mut s: Session) -> Reply needs { std.sys.Fs } {
+    if !s.loaded {
+        if s.path.is_empty() { return reject("Missing scratchpad path.") }
+        let exists = std.sys.Fs.exists(s.path) ?? return reject("Cannot access scratchpad.")
+        if exists {
+            let stamp = std.sys.Fs.lstat(s.path) ?? return reject("Cannot inspect scratchpad.")
+            if !(stamp.kind is .File) { return reject("Expected a regular scratchpad file.") }
+            let raw = std.sys.Fs.read_text(s.path) ?? return reject("Cannot read scratchpad.")
+            let doc: Document = std.json.decode(raw) ?? return reject("Invalid scratchpad file. Original left untouched.")
+            if !valid(doc) { return reject("Unsupported scratchpad. Original left untouched.") }
+            let after = std.sys.Fs.lstat(s.path) ?? return reject("Scratchpad changed during load.")
+            if stamp != after { return reject("Scratchpad changed during load.") }
+            s.disk = .Some(stamp)
+            s.disk_uid = doc.uid.clone() ?? ""
+            s.doc = move doc
+        }
+        s.watching = true
+        s.loaded = true
+    }
+    success(0)
+}
+
+priv fn disk_changed(s: Session) -> bool needs { std.sys.Fs } {
+    if !s.watching { return false }
+    if s.disk is .Some(old) {
+        let now = std.sys.Fs.lstat(s.path) ?? return true
+        return now != old
+    }
+    std.sys.Fs.exists(s.path) ?? true
+}
+
+priv fn refresh_stamp(mut s: Session) needs { std.sys.Fs } {
+    s.disk = try { .Some(std.sys.Fs.lstat(s.path)?) } catch { std.sys.IoError { .. } => .None }
+    s.watching = true
+}
+
+priv fn save(mut s: Session) -> Reply needs { std.sys.Fs } {
+    if s.dirty {
+        if !valid(s.doc) { return reject("Invalid document. Undo the last change before saving.") }
+        let bytes = encode_document(s.doc)
+        if disk_changed(s) { return reject("Changed on disk. Save a copy to preserve both versions.") }
+        std.sys.Fs.write_atomic(s.path, bytes) catch {
+            std.sys.IoError { .. } => return reject("Save failed. Check file permissions and free space.")
+        }
+        refresh_stamp(mut s)
+        s.disk_uid = s.doc.uid.clone() ?? ""
+        s.dirty = false
+        s.save_blocked = false
+        remember_ancestor(mut s)
+        revision_after_save(mut s)
+        s.agent_generation=.None
+    }
+    success(0)
+}
+
+priv fn handle(mut s: Session, req: Request) -> Reply needs { std.sys.Fs } {
+    if req.op == "load" { return load(mut s) }
+    if !s.loaded { return reject("Scratchpad unavailable.") }
+    if req.op == "save" { return save(mut s) }
+    let i = req.index
+    let n = s.doc.blocks.len()
+    if i >= n && req.op != "append" { return reject("Unknown block") }
+    if req.op != "edit" && req.op != "format" && req.op != "split" && req.op != "merge"
+        && req.op != "delete" && req.op != "duplicate" && req.op != "image" && req.op != "below" && req.op != "above" && req.op != "resize"
+        && req.op != "append" && req.op != "up" && req.op != "down" && req.op != "language" {
+        return reject("Unknown operation")
+    }
+    let start = if req.op == "append" { n }
+        else if req.op == "duplicate" || req.op == "image" || req.op == "below" { i + 1 }
+        else if (req.op == "merge" || req.op == "up") && i > 0 { i - 1 }
+        else { i }
+    let pair = req.op == "merge" || req.op == "up" || req.op == "down"
+    let end = if start > i || req.op == "above" { start } else { std.num.min(n, start + if pair { 2 } else { 1 }) }
+    let before = s.doc.blocks.slice(start, end)
+    let reply = apply(mut s.doc, req)
+    if reply.ok {
+        let stop = s.doc.blocks.len() - (n - end)
+        if end == stop && blocks_match(s.doc, start, before) { return reply }
+        if req.op == "edit" || req.op == "format" {
+            record_edit(mut s.history, i, before[0].text, s.doc.blocks[i].text)
+        } else {
+            record_owned_blocks(mut s.history, start, move before, s.doc.blocks.slice(start, stop))
+        }
+        s.dirty = true
+    }
+    move reply
+}
+
+/// Omit absent optional fields from disk. Use the stdlib JSON writer for
+/// every string, including paths, line breaks, quotes and embedded NULs.
+priv fn encode_document(doc: Document) -> std.bytes.Bytes {
+    let size = 24u64
+    for b in doc.blocks { size += 32 + b.text.len() + b.lang.len() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let options = std.json.PutStrOptions {}
+    out.push_str("{\"blocks\":[")
+    for i in 0..doc.blocks.len() {
+        let b = doc.blocks[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"lang\":")
+        std.json.push_str_with(mut out, b.lang, options)
+        out.push_str(",\"text\":")
+        std.json.push_str_with(mut out, b.text, options)
+        if b.uid is .Some(uid) {
+            out.push_str(",\"uid\":")
+            std.json.push_str_with(mut out, uid, options)
+        }
+        if b.origin is .Some(origin) {
+            out.push_str(",\"origin\":")
+            std.json.push_str_with(mut out, origin, options)
+        }
+        if b.alias is .Some(name) {
+            out.push_str(",\"alias\":")
+            std.json.push_str_with(mut out, name, options)
+        }
+        if b.created is .Some(iso) {
+            out.push_str(",\"created\":")
+            std.json.push_str_with(mut out, iso, options)
+        }
+        if b.width is .Some(w) { out.push_str(",\"width\":"); out.push_u64(w) }
+        if b.automatic is .Some(on) { out.push_str(if on { ",\"automatic\":true" } else { ",\"automatic\":false" }) }
+        if b.folded is .Some(on) { out.push_str(if on { ",\"folded\":true" } else { ",\"folded\":false" }) }
+        if b.preview is .Some(on) { out.push_str(if on { ",\"preview\":true" } else { ",\"preview\":false" }) }
+        if b.assets is .Some(assets) { out.push_str(",\"assets\":"); out.push_str(std.json.encode(assets)) }
+        if b.images is .Some(files) { out.push_str(",\"images\":"); out.push_str(std.json.encode(files)) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if doc.tiles is .Some(layout) {
+        out.push_str(",\"tiles\":")
+        out.push_str(std.json.encode(layout))
+    }
+    if doc.uid is .Some(uid) {
+        out.push_str(",\"uid\":")
+        std.json.push_str_with(mut out, uid, options)
+    }
+    if doc.metadata is .Some(fields) {
+        out.push_str(",\"metadata\":")
+        std.json.push_str_with(mut out, fields, options)
+    }
+    if doc.source_name is .Some(name) {
+        out.push_str(",\"source_name\":")
+        std.json.push_str_with(mut out, name, options)
+    }
+    out.push_byte('}')
+    move out
+}

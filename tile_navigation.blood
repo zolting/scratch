@@ -1,0 +1,376 @@
+namespace scratch
+
+// 1250-1299 belong to tile navigation. Splits keep 1126 and 1127.
+const TILE_LEFT:u64 = 1250
+const TILE_RIGHT:u64 = 1251
+const TILE_UP:u64 = 1252
+const TILE_DOWN:u64 = 1253
+const TILE_ZOOM:u64 = 1254
+const TILE_TOGGLE:u64 = 1255
+const TILE_CHORD:u64 = MOD_CMD | MOD_CTRL
+
+/// View state only. The saved split tokens never change while a tile is
+/// zoomed, and every path that rebuilds the views starts without a zoom.
+@derive(Copy)
+priv struct TileZoom {
+    index:u64 = std.u64.MAX
+    outer:f64 = 0.0
+    pin:TilePin = TilePin {}
+    folded:bool = false
+}
+
+/// A reading position. Without an offset it follows the line at `pos`.
+/// `seen` tells a later scroll by the user from one of ours.
+@derive(Copy)
+priv struct TilePin {
+    text:bool = false
+    pos:u64 = 0
+    within:f64 = 0.0
+    offset:f64 = -1.0
+    seen:f64 = -1.0
+}
+
+priv fn tile_zoomed(d:Desk)->bool {
+    !d.tiling.tokens.is_empty() && d.tiling.zoom.index<d.panes.len()
+}
+priv fn tile_nav_tag(tag:u64)->bool { (tag>=TILE_LEFT && tag<=TILE_TOGGLE) || (tag>=TILE_NEW_LEFT && tag<=TILE_MOVE_DOWN) }
+
+/// Nearest tile wholly on the requested side of the resolved boxes. Equal
+/// distances prefer the longer shared edge, then the earlier leaf. Using the
+/// resolved boxes makes automatically stacked columns move up and down.
+priv fn tile_neighbor(t:Tiling,from:u64,dir:u64)->Option<u64> {
+    tile_direction(t,from,dir,false)
+}
+
+// Wrapping searches the far edge in the same row or column. A negative
+// gap then ranks candidates by distance from the opposite boundary.
+priv fn tile_direction(t:Tiling,from:u64,dir:u64,wrap:bool)->Option<u64> {
+    let .Some(j)=tile_leaf(t,from) else { return .None }
+    if j>=t.boxes.len() { return .None }
+    let a=t.boxes[j]
+    let best:Option<u64> = .None
+    let near=0.0
+    let shared=0.0
+    for k in 0..t.boxes.len() {
+        if k==j || t.indices[k]==std.u64.MAX { continue }
+        let b=t.boxes[k]
+        let gap=if dir==TILE_LEFT { a.x-b.x-b.w } else if dir==TILE_RIGHT { b.x-a.x-a.w }
+            else if dir==TILE_UP { a.y-b.y-b.h } else { b.y-a.y-a.h }
+        if !wrap && gap< -0.5 { continue }
+        let overlap=if dir==TILE_LEFT || dir==TILE_RIGHT { std.num.min(a.y+a.h,b.y+b.h)-std.num.max(a.y,b.y) }
+            else { std.num.min(a.x+a.w,b.x+b.w)-std.num.max(a.x,b.x) }
+        if wrap && overlap<=0.0 { continue }
+        if best.is_none() || gap<near-0.5 || ((gap-near).abs()<=0.5 && overlap>shared+0.5) {
+            best=.Some(t.indices[k])
+            near=gap
+            shared=overlap
+        }
+    }
+    best
+}
+
+/// Distance from the first line, which survives a change of tile height.
+priv fn tile_offset(p:Pane)->f64 needs { Mac } {
+    let v=bounds(get(p.tile_scroll,c"contentView"))
+    std.num.max(0.0,bounds(p.tile_body).h-v.h-v.y)
+}
+priv fn tile_scroll_to(p:Pane,offset:f64) needs { Mac } {
+    let clip=get(p.tile_scroll,c"contentView")
+    let limit=std.num.max(0.0,bounds(p.tile_body).h-bounds(clip).h)
+    Mac.size(clip,Mac.sel(c"scrollToPoint:"),0.0,std.num.clamp(limit-offset,0.0,limit))
+    set(p.tile_scroll,c"reflectScrolledClipView:",clip)
+    tile_cue(p)
+}
+/// Where a scroll that is still waiting for exact layout is headed.
+priv fn tile_resting(p:Pane)->f64 needs { Mac } {
+    let offset=tile_offset(p)
+    if tile_pinned(p) && p.tile_pin.seen==offset && p.tile_pin.offset>=0.0 { p.tile_pin.offset } else { offset }
+}
+priv fn tile_pinned(p:Pane)->bool { p.layout_next!=0 && p.tile_pin.seen>=0.0 }
+
+/// A very long tile settles in slices, and TextKit moves its estimate of
+/// every line below an unmeasured gap as it goes. Follow the same line until
+/// the layout is exact, then land on the requested offset.
+priv fn tile_land(mut d:Desk,i:u64,pin:TilePin) needs { Mac } {
+    let settled=d.panes[i].layout_next==0
+    let e=d.panes[i].editor
+    let y=if pin.offset>=0.0 && (settled || !pin.text) { pin.offset } else { y_of_char(e,pin.pos)+pin.within }
+    let needed=y+bounds(get(d.panes[i].tile_scroll,c"contentView")).h+37.0
+    if !settled && d.panes[i].height<needed {
+        d.panes[i].height=needed
+        tile_reframe(mut d,i)
+    }
+    tile_scroll_to(d.panes[i],y)
+    d.panes[i].tile_pin=if settled { TilePin {} } else { TilePin {seen:tile_offset(d.panes[i]),..pin} }
+}
+
+priv fn tile_zoom(mut d:Desk,i:u64) needs { Mac } {
+    if d.tiling.tokens.is_empty() || i>=d.panes.len() || tile_zoomed(d) { return }
+    cancel_tile_drag(mut d)
+    let folded=d.panes[i].folded
+    let offset=tile_resting(d.panes[i])
+    let top=tile_offset(d.panes[i])
+    if folded { fold_pane(mut d,i,false) }
+    // The wider tile wraps differently. Keep the line at the top in place.
+    let e=d.panes[i].editor
+    let text=top>8.0 && flag(e,c"isEditable")
+    let pos=if text { char_at_y(e,top) } else { 0 }
+    let pin=TilePin {text,pos,within:if text { top-y_of_char(e,pos) } else { 0.0 },offset}
+    d.tiling.zoom=TileZoom {index:i,outer:scroll_offset(d),pin,folded}
+    for j in d.live { if j!=i { set(d.panes[j].root,c"setHidden:",1) } }
+    tile_draw(mut d,0.0,false)
+    tile_land(mut d,i,if text { TilePin {offset: -1.0,..pin} } else { pin })
+    tile_zoom_button(d.panes[i],true)
+}
+
+/// Unaffected tiles were only hidden, so their editors, selections and scroll
+/// views are still exact. Put back the one tile whose geometry changed.
+priv fn tile_unzoom(mut d:Desk) needs { Mac } {
+    let zoom=d.tiling.zoom
+    d.tiling.zoom=TileZoom {}
+    if zoom.index>=d.panes.len() || d.tiling.tokens.is_empty() { return }
+    for j in d.live { set(d.panes[j].root,c"setHidden:",0) }
+    tile_draw(mut d,zoom.outer,false)
+    tile_land(mut d,zoom.index,zoom.pin)
+    tile_zoom_button(d.panes[zoom.index],false)
+    if zoom.folded && !d.panes[zoom.index].folded { fold_pane(mut d,zoom.index,true) }
+}
+
+priv fn tile_zoom_rect(d:Desk)->Rect needs { Mac } {
+    let v=bounds(get(d.scroll,c"contentView"))
+    Rect {x:0.0,y:0.0,w:std.num.max(v.w,200.0),h:std.num.max(v.h,TILE_MIN_H)}
+}
+priv fn tile_zoom_draw(mut d:Desk,live:bool) needs { Mac } {
+    let i=d.tiling.zoom.index
+    // An explicit fold while zoomed is the newer choice. Keep it on exit.
+    if d.panes[i].folded { d.tiling.zoom.folded=false }
+    let clip=get(d.scroll,c"contentView")
+    let v=bounds(clip)
+    let r=tile_zoom_rect(d)
+    frame(d.paper,0.0,0.0,v.w,r.h)
+    tile_frame(mut d,i,r,r.h,live)
+    d.unsettled=live
+    Mac.size(clip,Mac.sel(c"scrollToPoint:"),0.0,std.num.max(0.0,r.h-v.h))
+    set(d.scroll,c"reflectScrolledClipView:",clip)
+    d.last_y=scroll_offset(d)
+    mark(d)
+}
+
+/// Change the first responder without touching either tile's selection or
+/// scroll position. Revealing the target also leaves another tile's zoom.
+priv fn tile_focus(mut d:Desk,mut s:Session,i:u64) needs { Mac } {
+    if i>=d.panes.len() { return }
+    sync_edit(mut d,mut s)
+    selection_reset(mut d)
+    d.active=i
+    if d.panes[i].folded { fold_pane(mut d,i,false) }
+    tile_reveal(mut d,i)
+    let _=Mac.one(d.window,Mac.sel(c"makeFirstResponder:"),pane_responder(d.panes[i]))
+    position(d)
+}
+
+priv fn tile_nav_action(mut d:Desk,mut s:Session,tag:u64) needs { Mac } {
+    let i=d.active
+    if i>=d.panes.len() || flag(d.panes[i].editor,c"hasMarkedText") { return }
+    if tag>=TILE_NEW_LEFT && tag<=TILE_BEST { tile_action(mut d,mut s,tag); return }
+    if tag==TILE_TOGGLE {
+        let next:u64=if tile_enabled(s.doc) { 1120 } else { 1121 }
+        tile_action(mut d,mut s,next)
+        return
+    }
+    if d.tiling.tokens.is_empty() { status(d,"Arrange blocks as tiles first"); return }
+    if tag==TILE_PREV || tag==TILE_NEXT {
+        tile_focus(mut d,mut s,tile_step(d.tiling,i,tag==TILE_PREV))
+        return
+    }
+    if tag>=TILE_MOVE_LEFT && tag<=TILE_MOVE_DOWN { tile_move_key(mut d,mut s,tag); return }
+    if tag==TILE_ZOOM {
+        if tile_zoomed(d) {
+            tile_unzoom(mut d)
+            status(d,if s.dirty || d.pending.is_some() {"Unsaved changes"} else {"Saved"})
+        } else if d.panes.len()<2 { status(d,"Only one tile") }
+        else {
+            tile_focus(mut d,mut s,i)
+            tile_zoom(mut d,i)
+            status(d,"Zoomed tile · Esc to restore")
+        }
+        return
+    }
+    let target=tile_neighbor(d.tiling,i,tag)
+    if target.is_none() && d.settings.rex_layout { target=tile_direction(d.tiling,i,tag,true) }
+    if target is .Some(next) { tile_focus(mut d,mut s,next) }
+    else {
+        let side=if tag==TILE_LEFT {"to the left"} else if tag==TILE_RIGHT {"to the right"}
+            else if tag==TILE_UP {"above"} else {"below"}
+        status(d,"No tile $side")
+    }
+}
+
+/// Escape leaves a zoom only after every other owner has declined it. The
+/// Emacs preset sends Escape to cancelOperation:, which has nothing to cancel
+/// here. An explicit custom rule for Escape still wins.
+priv fn tile_escape(mut d:Desk,mut s:Session,code:u64,mods:u64)->bool needs { Mac } {
+    if code!=53 || (mods & MOD_MASK)!=0 || !tile_zoomed(d) { return false }
+    let e=d.panes[d.active].editor
+    if d.finding || d.zen || d.multi.active || !d.carets.is_empty() || flag(e,c"hasMarkedText") ||
+        get(get(e,c"selectedRanges"),c"count")>1 { return false }
+    let rule=lookup_key(d.keymap,"escape",0)
+    if !rule.is_empty() && rule!="cancelOperation:" { return false }
+    tile_nav_action(mut d,mut s,TILE_ZOOM)
+    true
+}
+
+priv fn tile_key_tag(code:u64,key:str)->u64 {
+    match code {
+        123 => TILE_LEFT
+        124 => TILE_RIGHT
+        126 => TILE_UP
+        125 => TILE_DOWN
+        _ => match key {
+            "m" => TILE_ZOOM
+            "y" => TILE_TOGGLE
+            "r" => 1126
+            "b" => 1127
+            _ => 0
+        }
+    }
+}
+
+priv fn tile_split_tag(tag:u64)->bool { tag==1126 || tag==1127 || (tag>=TILE_NEW_LEFT && tag<=TILE_BEST) }
+
+/// Commands that must not run again while their key is held. Directions may.
+priv fn tile_once(tag:u64)->bool { tile_split_tag(tag) || tag==TILE_ZOOM || tag==TILE_TOGGLE }
+
+/// Swallow the repeats of a remapped tile command before override_key, which
+/// never sees the event. The first press still dispatches there.
+priv fn tile_held(d:Desk,event:u64,code:u64,key:str,mods:u64)->bool needs { Mac } {
+    if !flag(event,c"isARepeat") || flag(d.panes[d.active].editor,c"hasMarkedText") { return false }
+    tile_once(command_tag(lookup_key(d.keymap,key_name(code,key),mods)))
+}
+
+/// In List view, focus and move chords keep their existing meaning,
+/// and marked text always goes to the input method.
+priv fn tile_key(mut d:Desk,mut s:Session,event:u64,code:u64,key:str,mods:u64)->bool needs { Mac } {
+    if mods & MOD_CMD == 0 { return false }
+    let tag=tile_quick_binding(code,key,mods,d.settings.rex_layout,!d.tiling.tokens.is_empty())
+    if tag==0 && (mods & MOD_MASK)==TILE_CHORD { tag=tile_key_tag(code,key) }
+    if tag==0 { return false }
+    let e=d.panes[d.active].editor
+    if flag(e,c"hasMarkedText") { return false }
+    let arrow=tag>=TILE_LEFT && tag<=TILE_DOWN
+    if arrow && d.tiling.tokens.is_empty() {
+        if tag==TILE_UP || tag==TILE_DOWN { return false }
+        // Deliver to TextKit before the menu can claim the equivalent.
+        selection_reset(mut d)
+        set(e,c"keyDown:",event)
+        return true
+    }
+    if tile_once(tag) && flag(event,c"isARepeat") { return true }
+    if tile_nav_tag(tag) { tile_nav_action(mut d,mut s,tag) } else { tile_action(mut d,mut s,tag) }
+    true
+}
+
+priv fn tile_menu_key(menu:u64,title:str,key:str,tag:u64) needs { Mac } {
+    action(menu,title,key,tag)
+    set(get(get(menu,c"itemArray"),c"lastObject"),c"setKeyEquivalentModifierMask:",TILE_CHORD)
+}
+priv fn tile_nav_items(menu:u64) needs { Mac } {
+    tile_menu_key(menu,"Zoom Tile","m",TILE_ZOOM)
+    tile_menu_key(menu,"Focus Tile Left","\u{F702}",TILE_LEFT)
+    tile_menu_key(menu,"Focus Tile Right","\u{F703}",TILE_RIGHT)
+    tile_menu_key(menu,"Focus Tile Above","\u{F700}",TILE_UP)
+    tile_menu_key(menu,"Focus Tile Below","\u{F701}",TILE_DOWN)
+}
+
+// ---------------------------------------------------------------------------
+// Card chrome. Block order has no direction on a side-by-side card, so the
+// two row arrows become tile actions and zoom.
+
+priv fn tile_tool(b:u64,glyph:str,hint:str) needs { Mac } {
+    set(b,c"setImage:",symbol(glyph,hint))
+    set(b,c"setToolTip:",ns(hint))
+    set(b,c"setAccessibilityLabel:",ns(hint))
+    set(b,c"setEnabled:",1)
+}
+priv fn tile_zoom_button(p:Pane,zoomed:bool) needs { Mac } {
+    tile_tool(p.down,if zoomed {"arrow.down.right.and.arrow.up.left.circle"} else {"arrow.up.left.and.arrow.down.right.circle"},
+        if zoomed {"Restore layout  Esc"} else {"Zoom tile  ⌃⌘M"})
+}
+priv fn tile_card_items(menu:u64) needs { Mac } {
+    tile_split_items(menu)
+    set(menu,c"addItem:",get(Mac.cls(c"NSMenuItem"),c"separatorItem"))
+    action(menu,"Rotate Split","",1128)
+    action(menu,"Balance Split","",1129)
+}
+priv fn tile_card_click(mut d:Desk,mut s:Session,i:u64,sender:u64)->bool needs { Mac } {
+    let zoom=sender==d.panes[i].down
+    if d.panes[i].tile_scroll==0 || (sender!=d.panes[i].up && !zoom) { return false }
+    if i!=d.active { tile_focus(mut d,mut s,i) }
+    if zoom { tile_nav_action(mut d,mut s,TILE_ZOOM); return true }
+    // Tracking ends before the chosen tag arrives, with this tile active.
+    let choices=make(c"NSMenu")
+    tile_card_items(choices)
+    tile_update_menu(choices,d.settings.rex_layout)
+    let _=Mac.tile_popup(choices,Mac.sel(c"popUpMenuPositioningItem:atLocation:inView:"),0,0.0,-3.0,sender)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Overflow cue. The scroll view's own mask fades the text, so it suits any
+// theme or transparency and cannot take clicks from the editor.
+
+const TILE_FADE_H:f64 = 14.0
+const TILE_FADE_ABOVE:u64 = 1
+const TILE_FADE_BELOW:u64 = 2
+
+priv fn tile_fade_edges(p:Pane)->u64 needs { Mac } {
+    if get(get(p.tile_scroll,c"layer"),c"mask")==0 { 0 }
+    else { Mac.assoc_get(p.tile_fade,Mac.sel(c"scratchTileEdges")) }
+}
+/// Layer geometry follows its tile without an implicit animation.
+priv fn tile_fade_size(p:Pane) needs { Mac } {
+    let area=bounds(p.tile_scroll)
+    let stop=std.num.min(0.5,TILE_FADE_H/std.num.max(1.0,area.h))
+    let stops=make(c"NSMutableArray")
+    let number=Mac.sel(c"numberWithDouble:")
+    for at in [0.0f64,stop,1.0-stop,1.0] { set(stops,c"addObject:",Mac.number(Mac.cls(c"NSNumber"),number,at)) }
+    let tr=Mac.cls(c"CATransaction")
+    call(tr,c"begin")
+    set(tr,c"setDisableActions:",1)
+    frame(p.tile_fade,0.0,0.0,area.w,area.h)
+    set(p.tile_fade,c"setLocations:",stops)
+    call(tr,c"commit")
+}
+/// Fade an edge only while text continues past it. The editor ends with blank
+/// padding, which is not worth pointing at.
+priv fn tile_cue(p:Pane) needs { Mac } {
+    if p.tile_fade==0 { return }
+    let v=bounds(get(p.tile_scroll,c"contentView"))
+    let blank=if Mac.assoc_get(p.editor,Mac.sel(c"scratchCompact"))!=0 {12.0} else {34.0}
+    let edges:u64=0
+    if !p.folded {
+        if bounds(p.tile_body).h-v.h-v.y>8.0 { edges|=TILE_FADE_ABOVE }
+        if v.y>blank { edges|=TILE_FADE_BELOW }
+    }
+    if edges==tile_fade_edges(p) { return }
+    let layer=get(p.tile_scroll,c"layer")
+    let tr=Mac.cls(c"CATransaction")
+    call(tr,c"begin")
+    set(tr,c"setDisableActions:",1)
+    if edges!=0 {
+        let solid=get(ink(c"blackColor"),c"CGColor")
+        let faint=get(tint(ink(c"blackColor"),0.1),c"CGColor")
+        // Unit coordinates start at the top of a flipped layer.
+        let flipped=flag(layer,c"contentsAreFlipped")
+        let head=if flipped { TILE_FADE_ABOVE } else { TILE_FADE_BELOW }
+        let tail=if flipped { TILE_FADE_BELOW } else { TILE_FADE_ABOVE }
+        let colors=make(c"NSMutableArray")
+        for color in [if (edges & head)!=0 {faint} else {solid},solid,solid,if (edges & tail)!=0 {faint} else {solid}] {
+            set(colors,c"addObject:",color)
+        }
+        set(p.tile_fade,c"setColors:",colors)
+    }
+    Mac.assoc_set(p.tile_fade,Mac.sel(c"scratchTileEdges"),edges,0)
+    set(layer,c"setMask:",if edges==0 {0} else {p.tile_fade})
+    call(tr,c"commit")
+}

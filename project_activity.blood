@@ -1,0 +1,786 @@
+namespace scratch
+
+// What changed in a project since its last visit. Leaving records a stamp and
+// fingerprints for each note. They never hold note text, so earlier text can
+// be shown only when a version the user already keeps matches the fingerprint.
+//
+// Switching projects does no file work here. Arriving starts a run and leaving
+// parks it, and the idle loop moves runs along in small steps. Parked runs go
+// first, so a project reopened at once still finds its own record.
+//
+// The next baseline holds what the user last saw: a note as it was on arrival,
+// or as it was when they last had it open. An edit made elsewhere to a closed
+// note is therefore reported next time, even if the project was open.
+
+const PACT_LONG:u64 = 86400          // An absence long enough to mention.
+const PACT_FILE:u64 = 16777216
+const PACT_NOTES:u64 = 20000
+const PACT_BUDGET:u64 = 4000000      // Nanoseconds of work per idle turn.
+const PACT_TABS:u64 = 500000000
+const PACT_BATCH:u64 = 32            // Files checked or records encoded per step.
+const PACT_SEND:u64 = 262144         // Bytes written per step.
+
+// Where a run has got to.
+const PACT_LOAD:u8 = 0
+const PACT_STAT:u8 = 1
+const PACT_FILES:u8 = 2
+const PACT_PAIR:u8 = 3
+const PACT_READY:u8 = 4
+const PACT_NAMES:u8 = 5
+const PACT_WRITE:u8 = 6
+const PACT_OVER:u8 = 7
+
+@derive(std.Json)
+priv struct PactBlock {
+    id:str = ""
+    hash:str = ""
+    lang:str = ""
+}
+/// `name` is relative to the project folder, so renaming a project is not a
+/// change. An empty `sig` means the note has not been read.
+@derive(std.Json)
+priv struct PactNote {
+    name:str
+    uid:str = ""
+    stamp:str = ""
+    sig:str = ""
+    blocks:Vec<PactBlock> = []
+}
+@derive(std.Json)
+priv struct PactVisit {
+    version:u64 = 1
+    id:str = ""
+    at:u64 = 0
+    notes:Vec<PactNote> = []
+    seen:Vec<str> = []               // Proposals whose strip was dismissed.
+}
+// verb: 0 added, 1 edited, 2 removed, 3 moved
+priv struct PactTouch { id:str, index:u64, verb:u8, lang:str }
+// kind: new, gone, edited, renamed or unread
+priv struct PactChange {
+    kind:str
+    name:str
+    was:str = ""
+    uid:str = ""
+    sig:str = ""                     // Fingerprint at the last visit.
+    known:bool = true                // Block details can be compared.
+    counts:AgCounts = AgCounts {}
+    touches:Vec<PactTouch> = []
+}
+/// A note to read. With a stamp, only that version counts: anything newer has
+/// not been seen.
+priv struct PactPull { at:u64, stamp:str = "", tries:u64 = 0 }
+priv struct PactSeen { name:str, disk:Option<std.sys.Stat> }
+priv struct ProjectActivity {
+    id:str = ""
+    folder:str = ""
+    since:u64 = 0                    // Zero on a first visit.
+    arrived:u64 = 0
+    trouble:bool = false
+    old:Vec<PactNote> = []
+    now:Vec<PactNote> = []
+    queue:Vec<PactPull> = []         // Taken from the end.
+    ready:bool = false
+    changes:Vec<PactChange> = []
+    seen:Vec<str> = []
+    dismissed:bool = false
+    tabs_due:u64 = 0
+    stage:u8 = 0
+    cursor:u64 = 0
+    names:Vec<str> = []
+    before:Map<str,u64> = Map.new()  // Positions in `old` and `now`.
+    places:Map<str,u64> = Map.new()
+    read:Vec<PactRead> = []          // At most one.
+    raced:Set<u64> = Set.new()       // Edited here before they could be read.
+    missing:Set<u64> = Set.new()
+    origin:Vec<u64> = []
+    used:Vec<bool> = []
+    open:PactNote = PactNote {name:""}
+    watch:str = ""
+    tabs:Vec<PactSeen> = []
+    // After leaving.
+    left:u64 = 0
+    unseen:bool = false
+    probes:u64 = 0                   // First note read only to recognize a rename.
+    notes:Vec<PactNote> = []
+    out:std.bytes.Bytes = std.bytes.Bytes.new()
+    tail:str = ""
+    sent:u64 = 0
+    parked:Vec<ProjectActivity> = []
+    root:u64 = 0
+    label:u64 = 0
+    review:u64 = 0
+    close:u64 = 0
+    edge:u64 = 0
+    text:str = ""
+}
+
+priv fn pact_id_ok(id:str)->bool {
+    if id.is_empty() || id.len()>128 { return false }
+    for i in 0..id.len() {
+        let b=id.byte(i)
+        if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==45 || b==95) { return false }
+    }
+    true
+}
+priv fn pact_dir(base:str)->str { "$base.visits" }
+priv fn pact_path(base:str,id:str)->str { "$base.visits/$id.json" }
+
+/// The saved visit in one go. The flag reports a file that is there but
+/// unusable. The idle loop reads the same file in steps instead.
+priv fn pact_load(base:str,id:str)->(Option<PactVisit>,bool) needs { std.sys.Fs } {
+    let (kind,read)=pact_open(base,id)
+    if kind==0 { return (.None,false) }
+    let .Some(found)=read else { return (.None,true) }
+    let r=found.clone()
+    while pacr_step(mut r) {}
+    if !pact_visit_ok(r,id) { return (.None,true) }
+    (.Some(r.visit.clone()),false)
+}
+/// 0 no record, 1 a record to read, 2 something unusable in its place.
+priv fn pact_open(base:str,id:str)->(u8,Option<PactRead>) needs { std.sys.Fs } {
+    if base.is_empty() || has_nul(base) || !pact_id_ok(id) { return (0,.None) }
+    let folder=revision_kind(pact_dir(base))
+    if folder==0 { return (0,.None) }
+    if folder!=1 { return (2,.None) }
+    let path=pact_path(base,id)
+    if revision_kind(path)==0 { return (0,.None) }
+    let st=std.sys.Fs.lstat(path) ?? return (2,.None)
+    if !(st.kind is .File) || st.len>PACT_FILE || st.len==0 { return (2,.None) }
+    (1,.Some(PactRead {path,stamp:search_stamp_key(st),size:st.len,array:"notes"}))
+}
+priv fn pact_visit_ok(r:PactRead,id:str)->bool { r.phase==3 && r.visit.version==1 && r.visit.id==id }
+priv fn pact_store(base:str,visit:PactVisit)->bool needs { std.sys.Fs } {
+    if visit.notes.len()>PACT_NOTES { return false }
+    pact_save(base,visit.id,std.bytes.of_str(std.json.encode(visit)))
+}
+priv fn pact_save(base:str,id:str,raw:[u8])->bool needs { std.sys.Fs } {
+    if base.is_empty() || has_nul(base) || !pact_id_ok(id) || raw.len()>PACT_FILE || !revision_make_dir(pact_dir(base)) { return false }
+    let path=pact_path(base,id)
+    let kind=revision_kind(path)
+    if kind!=0 && kind!=2 { return false }
+    std.sys.Fs.write_atomic(path,raw) ?? return false
+    true
+}
+/// Call when a project stops being one. Its notes are untouched.
+priv fn proj_activity_forget(mut d:Desk,id:str) needs { Mac,std.sys.Fs } {
+    if !pact_id_ok(id) || d.base.is_empty() || has_nul(d.base) { return }
+    d.activity.parked.retain { a => a.id!=id }
+    if revision_kind(pact_dir(d.base))==1 && revision_kind(pact_part(d.base,id))==2 { let _=ag_store_unlink(pact_part(d.base,id)) }
+    if revision_kind(pact_dir(d.base))==1 && revision_kind(pact_path(d.base,id))==2 { let _=ag_store_unlink(pact_path(d.base,id)) }
+    if d.activity.id==id { pact_reset(mut d) }
+}
+
+/// Fingerprint what the user would call the content. Identity, folding and
+/// preview state change without anyone editing the note.
+priv fn pact_hash(b:Block)->str { revision_signature(pact_bare(b)) }
+priv fn pact_bare(b:Block)->str {
+    let bare=b.clone()
+    bare.uid=.None
+    bare.folded=.None
+    bare.preview=.None
+    bare.created=.None
+    bare.automatic=.None
+    std.json.encode(bare)
+}
+priv fn pact_note(name:str,stamp:str,doc:Document)->PactNote {
+    let out=PactNote {name:name.clone(),uid:doc.uid.clone() ?? "",stamp:stamp.clone(),sig:revision_doc_signature(doc)}
+    for b in doc.blocks { out.blocks.push(PactBlock {id:b.uid.clone() ?? "",hash:pact_hash(b),lang:b.lang.clone()}) }
+    move out
+}
+priv fn pact_stamp(base:str,name:str)->str needs { std.sys.Fs } {
+    let st=std.sys.Fs.lstat(buffer_path(base,name)) ?? return ""
+    search_stamp_key(st)
+}
+priv fn pact_short(folder:str,name:str)->str {
+    if proj_contains(folder,name) { name[folder.len()+1..].clone() } else { name.clone() }
+}
+/// The open project can be renamed or removed. False once it is gone.
+priv fn pact_sync(mut d:Desk)->bool {
+    let .Some(i)=proj_index(d,d.activity.id) else { return false }
+    if d.activity.folder!=d.projects.book.items[i].folder { d.activity.folder=d.projects.book.items[i].folder.clone() }
+    true
+}
+priv fn pact_full(folder:str,name:str)->str { "$folder/$name" }
+/// Pair blocks by ID, then by content. A legacy note gains IDs when an agent
+/// first reads it, and that alone is not a change.
+priv fn pact_blocks(old:Vec<PactBlock>,new:Vec<PactBlock>)->(AgCounts,Vec<PactTouch>) {
+    let origin:Vec<u64> = Vec.filled(new.len(),AG_REVIEW_NONE)
+    let used:Vec<bool> = Vec.filled(old.len(),false)
+    let ids:Map<str,u64> = Map.new()
+    for i in 0..old.len() { if !old[i].id.is_empty() && !ids.contains(old[i].id) { ids.insert(old[i].id.clone(),i) } }
+    for j in 0..new.len() {
+        if new[j].id.is_empty() { continue }
+        if ids.lookup(new[j].id) is .Some(i) { if !used[i] { origin[j]=i; used[i]=true } }
+    }
+    let same:Map<str,Vec<u64>> = Map.new()
+    let i=old.len()
+    while i>0 {
+        i-=1
+        if used[i] { continue }
+        let list=same.lookup(old[i].hash) ?? []
+        list.push(i)
+        same.insert(old[i].hash.clone(),move list)
+    }
+    for j in 0..new.len() {
+        if origin[j]!=AG_REVIEW_NONE { continue }
+        if same.lookup(new[j].hash) is .Some(found) {
+            let list=found.clone()
+            if list.try_pop() is .Some(k) { origin[j]=k; used[k]=true; same.insert(new[j].hash.clone(),move list) }
+        }
+    }
+    // Without IDs, a leftover pair in the same place is one edited block.
+    for j in 0..new.len() {
+        if origin[j]==AG_REVIEW_NONE && j<old.len() && !used[j] && (old[j].id.is_empty() || new[j].id.is_empty()) { origin[j]=j; used[j]=true }
+    }
+    let moved=agr_moved_after(origin)
+    let counts=AgCounts {}
+    let out:Vec<PactTouch> = []
+    for j in 0..new.len() {
+        let b=new[j]
+        let verb=if origin[j]==AG_REVIEW_NONE { counts.added+=1; 0u8 }
+            else if old[origin[j]].hash!=b.hash { counts.edited+=1; 1 }
+            else if moved[j] { counts.moved+=1; 3 } else { continue }
+        out.push(PactTouch {id:b.id.clone(),index:j,verb,lang:b.lang.clone()})
+    }
+    for k in 0..old.len() {
+        if used[k] { continue }
+        counts.removed+=1
+        out.push(PactTouch {id:old[k].id.clone(),index:k,verb:2,lang:old[k].lang.clone()})
+    }
+    (counts,move out)
+}
+
+/// Every real difference between two visits. A reused path with a different
+/// identity is one missing note and one new note, never an edit.
+priv fn pact_compare(old:Vec<PactNote>,now:Vec<PactNote>)->Vec<PactChange> {
+    let out:Vec<PactChange> = []
+    let (origin,used)=pact_match(old,now)
+    for j in 0..now.len() {
+        if pact_differs(old,now[j],origin[j],false) is .Some(c) { out.push(c.clone()) }
+    }
+    pact_gone(old,used,mut out)
+    move out
+}
+priv fn pact_match(old:Vec<PactNote>,now:Vec<PactNote>)->(Vec<u64>,Vec<bool>) {
+    let used:Vec<bool> = Vec.filled(old.len(),false)
+    let origin:Vec<u64> = Vec.filled(now.len(),AG_REVIEW_NONE)
+    let names:Map<str,u64> = Map.new()
+    let uids:Map<str,u64> = Map.new()
+    for i in 0..old.len() { names.insert(old[i].name.clone(),i) }
+    for j in 0..now.len() {
+        if names.lookup(now[j].name) is .Some(i) {
+            if old[i].uid==now[j].uid || old[i].uid.is_empty() || now[j].uid.is_empty() { origin[j]=i; used[i]=true }
+        }
+    }
+    for i in 0..old.len() { if !used[i] && !old[i].uid.is_empty() { uids.insert(old[i].uid.clone(),i) } }
+    for j in 0..now.len() {
+        if origin[j]!=AG_REVIEW_NONE || now[j].uid.is_empty() { continue }
+        if uids.lookup(now[j].uid) is .Some(i) { if !used[i] { origin[j]=i; used[i]=true } }
+    }
+    (move origin,move used)
+}
+/// `raced` means the note was edited here before its earlier state was read.
+priv fn pact_differs(old:Vec<PactNote>,n:PactNote,origin:u64,raced:bool)->Option<PactChange> {
+    if origin==AG_REVIEW_NONE {
+        return .Some(PactChange {kind:if n.sig.is_empty() { "unread" } else { "new" },name:n.name.clone(),uid:n.uid.clone(),known:!n.sig.is_empty()})
+    }
+    let o=old[origin]
+    let c=PactChange {kind:"edited",name:n.name.clone(),uid:n.uid.clone(),sig:o.sig.clone()}
+    if o.name!=n.name { c.kind="renamed"; c.was=o.name.clone() }
+    if o.stamp!=n.stamp && (o.sig!=n.sig || o.sig.is_empty()) {
+        if n.sig.is_empty() { c.known=false; if !raced { c.kind="unread" } }
+        else if o.sig.is_empty() || o.blocks.is_empty() || n.blocks.is_empty() { c.known=false }
+        else {
+            let (counts,touches)=pact_blocks(o.blocks,n.blocks)
+            c.counts=counts
+            c.touches=move touches
+        }
+    }
+    if c.kind=="edited" && c.known && ag_counts_total(c.counts)==0 { return .None }
+    .Some(move c)
+}
+priv fn pact_gone(old:Vec<PactNote>,used:Vec<bool>,mut out:Vec<PactChange>) {
+    for i in 0..old.len() {
+        if !used[i] { out.push(PactChange {kind:"gone",name:old[i].name.clone(),uid:old[i].uid.clone(),sig:old[i].sig.clone()}) }
+    }
+}
+
+priv fn pact_clock()->u64 needs { Mac } { std.num.max(0.0f64,ag_wall()).to_u64() }
+
+/// Start over, keeping the strip's views and the parked runs.
+priv fn pact_reset(mut d:Desk) needs { Mac } { let _=pact_take(mut d) }
+priv fn pact_take(mut d:Desk)->ProjectActivity needs { Mac } {
+    let next=ProjectActivity {root:d.activity.root,label:d.activity.label,review:d.activity.review,close:d.activity.close,edge:d.activity.edge}
+    let had=!d.activity.text.is_empty()
+    let old=std.mem.replace(mut d.activity,move next)
+    d.activity.parked=std.mem.replace(mut old.parked,[])
+    pact_strip(mut d)
+    // The strip compares with the text that was showing.
+    if had { d.width=0.0 }
+    move old
+}
+
+/// Nothing is read here. The open note is the only one that can change before
+/// the idle loop gets to it, so its state is noted while that is cheap.
+priv fn proj_arrive(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    pact_reset(mut d)
+    let .Some(at)=proj_index(d,d.projects.book.active) else { return }
+    d.activity.id=d.projects.book.items[at].id.clone()
+    d.activity.folder=d.projects.book.items[at].folder.clone()
+    d.activity.arrived=pact_clock()
+    d.activity.watch=d.name.clone()
+    for t in d.tabs { if t.disk is .Some(st) { d.activity.tabs.push(PactSeen {name:t.name.clone(),disk:.Some(st)}) } }
+    if proj_contains(d.activity.folder,d.name) && !s.dirty && s.disk is .Some(st) {
+        let short=pact_short(d.activity.folder,d.name)
+        let stamp=search_stamp_key(st)
+        d.activity.open=if pact_light(s.doc) { pact_note(short,stamp,s.doc) } else { PactNote {name:short,stamp,uid:s.doc.uid.clone() ?? ""} }
+    }
+}
+priv fn pact_light(doc:Document)->bool {
+    if doc.blocks.len()>256 { return false }
+    let size=0u64
+    for b in doc.blocks { size+=b.text.len() }
+    size<=PACR_SMALL
+}
+
+/// Move a run one small step. False when it has nothing to do for now.
+priv fn pact_advance(base:str,library:Vec<str>,mut a:ProjectActivity)->bool needs { std.sys.Fs } {
+    if a.stage==PACT_LOAD { pact_step_load(base,library,mut a); return true }
+    if a.stage==PACT_STAT { pact_step_stat(base,mut a); return true }
+    if a.stage==PACT_PAIR { pact_step_pair(mut a); return true }
+    if a.stage==PACT_NAMES { pact_step_names(library,mut a); return true }
+    if a.stage!=PACT_FILES { return pact_step_file(base,mut a) }
+    if !pact_step_file(base,mut a) { a.stage=PACT_PAIR; a.cursor=0 }
+    true
+}
+priv fn pact_step_load(base:str,library:Vec<str>,mut a:ProjectActivity) needs { std.sys.Fs } {
+    if a.read.is_empty() {
+        let (kind,read)=pact_open(base,a.id)
+        if read is .Some(r) { a.read.push(r.clone()); return }
+        a.trouble=kind==2
+    } else {
+        if pacr_step(mut a.read[0]) { return }
+        let .Some(r)=a.read.try_pop() else { return }
+        if pact_visit_ok(r,a.id) {
+            a.since=std.num.max(1u64,r.visit.at)
+            a.old=std.mem.replace(mut r.visit.notes,[])
+            a.seen=std.mem.replace(mut r.visit.seen,[])
+        } else { a.trouble=true }
+    }
+    for i in 0..a.old.len() { a.before.insert(a.old[i].name.clone(),i) }
+    for name in library { if proj_contains(a.folder,name) && a.names.len()<PACT_NOTES { a.names.push(pact_short(a.folder,name)) } }
+    a.cursor=0
+    a.stage=PACT_STAT
+}
+priv fn pact_step_stat(base:str,mut a:ProjectActivity) needs { std.sys.Fs } {
+    let end=std.num.min(a.names.len(),a.cursor+PACT_BATCH)
+    while a.cursor<end {
+        let short=a.names[a.cursor].clone()
+        a.cursor+=1
+        let mine=short==a.open.name
+        let path=buffer_path(base,pact_full(a.folder,short))
+        let stamp=if mine { a.open.stamp.clone() } else { pacr_key(path) }
+        // The library list can be older than the folder.
+        if stamp.is_empty() && !(std.sys.Fs.exists(path) ?? true) { continue }
+        let note=PactNote {name:short.clone(),stamp:stamp.clone()}
+        if a.before.lookup(short) is .Some(i) { if !stamp.is_empty() && a.old[i].stamp==stamp { note=a.old[i].clone() } }
+        if mine && note.sig.is_empty() { note=a.open.clone() }
+        let at=a.now.len()
+        a.places.insert(short,at)
+        if note.sig.is_empty() { a.queue.push(PactPull {at,stamp:if mine { stamp } else { "" }}) }
+        a.now.push(move note)
+    }
+    if a.cursor<a.names.len() { return }
+    a.names=[]
+    a.queue.reverse()
+    // The open note is read first, before anyone can edit it.
+    if a.places.lookup(a.open.name) is .Some(at) {
+        for k in 0..a.queue.len() { if a.queue[k].at==at { a.queue.swap(k,a.queue.len()-1); break } }
+    }
+    a.stage=PACT_FILES
+}
+priv fn pact_step_pair(mut a:ProjectActivity) {
+    if a.since>0 {
+        if a.origin.len()!=a.now.len() || a.used.len()!=a.old.len() {
+            let (origin,used)=pact_match(a.old,a.now)
+            a.origin=move origin
+            a.used=move used
+            return
+        }
+        for _ in 0..PACT_BATCH {
+            if a.cursor>=a.now.len() { break }
+            let j=a.cursor
+            a.cursor+=1
+            if pact_differs(a.old,a.now[j],a.origin[j],a.raced.contains(j)) is .Some(c) { a.changes.push(c.clone()); break }
+        }
+        if a.cursor<a.now.len() { return }
+        pact_gone(a.old,a.used,mut a.changes)
+    }
+    a.origin=[]
+    a.used=[]
+    a.stage=PACT_READY
+}
+
+/// Read part of one queued note. A note that cannot be read keeps an empty
+/// fingerprint and is reported that way.
+priv fn pact_step_file(base:str,mut a:ProjectActivity)->bool needs { std.sys.Fs } {
+    if a.queue.is_empty() { return false }
+    let job=a.queue[a.queue.len()-1].clone()
+    let short=a.now[job.at].name.clone()
+    if a.read.is_empty() {
+        let path=buffer_path(base,pact_full(a.folder,short))
+        let st=std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { pact_unread(mut a,job); return true } }
+        let stamp=search_stamp_key(st)
+        if !(st.kind is .File) || (!job.stamp.is_empty() && job.stamp!=stamp) { pact_unread(mut a,job); return true }
+        if st.len>PACR_SMALL {
+            a.read.push(PactRead {path,stamp,size:st.len,array:"blocks"})
+            return true
+        }
+        let other=Session {path,doc:blank()}
+        if !read_snapshot(mut other).ok || other.disk!=.Some(st) { pact_retry(mut a,job); return true }
+        a.now[job.at]=pact_note(short,stamp,other.doc)
+    } else {
+        if pacr_step(mut a.read[0]) { return true }
+        let .Some(r)=a.read.try_pop() else { return true }
+        if r.phase!=3 { pact_retry(mut a,job); return true }
+        let note=std.mem.replace(mut r.note,PactNote {name:""})
+        note.name=short
+        a.now[job.at]=move note
+    }
+    let _=a.queue.try_pop()
+    true
+}
+/// A file that was being written gets another chance.
+priv fn pact_retry(mut a:ProjectActivity,job:PactPull) {
+    if job.tries>=2 { pact_unread(mut a,job); return }
+    let last=a.queue.len()-1
+    a.queue[last].tries+=1
+}
+priv fn pact_unread(mut a:ProjectActivity,job:PactPull) {
+    let _=a.queue.try_pop()
+    let was=a.now[job.at].clone()
+    a.now[job.at]=PactNote {name:was.name,uid:was.uid,stamp:if job.stamp.is_empty() { was.stamp } else { job.stamp.clone() }}
+    if !job.stamp.is_empty() { let _=a.raced.insert(job.at) }
+}
+
+/// The user has just seen this version of a note, or Scratch wrote it for
+/// them. Its fingerprint replaces the one from their arrival.
+priv fn pact_observe(mut a:ProjectActivity,name:str,st:std.sys.Stat) {
+    if !a.ready || !proj_contains(a.folder,name) || !(st.kind is .File) { return }
+    let short=pact_short(a.folder,name)
+    let stamp=search_stamp_key(st)
+    let at=a.now.len()
+    if a.places.lookup(short) is .Some(i) {
+        at=i
+        if a.now[at].stamp==stamp { return }
+        a.now[at].stamp=stamp.clone()
+    } else {
+        if at>=PACT_NOTES { return }
+        a.places.insert(short.clone(),at)
+        a.now.push(PactNote {name:short,stamp:stamp.clone()})
+    }
+    // A read under way is always for the last entry, so later ones go below.
+    for k in 0..a.queue.len() {
+        if a.queue[k].at!=at { continue }
+        if k+1==a.queue.len() { a.read=[] }
+        a.queue[k]=PactPull {at,stamp}
+        return
+    }
+    let job=PactPull {at,stamp}
+    if a.queue.is_empty() { a.queue.push(move job) } else { a.queue.insert(0,move job) ?? () }
+}
+/// Call after Scratch writes a note that is not open, such as a capture to
+/// the project's inbox. Without it the note is listed on the next visit.
+priv fn proj_activity_saw(mut d:Desk,name:str) needs { std.sys.Fs } {
+    if d.activity.id.is_empty() { return }
+    let st=std.sys.Fs.lstat(buffer_path(d.base,name)) ?? return
+    pact_observe(mut d.activity,name,st)
+}
+/// A tab keeps the stamp of its note from when it was last shown.
+priv fn pact_tabs(mut d:Desk) needs { std.sys.Fs } {
+    if d.activity.watch!=d.name {
+        // Closing a tab forgets its stamp, so look at the file itself.
+        let was=d.activity.watch.clone()
+        d.activity.watch=d.name.clone()
+        let kept=false
+        for t in d.tabs { if t.name==was && t.disk.is_some() { kept=true } }
+        if !kept { proj_activity_saw(mut d,was) }
+    }
+    for i in 0..d.tabs.len() {
+        let disk=d.tabs[i].disk
+        let .Some(st)=disk else { continue }
+        let name=d.tabs[i].name.clone()
+        let at=d.activity.tabs.len()
+        for k in 0..d.activity.tabs.len() { if d.activity.tabs[k].name==name { at=k; break } }
+        if at<d.activity.tabs.len() {
+            if d.activity.tabs[at].disk==disk { continue }
+            d.activity.tabs[at].disk=disk
+        } else { d.activity.tabs.push(PactSeen {name:name.clone(),disk}) }
+        pact_observe(mut d.activity,name,st)
+    }
+}
+
+/// One small step of whatever is most urgent. False when nothing is left.
+priv fn pact_unit(mut d:Desk)->bool needs { Mac,std.sys.Fs } {
+    if !d.activity.parked.is_empty() {
+        let state=pact_step_parked(d.base,d.names,proj_folder_of(d,d.activity.parked[0].id),mut d.activity.parked[0])
+        if state>0 { let _=d.activity.parked.try_remove(0) }
+        if state==2 { status(d,"Could not record this project visit") }
+        return true
+    }
+    if d.activity.id.is_empty() || !pact_sync(mut d) { return false }
+    let more=pact_advance(d.base,d.names,mut d.activity)
+    if !d.activity.ready && d.activity.stage==PACT_READY {
+        d.activity.ready=true
+        pact_strip(mut d)
+    }
+    more
+}
+priv fn proj_folder_of(d:Desk,id:str)->str { if proj_index(d,id) is .Some(i) { d.projects.book.items[i].folder.clone() } else { "" } }
+
+/// 0 for more to do, 1 when finished, 2 when the record could not be saved.
+/// The earlier record stays in place until this one replaces it whole.
+priv fn pact_step_parked(base:str,library:Vec<str>,folder:str,mut a:ProjectActivity)->u8 needs { std.sys.Fs } {
+    if folder.is_empty() || a.trouble { return 1 }
+    if a.folder!=folder { a.folder=folder.clone() }
+    // An unfinished comparison keeps the earlier record, because replacing it
+    // would lose changes nobody has been shown. A first visit has none, so its
+    // baseline is completed.
+    if !a.ready && a.stage==PACT_LOAD && revision_kind(pact_path(base,a.id))!=0 { return 1 }
+    if !a.ready && a.since>0 { return 1 }
+    if a.stage==PACT_WRITE { return pact_step_write(base,mut a) }
+    if pact_advance(base,library,mut a) {
+        if a.stage==PACT_READY { a.ready=true }
+        return 0
+    }
+    if a.probes==0 { a.stage=PACT_NAMES; return 0 }
+    pact_settle(mut a)
+    a.cursor=0
+    a.stage=PACT_WRITE
+    0
+}
+/// Notes that were renamed or removed here are not news. The unfamiliar ones
+/// are read only if a familiar one is missing.
+priv fn pact_step_names(library:Vec<str>,mut a:ProjectActivity) {
+    let live:Set<str> = Set.new()
+    let fresh:Vec<str> = []
+    for name in library {
+        if !proj_contains(a.folder,name) { continue }
+        let short=pact_short(a.folder,name)
+        if !a.places.contains(short) { fresh.push(short.clone()) }
+        let _=live.insert(move short)
+    }
+    let lost=false
+    for j in 0..a.now.len() {
+        if live.contains(a.now[j].name) { continue }
+        let _=a.missing.insert(j)
+        if !a.now[j].uid.is_empty() { lost=true }
+    }
+    a.probes=a.now.len()+1
+    if lost {
+        for name in fresh {
+            if a.now.len()>=PACT_NOTES { break }
+            a.queue.push(PactPull {at:a.now.len()})
+            a.now.push(PactNote {name:name.clone()})
+        }
+    }
+    a.stage=PACT_READY
+}
+priv fn pact_settle(mut a:ProjectActivity) {
+    let visit=PactVisit {id:a.id.clone(),at:std.num.max(1u64,a.left),seen:a.seen.clone()}
+    let gone:Map<str,PactNote> = Map.new()
+    let j=0u64
+    for n in move std.mem.replace(mut a.now,[]) {
+        if j+1<a.probes {
+            if !a.missing.contains(j) { visit.notes.push(move n) }
+            else if !n.uid.is_empty() { gone.insert(n.uid.clone(),move n) }
+        } else if gone.lookup(n.uid) is .Some(was) {
+            let note=was.clone()
+            note.name=n.name.clone()
+            visit.notes.push(move note)
+            let _=gone.remove(n.uid)
+        }
+        j+=1
+    }
+    if a.unseen { pact_carry(mut visit,a) }
+    a.notes=std.mem.replace(mut visit.notes,[])
+    let shell=std.json.encode(visit)
+    let mark="\"notes\":["
+    let at=(shell.find(mark) ?? 0)+mark.len()
+    a.out=std.bytes.Bytes.with_capacity(a.notes.len()*256+shell.len())
+    a.out.push_str(shell[0..at])
+    a.tail=shell[at..].clone()
+}
+priv fn pact_step_write(base:str,mut a:ProjectActivity)->u8 needs { std.sys.Fs } {
+    for _ in 0..PACT_BATCH {
+        if a.cursor>=a.notes.len() { break }
+        if a.cursor>0 { a.out.push_byte(',') }
+        a.out.push_str(std.json.encode(a.notes[a.cursor]))
+        a.cursor+=1
+    }
+    if a.cursor<a.notes.len() { return 0 }
+    a.out.push_str(a.tail)
+    a.tail=""
+    let part=pact_part(base,a.id)
+    if a.sent==0 {
+        if a.out.len()>PACT_FILE || !revision_make_dir(pact_dir(base)) { return 2 }
+        for path in [part.clone(),pact_path(base,a.id)] { let kind=revision_kind(path); if kind!=0 && kind!=2 { return 2 } }
+    }
+    let end=std.num.min(a.out.len(),a.sent+PACT_SEND)
+    if !pact_send(part,a.out.view_of()[a.sent..end],a.sent==0) { let _=ag_store_unlink(part); return 2 }
+    a.sent=end
+    if a.sent<a.out.len() { return 0 }
+    // The earlier record is replaced only by a whole new one.
+    let st=std.sys.Fs.lstat(part) ?? return 2
+    if st.len!=a.out.len() { let _=ag_store_unlink(part); return 2 }
+    std.sys.Fs.rename(part,pact_path(base,a.id)) catch { std.sys.IoError { .. } => { let _=ag_store_unlink(part); return 2 } }
+    1
+}
+priv fn pact_part(base:str,id:str)->str { "${pact_path(base,id)}.part" }
+priv fn pact_send(path:str,bytes:[u8],first:bool)->bool needs { std.sys.Fs } {
+    let fd=std.sys.Fs.open(path,if first { std.sys.OpenHow.Truncate } else { std.sys.OpenHow.Append }) ?? return false
+    let done=try std.sys.Fs.write_all(fd,bytes)
+    let closed=try std.sys.Fs.close(move fd)
+    done.is_ok() && closed.is_ok()
+}
+
+/// Work until the time is used up or nothing is left.
+priv fn pact_work(mut d:Desk,budget:u64) needs { Mac,std.sys.Fs } {
+    let start=std.perf.now_ns()
+    while pact_unit(mut d) { if std.perf.now_ns()-start>=budget { break } }
+}
+/// The idle loop calls this when no event is waiting.
+priv fn proj_activity_tick(mut d:Desk) needs { Mac,std.sys.Fs } {
+    if d.projects.busy { return }
+    pact_work(mut d,PACT_BUDGET)
+    if d.activity.id.is_empty() || !d.activity.ready { return }
+    let now=std.perf.now_ns()
+    if now>=d.activity.tabs_due {
+        d.activity.tabs_due=now+PACT_TABS
+        pact_tabs(mut d)
+    }
+    if pact_strip_text(d)!=d.activity.text { pact_strip(mut d) }
+}
+/// Shorten the event wait while there is work to do.
+priv fn proj_activity_delay(d:Desk,delay:f64)->f64 {
+    let a=d.activity
+    if !a.parked.is_empty() || (!a.id.is_empty() && (!a.ready || !a.queue.is_empty())) { std.num.min(delay,0.02) } else { delay }
+}
+
+/// Hand this visit to the idle loop to be recorded.
+priv fn proj_leave(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    if d.activity.id.is_empty() { return }
+    if !pact_sync(mut d) { pact_reset(mut d); return }
+    if d.activity.ready {
+        pact_tabs(mut d)
+        // What the editor last read or saved, even if the file is newer.
+        if s.disk is .Some(st) { let name=d.name.clone(); pact_observe(mut d.activity,name,st) }
+    }
+    let unseen=pact_unseen(d)
+    let seen=pact_answered(d)
+    let a=pact_take(mut d)
+    a.unseen=unseen
+    a.seen=move seen
+    pact_park(mut d,move a)
+}
+priv fn pact_park(mut d:Desk,move a:ProjectActivity) needs { Mac } {
+    if a.trouble || (!a.ready && a.since>0) { return }
+    if !a.ready {
+        // A parked run for this project already leaves a record.
+        for p in d.activity.parked { if p.id==a.id { return } }
+        a.open=PactNote {name:""}
+        for q in mut a.queue { q.stamp="" }
+    }
+    a.left=pact_clock()
+    d.activity.parked.push(move a)
+}
+/// Finish every parked run before quitting. A first visit keeps stamps only
+/// for the notes it has not read, and the next visit reads those.
+priv fn proj_activity_flush(mut d:Desk) needs { Mac,std.sys.Fs } {
+    while !d.activity.parked.is_empty() {
+        if !d.activity.parked[0].ready && d.activity.parked[0].stage==PACT_FILES {
+            d.activity.parked[0].queue=[]
+            d.activity.parked[0].read=[]
+        }
+        let _=pact_unit(mut d)
+    }
+}
+/// The strip was up and never answered, so its changes still count from the
+/// earlier visit. Every other note counts from now.
+priv fn pact_carry(mut visit:PactVisit,a:ProjectActivity) {
+    let now:Set<str> = Set.new()
+    let before:Set<str> = Set.new()
+    for c in a.changes {
+        let _=now.insert(c.name.clone())
+        if c.kind!="new" { let _=before.insert(if c.was.is_empty() { c.name.clone() } else { c.was.clone() }) }
+    }
+    visit.at=a.since
+    visit.notes.retain { n => !now.contains(n.name) }
+    for n in a.old { if before.contains(n.name) { visit.notes.push(n.clone()) } }
+}
+/// Proposals still waiting whose strip was dismissed.
+priv fn pact_answered(d:Desk)->Vec<str> {
+    let out:Vec<str> = []
+    for p in d.agents.pending { if d.activity.seen.contains(p.id) { out.push(p.id.clone()) } }
+    move out
+}
+
+/// Pending proposals for notes in this project, by ID. Positions shift as
+/// others are settled.
+priv fn pact_pending(d:Desk)->Vec<str> {
+    let out:Vec<str> = []
+    if d.activity.id.is_empty() { return out }
+    for p in d.agents.pending { if proj_contains(d.activity.folder,p.buffer) { out.push(p.id.clone()) } }
+    move out
+}
+priv fn pact_proposal(d:Desk,id:str)->Option<u64> {
+    for i in 0..d.agents.pending.len() { if d.agents.pending[i].id==id { return .Some(i) } }
+    .None
+}
+
+priv fn pact_away(seconds:u64)->str {
+    let days=seconds/86400
+    if days>=14 { let weeks=days/7; return "$weeks weeks" }
+    if days>0 { return "$days ${agr_plural(days,"day","days")}" }
+    let hours=seconds/3600
+    if hours>0 { return "$hours ${agr_plural(hours,"hour","hours")}" }
+    "less than an hour"
+}
+priv fn pact_notes_text(n:u64)->str { "$n ${agr_plural(n,"note","notes")} changed" }
+priv fn pact_wait_text(n:u64)->str { "$n ${agr_plural(n,"proposal","proposals")} to review" }
+
+priv fn pact_unseen(d:Desk)->bool {
+    let a=d.activity
+    a.ready && !a.dismissed && a.since>0 && a.arrived>=a.since+PACT_LONG && !a.changes.is_empty()
+}
+/// Empty when there is nothing worth interrupting for.
+priv fn pact_strip_text(d:Desk)->str {
+    let a=d.activity
+    if a.id.is_empty() || !a.ready { return "" }
+    let waiting=0u64
+    for id in pact_pending(d) { if !a.seen.contains(id) { waiting+=1 } }
+    let away=if a.since>0 && a.arrived>a.since { a.arrived-a.since } else { 0 }
+    let long=pact_unseen(d)
+    if !long && waiting==0 { return "" }
+    let parts:Vec<str> = []
+    if long { parts.push("${pact_notes_text(a.changes.len())} in the ${pact_away(away)} since your last visit") }
+    if waiting>0 { parts.push(pact_wait_text(waiting)) }
+    std.text.join(parts," · ")
+}
+/// Acknowledge what the strip shows. The window still lists it this visit.
+priv fn proj_activity_dismiss(mut d:Desk,s:Session) needs { Mac,std.sys.Fs } {
+    if !pact_sync(mut d) { return }
+    d.activity.dismissed=true
+    for id in pact_pending(d) { if !d.activity.seen.contains(id) { d.activity.seen.push(id.clone()) } }
+    // Saved now so that a crash does not bring the strip back.
+    if d.activity.ready {
+        pact_tabs(mut d)
+        let copy=d.activity.clone()
+        copy.parked=[]
+        copy.unseen=false
+        copy.seen=pact_answered(d)
+        pact_park(mut d,move copy)
+    }
+    pact_strip(mut d)
+}

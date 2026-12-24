@@ -1,0 +1,921 @@
+namespace scratch
+
+// Agent-facing library, folder, search and history operations. Every path is
+// derived from the app's own library base and validated before touching disk.
+// State changes go through the same orchestration helpers the native UI uses so
+// tabs, pending edits, undo history and recovery stay intact.
+
+// ---- Method catalog ------------------------------------------------------
+
+priv fn ag_library_methods() -> Vec<AgentMethod> {
+    [
+        ag_method("buffer.ls", "", "List buffers, folders and recoverable deleted buffers.", "read"),
+        ag_method("buffer.inspect", "name", "Inspect the active buffer or a named buffer: blocks, languages, revision and dirty state.", "read"),
+        ag_method("buffer.new", "name! open", "Create an empty buffer. Pass open=true to switch to it after creating.", "write"),
+        ag_method("buffer.open", "name!", "Save the current buffer safely and switch to a named library buffer.", "control"),
+        ag_method("buffer.rename", "name to", "Rename or relocate the active buffer (or source name with to). Refuses overwrites.", "destructive"),
+        ag_method("buffer.move", "name folder to", "Move the active buffer (or named buffer) into a folder or to another buffer path. Refuses overwrites.", "destructive"),
+        ag_method("buffer.archive", "name!", "Copy the active Scratchpad into a new buffer and clear Scratchpad with undo history.", "destructive"),
+        ag_method("buffer.delete", "name", "Move the active buffer (or a named closed buffer) into private recovery.", "destructive"),
+        ag_method("buffer.restore", "id name", "Restore a deleted buffer from recovery by id or newest matching name.", "destructive"),
+        ag_method("folder.new", "name!", "Create a folder path inside the buffer library.", "write"),
+        ag_method("search", "query!", "Search all readable buffers. query supports the same filters as the library search field.", "read"),
+        ag_method("history.undo", "", "Undo the last active-document change.", "destructive"),
+        ag_method("history.redo", "", "Redo the last undone active-document change.", "destructive"),
+        ag_method("history.snapshot", "", "Save a manual version snapshot of the active buffer.", "write"),
+        ag_method("history.list", "", "List saved version snapshots for the active buffer, newest first.", "read"),
+        ag_method("history.restore", "id!", "Restore a version snapshot into the active buffer as one undoable change.", "destructive"),
+    ]
+}
+
+// ---- Small JSON and argument helpers ------------------------------------
+
+priv fn ag_lib_quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+priv fn ag_lib_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn ag_lib_bool_value(value: std.json.Value) -> bool {
+    match value {
+        .Bool { value } => value,
+        .Str { value } => {
+            let trimmed = value.trim()
+            std.text.eq_ignore_ascii_case(trimmed, "true") ||
+                std.text.eq_ignore_ascii_case(trimmed, "yes") ||
+                std.text.eq_ignore_ascii_case(trimmed, "on") ||
+                trimmed == "1"
+        }
+        .Number { value } => (std.num.parse_u64(value.text) ?? 0) != 0,
+        _ => false,
+    }
+}
+
+priv fn ag_lib_flag(a: std.json.Value, first: str, second: str, third: str) -> bool {
+    ag_lib_bool_value(ag_get(a, first)) || ag_lib_bool_value(ag_get(a, second)) ||
+        ag_lib_bool_value(ag_get(a, third))
+}
+
+priv fn ag_lib_string_array(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        let item = items[i].clone()
+        out.push(std.json.encode(item))
+    }
+    out.push("]")
+    out
+}
+
+priv fn ag_lib_folder_of(name: str) -> str {
+    let slash = name.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return "" }
+    // Use the last slash so nested paths report their immediate folder.
+    let last: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == 47 { last = i }
+    }
+    name[0..last].clone()
+}
+
+priv fn ag_lib_leaf(name: str) -> str {
+    let last: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == 47 { last = i + 1 }
+    }
+    name[last..name.len()].clone()
+}
+
+priv fn ag_lib_u64_text(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn ag_lib_i64_text(n: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, n)
+    out
+}
+
+// ---- Safe document reading without UI side effects ----------------------
+
+priv fn ag_lib_document_readable(base: str, name: str) -> bool needs { std.sys.Fs } {
+    if !library_base_ok(base) { return false }
+    if name == "Scratchpad" {
+        let path = buffer_path(base, name)
+        if path.is_empty() { return false }
+        let present = std.sys.Fs.exists(path) ?? return false
+        if !present { return true }
+        let st = std.sys.Fs.lstat(path) ?? return false
+        if !(st.kind is .File) { return false }
+        let raw = std.sys.Fs.read_text(path) ?? return false
+        let doc: Document = std.json.decode(raw) ?? return false
+        return valid(doc)
+    }
+    if reserved_name(name) || !safe_name(name) { return false }
+    let .Some(path) = library_buffer_file_path(base, name) else { return false }
+    let st = std.sys.Fs.lstat(path) ?? return false
+    if !(st.kind is .File) { return false }
+    let raw = std.sys.Fs.read_text(path) ?? return false
+    let doc: Document = std.json.decode(raw) ?? return false
+    valid(doc)
+}
+
+priv fn ag_lib_read_document(base: str, name: str) -> Option<Document> needs { std.sys.Fs } {
+    if !library_base_ok(base) { return .None }
+    if name == "Scratchpad" {
+        let path = buffer_path(base, name)
+        if path.is_empty() { return .None }
+        let present = std.sys.Fs.exists(path) ?? return .None
+        if !present { return .Some(blank()) }
+        let st = std.sys.Fs.lstat(path) ?? return .None
+        if !(st.kind is .File) { return .None }
+        let raw = std.sys.Fs.read_text(path) ?? return .None
+        let doc: Document = std.json.decode(raw) ?? return .None
+        if !valid(doc) { return .None }
+        return .Some(move doc)
+    }
+    if reserved_name(name) || !safe_name(name) { return .None }
+    let .Some(path) = library_buffer_file_path(base, name) else { return .None }
+    let st = std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) { return .None }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let doc: Document = std.json.decode(raw) ?? return .None
+    if !valid(doc) { return .None }
+    .Some(move doc)
+}
+
+// ---- Shared timestamps for open tabs ------------------------------------
+
+priv fn ag_lib_tab_disk_changed(d: Desk, name: str, path: str) -> bool needs { std.sys.Fs } {
+    for i in 0..d.tabs.len() {
+        if d.tabs[i].name != name { continue }
+        let .Some(old) = d.tabs[i].disk else { continue }
+        let now = std.sys.Fs.lstat(path) ?? return true
+        return now != old
+    }
+    false
+}
+
+priv fn ag_lib_status_detail(d: Desk) -> str needs { Mac } {
+    let detail = read_string(get(d.status, c"stringValue"))
+    detail.trim()
+}
+
+priv fn ag_lib_precheck_switch(d: Desk, s: Session) -> str needs { std.sys.Fs } {
+    if s.dirty && disk_changed(s) {
+        return "The current buffer changed on disk. Save a copy before switching."
+    }
+    ""
+}
+
+// ---- buffer.ls / buffer.inspect -----------------------------------------
+
+priv fn ag_lib_ls(mut d: Desk, mut s: Session) -> str needs { Mac, std.sys.Fs } {
+    let folders: Vec<str> = Vec.new()
+    let names = enumerate_library(d.base, mut folders)
+    let entries = library_trash_entries(d.base)
+    let out = "{\"active\":"
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push(",\"dirty\":")
+    out.push(ag_lib_bool_text(s.dirty))
+    out.push(",\"buffers\":")
+    out.push(ag_lib_string_array(names))
+    out.push(",\"folders\":")
+    out.push(ag_lib_string_array(folders))
+    out.push(",\"deleted\":[")
+    for k in 0..entries.len() {
+        if k > 0 { out.push(",") }
+        let i = entries.len() - 1 - k
+        out.push("{\"id\":")
+        out.push(ag_lib_u64_text(entries[i].id))
+        out.push(",\"name\":")
+        out.push(ag_lib_quote(entries[i].name.clone()))
+        out.push("}")
+    }
+    out.push("]}")
+    ag_ok(out)
+}
+
+priv fn ag_lib_inspect(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let requested = ag_str(a, "name")
+    let alias = ag_str(a, "buffer")
+    let name = if !requested.is_empty() { requested } else if !alias.is_empty() { alias } else { d.name.clone() }
+    let active = name == d.name
+    let folder = ag_lib_folder_of(name)
+    let dirty = active && s.dirty
+    let loaded = if active { s.loaded } else { true }
+    let doc: Document = if active { s.doc.clone() } else {
+        let .Some(found) = ag_lib_read_document(d.base, name) else {
+            return ag_err("Buffer not found or unreadable.")
+        }
+        move found
+    }
+    let languages: Vec<str> = Vec.new()
+    for i in 0..doc.blocks.len() {
+        if !languages.contains(doc.blocks[i].lang) {
+            languages.push(doc.blocks[i].lang.clone())
+        }
+    }
+    let out = "{\"name\":"
+    out.push(ag_lib_quote(name.clone()))
+    out.push(",\"active\":")
+    out.push(ag_lib_bool_text(active))
+    out.push(",\"folder\":")
+    out.push(ag_lib_quote(folder))
+    out.push(",\"loaded\":")
+    out.push(ag_lib_bool_text(loaded))
+    out.push(",\"dirty\":")
+    out.push(ag_lib_bool_text(dirty))
+    out.push(",\"blocks\":")
+    out.push(ag_lib_u64_text(doc.blocks.len()))
+    out.push(",\"languages\":")
+    out.push(ag_lib_string_array(languages))
+    out.push(",\"id\":")
+    out.push(ag_lib_quote(doc.uid ?? ""))
+    out.push(",\"revision\":")
+    out.push(ag_lib_quote(ag_revision(doc)))
+    if doc.source_name is .Some(source) {
+        out.push(",\"source_name\":")
+        out.push(ag_lib_quote(source.clone()))
+    }
+    out.push("}")
+    ag_ok(out)
+}
+
+// ---- File relocation (rename / move) ------------------------------------
+
+priv fn ag_lib_relocate(mut d: Desk, mut s: Session, source: str, dest: str) -> str needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { return "Missing library path." }
+    if source == "Scratchpad" || reserved_name(source) { return "Scratchpad is protected." }
+    if !safe_name(source) { return "Invalid buffer name." }
+    if dest == "Scratchpad" || reserved_name(dest) { return "Scratchpad is protected." }
+    if !safe_name(dest) { return "Invalid destination buffer name." }
+    if dest == source { return "" }
+    let active = d.name == source
+    if active {
+        if disk_changed(s) { return "The buffer changed on disk. Reload it before renaming or moving." }
+        if !flush(mut d, mut s) {
+            let detail = ag_lib_status_detail(d)
+            if detail.is_empty() { return "The buffer could not be saved." }
+            return detail
+        }
+    }
+    let .Some(source_path) = library_buffer_file_path(d.base, source) else {
+        return "Buffer not found in the library."
+    }
+    if !active && ag_lib_tab_disk_changed(d, source, source_path) {
+        return "The buffer changed on disk. Reload it before renaming or moving."
+    }
+    let problem = library_destination_problem(d.base, dest)
+    if !problem.is_empty() { return problem }
+    let created: Vec<str> = Vec.new()
+    if !library_ensure_buffer_parent(d.base, dest, 493, mut created) {
+        library_remove_empty_dirs(created)
+        return "Cannot prepare destination folder."
+    }
+    if library_buffer_path_occupied(d.base, dest) {
+        library_remove_empty_dirs(created)
+        return "A buffer with that name already exists."
+    }
+    let dest_path = buffer_path(d.base, dest)
+    if dest_path.is_empty() {
+        library_remove_empty_dirs(created)
+        return "Invalid destination buffer name."
+    }
+    let moved = try {
+        std.sys.Fs.rename(source_path, dest_path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !moved {
+        library_remove_empty_dirs(created)
+        return "Cannot move buffer. Check for duplicates or file permissions."
+    }
+    move_library_state(mut d, mut s, source, dest)
+    for t in mut d.tabs {
+        if t.name != source { continue }
+        t.name = dest.clone()
+        set(t.select, c"setTitle:", ns(dest))
+        set(t.select, c"setToolTip:", ns(dest))
+        set(t.close, c"setToolTip:", ns("Close $dest"))
+    }
+    change_bookmark(mut d.outline, source, dest)
+    tree_save(d)
+    if active {
+        d.name = dest.clone()
+        s.path = dest_path
+        refresh_stamp(mut s)
+    }
+    reload_buffers(mut d)
+    d.width = 0.0
+    ""
+}
+
+// ---- Archive -------------------------------------------------------------
+
+priv fn ag_lib_archive(mut d: Desk, mut s: Session, name: str) -> str needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { return "Missing Scratchpad path." }
+    if name.is_empty() { return "Archive buffer name is required." }
+    let problem = library_destination_problem(d.base, name)
+    if !problem.is_empty() { return problem }
+    if d.name != "Scratchpad" {
+        if !ag_lib_document_readable(d.base, "Scratchpad") {
+            return "Scratchpad is unreadable or invalid."
+        }
+        let guard = ag_lib_precheck_switch(d, s)
+        if !guard.is_empty() { return guard }
+        if !switch_to(mut d, mut s, "Scratchpad") {
+            let detail = ag_lib_status_detail(d)
+            if detail.is_empty() { return "Could not switch to Scratchpad." }
+            return detail
+        }
+    }
+    let guard = ag_lib_precheck_switch(d, s)
+    if !guard.is_empty() { return guard }
+    if !flush(mut d, mut s) {
+        let detail = ag_lib_status_detail(d)
+        if detail.is_empty() { return "Scratchpad could not be saved. Your content is still open." }
+        return detail
+    }
+    if s.path != d.base || d.name != "Scratchpad" || !s.loaded { return "Scratchpad is not active." }
+    if !valid(s.doc) { return "Invalid Scratchpad document." }
+    if !s.dirty && disk_changed(s) {
+        return "Scratchpad changed on disk. Reload it before archiving."
+    }
+    ag_ensure(mut s.doc)
+    let old_doc = s.doc.clone()
+    // The archived copy is a distinct document and keeps the copied block IDs.
+    let archived = old_doc.clone()
+    archived.uid = .Some("d_${ag_uuid()}")
+    let cleared = blank()
+    if old_doc.uid is .Some(uid) { cleared.uid = .Some(uid.clone()) }
+    ag_ensure(mut cleared)
+    let was_dirty = s.dirty
+    let staged = s.history.clone()
+    let changed = record_document(mut staged, old_doc, cleared)
+    if !changed && !same_blocks(old_doc.blocks,cleared.blocks) { return "Archive exceeds the undo budget. Export a copy instead." }
+    let error = create_buffer(d.base, name, archived)
+    if !error.is_empty() { return error }
+    if changed {
+        let previous=std.mem.replace(mut s.history,move staged)
+        s.doc = move cleared
+        s.dirty = true
+        let clear_result = save(mut s)
+        if !clear_result.ok {
+            s.doc = move old_doc
+            s.history = move previous
+            s.dirty = was_dirty
+            return "Archived the content, but could not clear Scratchpad. ${clear_result.error}"
+        }
+    }
+    ""
+}
+
+// ---- Delete / restore ----------------------------------------------------
+
+priv fn ag_lib_delete_named(mut d: Desk, mut s: Session, name: str) -> str needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { return "Missing library path." }
+    if name == "Scratchpad" || reserved_name(name) { return "Scratchpad is protected." }
+    if !safe_name(name) { return "Invalid buffer name." }
+    if name == d.name { return perform_delete_buffer(mut d, mut s) }
+    let .Some(path) = library_buffer_file_path(d.base, name) else {
+        return "This buffer is not stored in the library."
+    }
+    if ag_lib_tab_disk_changed(d, name, path) {
+        return "The buffer changed on disk. Check the new version before deleting it."
+    }
+    let error = library_move_to_recovery(d.base, name)
+    if !error.is_empty() { return error }
+    change_bookmark(mut d.outline, name, "")
+    tree_save(d)
+    let i = d.tabs.len()
+    while i > 0 {
+        i -= 1
+        if d.tabs[i].name == name {
+            let _ = remove_tab(mut d, i, false)
+        }
+    }
+    reload_buffers(mut d)
+    d.width = 0.0
+    ""
+}
+
+priv fn ag_check_source(d:Desk,s:Session,name:str,a:std.json.Value)->bool needs { std.sys.Fs } {
+    let rev=ag_str(a,"revision")
+    if rev.is_empty() { return true }
+    if name==d.name { return rev==ag_revision(s.doc) }
+    let .Some(doc)=ag_lib_read_document(d.base,name) else { return false }
+    rev==ag_revision(doc)
+}
+
+priv fn ag_lib_delete(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let given = ag_str(a, "name")
+    let alias = ag_str(a, "buffer")
+    let name = if !given.is_empty() { given } else if !alias.is_empty() { alias } else { d.name.clone() }
+    if !ag_check_source(d,s,name,a) { return ag_err("Revision conflict") }
+    let error = ag_lib_delete_named(mut d, mut s, name)
+    if !error.is_empty() { return ag_err(error) }
+    ag_ensure(mut s.doc)
+    let entries = library_trash_entries(d.base)
+    let recovery_id: u64 = 0
+    for i in 0..entries.len() {
+        if entries[i].name == name { recovery_id = entries[i].id }
+    }
+    let out = "{\"name\":"
+    out.push(ag_lib_quote(name.clone()))
+    out.push(",\"deleted\":true,\"active\":")
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push(",\"id\":")
+    out.push(ag_lib_u64_text(recovery_id))
+    out.push("}")
+    ag_ok(out)
+}
+
+priv fn ag_lib_restore(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { return ag_err("Missing library path.") }
+    let id = ag_num(a, "id", 0)
+    let name = ag_str(a, "name")
+    let entries = library_trash_entries(d.base)
+    let chosen: Option<u64> = .None
+    let chosen_name = ""
+    let chosen_data = ""
+    if id > 0 {
+        for i in 0..entries.len() {
+            if entries[i].id == id {
+                chosen = .Some(entries[i].id)
+                chosen_name = entries[i].name.clone()
+                chosen_data = entries[i].data.clone()
+                break
+            }
+        }
+    } else if !name.is_empty() {
+        let i = entries.len()
+        while i > 0 {
+            i -= 1
+            if entries[i].name == name {
+                chosen = .Some(entries[i].id)
+                chosen_name = entries[i].name.clone()
+                chosen_data = entries[i].data.clone()
+                break
+            }
+        }
+    } else {
+        return ag_err("Deleted buffer id or name is required.")
+    }
+    let .Some(chosen_id) = chosen else {
+        return ag_err("Deleted buffer not found.")
+    }
+    // Refuse corrupt recovery payloads before restoring them to a library path.
+    let raw = std.sys.Fs.read_text(chosen_data) ?? return ag_err("Deleted buffer is not readable.")
+    let recovered: Document = std.json.decode(raw) catch {
+        std.json.Bad { .. } => return ag_err("Deleted buffer is not valid.")
+    }
+    if !valid(recovered) { return ag_err("Deleted buffer is not valid.") }
+    let guard = ag_lib_precheck_switch(d, s)
+    if !guard.is_empty() { return ag_err(guard) }
+    let error = perform_restore_buffer(mut d, mut s, chosen_id)
+    if !error.is_empty() { return ag_err(error) }
+    let opened = d.name == chosen_name
+    if opened {
+        ag_ensure(mut s.doc)
+    }
+    let out = "{\"id\":"
+    out.push(ag_lib_u64_text(chosen_id))
+    out.push(",\"name\":")
+    out.push(ag_lib_quote(chosen_name.clone()))
+    out.push(",\"restored\":true,\"opened\":")
+    out.push(ag_lib_bool_text(opened))
+    out.push(",\"active\":")
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push("}")
+    ag_ok(out)
+}
+
+// ---- New / open / folder ------------------------------------------------
+
+priv fn ag_lib_new(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let name = ag_str(a, "name")
+    if name.is_empty() { return ag_err("Buffer name is required.") }
+    if !library_base_ok(d.base) { return ag_err("Missing library path.") }
+    let problem = library_destination_problem(d.base, name)
+    if !problem.is_empty() { return ag_err(problem) }
+    let open_requested = ag_lib_bool_value(ag_get(a, "open")) ||
+        ag_lib_bool_value(ag_get(a, "switch"))
+    if open_requested {
+        let guard = ag_lib_precheck_switch(d, s)
+        if !guard.is_empty() { return ag_err(guard) }
+        if !flush(mut d, mut s) {
+            let detail = ag_lib_status_detail(d)
+            if detail.is_empty() { return ag_err("The current buffer could not be saved.") }
+            return ag_err(detail)
+        }
+    }
+    let doc = blank()
+    ag_ensure(mut doc)
+    let error = create_buffer(d.base, name, doc)
+    if !error.is_empty() { return ag_err(error) }
+    reload_buffers(mut d)
+    let opened = false
+    if open_requested {
+        if !switch_to(mut d, mut s, name) {
+            let detail = ag_lib_status_detail(d)
+            let message = if detail.is_empty() { "Buffer created, but could not open it." }
+                else { "Buffer created, but could not open it. $detail" }
+            return ag_err(message)
+        }
+        ag_ensure(mut s.doc)
+        opened = true
+    }
+    let out = "{\"name\":"
+    out.push(ag_lib_quote(name.clone()))
+    out.push(",\"created\":true,\"opened\":")
+    out.push(ag_lib_bool_text(opened))
+    out.push(",\"active\":")
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push("}")
+    ag_ok(out)
+}
+
+priv fn ag_lib_open(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let name = ag_str(a, "name")
+    if name.is_empty() { return ag_err("Buffer name is required.") }
+    if !library_base_ok(d.base) { return ag_err("Missing library path.") }
+    if name == d.name {
+        let out = "{\"name\":"
+        out.push(ag_lib_quote(name.clone()))
+        out.push(",\"active\":")
+        out.push(ag_lib_quote(d.name.clone()))
+        out.push("}")
+        return ag_ok(out)
+    }
+    let folders: Vec<str> = Vec.new()
+    let names = enumerate_library(d.base, mut folders)
+    if !names.contains(name) { return ag_err("Buffer not found.") }
+    if !ag_lib_document_readable(d.base, name) {
+        return ag_err("Buffer is unreadable or invalid.")
+    }
+    if !d.names.contains(name) { reload_buffers(mut d) }
+    let guard = ag_lib_precheck_switch(d, s)
+    if !guard.is_empty() { return ag_err(guard) }
+    if !switch_to(mut d, mut s, name) {
+        let detail = ag_lib_status_detail(d)
+        if detail.is_empty() { return ag_err("Cannot open buffer.") }
+        return ag_err(detail)
+    }
+    ag_ensure(mut s.doc)
+    let out = "{\"name\":"
+    out.push(ag_lib_quote(name.clone()))
+    out.push(",\"active\":")
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push(",\"dirty\":")
+    out.push(ag_lib_bool_text(s.dirty))
+    out.push("}")
+    ag_ok(out)
+}
+
+priv fn ag_lib_new_folder(mut d: Desk, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let name = ag_str(a, "name")
+    let alias = ag_str(a, "folder")
+    let path = ag_str(a, "path")
+    let folder = if !name.is_empty() { name } else if !alias.is_empty() { alias } else { path }
+    if folder.is_empty() { return ag_err("Folder name is required.") }
+    let error = perform_new_folder(mut d, folder)
+    if !error.is_empty() { return ag_err(error) }
+    let out = "{\"folder\":"
+    out.push(ag_lib_quote(folder.clone()))
+    out.push(",\"created\":true,\"active\":")
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push("}")
+    ag_ok(out)
+}
+
+// ---- Search --------------------------------------------------------------
+
+priv fn ag_lib_search(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let query = ag_str(a, "query")
+    if query.is_empty() { return ag_err("Search query is required.") }
+    if !library_base_ok(d.base) { return ag_err("Missing library path.") }
+    if query.len() > SEARCH_MAX_QUERY_BYTES { return ag_err("Search query is too long.") }
+    if query.trim().len() < SEARCH_MIN_QUERY_BYTES {
+        return ag_err("Search query must be at least 3 bytes.")
+    }
+    let r = SearchResults { query: query.clone() }
+    r.case_sensitive = ag_lib_flag(a, "case_sensitive", "case", "match_case")
+    r.whole_word = ag_lib_flag(a, "whole_word", "word", "whole")
+    r.regex = ag_lib_flag(a, "regex", "regexp", "re")
+    let folders: Vec<str> = Vec.new()
+    let names = enumerate_library(d.base, mut folders)
+    let base = d.base.clone()
+    let current = d.name.clone()
+    let current_doc = s.doc.clone()
+    search_library_all(mut r, base, names, current, current_doc)
+    if !r.error.is_empty() { return ag_err(r.error) }
+    let out = "{\"query\":"
+    out.push(ag_lib_quote(r.query.clone()))
+    out.push(",\"case_sensitive\":")
+    out.push(ag_lib_bool_text(r.case_sensitive))
+    out.push(",\"whole_word\":")
+    out.push(ag_lib_bool_text(r.whole_word))
+    out.push(",\"regex\":")
+    out.push(ag_lib_bool_text(r.regex))
+    out.push(",\"limited\":")
+    out.push(ag_lib_bool_text(r.limited))
+    out.push(",\"scanned_bytes\":")
+    out.push(ag_lib_u64_text(r.scanned_bytes))
+    out.push(",\"count\":")
+    out.push(ag_lib_u64_text(r.result_count))
+    out.push(",\"result_count\":")
+    out.push(ag_lib_u64_text(r.result_count))
+    out.push(",\"groups\":[")
+    for gi in 0..r.groups.len() {
+        if gi > 0 { out.push(",") }
+        let group = r.groups[gi]
+        out.push("{\"name\":")
+        out.push(ag_lib_quote(group.name.clone()))
+        out.push(",\"open\":")
+        out.push(ag_lib_bool_text(group.open))
+        out.push(",\"hits\":[")
+        for hi in 0..group.hits.len() {
+            if hi > 0 { out.push(",") }
+            let hit = group.hits[hi]
+            out.push("{\"block\":")
+            out.push(ag_lib_u64_text(hit.block))
+            out.push(",\"line\":")
+            out.push(ag_lib_u64_text(hit.line))
+            out.push(",\"offset\":")
+            out.push(ag_lib_u64_text(hit.offset))
+            out.push(",\"length\":")
+            out.push(ag_lib_u64_text(hit.length))
+            out.push(",\"preview\":")
+            out.push(ag_lib_quote(hit.preview.clone()))
+            out.push(",\"spans\":[")
+            for si in 0..hit.spans.len() {
+                if si > 0 { out.push(",") }
+                out.push("{\"start\":")
+                out.push(ag_lib_u64_text(hit.spans[si].start))
+                out.push(",\"end\":")
+                out.push(ag_lib_u64_text(hit.spans[si].end))
+                out.push("}")
+            }
+            out.push("]}")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    ag_ok(out)
+}
+
+// ---- Undo / redo / versions ---------------------------------------------
+
+priv fn ag_lib_history_step(mut d: Desk, mut s: Session, redo: bool) -> str needs { Mac, std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    let available = if redo { !s.history.redo.is_empty() } else { !s.history.undo.is_empty() }
+    if !available {
+        if redo { return ag_err("Nothing to redo.") }
+        return ag_err("Nothing to undo.")
+    }
+    // The menu helper redirects undo to a focused search field. This API
+    // command always targets the document's history.
+    if find_typing(d) != 0 {
+        let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.panes[d.active].editor)
+    }
+    // A project move spans two notes. Local history would leave copies in both.
+    let step: u8 = if redo { if pga_step_forward(mut d, mut s) { 2 } else { 0 } } else { pga_step_back(mut d, mut s, false) }
+    if step == 2 { return ag_err(ag_lib_status_detail(d)) }
+    if step == 0 { undo(mut d, mut s, redo) }
+    ag_ensure(mut s.doc)
+    let block = std.num.min(d.active, s.doc.blocks.len() - 1)
+    let out = "{\"action\":"
+    out.push(ag_lib_quote(if redo { "redo" } else { "undo" }))
+    out.push(",\"block\":")
+    out.push(ag_lib_u64_text(block))
+    out.push(",\"blocks\":")
+    out.push(ag_lib_u64_text(s.doc.blocks.len()))
+    out.push(",\"undo\":")
+    out.push(ag_lib_u64_text(s.history.undo.len()))
+    out.push(",\"redo\":")
+    out.push(ag_lib_u64_text(s.history.redo.len()))
+    out.push(",\"dirty\":")
+    out.push(ag_lib_bool_text(s.dirty))
+    out.push(",\"revision\":")
+    out.push(ag_lib_quote(ag_revision(s.doc)))
+    out.push("}")
+    ag_ok(out)
+}
+
+priv fn ag_lib_snapshot(mut d: Desk, mut s: Session) -> str needs { Mac, std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    ag_ensure(mut s.doc)
+    s.revision_base = d.base.clone()
+    s.revision_name = d.name.clone()
+    if !revision_context_ok(d.base, d.name) {
+        return ag_err("Versions require a library buffer.")
+    }
+    let loaded = revision_load_meta(d.base, d.name)
+    if !loaded.ok { return ag_err("Version metadata is unreadable.") }
+    let meta = if loaded.present { loaded.meta } else { RevisionMeta { name: d.name.clone() } }
+    let was_enabled = meta.enabled
+    let at = revision_now_ns()
+    let result = revision_capture(mut meta, d.base, d.name, s.doc, false, at)
+    if !result.ok { return ag_err(result.error) }
+    if result.created && was_enabled {
+        let _ = revision_save_undo(d.base, d.name, s.doc, s.history)
+    }
+    if result.created {
+        status(d, "Snapshot saved · ${result.count} versions")
+    } else {
+        status(d, "No changes since last snapshot")
+    }
+    let out = "{\"created\":"
+    out.push(ag_lib_bool_text(result.created))
+    out.push(",\"id\":")
+    out.push(ag_lib_u64_text(result.id))
+    out.push(",\"count\":")
+    out.push(ag_lib_u64_text(result.count))
+    out.push(",\"bytes\":")
+    out.push(ag_lib_u64_text(result.bytes))
+    out.push(",\"name\":")
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push("}")
+    ag_ok(out)
+}
+
+priv fn ag_lib_history_list(mut d: Desk, mut s: Session) -> str needs { Mac, std.sys.Fs } {
+    if !revision_context_ok(d.base, d.name) {
+        return ag_err("Versions require a library buffer.")
+    }
+    let loaded = revision_load_meta(d.base, d.name)
+    if !loaded.ok { return ag_err("Version metadata is unreadable.") }
+    let count = if loaded.present { loaded.meta.entries.len() } else { 0 }
+    let out = "{\"name\":"
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push(",\"enabled\":")
+    out.push(ag_lib_bool_text(loaded.present && loaded.meta.enabled))
+    out.push(",\"undo\":")
+    out.push(ag_lib_u64_text(s.history.undo.len()))
+    out.push(",\"redo\":")
+    out.push(ag_lib_u64_text(s.history.redo.len()))
+    out.push(",\"dirty\":")
+    out.push(ag_lib_bool_text(s.dirty))
+    out.push(",\"count\":")
+    out.push(ag_lib_u64_text(count))
+    out.push(",\"versions\":[")
+    for k in 0..count {
+        if k > 0 { out.push(",") }
+        let i = count - 1 - k
+        let entry = loaded.meta.entries[i]
+        out.push("{\"id\":")
+        out.push(ag_lib_u64_text(entry.id))
+        out.push(",\"at\":")
+        out.push(ag_lib_i64_text(entry.at))
+        out.push(",\"bytes\":")
+        out.push(ag_lib_u64_text(entry.bytes))
+        out.push(",\"blocks\":")
+        out.push(ag_lib_u64_text(entry.blocks))
+        out.push(",\"automatic\":")
+        out.push(ag_lib_bool_text(entry.automatic))
+        out.push(",\"hash\":")
+        out.push(ag_lib_quote(entry.hash.clone()))
+        out.push("}")
+    }
+    out.push("]}")
+    ag_ok(out)
+}
+
+priv fn ag_lib_history_restore(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    if !revision_context_ok(d.base, d.name) {
+        return ag_err("Versions require a library buffer.")
+    }
+    let id = ag_num(a, "id", 0)
+    if id == 0 { return ag_err("Version id is required.") }
+    let loaded = revision_load_meta(d.base, d.name)
+    if !loaded.ok { return ag_err("Version metadata is unreadable.") }
+    if !loaded.present { return ag_err("Version not found.") }
+    let found: Option<u64> = .None
+    for i in 0..loaded.meta.entries.len() {
+        if loaded.meta.entries[i].id == id { found = .Some(i); break }
+    }
+    let .Some(index) = found else { return ag_err("Version not found.") }
+    let .Some(doc) = revision_read_snapshot(d.base, d.name, loaded.meta.entries[index]) else {
+        return ag_err("Version snapshot is unreadable.")
+    }
+    sync_edit(mut d, mut s)
+    if !revision_restore_version(mut d, mut s, doc, id) {
+        return ag_err("Version already matches this buffer.")
+    }
+    ag_ensure(mut s.doc)
+    let out = "{\"id\":"
+    out.push(ag_lib_u64_text(id))
+    out.push(",\"restored\":true,\"name\":")
+    out.push(ag_lib_quote(d.name.clone()))
+    out.push(",\"blocks\":")
+    out.push(ag_lib_u64_text(s.doc.blocks.len()))
+    out.push(",\"dirty\":")
+    out.push(ag_lib_bool_text(s.dirty))
+    out.push(",\"revision\":")
+    out.push(ag_lib_quote(ag_revision(s.doc)))
+    out.push("}")
+    ag_ok(out)
+}
+
+// ---- Dispatch ------------------------------------------------------------
+
+priv fn ag_library(mut d: Desk, mut s: Session, method: str, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    if method == "buffer.ls" { return ag_lib_ls(mut d, mut s) }
+    if method == "buffer.inspect" { return ag_lib_inspect(mut d, mut s, a) }
+    if method == "buffer.new" { return ag_lib_new(mut d, mut s, a) }
+    if method == "buffer.open" { return ag_lib_open(mut d, mut s, a) }
+    if method == "buffer.rename" || method == "buffer.move" {
+        let from = ag_str(a, "from")
+        let given_name = ag_str(a, "name")
+        let to = ag_str(a, "to")
+        let folder = ag_str(a, "folder")
+        let has_folder = !(ag_get(a, "folder") is .Null)
+        let source = if method == "buffer.move" && has_folder {
+            if !from.is_empty() { from }
+            else if !given_name.is_empty() { given_name }
+            else { d.name.clone() }
+        } else if !to.is_empty() {
+            if !from.is_empty() { from }
+            else if !given_name.is_empty() { given_name }
+            else { d.name.clone() }
+        } else if !given_name.is_empty() {
+            if !from.is_empty() { from }
+            else { d.name.clone() }
+        } else {
+            return ag_err("Missing destination buffer name.")
+        }
+        let dest = if method == "buffer.move" && has_folder {
+            if folder.is_empty() {
+                ag_lib_leaf(source)
+            } else {
+                if !library_valid_folder_path(folder) {
+                    return ag_err("Invalid folder name.")
+                }
+                "$folder/${ag_lib_leaf(source)}"
+            }
+        } else if !to.is_empty() {
+            to
+        } else {
+            given_name
+        }
+        if !ag_check_source(d,s,source,a) { return ag_err("Revision conflict") }
+        let previous = source.clone()
+        let error = ag_lib_relocate(mut d, mut s, source, dest.clone())
+        if !error.is_empty() { return ag_err(error) }
+        let changed = previous != dest
+        let out = "{\"name\":"
+        out.push(ag_lib_quote(dest.clone()))
+        out.push(",\"from\":")
+        out.push(ag_lib_quote(previous))
+        out.push(",\"active\":")
+        out.push(ag_lib_quote(d.name.clone()))
+        out.push(",\"changed\":")
+        out.push(ag_lib_bool_text(changed))
+        if method == "buffer.rename" {
+            out.push(",\"renamed\":")
+            out.push(ag_lib_bool_text(changed))
+        } else {
+            out.push(",\"moved\":")
+            out.push(ag_lib_bool_text(changed))
+        }
+        out.push("}")
+        return ag_ok(out)
+    }
+    if method == "buffer.archive" {
+        let name = ag_str(a, "name")
+        let error = ag_lib_archive(mut d, mut s, name)
+        if !error.is_empty() {
+            let _ = reload_buffers(mut d)
+            return ag_err(error)
+        }
+        reload_buffers(mut d)
+        reset_views(mut d, s.doc, 0, 0)
+        position(d)
+        let out = "{\"name\":"
+        out.push(ag_lib_quote(name.clone()))
+        out.push(",\"archived\":true,\"active\":")
+        out.push(ag_lib_quote(d.name.clone()))
+        out.push(",\"document_id\":")
+        out.push(ag_lib_quote(s.doc.uid ?? ""))
+        out.push(",\"blocks\":")
+        out.push(ag_lib_u64_text(s.doc.blocks.len()))
+        out.push("}")
+        return ag_ok(out)
+    }
+    if method == "buffer.delete" { return ag_lib_delete(mut d, mut s, a) }
+    if method == "buffer.restore" { return ag_lib_restore(mut d, mut s, a) }
+    if method == "folder.new" { return ag_lib_new_folder(mut d, a) }
+    if method == "search" { return ag_lib_search(mut d, mut s, a) }
+    if method == "history.undo" { return ag_lib_history_step(mut d, mut s, false) }
+    if method == "history.redo" { return ag_lib_history_step(mut d, mut s, true) }
+    if method == "history.snapshot" { return ag_lib_snapshot(mut d, mut s) }
+    if method == "history.list" { return ag_lib_history_list(mut d, mut s) }
+    if method == "history.restore" { return ag_lib_history_restore(mut d, mut s, a) }
+    ag_err("Unknown library method: ${method}")
+}

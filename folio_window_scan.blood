@@ -1,0 +1,267 @@
+namespace scratch
+
+// Bounded scanner for large CSV and TSV files. It reads fixed chunks with
+// positional reads and keeps only the current record, so memory does not grow
+// with the file. Blocks of 64 bytes become bitmasks of line ends, delimiters
+// and quotes. Row numbers are 1-based and never count the header or blank lines.
+
+const FWIN_CHUNK: u64 = 262144
+const FWIN_MAX_RECORD: u64 = 1048576
+const FWIN_MAX_FILE_COLUMNS: u64 = 4096
+const FWIN_INDEX_STRIDE: u64 = 1024
+const FWIN_INDEX_POINTS: u64 = 65536
+const FWIN_INDEX_MAGIC: str = "SCRWIN01"
+
+priv struct FwinFail { text: str = "" }
+
+priv fn fwin_fail(text: str) -> FwinFail { FwinFail { text: text.clone() } }
+
+priv struct FwinReader {
+    size: u64 = 0
+    delim: u8 = ','
+    quotes: bool = true
+    // Bytes held from absolute offset `base`.
+    base: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Current block and what is left to visit in it.
+    block: u64 = 0
+    upcoming: u64 = 0
+    lines: u64 = 0
+    delims: u64 = 0
+    quoted: bool = false
+    closed_at: u64 = 0
+    before: u8 = '\n'
+    // Current record: absolute offsets, line end excluded.
+    fields: bool = true
+    start: u64 = 0
+    end: u64 = 0
+    after: u64 = 0
+    ends: Vec<u64> = []
+    row: u64 = 0
+}
+
+/// Continue at a known record start. `row` is the number of the record before it.
+priv fn fwin_seek(mut r: FwinReader, at: u64, row: u64) {
+    r.buf.clear()
+    r.base = at
+    r.block = at
+    r.upcoming = at
+    r.lines = 0
+    r.delims = 0
+    r.quoted = false
+    r.closed_at = std.u64.MAX
+    r.before = '\n'
+    r.start = at
+    r.end = at
+    r.after = at
+    r.row = row
+}
+
+priv fn fwin_refill(mut r: FwinReader, fd: std.os.Fd, need: u64) needs { std.sys.Fs } fails { FwinFail } {
+    let drop = std.num.min(r.start - r.base, r.buf.len())
+    if drop > 0 {
+        r.buf.consume(drop)
+        r.base += drop
+    }
+    if r.buf.len() > FWIN_MAX_RECORD {
+        fail fwin_fail("Row ${r.row + 1} is larger than 1 MiB. Look for a quote that never closes near byte ${r.start}, or use --no-quotes")
+    }
+    while r.base + r.buf.len() < need {
+        let at = r.base + r.buf.len()
+        let got = std.sys.Fs.read_at(fd, at, std.num.min(FWIN_CHUNK, r.size - at), mut r.buf) catch {
+            std.sys.IoError { .. } => fail fwin_fail("Could not read the file at byte $at")
+        }
+        if got == 0 { fail fwin_fail("The file changed while it was being read. Run the command again") }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn fwin_mask(buf: [u8], at: u64, b: u8) -> u64 {
+    let v = std.simd.u8x32.splat(b)
+    let low = (std.simd.u8x32.load(buf, at) == v).bitmask()
+    let high = (std.simd.u8x32.load(buf, at + 32) == v).bitmask()
+    low.to_u64() | (high.to_u64() << 32)
+}
+
+/// Bits of a block that lie inside quotes. A quote opens a value only at its
+/// start; a quote right after a closing one is an escaped quote.
+@overflow(wrap)
+priv fn fwin_quoted_bits(mut r: FwinReader, at: u64, bits: u64) -> u64 {
+    let inside: u64 = 0
+    let from: u64 = 0
+    let left = bits
+    while left != 0 {
+        let p = left.trailing_zeros()
+        left = left & (left - 1)
+        if r.quoted {
+            inside = inside | ((((1u64 << p) - 1) | (1u64 << p)) & ~((1u64 << from) - 1))
+            r.quoted = false
+            r.closed_at = r.block + p
+            continue
+        }
+        let b = if p == 0 { r.before } else { r.buf.view_of()[at + p - 1] }
+        if b == r.delim || b == '\n' || r.closed_at + 1 == r.block + p {
+            r.quoted = true
+            from = p
+        }
+    }
+    if r.quoted { inside = inside | ~((1u64 << from) - 1) }
+    inside
+}
+
+@overflow(wrap)
+priv fn fwin_load(mut r: FwinReader, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { FwinFail } {
+    if r.upcoming >= r.size { return false }
+    let n = std.num.min(64u64, r.size - r.upcoming)
+    if r.upcoming + n > r.base + r.buf.len() { fwin_refill(mut r, fd, r.upcoming + n)? }
+    r.block = r.upcoming
+    r.upcoming += n
+    let at = r.block - r.base
+    let keep = ~0u64
+    if n < 64 {
+        // Pad the last block. Nothing is read into the buffer after it.
+        for i in n..64 { r.buf.push_byte(0) }
+        keep = (1u64 << n) - 1
+    }
+    let lines = fwin_mask(r.buf, at, '\n') & keep
+    let delims = fwin_mask(r.buf, at, r.delim) & keep
+    if r.quotes {
+        let quotes = fwin_mask(r.buf, at, '"') & keep
+        if quotes != 0 {
+            let inside = fwin_quoted_bits(mut r, at, quotes)
+            lines = lines & ~inside
+            delims = delims & ~inside
+        } else if r.quoted { lines = 0; delims = 0 }
+    }
+    r.lines = lines
+    r.delims = delims
+    r.before = r.buf.view_of()[at + n - 1]
+    true
+}
+
+@inline @overflow(wrap)
+priv fn fwin_take_delims(mut r: FwinReader, bits: u64) {
+    let left = bits
+    while left != 0 {
+        r.ends.push(r.block + left.trailing_zeros())
+        left = left & (left - 1)
+    }
+}
+
+/// Move to the next record. With `fields` off, only its bounds are found.
+@overflow(wrap)
+priv fn fwin_next(mut r: FwinReader, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { FwinFail } {
+    loop {
+        r.start = r.after
+        r.ends.clear()
+        loop {
+            if r.lines != 0 {
+                let p = r.lines.trailing_zeros()
+                let below = (1u64 << p) - 1
+                if r.fields { fwin_take_delims(mut r, r.delims & below) }
+                r.delims = r.delims & ~below
+                r.lines = r.lines & (r.lines - 1)
+                r.end = r.block + p
+                r.after = r.end + 1
+                break
+            }
+            if r.fields { fwin_take_delims(mut r, r.delims) }
+            r.delims = 0
+            if !fwin_load(mut r, fd)? {
+                if r.quoted { fail fwin_fail("Row ${r.row + 1} has a quote that never closes. It starts at byte ${r.start}. Use --no-quotes if quotes are ordinary text") }
+                if r.start >= r.size { return false }
+                r.end = r.size
+                r.after = r.size
+                break
+            }
+        }
+        if r.end > r.start && r.buf.view_of()[r.end - 1 - r.base] == '\r' { r.end -= 1 }
+        if r.end == r.start { continue }
+        r.ends.push(r.end)
+        r.row += 1
+        return true
+    }
+}
+
+/// Where a value sits: in the reader's buffer, or unescaped in `scratch`.
+@derive(Copy)
+priv struct FwinSpan { from: u64 = 0, to: u64 = 0, scratch: bool = false }
+
+/// Locate field `i` of the current record. False means text follows its closing quote.
+@overflow(wrap)
+priv fn fwin_span(r: FwinReader, i: u64, mut scratch: std.bytes.Bytes, mut span: FwinSpan) -> bool {
+    let from = (if i == 0 { r.start } else { r.ends[i - 1] + 1 }) - r.base
+    let to = r.ends[i] - r.base
+    span = FwinSpan { from, to, scratch: false }
+    if !r.quotes || from >= to || r.buf.view_of()[from] != '"' { return true }
+    let buf: [u8] = r.buf
+    let p = from + 1
+    let escaped = false
+    loop {
+        let q = std.bytes.find_byte(buf, p, to, '"')
+        if q >= to { return false }
+        let more = q + 1 < to && buf[q + 1] == '"'
+        if more && !escaped { scratch.clear(); escaped = true }
+        if escaped { scratch.push_bytes(buf[p..q]) }
+        if more { scratch.push_byte('"'); p = q + 2; continue }
+        for k in q + 1..to { if buf[k] != ' ' && buf[k] != '\t' { return false } }
+        span = if escaped { FwinSpan { from: 0, to: scratch.len(), scratch: true } } else { FwinSpan { from: p, to: q, scratch: false } }
+        return true
+    }
+}
+
+priv struct FwinIndex {
+    stride: u64 = FWIN_INDEX_STRIDE
+    rows: u64 = 0
+    // Record start of rows 1, 1+stride, 1+2*stride and so on.
+    points: Vec<u64> = []
+}
+
+/// Scan every record once. Points thin out as the file grows, so the index
+/// never holds more than FWIN_INDEX_POINTS of them.
+priv fn fwin_index_build(mut r: FwinReader, fd: std.os.Fd, data: u64) -> FwinIndex needs { std.sys.Fs } fails { FwinFail } {
+    let ix = FwinIndex {}
+    fwin_seek(mut r, data, 0)
+    r.fields = false
+    let due: u64 = 1
+    while fwin_next(mut r, fd)? {
+        if r.row != due { continue }
+        if ix.points.len() == FWIN_INDEX_POINTS {
+            for i in 0..FWIN_INDEX_POINTS / 2 { ix.points[i] = ix.points[i * 2] }
+            ix.points.truncate(FWIN_INDEX_POINTS / 2)
+            ix.stride *= 2
+        }
+        ix.points.push(r.start)
+        due += ix.stride
+    }
+    ix.rows = r.row
+    r.fields = true
+    ix
+}
+
+priv fn fwin_index_encode(ix: FwinIndex, print: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48 + ix.points.len() * 8)
+    out.push_str(FWIN_INDEX_MAGIC)
+    out.push_u64_le(print)
+    out.push_u64_le(ix.stride)
+    out.push_u64_le(ix.rows)
+    out.push_u64_le(ix.points.len())
+    for p in ix.points { out.push_u64_le(p) }
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_le(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// None when the index is damaged or belongs to another state of the file.
+priv fn fwin_index_decode(bytes: [u8], print: u64) -> Option<FwinIndex> {
+    if bytes.len() < 48 { return .None }
+    let body = bytes.len() - 8
+    let r = std.bytes.Reader.new(bytes[8..])
+    if (r.u64_le() ?? 0) != print { return .None }
+    let ix = FwinIndex { stride: r.u64_le() ?? 0, rows: r.u64_le() ?? 0 }
+    let n = r.u64_le() ?? 0
+    if ix.stride == 0 || n > FWIN_INDEX_POINTS || body != 40 + n * 8 { return .None }
+    for i in 0..n { ix.points.push(r.u64_le() ?? 0) }
+    if (r.u64_le() ?? 0) != std.hash.xxh64(bytes[..body], 0) { return .None }
+    .Some(move ix)
+}

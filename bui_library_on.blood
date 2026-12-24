@@ -1,0 +1,250 @@
+namespace scratch
+
+// Actions for bui_library.blood. Switching and saving stay with the parent:
+// this only queues its standard ops, and has the store remember tab order.
+
+priv fn bui_lib_scroll_by(b: Bui, mut s: BLibScroll, count: u64, pitch: f32, m: BMsg) {
+    // The list's real height comes with the event.
+    s.chrome = std.num.max<f32>(b.height - bui_lib_unpack(m.j), 0.0)
+    let view = bui_lib_view(b, s)
+    // A shorter list may have left the stored offset past its end.
+    s.at = bui_lib_clamp(bui_lib_clamp(s.at, count, pitch, view) + bui_lib_unpack(m.i), count, pitch, view)
+}
+
+priv fn bui_lib_show(b: Bui, mut s: BLibScroll, count: u64, pitch: f32, row: u64) {
+    let view = bui_lib_view(b, s)
+    s.at = bui_lib_clamp(bui_lib_reveal(bui_lib_clamp(s.at, count, pitch, view), row, pitch, view), count, pitch, view)
+}
+
+priv fn bui_lib_show_row(mut b: Bui, which: str, row: u64) {
+    if which == "outline" {
+        let s = b.library.blocks
+        bui_lib_show(b, mut s, b.s.doc.blocks.len(), BLIB_ROW, row)
+        b.library.blocks = s
+    } else if which == "projects" {
+        let s = b.library.places
+        bui_lib_show(b, mut s, bui_lib_places(b).len(), BLIB_PLACE, row)
+        b.library.places = s
+    } else {
+        let s = b.library.notes
+        bui_lib_show(b, mut s, b.library.items.len(), BLIB_ROW, row)
+        b.library.notes = s
+    }
+}
+
+priv fn bui_lib_toggle(mut b: Bui, path: str) {
+    let above: Vec<str> = []
+    tree_add_ancestors(mut above, b.name)
+    let auto = above.contains(path)
+    let open = b.library.open.contains(path) || (auto && !b.library.shut.contains(path))
+    b.library.open.retain(|p| p != path)
+    b.library.shut.retain(|p| p != path)
+    if open && auto { b.library.shut.push(path.clone()) }
+    if !open && !auto { b.library.open.push(path.clone()) }
+}
+
+priv fn bui_lib_switch(mut b: Bui, id: str) {
+    b.library.places.at = 0.0
+    b.library.notes.at = 0.0
+    b.pending.push(BMsg { op: "project", text: id.clone() })
+    b.pending.push(BMsg { op: "panel" })
+}
+
+/// Change the sidebar file that the native window shares, from what is on disk
+/// now. Fields this window doesn't use stay as they are.
+priv fn bui_lib_edit_tree(mut b: Bui, edit: |mut TreeState|) needs { std.sys.Fs } {
+    let tree = TreeState { favorites: b.library.favorites.clone() }
+    let real = !b.base.is_empty() && b.store.ready
+    if real {
+        let .Some(found) = bui_store_tree(b.base) else { b.notice = "Sidebar changes can’t be kept because their file can’t be read."; return }
+        tree = move found
+    }
+    edit(mut tree)
+    b.library.favorites = valid_bookmarks(tree.favorites, BLIB_STARS)
+    if real && !bui_store_put("${b.base}.tree", std.json.encode(tree)) { b.notice = "Sidebar changes couldn’t be saved." }
+}
+
+priv fn bui_lib_favorite(mut b: Bui, name: str) needs { std.sys.Fs } {
+    if name.is_empty() || name == "Scratchpad" { return }
+    let on = b.library.favorites.contains(name)
+    if !on && b.library.favorites.len() >= BLIB_STARS { b.notice = "Favorites are full."; return }
+    bui_lib_edit_tree(mut b) { mut tree =>
+        if on { replace_bookmark(mut tree.favorites, name, "") }
+        else if !tree.favorites.contains(name) { tree.favorites.push(name.clone()) }
+    }
+}
+
+priv fn bui_lib_resize(mut b: Bui, side: f32, done: bool) needs { std.sys.Fs } {
+    b.library.side = bui_lib_side_fit(b.width - bui_reference_width(b), side)
+    if done {
+        let kept = b.library.side.round().to_f64()
+        bui_lib_edit_tree(mut b) { mut tree => tree.width = .Some(kept) }
+    }
+}
+
+/// Put a tab before or after another one. Tabs hidden in "+N" keep their place.
+priv fn bui_lib_move_tab(mut b: Bui, name: str, near: str, after: bool) needs { std.sys.Fs } {
+    if name == near || !b.tabs.contains(near) { return }
+    let .Some(from) = bui_store_tab(b, name) else { return }
+    let was = b.tabs.clone()
+    let _ = b.tabs.try_remove(from)
+    let at = (bui_store_tab(b, near) ?? 0) + if after { 1 } else { 0 }
+    b.tabs.insert(at, name.clone()) ?? ()
+    if b.tabs != was { bui_store_remember(mut b) }
+}
+
+/// Close every other tab, or those to the right. The kept note opens first, so
+/// a note that can't be saved keeps its tab.
+priv fn bui_lib_close_tabs(mut b: Bui, m: BMsg) needs { std.sys.Fs } {
+    if !b.tabs.contains(m.text) { return }
+    let doomed = bui_lib_doomed(b.tabs, m.text, m.i == 1)
+    if doomed.contains(b.name) {
+        if m.j == 1 { return }
+        b.pending.push(BMsg { op: "open", text: m.text.clone() })
+        b.pending.push(BMsg { op: m.op.clone(), text: m.text.clone(), i: m.i, j: 1 })
+        return
+    }
+    if doomed.is_empty() { return }
+    b.tabs.retain(|name| !doomed.contains(name))
+    bui_store_trim(mut b)
+    bui_store_remember(mut b)
+}
+
+priv fn bui_lib_reopen(mut b: Bui) {
+    while b.library.strip.closed.try_remove(0) is .Some(c) {
+        if b.tabs.contains(c.name) || !b.names.contains(c.name) { continue }
+        b.pending.push(BMsg { op: "open", text: c.name.clone() })
+        b.pending.push(BMsg { op: "library-tab-place", text: c.name.clone(), i: c.index })
+        return
+    }
+}
+
+/// Finish reopening a tab, once its note has had the chance to open.
+priv fn bui_lib_place_tab(mut b: Bui, name: str, index: u64) needs { std.sys.Fs } {
+    let .Some(from) = bui_store_tab(b, name) else {
+        b.library.strip.closed.insert(0, BLibClosed { name: name.clone(), index }) ?? ()
+        return
+    }
+    let to = std.num.min(index, b.tabs.len() - 1)
+    if from != to { bui_lib_move_tab(mut b, name, b.tabs[to].clone(), to > from) }
+}
+
+/// Close the menu. A layer over the window took the focus, so hand it back.
+priv fn bui_lib_menu_end(mut b: Bui, stay: bool) -> str {
+    let from = std.mem.replace(mut b.library.strip.from, ui.Id.none())
+    if stay && !from.is_none() { b.focus = from } else { bui_editor_focus(mut b) }
+    std.mem.replace(mut b.library.strip.menu, "")
+}
+
+priv fn bui_lib_menu_do(mut b: Bui, act: str) needs { std.sys.Fs } {
+    // The tab may close, but it is still there after a change of favorites.
+    let name = bui_lib_menu_end(mut b, act == "favorite")
+    match act {
+        "close" => b.pending.push(BMsg { op: "close-tab", text: move name })
+        "others" => bui_lib_close_tabs(mut b, BMsg { op: "library-tabs-close", text: move name })
+        "right" => bui_lib_close_tabs(mut b, BMsg { op: "library-tabs-close", text: move name, i: 1 })
+        "favorite" => bui_lib_favorite(mut b, name)
+        "reopen" => bui_lib_reopen(mut b)
+        _ => ()
+    }
+}
+
+priv fn bui_library_on(mut b: Bui, move m: BMsg) needs { Mac, std.sys.Fs } {
+    bui_lib_watch(mut b)
+    match m.op {
+        // These run for every pointer move, so they skip the sync below.
+        "library-edge" => { b.library.edge = m.i == 1; return }
+        "library-size" => {
+            let start = b.library.sizing ?? bui_library_side(b)
+            let done = m.j == 1
+            // A press that never moved has nothing to finish.
+            if done && b.library.sizing.is_none() { return }
+            b.library.sizing = if done { .None } else { .Some(start) }
+            bui_lib_resize(mut b, start + bui_lib_unpack(m.i), done)
+            if done { bui_editor_focus(mut b) }
+            return
+        }
+        "library-size-by" => {
+            let by = bui_lib_unpack(m.i)
+            bui_lib_resize(mut b, if by == 0.0 { BLIB_SIDE } else { bui_library_side(b) + by }, true)
+            return
+        }
+        "library-tab-drag" => {
+            b.library.strip.drag = m.text.clone()
+            b.library.strip.at = bui_lib_unpack(m.i)
+            b.library.strip.glide = bui_lib_room(b)
+            return
+        }
+        "library-tab-drop" => {
+            b.library.strip.drag = ""
+            bui_lib_move_tab(mut b, m.text, m.value, m.i == 1)
+            bui_editor_focus(mut b)
+        }
+        "library-tab-by" => {
+            let .Some(i) = bui_store_tab(b, m.text) else { return }
+            let right = m.i == 1
+            if (right && i + 1 == b.tabs.len()) || (!right && i == 0) { return }
+            b.library.strip.glide = bui_lib_room(b)
+            bui_lib_move_tab(mut b, m.text, b.tabs[if right { i + 1 } else { i - 1 }].clone(), right)
+            b.focus = bui_lib_tab_id(ui.Id { bits: m.j }, m.text)
+        }
+        "library-tab-place" => bui_lib_place_tab(mut b, m.text, m.i)
+        "library-tab-reopen" => bui_lib_reopen(mut b)
+        "library-tabs-close" => bui_lib_close_tabs(mut b, m)
+        "library-menu" => {
+            b.library.strip.menu = m.text.clone()
+            b.library.strip.row = std.u64.MAX
+            b.library.strip.from = if m.i == 1 { ui.Id { bits: m.j } } else { ui.Id.none() }
+            if m.i == 1 { b.library.strip.row = bui_lib_menu_step(bui_lib_menu_items(b), std.u64.MAX, true) }
+            return
+        }
+        "library-menu-step" => { b.library.strip.row = bui_lib_menu_step(bui_lib_menu_items(b), b.library.strip.row, m.i == 1); return }
+        "library-menu-close" => { let _ = bui_lib_menu_end(mut b, true); return }
+        "library-menu-do" => bui_lib_menu_do(mut b, m.text)
+        "library-favorite" => bui_lib_favorite(mut b, m.text)
+        "library-scroll" => {
+            if m.text == "outline" {
+                let s = b.library.blocks
+                bui_lib_scroll_by(b, mut s, b.s.doc.blocks.len(), BLIB_ROW, m)
+                b.library.blocks = s
+            } else if m.text == "projects" {
+                let s = b.library.places
+                bui_lib_scroll_by(b, mut s, bui_lib_places(b).len(), BLIB_PLACE, m)
+                b.library.places = s
+            } else {
+                bui_library_sync(mut b)
+                let s = b.library.notes
+                bui_lib_scroll_by(b, mut s, b.library.items.len(), BLIB_ROW, m)
+                b.library.notes = s
+            }
+            return
+        }
+        "library-step" => {
+            bui_library_sync(mut b)
+            if m.text == "projects" { b.selected = m.i }
+            bui_lib_show_row(mut b, m.text, m.i)
+            b.focus = ui.Id { bits: m.j }
+        }
+        "library-focus" => { b.focus = ui.Id { bits: m.j } }
+        "library-pick" => { b.selected = m.i; bui_lib_show_row(mut b, "projects", m.i) }
+        "library-query" => { b.query = m.text.clone(); b.selected = 0; b.library.places.at = 0.0 }
+        "library-close" => { b.library.places.at = 0.0; b.pending.push(BMsg { op: "panel" }) }
+        "library-toggle" => bui_lib_toggle(mut b, m.text)
+        "library-view" => {
+            b.library.outline = m.text == "outline"
+            if b.library.outline { bui_lib_show_row(mut b, "outline", b.active) }
+        }
+        "library-outline" => {
+            b.library.outline = true
+            bui_lib_show_row(mut b, "outline", b.active)
+            if !b.sidebar { b.pending.push(BMsg { op: "sidebar" }) }
+        }
+        "library-today" => {
+            let name = capture_daily_name()
+            b.pending.push(BMsg { op: if b.names.contains(name) { "open" } else { "new-note" }, text: name })
+        }
+        "library-project" => bui_lib_switch(mut b, m.text)
+        _ => ()
+    }
+    bui_library_sync(mut b)
+}

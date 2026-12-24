@@ -1,0 +1,176 @@
+namespace scratch
+
+// Panel contents use their own local coordinate system. Reserve their bounds
+// before ranking the graph, so edges and subgraph frames see the real shape.
+priv struct FmPanel {
+    index:u64
+    ui:FolioComponent
+    target:Option<u64> = .None
+}
+
+priv fn fm_panel_component(doc:Document,scope:FolioScope,row:u64,callsite:str)->FolioComponent {
+    let index=scope.index
+    let st=FcState {index,scope:scope.clone(),bindings:scope.bindings.clone(),fe:FeState {index},cache:Map.new<str,FolioValue>()}
+    let invoke=FcLine {line:row,level:0,kind:"use",rest:callsite.clone()}
+    st.parts.push(FcPart {name:"",body:[invoke],line:row})
+    fc_collect(mut st,doc)
+    fc_add(mut st,FolioNode {kind:"stack",style:"gap=8"},row)
+    fc_run(mut st,doc,0,0,1,std.u64.MAX,0,1)
+    FolioComponent {nodes:move st.nodes,diagnostics:move st.notes}
+}
+
+priv fn fm_panel_prepare(doc:Document,scope:FolioScope,row:u64,c:FmCue,mut f:FmFlow,mut panels:Vec<FmPanel>)->str {
+    if panels.len()>=8 { return "A flowchart can contain up to eight embedded panels" }
+    let .Some(i)=mer_find_node(f.g,c.id) else { return "Unknown panel node '${c.id}'" }
+    if f.looks[i].panel_w>0.0 { return "Only one panel fits in ${c.id}" }
+    let width=mer_first_word(c.arg)
+    let tail=c.arg[width.len()..].trim()
+    let height=mer_first_word(tail)
+    let body=tail[height.len()..].trim()
+    let w=std.num.parse_u64(width) ?? 0
+    let h=std.num.parse_u64(height) ?? 0
+    if w<120 || w>960 || h<64 || h>960 { return "Use embed ${c.id} WIDTH HEIGHT use NAME (120–960 wide and 64–960 high)" }
+    let panel=FmPanel {index:i,ui:FolioComponent {}}
+    if body.starts_with("use ") {
+        panel.ui=fm_panel_component(doc,scope,row,body[4..].trim())
+    } else if body.starts_with("@") {
+        let (at,error)=fp_find_block(doc,body[1..])
+        if !error.is_empty() { return error }
+        let b=doc.blocks[at]
+        if b.lang=="Mermaid" {
+            // Named diagrams compile literally. Nested document controls
+            // cannot recurse, capture input, or write into another block.
+            let sub=fm_compile(b.text)
+            if !sub.error.is_empty() { return "$body · ${sub.error}" }
+            panel.ui=move sub.ui
+            for node in mut panel.ui.nodes { node.source_line=0 }
+        } else if b.lang=="Image" {
+            if fv_leaf(b).is_empty() { return "$body has no local image" }
+            panel.ui.nodes=[FolioNode {kind:"fmimage",text:body.clone()}]
+        } else { return "Use a Mermaid or Image block for $body" }
+        panel.target=.Some(at)
+    } else { return "Expected use Component or @block after the panel size" }
+    if !panel.ui.diagnostics.is_empty() { return "${c.id} · ${panel.ui.diagnostics[0]}" }
+    if panel.ui.nodes.is_empty() || (panel.ui.nodes.len()==1 && panel.target.is_none()) { return "Empty panel in ${c.id}" }
+    f.looks[i].shape=.Rounded
+    f.looks[i].panel_w=w.to_f64()
+    f.looks[i].panel_h=h.to_f64()
+    panels.push(move panel)
+    ""
+}
+
+priv fn fm_panel_attach(mut ui:FolioComponent,n:MerNode,k:u64,panel:FmPanel)->str {
+    let start=ui.nodes.len()
+    if start+panel.ui.nodes.len()>FUD_MAX_NODES { return "Embedded panels exceed the diagram drawing limit" }
+    if panel.target is .Some(at) && ui.nodes[k].action.is_none() {
+        ui.nodes[k].action=.Some(FolioAction {kind:"jump",block:at,line:1,row:0,label:n.label.clone(),detail:n.label.clone()})
+    }
+    if !ui.nodes[0].style.contains(" fmpanels=") { ui.nodes[0].style.push(" fmpanels=$start") }
+    for j in 0..panel.ui.nodes.len() {
+        let item=panel.ui.nodes[j].clone()
+        if j==0 {
+            item.parent=1
+            item.style.push(" fmembed=${n.x},${n.y},${n.w},${n.h}")
+        } else { item.parent+=start }
+        ui.nodes.push(move item)
+    }
+    ""
+}
+
+// Resolve image aliases only at mount. No filesystem paths or image bytes
+// travel through projections, exports, diff results, or the agent API.
+priv fn fm_panel_assets(doc:Document,base:str,mut figures:Vec<FolioFigure>) {
+    for fig in mut figures {
+        if fig.mermaid.is_empty() { continue }
+        let .Some(ui)=std.mem.replace(mut fig.ui,Option<FolioComponent>.None) else { continue }
+        for node in mut ui.nodes {
+            if node.kind!="fmimage" { continue }
+            let .Some(at)=fv_image_block(doc,0,node.text) else { continue }
+            let ref:Vec<str>=[base.clone(),fv_leaf(doc.blocks[at])]
+            node.text=std.json.encode(ref)
+        }
+        fig.ui=.Some(move ui)
+    }
+}
+
+priv fn fm_panel_slice(component:FolioComponent,start:u64,end:u64)->FolioComponent {
+    let ui=FolioComponent {}
+    for k in start..end {
+        let n=component.nodes[k].clone()
+        if k==start { n.parent=std.u64.MAX }
+        else if n.parent>=start && n.parent<k { n.parent-=start }
+        else { n.parent=0 }
+        ui.nodes.push(move n)
+    }
+    ui
+}
+
+priv fn fm_panel_photo(raw:str,x:f64,y:f64,w:f64,h:f64,t:FudTheme) needs { Mac } {
+    let ref:Vec<str>=std.json.decode(raw) ?? []
+    let pic=if ref.len()==2 { attachment_image(ref[0],ref[1]) } else { 0 }
+    if pic!=0 {
+        let size=Mac.measure(pic,Mac.sel(c"size"))
+        if size.w>0.0 && size.h>0.0 {
+            let scale=std.num.min(w/size.w,h/size.h)
+            let dw=size.w*scale
+            let dh=size.h*scale
+            Mac.frame(pic,Mac.sel(c"drawInRect:"),x+(w-dw)*0.5,y+(h-dh)*0.5,dw,dh)
+            return
+        }
+    }
+    let msg=fud_attributed("Image unavailable",12.0,500.0,t.ink,.Center,true,FudType {})
+    fud_draw_text(msg,x,y+h*0.5-9.0,w,18.0)
+}
+
+// Draw directly into the parent backing store. Even at high zoom, a child
+// never allocates a diagram-sized bitmap. Scale its controls by the same
+// transform as its ink, including the data-space handles on nested plots.
+priv fn fm_panel_draw(component:FolioComponent,from:u64,host:FudBox,height:f64,visible:f64,night:bool,mut rects:Vec<Rect>,mut handles:u64) needs { Mac } {
+    let start=from
+    let blank=Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    let m=host.m
+    fgd_save()
+    defer fgd_restore()
+    call(fud_round(host.x,height-host.y-host.h,host.w,host.h,0.0),c"addClip")
+    while start<component.nodes.len() {
+        let root=component.nodes[start]
+        let end=start+1
+        while end<component.nodes.len() && component.nodes[end].parent>=start { end+=1 }
+        let at=root.style.find(" fmembed=") ?? break
+        let v=fg_floats(mer_first_word(root.style[at+9..]))
+        if v.len()!=4 || v[2]<120.0 || v[3]<64.0 { break }
+        let x=m.e+m.a*(v[0]+9.0)
+        let y=m.f+m.d*(v[1]+9.0)
+        let w=m.a*(v[2]-18.0)
+        let h=m.d*(v[3]-18.0)
+        if w<=0.0 || h<=0.0 || x+w<=host.x || y+h<=host.y || x>=host.x+host.w || y>=std.num.min(visible,host.y+host.h) {
+            while rects.len()<end { rects.push(blank) }
+        } else if root.kind=="fmimage" {
+            fm_panel_photo(root.text,x,height-y-h,w,h,host.t)
+            rects.push(Rect {x,y,w,h})
+        } else {
+            let sub=fm_panel_slice(component,start,end)
+            let width=v[2]-18.0
+            let boxes=fud_layout(sub,width,host.t,night)
+            let high=std.num.max(1.0,boxes[0].h)
+            let scale=std.num.min(w/width,h/high)
+            let left=x+(w-width*scale)*0.5
+            let top=y+(h-high*scale)*0.5
+            fgd_save()
+            call(fud_round(x,height-y-h,w,h,0.0),c"addClip")
+            let tr=get(Mac.cls(c"NSAffineTransform"),c"transform")
+            Mac.size(tr,Mac.sel(c"translateXBy:yBy:"),left,height-top-high*scale)
+            Mac.size(tr,Mac.sel(c"scaleXBy:yBy:"),scale,scale)
+            call(tr,c"concat")
+            for j in 0..boxes.len() {
+                if boxes[j].hidden { continue }
+                if fud_graphic(boxes[j].kind) { fgd_graphic(boxes,j,high) }
+                else { fud_draw(boxes[j],high) }
+            }
+            fgd_restore()
+            fud_hits(sub,boxes,high,sub.nodes.len(),left,top,scale,mut rects,mut handles)
+        }
+        start=end
+    }
+    while rects.len()<component.nodes.len() { rects.push(blank) }
+}

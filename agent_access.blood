@@ -1,0 +1,288 @@
+namespace scratch
+
+priv struct AgGrant {
+    token:str
+    label:str
+    scope:str
+    buffer:str
+    uid:str
+    block:str = ""
+    action:str = ""
+    active:f64 = 0.0
+    used:f64 = 0.0         // Uptime and wall clock of the last request.
+    wall:f64 = 0.0
+    // Project grants only. buffer and uid then name the last note used.
+    project:str = ""
+    epoch:u64 = 0
+    place:str = ""
+    notes:Vec<PrgNote> = []
+}
+@derive(std.Json)
+priv struct AgProposal {
+    id:str
+    title:str
+    agent:str
+    buffer:str
+    uid:str
+    revision:str
+    at:u64 = 0
+    delta:AgDelta
+    project:str = ""       // Access it was made under, checked again on accept.
+    epoch:u64 = 0
+}
+@derive(std.Json)
+priv struct AgEvent {
+    seq:u64
+    method:str
+    agent:str
+    buffer:str
+    uid:str
+    id:str
+}
+priv struct Agents {
+    server:AgServer = AgServer {}
+    grants:Vec<AgGrant> = []
+    pending:Vec<AgProposal> = []
+    log:Vec<AgEvent> = []
+    seq:u64 = 0
+    follow:str = ""
+    observed:str = ""
+    cursor:Range = Range {start:0,length:0}
+    current:str = ""
+    generation:u64 = 0
+    last_badge:str = ""
+    acts:Vec<AgAct> = []
+    keep:bool = false      // Save pending reviews for this library.
+    clients:Vec<AgClient> = []
+    trouble:bool = false   // Saved state failed a check. Never overwrite it.
+    disk:AgDisk = AgDisk {}
+    ops:u64 = 0            // Numbers undo entries for this session only.
+    roster:u64 = 0         // Library size at the last look for departed notes.
+}
+const AG_IDLE:f64 = 3600.0
+priv fn ag_emit(mut a:Agents,method:str,label:str,buffer:str,doc:Document,id:str) {
+    ag_emit_for(mut a,method,label,buffer,doc.uid.clone() ?? "",id)
+}
+priv fn ag_emit_for(mut a:Agents,method:str,label:str,buffer:str,uid:str,id:str) {
+    a.seq += 1
+    if a.log.len() == 256 { let _ = a.log.try_remove(0) }
+    a.log.push(AgEvent {seq:a.seq,method:method.clone(),agent:label.clone(),buffer:buffer.clone(),uid:uid.clone(),id:id.clone()})
+}
+priv fn ag_grant(a:Agents,token:str)->Option<u64> {
+    if !token.is_empty() {
+        for i in 0..a.grants.len() { if a.grants[i].token == token { return .Some(i) } }
+    }
+    .None
+}
+priv fn ag_label_ok(name:str)->bool {
+    if name.is_empty() || name.len()>48 || name.trim()!=name { return false }
+    for b in name.chars() {
+        if !((b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==32 || b==45 || b==95 || b==46) { return false }
+    }
+    true
+}
+priv fn ag_scope_text(scope:str,buffer:str)->str {
+    if scope=="library" { return "Can read and change every buffer, history and setting" }
+    if scope=="edit" { return "Can read and edit “$buffer”" }
+    "Can read “$buffer” and suggest changes"
+}
+/// Earlier access is offered only while the same document is still there.
+priv fn ag_previous(d:Desk,s:Session,name:str)->Option<AgClient> needs { std.sys.Fs } {
+    for c in d.agents.clients {
+        if c.label!=name { continue }
+        if c.scope=="library" { return .Some(c.clone()) }
+        let here=c.buffer==d.name && s.doc.uid==.Some(c.uid.clone())
+        return if here || ag_peek(d,c.buffer,c.uid).is_some() { .Some(c.clone()) } else { .None }
+    }
+    .None
+}
+/// Every approval creates a new token. Remembering stores the choice only.
+priv fn ag_approve(mut d:Desk,mut s:Session,name:str,scope:str,previous:Option<AgClient>,remember:bool)->str needs { Mac,std.sys.Fs } {
+    if ag_assign(mut s.doc) { s.dirty = true }
+    let token = ag_uuid()
+    let g=AgGrant {label:name.clone(),scope:scope.clone(),token:token.clone(),buffer:d.name.clone(),uid:s.doc.uid.clone() ?? "",used:ag_now(),wall:ag_wall()}
+    if previous is .Some(c) {
+        g.scope=c.scope.clone()
+        if c.scope!="library" { g.buffer=c.buffer.clone(); g.uid=c.uid.clone() }
+    }
+    let saved=!remember || ag_remember(mut d.agents,d.base,g,g.wall.to_u64())
+    let reply=ag_ok("{\"token\":${std.json.encode(token)},\"scope\":${std.json.encode(g.scope)},\"buffer\":${std.json.encode(g.buffer)}}")
+    status(d,if saved { "$name connected · ${g.scope}" } else { "$name connected · could not remember it for next time" })
+    d.agents.grants.push(move g)
+    move reply
+}
+priv fn ag_join_issue(d:Desk,name:str)->str {
+    if !ag_label_ok(name) { return "Choose a short agent name using letters, digits, spaces, . _ or -" }
+    if d.agents.grants.len()>=16 { "Connection limit reached" } else { "" }
+}
+priv fn ag_prompt(mut d:Desk,mut s:Session,name:str)->str needs { Mac,std.sys.Fs } {
+    let issue=ag_join_issue(d,name)
+    if !issue.is_empty() { return ag_err(issue) }
+    let previous=ag_previous(d,s,name)
+    let dialog = make(c"NSAlert")
+    set(dialog,c"setMessageText:",ns("Allow $name to use Scratch?"))
+    let info="A local client supplied this name. Only approve a connection you started.\n\nPropose lets it read “${d.name}” and suggest changes for you to review. Edit also allows direct changes in that buffer. Full control covers all notes, deletion, history and settings.\n\nAccess ends when you disconnect it, after an hour without use, or when you quit."
+    if previous is .Some(c) { info.push("\n\nLast time: ${ag_scope_text(c.scope,c.buffer)}.") }
+    set(dialog,c"setInformativeText:",ns(info))
+    let box=make(c"NSView")
+    frame(box,0.0,0.0,300.0,58.0)
+    let picker = make(c"NSPopUpButton")
+    frame(picker,0.0,30.0,300.0,28.0)
+    for title in ["Propose in this buffer","Edit this buffer","Full library control"] { set(picker,c"addItemWithTitle:",ns(title)) }
+    // Offered from inside a project. It covers the notes there now, read and
+    // propose only.
+    let project=proj_owner(d,d.name)
+    let epoch=if proj_index(d,project) is .Some(i) { d.projects.book.items[i].epoch } else { 0 }
+    let names=prg_names(d,project)
+    let offered=prg_live(d,project,epoch) && !names.is_empty() && names.len()<=PRG_NOTES
+    if offered { set(picker,c"addItemWithTitle:",ns("Propose in all of ${prg_folder(d,project)} · ${names.len()} ${agr_plural(names.len(),"note","notes")}")) }
+    // Earlier access is one click away but never the default.
+    if previous is .Some(c) { set(picker,c"addItemWithTitle:",ns(if c.scope=="library" { "Same as last time · Full control" } else { "Same as last time · ${if c.scope=="edit" { "Edit" } else { "Propose in" }} ${c.buffer}" })) }
+    attach(box,picker)
+    let remember=make(c"NSButton")
+    set(remember,c"setButtonType:",3)
+    set(remember,c"setTitle:",ns("Remember this choice for this library"))
+    set(remember,c"setState:",if previous.is_some() { 1 } else { 0 })
+    set(remember,c"setEnabled:",if d.agents.trouble { 0 } else { 1 })
+    frame(remember,0.0,0.0,300.0,22.0)
+    attach(box,remember)
+    set(dialog,c"setAccessoryView:",box)
+    let _ = Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns("Deny"))
+    let _ = Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns("Allow"))
+    if get(dialog,c"runModal")!=1001 { return ag_err("Connection declined") }
+    let mode = get(picker,c"indexOfSelectedItem")
+    if offered && mode==3 { return prg_approve(mut d,mut s,name,project,epoch,names,[]) }
+    let scope = if mode==2 { "library" } else if mode==1 { "edit" } else { "propose" }
+    ag_approve(mut d,mut s,name,scope,if mode>=3 { previous } else { .None },get(remember,c"state")==1)
+}
+/// End one grant. Its subscriptions close on the next turn, and proposals it
+/// already submitted stay for review.
+priv fn ag_disconnect(mut d:Desk,index:u64)->str needs { Mac } {
+    let .Some(g)=d.agents.grants.try_remove(index) else { return "" }
+    if d.agents.follow==g.token { d.agents.follow="" }
+    if d.agents.grants.is_empty() { ag_unmark(mut d) }
+    g.label.clone()
+}
+priv fn ag_unmark(mut d:Desk) needs { Mac } {
+    for i in d.live { if d.panes[i].presence!=0 { set(d.panes[i].presence,c"setHidden:",1) } }
+    d.agents.last_badge=""
+    position(d)
+}
+/// Uptime stops while the Mac sleeps, so the wall clock is checked as well.
+priv fn ag_expire(mut d:Desk,now:f64,wall:f64) needs { Mac } {
+    prg_sweep(mut d,false)
+    let i=0u64
+    while i<d.agents.grants.len() {
+        if d.agents.grants[i].used==0.0 { d.agents.grants[i].used=now; d.agents.grants[i].wall=wall }
+        if now-d.agents.grants[i].used<AG_IDLE && wall-d.agents.grants[i].wall<AG_IDLE { i+=1; continue }
+        let g=d.agents.grants[i].clone()
+        let _=ag_disconnect(mut d,i)
+        ag_note(mut d.agents,AgAct {at:wall,agent:g.label.clone(),buffer:g.buffer.clone(),uid:g.uid.clone(),kind:"expire"})
+        status(d,"${g.label} disconnected after an hour without use")
+    }
+}
+priv fn ag_allowed(g:AgGrant,m:AgentMethod)->bool {
+    if g.scope=="library" { return true }
+    // Everything else a project grant does goes through one note at a time.
+    if g.scope=="project" { return m.name=="events" || m.name=="activity" }
+    if m.name=="whoami" || m.name=="events" || m.name=="activity" || m.name=="proposal.new" || m.name=="proposal.ls" || m.name=="block.ls" || m.name=="block.inspect" || m.name=="folio.brief" || m.name=="folio.read" || m.name=="folio.try" || m.name=="telemetry.read" || ag_folio_semantic(m.name) { return true }
+    if g.scope!="edit" { return false }
+    m.name=="transaction" || m.name=="folio.set" || m.name=="telemetry.start" || m.name=="telemetry.report" || (m.name.starts_with("block.") && !m.name.starts_with("block.float"))
+}
+priv fn ag_visible(g:AgGrant,buffer:str,uid:str)->bool {
+    if g.scope=="project" { return prg_covers(g,buffer,uid) }
+    g.scope=="library" || (g.uid==uid && g.buffer==buffer && !uid.is_empty())
+}
+priv fn ag_log(a:Agents,g:AgGrant,since:u64)->str {
+    let items:Vec<AgEvent> = []
+    for e in a.log {
+        if e.seq>since && ag_visible(g,e.buffer,e.uid) { items.push(e.clone()) }
+    }
+    let gap = since>a.seq || (!a.log.is_empty() && since < a.log[0].seq-1)
+    ag_ok("{\"seq\":${a.seq},\"gap\":$gap,\"events\":${std.json.encode(items)}}")
+}
+priv fn ag_summary(d:Desk,g:AgGrant)->str {
+    let names:Vec<str> = []
+    for other in d.agents.grants {
+        if ag_visible(g,other.buffer,other.uid) { names.push("${other.label} · ${other.scope} · ${other.action}") }
+    }
+    ag_ok(std.json.encode(names))
+}
+priv fn ag_badge_hit(d:Desk,ev:u64)->bool needs { Mac } {
+    if d.agents.last_badge.is_empty() || flag(d.position,c"isHidden") || get(ev,c"window")!=d.window { return false }
+    let pt=tree_to_view(d.position,tree_event_point(ev))
+    let area=bounds(d.position)
+    let w=Mac.measure(d.position,Mac.sel(c"fittingSize")).w
+    pt.y>=-3.0 && pt.y<area.h+3.0 && pt.x>=std.num.max(0.0,area.w-w-8.0) && pt.x<area.w+4.0
+}
+
+priv fn ag_manage(mut d:Desk,mut s:Session,tag:u64) needs { Mac,std.sys.Fs } {
+    if tag==1114 { ag_install(); return }
+    if tag==1110 {
+        if d.agents.server.fd<0 { d.agents.server = ag_listen(d.base) }
+        if d.agents.server.fd<0 { alert("Could not enable agents","Check the library and home directory."); return }
+        status(d,"Listening · run scratch connect --agent Codex")
+        return
+    }
+    if tag==1111 {
+        ag_stop(mut d.agents.server)
+        d.agents.pending=[]
+        let cleared=ag_store_reviews(mut d.agents,d.base)
+        ag_close_all(mut d)
+        status(d,if cleared { "Agents disconnected" } else { "Agents disconnected · ${ag_store_why(d.agents)}" })
+        return
+    }
+    if tag==1112 { ag_review_pending(mut d,mut s); return }
+    if tag==1113 { ag_open_timeline(mut d,mut s) }
+}
+/// Drop every grant and the event log. Reviews, activity and saved choices
+/// belong to the library and stay.
+priv fn ag_close_all(mut d:Desk) needs { Mac } {
+    ag_stop(mut d.agents.server)
+    let old=std.mem.replace(mut d.agents,Agents {})
+    d.agents=Agents {pending:move old.pending,acts:move old.acts,keep:old.keep,clients:move old.clients,trouble:old.trouble,disk:move old.disk,ops:old.ops}
+    ag_unmark(mut d)
+}
+
+priv fn ag_install_link(folder:str,exe:str)->str needs { Mac,std.sys.Fs } {
+    if !folder.starts_with("/") || !exe.starts_with("/") || has_nul(exe) || has_nul(folder) { return "Missing executable or home directory." }
+    let destination="$folder/scratch"
+    let manager=get(Mac.cls(c"NSFileManager"),c"defaultManager")
+    let existing=Mac.pair(manager,Mac.sel(c"destinationOfSymbolicLinkAtPath:error:"),ns(destination),0)
+    if existing!=0 && read_string(existing)==exe { return "" }
+    if existing!=0 || (std.sys.Fs.exists(destination) ?? true) { return "A different file already exists at $destination. It was left untouched." }
+    std.sys.Fs.make_dir_all(folder) ?? return "Could not create $folder"
+    if Mac.three(manager,Mac.sel(c"createSymbolicLinkAtPath:withDestinationPath:error:"),ns(destination),ns(exe),0) & 1 == 0 {
+        return "Could not create $destination"
+    }
+    ""
+}
+priv fn ag_install() needs { Mac,std.sys.Fs } {
+    let env=get(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+    let home=read_string(Mac.one(env,Mac.sel(c"objectForKey:"),ns("HOME")))
+    let exe=read_string(get(get(Mac.cls(c"NSBundle"),c"mainBundle"),c"executablePath"))
+    if home.is_empty() || exe.is_empty() { alert("Install Scratch CLI","Missing home directory or application path."); return }
+    let folder="$home/.local/bin"
+    let dialog=make(c"NSAlert")
+    set(dialog,c"setMessageText:",ns("Install the Scratch command?"))
+    set(dialog,c"setInformativeText:",ns("This links ~/.local/bin/scratch to the current app. Existing commands and shell settings are left untouched. Keep Scratch in this location after installing."))
+    let _=Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns("Install"))
+    let _=Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns("Cancel"))
+    if get(dialog,c"runModal")!=1000 { return }
+    let issue=ag_install_link(folder,exe)
+    if !issue.is_empty() { alert("Scratch CLI",issue); return }
+    alert("Scratch CLI installed","In Terminal, run ~/.local/bin/scratch --help. If ~/.local/bin is on your PATH, use scratch directly. Enable connections from the Agents menu before requesting access.")
+}
+
+test "agent CLI setup is repeatable and never overwrites a different command" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-cli-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder="${dir.path()}/bin"
+        assert ag_install_link(folder,"/bin/echo").is_empty()
+        assert ag_install_link(folder,"/bin/echo").is_empty()
+        assert !ag_install_link(folder,"/bin/cat").is_empty()
+    }
+}

@@ -1,0 +1,295 @@
+namespace scratch
+
+// Project moves in the Blood UI: finishing an interrupted one at launch, and
+// undoing one across both of its notes. The record, and the steps that change
+// files, are the ones in project_gather.blood. This file does what needs the
+// open note, the project list and the tabs.
+//
+// Undoing a move through text history alone would put the blocks back here and
+// leave them in the project as well. So a step that took blocks to another
+// note goes through its record, or not at all.
+
+// ---- Project list ----------------------------------------------------------
+
+/// List moved blocks in the project they went to.
+priv fn bui_store_refs(mut b:Bui,j:GatherJournal)->bool needs { std.sys.Fs } {
+    // The project may have been removed since. The blocks are still in its note.
+    let .Some(p)=bui_store_project(b.book,j.project) else { return true }
+    for item in j.blocks {
+        let key=item.uid.clone() ?? ""
+        let known=for r in b.book.items[p].refs { if r.uid==j.note_uid && r.block==key { break true } } else { false }
+        if !known { b.book.items[p].refs.push(ProjectRef {note:j.note.clone(),uid:j.note_uid.clone(),block:move key,label:pga_label(item)}) }
+    }
+    bui_store_commit(mut b)
+}
+
+/// The blocks went back, so the project stops listing them.
+priv fn bui_store_unref(mut b:Bui,j:GatherJournal)->bool needs { std.sys.Fs } {
+    let .Some(p)=bui_store_project(b.book,j.project) else { return true }
+    let kept:Vec<ProjectRef> = []
+    for r in b.book.items[p].refs {
+        let moved=r.uid==j.note_uid && for item in j.blocks { if item.uid==.Some(r.block.clone()) { break true } } else { false }
+        if !moved { kept.push(r.clone()) }
+    }
+    if kept.len()==b.book.items[p].refs.len() { return true }
+    b.book.items[p].refs=move kept
+    bui_store_commit(mut b)
+}
+
+priv fn bui_store_unlist(mut layout:NamedLayout,name:str) {
+    let kept:Vec<WorkspaceBuffer> = []
+    for item in layout.buffers { if item.name!=name { kept.push(item.clone()) } }
+    layout.buffers=move kept
+}
+
+/// A note went to Recently Deleted. Nothing should offer to open it.
+priv fn bui_store_forget(mut b:Bui,name:str) needs { std.sys.Fs } {
+    if bui_store_tab(b,name) is .Some(i) { let _=b.tabs.try_remove(i) }
+    if bui_store_place(b,name) is .Some(i) { let _=b.store.places.try_remove(i) }
+    bui_store_unlist(mut b.book.home,name)
+    for p in mut b.book.items { bui_store_unlist(mut p.layout,name) }
+    let .Some(tree)=bui_store_tree(b.base) else { return }
+    if !tree.favorites.contains(name) && !tree.recent.contains(name) { return }
+    replace_bookmark(mut tree.favorites,name,"")
+    replace_bookmark(mut tree.recent,name,"")
+    let _=bui_store_put("${b.base}.tree",std.json.encode(tree))
+}
+
+/// A note other than the open one that has one of these blocks because a
+/// project took it. Copies made on purpose, as archiving does, don't count.
+priv fn bui_store_holder(b:Bui,ids:Vec<str>)->str needs { std.sys.Fs } {
+    let here=b.s.doc.uid.clone() ?? ""
+    if b.store.book_broken {
+        // Without the list there is no telling the two apart.
+        for name in buffer_names(b.base) {
+            if name==b.name { continue }
+            let .Some(x)=pga_open(b.base,name) else { continue }
+            for id in ids { if ag_index(x.doc,id).is_some() { return name.clone() } }
+        }
+        return ""
+    }
+    for p in b.book.items {
+        for r in p.refs {
+            if r.uid==here || !ids.contains(r.block) { continue }
+            let at=pga_find(b.base,r.note,r.uid)
+            if pga_open(b.base,at) is .Some(x) && ag_index(x.doc,r.block).is_some() { return at }
+        }
+    }
+    ""
+}
+
+// ---- Running a step --------------------------------------------------------
+
+/// The open note changed under the caret. Stay in the block the user was in.
+priv fn bui_store_settle(mut b:Bui,was:str) {
+    if ag_index(b.s.doc,was) is .Some(i) { b.active=i }
+    else { b.active=std.num.min(b.active,b.s.doc.blocks.len()-1); b.store.cursor=0 }
+    b.generation+=1
+}
+
+/// The original note takes its blocks back, then the other one lets go. The
+/// open session is used if it is that note, so its undo history stays right.
+priv fn bui_store_reverse(mut b:Bui,j:GatherJournal,mut gone:str)->str needs { Mac,std.sys.Fs } {
+    let base=b.base.clone()
+    if b.name==j.origin { return pga_reverse(base,mut b.s,j,mut gone) }
+    let .Some(to)=pga_open(base,j.origin) else { return "“${j.origin}” could not be opened." }
+    pga_reverse(base,mut to,j,mut gone)
+}
+
+/// After the files are right: the project list, the record, tabs and names.
+priv fn bui_store_returned(mut b:Bui,j:GatherJournal,gone:str) needs { std.sys.Fs } {
+    // An undo cut short may have moved the emptied note away before stopping.
+    let empty=if gone.is_empty() && pga_find(b.base,j.note,j.note_uid).is_empty() && library_buffer_file_path(b.base,j.note).is_none() { j.note.clone() } else { gone.clone() }
+    if !empty.is_empty() { bui_store_forget(mut b,empty) }
+    let _=bui_store_unref(mut b,j)
+    let _=pga_drop(b.base,j.note_uid)
+    b.names=buffer_names(b.base)
+}
+
+/// Finish the move, or the undo of one, that was under way when Scratch last
+/// stopped. Safe to repeat. `said` gets what was done. False means something is
+/// still unfinished: `b.error` says why, and the blocks are in at least one
+/// note. The next launch tries again.
+priv fn bui_store_recover(mut b:Bui,mut said:str)->bool needs { Mac,std.sys.Fs } {
+    b.store.unfinished=""
+    let (state,j)=pga_read(b.base)
+    if state==2 { return bui_store_fail(mut b,"The record of an earlier project move can’t be read. Your notes are unchanged.") }
+    if state==0 || j.stage=="moved" { return true }
+    b.store.unfinished=j.note_uid.clone()
+    if b.store.book_broken { return bui_store_fail(mut b,"A project move is unfinished. Scratch will finish it once the project list can be read.") }
+    let moving=j.stage=="moving"
+    let head=if moving { "A project move is unfinished." } else { "Undoing a project move is unfinished." }
+    // A renamed note is followed by its ID.
+    let origin=pga_find(b.base,j.origin,j.origin_uid)
+    if !origin.is_empty() { j.origin=origin.clone() }
+    if origin.is_empty() && !moving { return bui_store_fail(mut b,"$head The original note is missing.") }
+    // What is on screen has to match the file before either half touches it.
+    if b.s.doc.uid==.Some(j.note_uid.clone()) { return bui_store_fail(mut b,"$head Reopen Scratch to finish it.") }
+    let live=b.name==origin
+    if live && (!b.s.loaded || b.s.dirty || disk_changed(b.s)) { return bui_store_fail(mut b,"$head “$origin” changed on disk.") }
+    let was=workspace_uid(b.s.doc,b.active)
+    let base=b.base.clone()
+    let count=pga_count(j.blocks.len())
+    if moving {
+        let left=0u64
+        let error=pga_deliver(base,mut j)
+        if error.is_empty() && live { error=pga_take(mut b.s,mut j,mut left) }
+        else if error.is_empty() && !origin.is_empty() {
+            if pga_open(base,origin) is .Some(from) {
+                let held=move from
+                error=pga_take(mut held,mut j,mut left)
+            } else { error="“$origin” could not be opened." }
+        }
+        if live { bui_store_settle(mut b,was) }
+        b.names=buffer_names(base)
+        if !error.is_empty() { return bui_store_fail(mut b,"$head $error") }
+        let _=bui_store_refs(mut b,j)
+        pga_seal(base,mut j)
+        said=if left>0 { "Finished moving to “${j.note}”. ${pga_count(left)} edited since, kept in both notes." } else { "Finished moving $count to “${j.note}”." }
+    } else {
+        let gone=""
+        let error=bui_store_reverse(mut b,j,mut gone)
+        if live { bui_store_settle(mut b,was) }
+        if !error.is_empty() { return bui_store_fail(mut b,"$head $error") }
+        bui_store_returned(mut b,j,gone)
+        said="Finished moving $count back to “$origin”."
+    }
+    b.store.unfinished=""
+    true
+}
+
+// ---- Undo and redo ---------------------------------------------------------
+
+/// Undo the move recorded for the note `uid`, whose original is the open note.
+/// Nothing is asked, so blocks that were edited since are left where they are.
+/// False means nothing moved, or the rest waits for another try.
+priv fn bui_store_unmove(mut b:Bui,uid:str)->bool needs { Mac,std.sys.Fs } {
+    b.error=""
+    b.notice=""
+    if !bui_store_write(mut b,true) { return false }
+    if disk_changed(b.s) { return bui_store_fail(mut b,"“${b.name}” changed on disk. Refresh it, then undo again.") }
+    let (_,open)=pga_read(b.base)
+    if open.stage=="moving" || open.stage=="undoing" {
+        let said=""
+        if !bui_store_recover(mut b,mut said) { return false }
+        b.notice=move said
+        bui_store_remember(mut b)
+        // Usually this was the step to undo. If not, it is now the latest one,
+        // so look at the result before going further back.
+        return true
+    }
+    let (_,items)=pga_load(b.base)
+    let k=for i in 0..items.len() { if items[i].note_uid==uid { break i } } else { items.len() }
+    if k==items.len() { return bui_store_fail(mut b,"Undo stopped. The record of this project move is gone. Your notes are unchanged.") }
+    let j=items[k].clone()
+    for i in k+1..items.len() {
+        if items[i].origin_uid==j.note_uid { return bui_store_fail(mut b,"Undo stopped. Blocks moved on from “${j.note}” to “${items[i].note}”. Undo that move first.") }
+    }
+    // Either note may have been renamed. The open one has to be the original,
+    // and not a copy of its file.
+    let note=pga_find(b.base,j.note,j.note_uid)
+    if note.is_empty() { return bui_store_fail(mut b,"Undo stopped. “${j.note}” is no longer in the library.") }
+    if pga_find(b.base,b.name,j.origin_uid)!=b.name { return bui_store_fail(mut b,"Undo stopped. “${b.name}” is not the note on disk.") }
+    j.note=note.clone()
+    j.origin=b.name.clone()
+    let .Some(from)=pga_open(b.base,note) else { return bui_store_fail(mut b,"Undo stopped. “$note” could not be opened.") }
+    let back=pga_back(from.doc,j)
+    if back.blocks.is_empty() { return bui_store_fail(mut b,"Undo stopped. The moved blocks are no longer in “$note”.") }
+    if back.edited>0 || back.missing>0 {
+        return bui_store_fail(mut b,"Undo stopped. The moved blocks changed in “$note” since. Copy back what you need from there.")
+    }
+    // The project list has to be writable before any block moves.
+    if !bui_store_commit(mut b) { return false }
+
+    let keep=j.clone()
+    j.stage="undoing"
+    j.blocks=back.blocks.clone()
+    if !pga_write(b.base,j) {
+        let _=pga_write(b.base,keep)
+        return bui_store_fail(mut b,"The recovery record could not be written. Nothing was moved.")
+    }
+    b.store.unfinished=uid.clone()
+    let was=workspace_uid(b.s.doc,b.active)
+    let gone=""
+    let error=bui_store_reverse(mut b,j,mut gone)
+    if !error.is_empty() {
+        bui_store_settle(mut b,was)
+        // Nothing reached this note's file, so the move simply stands.
+        let landed=true
+        if pga_open(b.base,b.name) is .Some(now) {
+            landed=for item in j.blocks { if ag_index(now.doc,item.uid ?? "").is_some() { break true } } else { false }
+        }
+        if !landed && pga_write(b.base,keep) {
+            b.store.unfinished=""
+            return bui_store_fail(mut b,"$error Nothing was moved.")
+        }
+        return bui_store_fail(mut b,"$error Your blocks are safe. Undo again to finish.")
+    }
+    b.store.unfinished=""
+    bui_store_calm(mut b)
+    bui_store_returned(mut b,j,gone)
+    bui_store_settle(mut b,j.blocks[0].uid ?? "")
+    b.store.cursor=0
+    b.notice="Moved ${pga_count(j.blocks.len())} back from “$note”."
+    bui_store_remember(mut b)
+    true
+}
+
+/// Undo or redo the next step if it moved blocks between notes. True means it
+/// was dealt with, or that it isn't safe and `b.error` says why. Either way the
+/// caller must leave local history alone. False means a local step is fine.
+/// Edits still in a text field have to be in `b.s` already.
+priv fn bui_store_history(mut b:Bui,redo:bool)->bool needs { std.sys.Fs,Mac } {
+    if redo { bui_store_forward(mut b) } else { bui_store_back(mut b) }
+}
+
+priv fn bui_store_back(mut b:Bui)->bool needs { std.sys.Fs,Mac } {
+    // The blocks are back here, but the project still has them too. Its step
+    // already left the history, so this comes before looking at that.
+    if !b.store.unfinished.is_empty() {
+        let (_,j)=pga_read(b.base)
+        if j.stage=="undoing" && b.s.doc.uid==.Some(j.origin_uid.clone()) { let _=bui_store_unmove(mut b,j.note_uid); return true }
+    }
+    let n=b.s.history.undo.len()
+    if n==0 { return false }
+    let owned=pga_tracked(b.s.history.undo[n-1])
+    if !owned && (b.s.history.undo[n-1].project_move.is_some() || b.s.history.undo[n-1].owner!=0) { return false }
+    let ids=pga_shed(b.s.history.undo[n-1])
+    if !owned && ids.is_empty() { return false }
+    let (state,items)=pga_load(b.base)
+    let uid=""
+    for j in items {
+        if b.s.doc.uid==.Some(j.origin_uid.clone()) && pga_made(j,b.s.history.undo[n-1]) { uid=j.note_uid.clone() }
+    }
+    if !uid.is_empty() { let _=bui_store_unmove(mut b,uid); return true }
+    if owned {
+        b.error=if state==2 { "Undo stopped. The record of this project move can’t be read." } else { "Undo stopped. The record of this project move is gone. Copy the blocks back from the project." }
+        return true
+    }
+    let at=bui_store_holder(b,ids)
+    if at.is_empty() { return false }
+    b.error="Undo stopped. These blocks are in “$at”, and the record of that move is gone."
+    true
+}
+
+/// Redo only takes blocks out of this note while the other one has them all.
+priv fn bui_store_forward(mut b:Bui)->bool needs { std.sys.Fs } {
+    let n=b.s.history.redo.len()
+    if n==0 { return false }
+    let owned=pga_tracked(b.s.history.redo[n-1])
+    if !owned && pga_shed(b.s.history.redo[n-1]).is_empty() { return false }
+    let (_,items)=pga_load(b.base)
+    let made=false
+    for j in items {
+        if b.s.doc.uid!=.Some(j.origin_uid.clone()) || !pga_made(j,b.s.history.redo[n-1]) { continue }
+        made=true
+        if j.stage!="moved" { continue }
+        if pga_open(b.base,pga_find(b.base,j.note,j.note_uid)) is .Some(to) {
+            let back=pga_back(to.doc,j)
+            if back.edited==0 && back.missing==0 { return false }
+        }
+    }
+    if !owned && !made { return false }
+    b.error="Redo stopped. The project no longer has the blocks from this move."
+    true
+}

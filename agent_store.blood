@@ -1,0 +1,291 @@
+namespace scratch
+
+// Optional collaboration state lives in a private folder beside the library.
+// setup.json holds the choices and the agents to recognise. reviews.json holds
+// pending proposals, including the text of the blocks they touch. Neither file
+// can hold a connection token, turn on connections or approve access.
+//
+// Scratch owns those two names and its own interrupted writes, nothing else in
+// the folder. A file that fails a check, or that changed since Scratch last
+// read or wrote it, is left where it is until the user deletes it.
+
+const AG_STORE_REVIEWS:u64 = 25165824
+const AG_STORE_SETUP:u64 = 65536
+const AG_PENDING_MAX:u64 = 12
+const AG_PENDING_BYTES:u64 = 16777216
+const AG_CLIENTS_MAX:u64 = 16
+
+@derive(std.Json)
+priv struct AgClient {
+    label:str
+    scope:str
+    buffer:str
+    uid:str
+    at:u64 = 0
+}
+@derive(std.Json)
+priv struct AgSetup {
+    version:u64
+    keep:bool = false
+    clients:Vec<AgClient> = []
+}
+@derive(std.Json)
+priv struct AgReviews {
+    version:u64
+    items:Vec<AgProposal> = []
+}
+// What each file held when Scratch last read or wrote it. Empty means absent.
+priv struct AgDisk { setup:str = "", reviews:str = "" }
+priv enum AgStored { Missing, Unusable, Text { value:str } }
+
+priv fn ag_store_dir(base:str)->str { "$base.agents" }
+priv fn ag_store_path(base:str,leaf:str)->str { "$base.agents/$leaf.json" }
+
+priv fn ag_store_read(base:str,leaf:str,limit:u64)->AgStored needs { std.sys.Fs } {
+    if base.is_empty() || has_nul(base) { return .Missing }
+    let folder=revision_kind(ag_store_dir(base))
+    if folder==0 { return .Missing }
+    if folder!=1 { return .Unusable }
+    let path=ag_store_path(base,leaf)
+    let kind=revision_kind(path)
+    if kind==0 { return .Missing }
+    if kind!=2 { return .Unusable }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? return .Unusable
+    let raw=bytes.to_str() ?? return .Unusable
+    let cut=raw.find("\n") ?? return .Unusable
+    let body=raw[cut+1..].clone()
+    // The header catches truncation and stray edits. It is not a secret, so
+    // every field is still checked and every change still needs approval.
+    if raw[0..cut]!="scratch-agents 1 ${revision_signature(body)}" || !ag_store_shape(body) { return .Unusable }
+    .Text {value:move body}
+}
+// Bound nesting before handing an untrusted file to the recursive parser.
+priv fn ag_store_shape(raw:str)->bool {
+    let depth=0u64
+    let quoted=false
+    let escaped=false
+    for i in 0..raw.len() {
+        let b=raw.byte(i)
+        if quoted {
+            if escaped { escaped=false } else if b==92 { escaped=true } else if b==34 { quoted=false }
+        } else if b==34 { quoted=true }
+        else if b==123 || b==91 { depth+=1; if depth>32 { return false } }
+        else if b==125 || b==93 { if depth==0 { return false }; depth-=1 }
+    }
+    depth==0 && !quoted
+}
+priv fn ag_store_limit(leaf:str)->u64 { if leaf=="setup" { AG_STORE_SETUP } else { AG_STORE_REVIEWS } }
+/// The signature of the file as it is now, empty when there is none.
+priv fn ag_store_seen(base:str,leaf:str)->str needs { std.sys.Fs } {
+    if base.is_empty() || has_nul(base) { return "" }
+    let folder=revision_kind(ag_store_dir(base))
+    if folder==0 { return "" }
+    let path=ag_store_path(base,leaf)
+    let kind=if folder==1 { revision_kind(path) } else { 3 }
+    if kind==0 { return "" }
+    if kind!=2 { return "?" }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,ag_store_limit(leaf)) ?? return "?"
+    revision_signature(bytes.to_str() ?? return "?")
+}
+/// Nothing is written over or deleted unless it is what Scratch left there.
+priv fn ag_store_same(mut a:Agents,base:str,leaf:str)->bool needs { std.sys.Fs } {
+    if a.trouble { return false }
+    let known=if leaf=="setup" { a.disk.setup.clone() } else { a.disk.reviews.clone() }
+    if known!="?" && ag_store_seen(base,leaf)==known { return true }
+    a.trouble=true
+    false
+}
+priv fn ag_store_know(mut a:Agents,leaf:str,value:str) {
+    if leaf=="setup" { a.disk.setup=value.clone() } else { a.disk.reviews=value.clone() }
+}
+priv fn ag_store_write(mut a:Agents,base:str,leaf:str,body:str)->bool needs { std.sys.Fs } {
+    if base.is_empty() || has_nul(base) || body.len()+128>ag_store_limit(leaf) || !ag_store_same(mut a,base,leaf) || !revision_make_dir(ag_store_dir(base)) { return false }
+    let file="scratch-agents 1 ${revision_signature(body)}\n"
+    file.push(body)
+    // 0600, because the folder may have existed with wider permissions.
+    let staged=std.sys.AtomicFile.create(ag_store_path(base,leaf),384) ?? return false
+    let written=try { std.sys.AtomicFile.write_all(staged,file)?; true } catch { std.sys.IoError { .. } => false }
+    if !written { std.sys.AtomicFile.abort(move staged); return false }
+    let ok=try { std.sys.AtomicFile.commit_with(move staged,.Some(std.os.SyncMode.Ordered))?; true } catch { std.sys.IoError { .. } => false }
+    // A failed folder flush can still leave the new file in place.
+    let value=revision_signature(file)
+    if ok || ag_store_seen(base,leaf)==value { ag_store_know(mut a,leaf,value) }
+    ok
+}
+priv fn ag_store_unlink(path:str)->bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+/// Delete one saved file if it is still the one Scratch left.
+priv fn ag_store_drop(mut a:Agents,base:str,leaf:str)->bool needs { std.sys.Fs } {
+    if base.is_empty() || ag_store_seen(base,leaf).is_empty() { ag_store_know(mut a,leaf,""); ag_store_tidy(base); return true }
+    if !ag_store_same(mut a,base,leaf) || !ag_store_unlink(ag_store_path(base,leaf)) { return false }
+    ag_store_know(mut a,leaf,"")
+    ag_store_tidy(base)
+    true
+}
+/// A write cut short by a crash has the exact staging name and our header.
+priv fn ag_store_staged(name:str)->bool {
+    let tail=if name.starts_with(".setup.json.blood-tmp-") { name[22..].clone() } else if name.starts_with(".reviews.json.blood-tmp-") { name[24..].clone() } else { return false }
+    let dashes=0u64
+    for i in 0..tail.len() {
+        let b=tail.byte(i)
+        if b==45 { if i==0 || i+1==tail.len() { return false }; dashes+=1 } else if b<48 || b>57 { return false }
+    }
+    dashes==1
+}
+/// Remove interrupted writes, then the folder if nothing at all is left in it.
+priv fn ag_store_tidy(base:str) needs { std.sys.Fs } {
+    let folder=ag_store_dir(base)
+    if base.is_empty() || has_nul(base) || revision_kind(folder)!=1 { return }
+    let entries=std.sys.Fs.list(folder) ?? return
+    for e in entries {
+        let path="$folder/${e.name}"
+        if !ag_store_staged(e.name) || revision_kind(path)!=2 { continue }
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,AG_STORE_REVIEWS) ?? continue
+        if (bytes.to_str() ?? continue).starts_with("scratch-agents 1 ") { let _=ag_store_unlink(path) }
+    }
+    // This call only removes an empty folder. It is never recursive.
+    let _=try { std.sys.Fs.remove_os(std.path.OsPath.from_str(folder))?; true } catch { std.sys.IoError { .. } => false }
+}
+priv fn ag_store_why(a:Agents)->str {
+    if a.trouble { "Saved agent data was changed outside Scratch, so it was left alone" } else { "Scratch couldn’t update the saved reviews" }
+}
+
+priv fn ag_place_ok(buffer:str,uid:str)->bool {
+    if buffer!="Scratchpad" && (reserved_name(buffer) || !safe_name(buffer)) { return false }
+    if !uid.starts_with("d_") || uid.len()<3 || uid.len()>128 { return false }
+    for i in 0..uid.len() { if uid.byte(i)<=32 || uid.byte(i)>126 { return false } }
+    true
+}
+priv fn ag_title_ok(title:str)->bool {
+    if title.is_empty() || title.len()>128 || title.trim()!=title { return false }
+    for i in 0..title.len() { if title.byte(i)<32 || title.byte(i)==127 { return false } }
+    true
+}
+priv fn ag_setup_valid(setup:AgSetup)->bool {
+    if setup.version!=1 || setup.clients.len()>AG_CLIENTS_MAX { return false }
+    let seen:Set<str> = Set.new()
+    for c in setup.clients {
+        if !ag_label_ok(c.label) || !seen.insert(c.label.clone()) || !ag_place_ok(c.buffer,c.uid) { return false }
+        if c.scope!="propose" && c.scope!="edit" && c.scope!="library" { return false }
+    }
+    true
+}
+priv fn ag_reviews_valid(saved:AgReviews)->bool {
+    if saved.version!=1 || saved.items.len()>AG_PENDING_MAX { return false }
+    let seen:Set<str> = Set.new()
+    let bytes=0u64
+    for p in saved.items {
+        if p.id.is_empty() || p.id.len()>64 || !seen.insert(p.id.clone()) { return false }
+        for i in 0..p.id.len() {
+            let b=p.id.byte(i)
+            if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==45 || b==95) { return false }
+        }
+        if !ag_label_ok(p.agent) || !ag_title_ok(p.title) || !ag_place_ok(p.buffer,p.uid) || p.revision.len()>64 { return false }
+        if !ag_delta_valid(p.delta) || !prg_mark_ok(p) { return false }
+        bytes+=ag_delta_size(p.delta)
+        if bytes>AG_PENDING_BYTES { return false }
+    }
+    true
+}
+
+/// Read saved choices at launch. This never opens a socket or adds a grant.
+priv fn ag_store_load(mut a:Agents,base:str) needs { std.sys.Fs } {
+    a.keep=false
+    a.clients=[]
+    a.trouble=false
+    a.disk=AgDisk {setup:ag_store_seen(base,"setup"),reviews:ag_store_seen(base,"reviews")}
+    match ag_store_read(base,"setup",AG_STORE_SETUP) {
+        .Missing => (),
+        .Unusable => { a.trouble=true; return }
+        .Text { value } => {
+            let setup:AgSetup=std.json.decode(value) ?? { a.trouble=true; return }
+            if !ag_setup_valid(setup) { a.trouble=true; return }
+            a.keep=setup.keep
+            a.clients=setup.clients.clone()
+        }
+    }
+    // Reviews without their setting are not an opt-in, and a deletion that was
+    // interrupted should not go unnoticed.
+    if !a.keep { a.trouble=!a.disk.reviews.is_empty(); return }
+    match ag_store_read(base,"reviews",AG_STORE_REVIEWS) {
+        .Missing => (),
+        .Unusable => a.trouble=true,
+        .Text { value } => {
+            let saved:AgReviews=std.json.decode(value) ?? { a.trouble=true; return }
+            if !ag_reviews_valid(saved) { a.trouble=true; return }
+            for p in saved.items {
+                let known=false
+                for q in a.pending { if q.id==p.id { known=true } }
+                if !known { a.pending.push(p.clone()) }
+            }
+        }
+    }
+}
+priv fn ag_store_setup(mut a:Agents,base:str)->bool needs { std.sys.Fs } {
+    if a.trouble { return false }
+    if !a.keep && a.clients.is_empty() { return ag_store_drop(mut a,base,"setup") }
+    let body=std.json.encode(AgSetup {version:1,keep:a.keep,clients:a.clients.clone()})
+    ag_store_write(mut a,base,"setup",body)
+}
+/// Keep the saved copy in step with the pending list. True when nothing needs
+/// saving, so a false result always means the disk is behind.
+priv fn ag_store_reviews(mut a:Agents,base:str)->bool needs { std.sys.Fs } {
+    if !a.keep { return true }
+    if a.trouble { return false }
+    if a.pending.is_empty() { return ag_store_drop(mut a,base,"reviews") }
+    let body=std.json.encode(AgReviews {version:1,items:a.pending.clone()})
+    ag_store_write(mut a,base,"reviews",body)
+}
+/// Turning this on writes the reviews first, then the choice. Turning it off
+/// records the choice first, so a crash cannot bring deleted reviews back.
+priv fn ag_store_keep(mut a:Agents,base:str,on:bool)->bool needs { std.sys.Fs } {
+    if a.trouble || a.keep==on { return !a.trouble }
+    if !ag_store_same(mut a,base,"setup") || !ag_store_same(mut a,base,"reviews") { return false }
+    a.keep=on
+    if on {
+        if ag_store_reviews(mut a,base) && ag_store_setup(mut a,base) { return true }
+        a.keep=false
+        let _=ag_store_drop(mut a,base,"reviews")
+        return false
+    }
+    if !ag_store_setup(mut a,base) { a.keep=true; return false }
+    ag_store_drop(mut a,base,"reviews")
+}
+/// The user asked to delete both files whatever they hold now. Links and
+/// folders under those names were not made by Scratch and stay.
+priv fn ag_store_reset(mut a:Agents,base:str)->bool needs { std.sys.Fs } {
+    let folder=revision_kind(ag_store_dir(base))
+    if folder>1 { return false }
+    if folder==1 {
+        let setup=revision_kind(ag_store_path(base,"setup"))
+        let reviews=revision_kind(ag_store_path(base,"reviews"))
+        if (setup!=0 && setup!=2) || (reviews!=0 && reviews!=2) { return false }
+        if reviews==2 && !ag_store_unlink(ag_store_path(base,"reviews")) { return false }
+        if setup==2 && !ag_store_unlink(ag_store_path(base,"setup")) { return false }
+        ag_store_tidy(base)
+    }
+    a.trouble=false
+    a.keep=false
+    a.clients=[]
+    a.disk=AgDisk {}
+    true
+}
+priv fn ag_remember(mut a:Agents,base:str,g:AgGrant,at:u64)->bool needs { std.sys.Fs } {
+    if a.trouble { return false }
+    let before=a.clients.clone()
+    let entry=AgClient {label:g.label.clone(),scope:g.scope.clone(),buffer:g.buffer.clone(),uid:g.uid.clone(),at}
+    a.clients.retain { c => c.label!=entry.label }
+    if a.clients.len()>=AG_CLIENTS_MAX { let _=a.clients.try_remove(0) }
+    a.clients.push(move entry)
+    if ag_store_setup(mut a,base) { return true }
+    a.clients=move before
+    false
+}
+priv fn ag_forget(mut a:Agents,base:str,label:str)->bool needs { std.sys.Fs } {
+    let before=a.clients.clone()
+    if label.is_empty() { a.clients=[] } else { a.clients.retain { c => c.label!=label } }
+    if ag_store_setup(mut a,base) { return true }
+    a.clients=move before
+    false
+}

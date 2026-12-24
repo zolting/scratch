@@ -1,0 +1,183 @@
+namespace scratch
+
+priv fn ag_example(label:str,scope:str,d:Desk,s:Session)->AgGrant {
+    AgGrant {label:label.clone(),token:label.clone(),scope:scope.clone(),buffer:d.name.clone(),uid:s.doc.uid.clone() ?? ""}
+}
+
+test "agent server wake from idle, fragmented requests, subscriber and disconnect" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let app=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        let s=Session {path:"temp",doc:note("Private"),loaded:true}
+        ag_ensure(mut s.doc)
+        reset_views(mut d,s.doc,0,0)
+        defer { ag_stop(mut d.agents.server); call(d.window,c"close"); call(d.window,c"release") }
+        let base=ag_uuid()
+        d.agents.server=ag_listen(base)
+        assert d.agents.server.watch!=0
+        let fd=ag_dial(base,false)
+        assert fd>=0
+        defer { let _=Mac.ag_close(fd) }
+        assert ag_send_all(fd,r#"{"token":"unknown","method":"block.ls","#)
+        let until=Mac.number(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),1.3)
+        let found=false
+        for _ in 0..64 {
+            let ev=Mac.event(app,Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),std.u64.MAX,until,ns("kCFRunLoopDefaultMode"),true)
+            if ev==0 { break }
+            if get(ev,c"type")==15 && (get(ev,c"subtype")&65535)==AG_WAKE.to_u64() { found=true; break }
+        }
+        assert found
+        ag_tick(mut d,mut s)
+        assert d.agents.server.clients.len()==1
+        assert ag_send_all(fd,"\"args\":{}}\n")
+        ag_tick(mut d,mut s)
+        assert d.agents.server.clients.is_empty()
+        let denial=ag_receive(fd)
+        assert !ag_good(denial) && !denial.contains("Private")
+        let grant=ag_example("Alice","propose",d,s)
+        d.agents.grants.push(move grant)
+        let client=ag_dial(base,false)
+        assert client>=0
+        defer { let _=Mac.ag_close(client) }
+        assert ag_send_all(client,"{\"method\":\"events.subscribe\",\"args\":{},\"token\":\"Alice\"}\n")
+        ag_tick(mut d,mut s)
+        assert ag_good(ag_receive(client))
+        ag_emit(mut d.agents,"block.changed","Alice",d.name,s.doc,"test")
+        ag_tick(mut d,mut s)
+        assert ag_receive(client).contains("block.changed")
+        let path=d.agents.server.path.clone()
+        ag_manage(mut d,mut s,1111)
+        assert d.agents.grants.is_empty() && d.agents.server.fd<0 && ag_dial(base,false)<0
+        assert Mac.one(get(Mac.cls(c"NSFileManager"),c"defaultManager"),Mac.sel(c"fileExistsAtPath:"),ns(path))==0
+    }
+}
+
+test "agent transaction is undoable, scoped, atomic and revision guarded" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s=Session {path:"pad.json",doc:note("draft"),loaded:true}
+        d.base=s.path.clone()
+        ag_ensure(mut s.doc)
+        reset_views(mut d,s.doc,0,0)
+        let edit=ag_example("Alice","edit",d,s)
+        let review=ag_example("Bob","propose",d,s)
+        d.agents.grants.push(move edit)
+        d.agents.grants.push(move review)
+        let rev=ag_revision(s.doc)
+        let key=std.json.encode(s.doc.blocks[0].uid)
+        let add=r#"{"method":"block.new","text":"Second","lang":"Markdown"}"#
+        let patch="{\"method\":\"block.replace\",\"id\":$key,\"text\":\"After 🎈\"}"
+        let bad=std.json.Value.parse("{\"revision\":\"$rev\",\"steps\":[$add,{\"method\":\"block.delete\",\"id\":\"missing\"}]}")?
+        assert !ag_good(ag_dispatch(mut d,mut s,"Alice","transaction",bad))
+        assert ag_revision(s.doc)==rev && s.history.undo.is_empty()
+        let plan=std.json.Value.parse("{\"revision\":\"$rev\",\"steps\":[$add,$patch]}")?
+        assert !ag_good(ag_dispatch(mut d,mut s,"Bob","transaction",plan))
+        let propose=std.json.Value.parse("{\"title\":\"Test change\",\"revision\":\"$rev\",\"steps\":[$patch]}")?
+        assert ag_good(ag_dispatch(mut d,mut s,"Bob","proposal.new",propose))
+        assert d.agents.pending.len()==1 && ag_revision(s.doc)==rev
+        let ok=ag_dispatch(mut d,mut s,"Alice","transaction",plan)
+        assert ag_good(ok)
+        assert s.doc.blocks.len()==2 && s.doc.blocks[0].text=="After 🎈"
+        assert s.history.undo.len()==1 && s.dirty
+        assert !ag_good(ag_dispatch(mut d,mut s,"Alice","transaction",plan))
+        assert s.history.undo.len()==1
+        assert undo_change(mut s.history,mut s.doc,false).is_some()
+        assert ag_revision(s.doc)==rev
+    }
+}
+
+test "agent grant stays with its buffer after a tab switch and rejects a replacement at the same path" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s=Session {path:"pad.json",doc:note("Original"),loaded:true,dirty:true}
+        d.base=s.path.clone()
+        ag_ensure(mut s.doc)
+        let grant=ag_example("Writer","edit",d,s)
+        d.agents.grants.push(move grant)
+        assert save(mut s).ok
+        assert create_buffer(d.base,"Personal",note("secret"))==""
+        reload_buffers(mut d)
+        reset_views(mut d,s.doc,0,0)
+        assert switch_to(mut d,mut s,"Personal")
+        let other=std.json.Value.parse(r#"{"target":"Personal"}"#)?
+        let empty=std.json.Value.parse("{}")?
+        assert !ag_good(ag_dispatch(mut d,mut s,"Writer","block.ls",other))
+        assert !ag_good(ag_dispatch(mut d,mut s,"Writer","buffer.ls",empty))
+        let args=std.json.Value.parse(r#"{"text":"result","lang":"Text"}"#)?
+        assert ag_good(ag_dispatch(mut d,mut s,"Writer","block.new",args))
+        assert d.name=="Personal" && s.doc.blocks[0].text=="secret"
+        let read=Session {path:d.base.clone(),doc:blank()}
+        assert load(mut read).ok && read.doc.blocks.len()==2 && read.doc.blocks[1].text=="result"
+        std.sys.write_text(d.base,std.json.encode(note("different")) )?
+        assert !ag_good(ag_dispatch(mut d,mut s,"Writer","block.ls",empty))
+    }
+}
+
+test "pending proposals are selectable by buffer even with repeated titles and no grants" {
+    provide { Mac } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s=Session {path:"pad",doc:note("left"),loaded:true}
+        ag_ensure(mut s.doc)
+        reset_views(mut d,s.doc,0,0)
+        let changed=s.doc.clone()
+        changed.blocks[0].text="right"
+        let uid=s.doc.uid.clone() ?? ""
+        for i in 0..3 {
+            let name=if i==0 { "Earlier" } else { d.name.clone() }
+            d.agents.pending.push(AgProposal {id:"p_$i",title:"Update",agent:"Studio",buffer:move name,uid:if i==0 { "d_other" } else { uid.clone() },revision:"r",delta:ag_delta(s.doc,changed)})
+        }
+        let picker=ag_proposal_picker(d.agents,d.name)
+        assert get(picker,c"numberOfItems")==3 && get(picker,c"indexOfSelectedItem")==1
+        let list=ag_proposals(d.agents,s.doc,d.name)
+        assert !list.contains("p_0") && list.contains("p_1") && list.contains("p_2")
+        ag_observe(mut d,s,0.0)
+        assert d.agents.last_badge=="Review proposals (3)"
+        ag_finish_proposal(mut d.agents,2,"reject")
+        assert d.agents.pending[1].id=="p_1" && d.agents.log[0].id=="p_2"
+        ag_finish_proposal(mut d.agents,0,"reject")
+        assert d.agents.log[1].buffer=="Earlier"
+        ag_finish_proposal(mut d.agents,0,"reject")
+        ag_observe(mut d,s,0.0)
+        assert d.agents.last_badge.is_empty()
+    }
+}
+
+test "agent edit in a different block leaves the selection and reading position alone" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s=Session {path:"pad",doc:note(std.text.repeat("A🎈B\n",450)),loaded:true}
+        s.doc.blocks.push(Block {text:"draft",lang:"Text"})
+        ag_ensure(mut s.doc)
+        reset_views(mut d,s.doc,0,0)
+        let agent=ag_example("Studio","edit",d,s)
+        d.agents.grants.push(move agent)
+        let e=d.panes[0].editor
+        select_range(e,1,2)
+        show_rows(mut d,s.doc,550.0)
+        let offset=scroll_offset(d)
+        assert offset>500.0
+        let id=std.json.encode(s.doc.blocks[1].uid)
+        let args=std.json.Value.parse("{\"id\":$id,\"revision\":\"${ag_revision(s.doc)}\",\"text\":\"sent\"}")?
+        assert ag_good(ag_dispatch(mut d,mut s,"Studio","block.replace",args))
+        assert d.panes[0].editor==e && selected(e).start==1 && selected(e).length==2
+        assert scroll_offset(d)==offset && s.doc.blocks[1].text=="sent"
+    }
+}

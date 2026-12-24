@@ -1,0 +1,491 @@
+namespace scratch
+
+priv fn cdt_key(panel: u64, chars: str, mods: u64, code: u16) -> u64 needs { Mac, CaptureTestInput } {
+    CaptureTestInput.key_event(Mac.cls(c"NSEvent"),
+        Mac.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+        10, 0.0, 0.0, mods, 0.0, get(panel,c"windowNumber"), 0, ns(chars), ns(chars), false, code)
+}
+
+priv fn cdt_part(name: std.ffi.CStr) -> u64 needs { Mac } { Mac.assoc_get(capture_panel_handle(),Mac.sel(name)) }
+priv fn cdt_shown() -> str needs { Mac } { read_string(get(cdt_part(c"scratchCaptureDestination"),c"stringValue")) }
+priv fn cdt_badge() -> str needs { Mac } { read_string(get(cdt_part(c"scratchCaptureBadge"),c"stringValue")) }
+priv fn cdt_hint() -> str needs { Mac } { read_string(get(cdt_part(c"scratchCaptureHint"),c"stringValue")) }
+priv fn cdt_draft() -> str needs { Mac } { read_string(get(cdt_part(c"scratchCaptureEditor"),c"string")) }
+
+priv fn cdt_next(mut d: Desk, mut s: Session, back: bool) needs { Mac, std.sys.Fs, CaptureTestInput } {
+    let key = if back { cdt_key(capture_panel_handle(),"D",MOD_CMD | CAPTURE_MOD_SHIFT,2) } else { cdt_key(capture_panel_handle(),"d",MOD_CMD,2) }
+    assert capture_event(mut d,mut s,key,10)
+}
+
+priv fn cdt_aim(mut d: Desk, mut s: Session, title: str) needs { Mac, std.sys.Fs, CaptureTestInput } {
+    for _ in 0..9 { if cdt_shown() == title { return }; cdt_next(mut d,mut s,false) }
+    assert cdt_shown() == title
+}
+
+priv fn cdt_commit(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs, CaptureTestInput } {
+    assert capture_event(mut d,mut s,cdt_key(capture_panel_handle(),"\r",0,36),10)
+    capture_panel_handle() == 0
+}
+
+priv fn cdt_open(base: str, active: str) -> (Desk, Session) needs { Mac, std.sys.Fs } {
+    wsv_write(base,"Scratchpad",wsv_doc("d_pad",[wsv_block("b_pad","Home")]))
+    for name in ["Work","Ideas","Log"] {
+        assert create_buffer(base,name,wsv_doc("d_$name",[wsv_block("b_$name","$name text")])) == ""
+    }
+    let (d,s) = wsv_launch(base,900.0,650.0)
+    for name in ["Log","Ideas","Work",active.clone()] { assert switch_to(mut d,mut s,name) }
+    (move d,move s)
+}
+
+priv fn cdt_close(mut d: Desk) needs { Mac } {
+    let _ = capture_quick_cancel(mut d)
+    wstest_close(mut d)
+}
+
+test "choosing a capture destination leaves the editor, library and draft alone" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+        let recent = d.outline.recent.clone()
+        capture_open_quick(mut d,mut s,"half a thought",false)
+        let panel = capture_panel_handle()
+        let tv = cdt_part(c"scratchCaptureEditor")
+        assert cdt_shown() == "Work" && cdt_hint().contains("⌘D")
+        Mac.two(tv,Mac.sel(c"setSelectedRange:"),4,3)
+
+        let seen: Vec<str> = []
+        for _ in 0..5 { seen.push(cdt_shown()); cdt_next(mut d,mut s,false) }
+        assert seen == ["Work","Scratchpad","Today’s Note","Ideas","Log"] && cdt_shown() == "Work"
+        cdt_next(mut d,mut s,true)
+        assert cdt_shown() == "Log"
+        // D by itself is typing, and other chords are not ours.
+        assert !capture_event(mut d,mut s,cdt_key(panel,"d",0,2),10)
+        assert !capture_event(mut d,mut s,cdt_key(panel,"d",MOD_CMD | CAPTURE_MOD_OPT,2),10)
+        assert cdt_shown() == "Log"
+
+        // The same list as a native menu, with today's file still unmade.
+        let picker = cdt_part(c"scratchCapturePicker")
+        assert read_string(get(picker,c"accessibilityLabel")) == "Destination" && read_string(get(picker,c"accessibilityHelp")).contains("Command D")
+        assert read_string(get(picker,c"titleOfSelectedItem")) == "Log" && flag(picker,c"isEnabled")
+        let titles: Vec<str> = []
+        for i in 0..get(picker,c"numberOfItems") {
+            let entry = Mac.one(picker,Mac.sel(c"itemAtIndex:"),i)
+            if get(entry,c"representedObject") != 0 { assert flag(entry,c"isEnabled"); titles.push(read_string(get(entry,c"title"))) }
+            if read_string(get(entry,c"title")) == "Today’s Note" { set(picker,c"selectItem:",entry) }
+        }
+        assert titles == seen
+        assert capture_event(mut d,mut s,capture_test_wake(317,picker,CAPTURE_CONTROL_DESTINATION),15)
+        assert cdt_shown() == "Today’s Note" && read_string(get(picker,c"toolTip")).contains("created when you append")
+
+        assert d.name == "Work" && s.path == buffer_path(base,"Work") && !s.dirty && s.history.undo.is_empty()
+        assert d.outline.recent == recent && !std.sys.Fs.exists(buffer_path(base,capture_daily_name()))?
+        assert cdt_draft() == "half a thought" && selected(tv).start == 4 && selected(tv).length == 3
+        assert capture_quick_cancel(mut d)
+        assert !std.sys.Fs.exists(buffer_path(base,capture_daily_name()))? && d.name == "Work"
+        cdt_close(mut d)
+    }
+}
+
+test "a capture lands in the chosen buffer as one saved undo step" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+        // Unsaved work in the current buffer is saved on the way out.
+        set(d.panes[0].editor,c"insertText:",ns("More "))
+        changed(mut d,mut s)
+        capture_open_quick(mut d,mut s,"for ideas",false)
+        cdt_aim(mut d,mut s,"Ideas")
+        // An ordinary edit to the destination meanwhile is kept, not questioned.
+        let ideas = wsv_read(base,"Ideas")
+        ideas.blocks[0].text = "Edited by an agent"
+        wsv_write(base,"Ideas",ideas)
+        assert cdt_commit(mut d,mut s)
+        assert d.name == "Ideas" && wsv_status(d) == "Captured in Ideas"
+        let saved = wsv_read(base,"Ideas")
+        assert saved.blocks.len() == 2 && saved.blocks[0].text == "Edited by an agent" && saved.blocks[1].text == "for ideas"
+        assert wsv_read(base,"Work").blocks[0].text.contains("More ") && wsv_read(base,"Work").blocks.len() == 1
+        undo(mut d,mut s,false)
+        assert s.doc.blocks.len() == 1
+
+        // Today's note is made on Return, then reused.
+        let today = capture_daily_name()
+        for text in ["first","second"] {
+            assert switch_to(mut d,mut s,"Work")
+            capture_open_quick(mut d,mut s,text,false)
+            cdt_aim(mut d,mut s,"Today’s Note")
+            assert cdt_commit(mut d,mut s)
+            assert d.name == today && d.names.contains(today)
+        }
+        let daily = wsv_read(base,today)
+        assert daily.blocks.len() == 3 && daily.blocks[1].text == "first" && daily.blocks[2].text == "second"
+        cdt_close(mut d)
+    }
+}
+
+test "an unexpected destination asks again and keeps the draft" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+        // The default follows the main editor, but only after a second Return.
+        capture_open_quick(mut d,mut s,"draft",false)
+        assert switch_to(mut d,mut s,"Log")
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_shown() == "Log" && cdt_badge() == "Changed · Return to confirm" && s.doc.blocks.len() == 1
+        assert cdt_commit(mut d,mut s)
+        assert wsv_read(base,"Log").blocks[1].text == "draft" && wsv_read(base,"Work").blocks.len() == 1
+
+        // A picked buffer stays picked when the main editor moves.
+        capture_open_quick(mut d,mut s,"picked",false)
+        cdt_aim(mut d,mut s,"Ideas")
+        assert switch_to(mut d,mut s,"Work")
+        assert cdt_commit(mut d,mut s)
+        assert wsv_read(base,"Ideas").blocks[1].text == "picked" && wsv_read(base,"Work").blocks.len() == 1
+
+        // A different buffer took the picked name.
+        assert switch_to(mut d,mut s,"Work")
+        capture_open_quick(mut d,mut s,"careful",false)
+        cdt_aim(mut d,mut s,"Log")
+        wsv_write(base,"Log",wsv_doc("d_other",[wsv_block("b_other","Someone else")]))
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "Replaced · Return to confirm" && cdt_draft() == "careful" && d.name == "Work"
+        assert wsv_read(base,"Log").blocks.len() == 1
+        // Deleted while confirming: nothing is recreated under the old name.
+        std.sys.Fs.remove(buffer_path(base,"Log"))?
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "Buffer not found" && cdt_hint().contains("⌘D") && cdt_draft() == "careful"
+        assert d.name == "Work" && !std.sys.Fs.exists(buffer_path(base,"Log"))?
+        cdt_aim(mut d,mut s,"Scratchpad")
+        assert cdt_hint() == CAPTURE_HINT && cdt_commit(mut d,mut s)
+        assert wsv_read(base,"Scratchpad").blocks[1].text == "careful"
+
+        // The current file replaced on disk is treated the same way.
+        assert switch_to(mut d,mut s,"Work")
+        capture_open_quick(mut d,mut s,"again",false)
+        wsv_write(base,"Work",wsv_doc("d_new_work",[wsv_block("b_new","New work")]))
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "Replaced · Return to confirm" && s.doc.blocks.len() == 1
+        assert cdt_commit(mut d,mut s)
+        let work = wsv_read(base,"Work")
+        assert work.blocks.len() == 2 && work.blocks[0].text == "New work" && work.blocks[1].text == "again"
+
+        // Midnight passed since today's note was picked.
+        capture_open_quick(mut d,mut s,"late",false)
+        capture_aim(d,mut s,capture_panel_handle(),CaptureTarget { name: "Daily/2020-01-01", daily: true })
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "New day · Return to confirm" && capture_target(capture_panel_handle()).name == capture_daily_name()
+        assert !std.sys.Fs.exists(buffer_path(base,"Daily/2020-01-01"))? && !std.sys.Fs.exists(buffer_path(base,capture_daily_name()))?
+        cdt_close(mut d)
+    }
+}
+
+test "a capture that can't be saved keeps one copy, in the draft" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Scratchpad")
+        assert create_buffer(base,"Locked/Note",wsv_doc("d_lock",[wsv_block("b_lock","Safe")])) == ""
+        reload_buffers(mut d)
+        assert switch_to(mut d,mut s,"Locked/Note")
+        for active in ["Work","Locked/Note"] {
+            assert switch_to(mut d,mut s,active)
+            capture_open_quick(mut d,mut s,"precious",false)
+            cdt_aim(mut d,mut s,"Locked/Note")
+            let undoable = s.history.undo.len()
+            wsv_lock(base,"Locked",true)
+            let sent = cdt_commit(mut d,mut s)
+            wsv_lock(base,"Locked",false)
+            assert !sent && cdt_draft() == "precious" && cdt_badge() == "Not captured" && cdt_hint().contains("Save failed")
+            assert d.name == "Locked/Note" && s.doc.blocks.len() == 1 && !s.dirty && s.history.redo.is_empty()
+            if active == "Locked/Note" { assert s.history.undo.len() == undoable }
+            assert read_string(get(d.panes[0].editor,c"string")) == "Safe" && wsv_read(base,"Locked/Note").blocks.len() == 1
+            if active == "Work" { assert capture_quick_cancel(mut d) }
+        }
+        // The same draft goes through once the folder can be written.
+        assert cdt_commit(mut d,mut s)
+        let saved = wsv_read(base,"Locked/Note")
+        assert saved.blocks.len() == 2 && saved.blocks[1].text == "precious"
+
+        // A daily folder that can't be made is reported the same way.
+        std.sys.write_text("$base.buffers/Daily","in the way")?
+        assert switch_to(mut d,mut s,"Work")
+        capture_open_quick(mut d,mut s,"no folder",false)
+        cdt_aim(mut d,mut s,"Today’s Note")
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "Not captured" && cdt_draft() == "no folder" && d.name == "Work" && s.doc.blocks.len() == 1
+        cdt_close(mut d)
+    }
+}
+
+test "a current buffer replaced by a file without an ID asks before appending" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+        assert create_buffer(base,"Legacy",wstest_note("Old style")) == ""
+        reload_buffers(mut d)
+        // From a known ID to none, and between two files that never had one.
+        for name in ["Work","Legacy"] {
+            for reloaded in [true,false] {
+                if !(s.disk.is_some() && d.name == name) { assert switch_to(mut d,mut s,name) }
+                capture_open_quick(mut d,mut s,"private draft",false)
+                assert !s.dirty
+                wsv_write(base,name,wstest_note("Unrelated $reloaded"))
+                if reloaded { check_external(mut d,mut s); assert s.doc.blocks[0].text == "Unrelated true" }
+                assert !cdt_commit(mut d,mut s)
+                assert cdt_badge() == "Replaced · Return to confirm" && cdt_draft() == "private draft"
+                assert wsv_read(base,name).blocks.len() == 1 && s.doc.blocks.len() == 1 && s.doc.blocks[0].text == "Unrelated $reloaded"
+                // The second Return is explicit consent.
+                assert cdt_commit(mut d,mut s)
+                assert wsv_read(base,name).blocks.len() == 2 && wsv_read(base,name).blocks[1].text == "private draft"
+            }
+        }
+        // The user's own typing and autosave never count as a replacement.
+        wsv_write(base,"Ideas",wstest_note("Mine"))
+        assert switch_to(mut d,mut s,"Ideas")
+        capture_open_quick(mut d,mut s,"mine too",false)
+        set(d.panes[0].editor,c"insertText:",ns("Still "))
+        changed(mut d,mut s)
+        assert flush(mut d,mut s)
+        assert cdt_commit(mut d,mut s)
+        assert wsv_read(base,"Ideas").blocks.len() == 2
+        // Neither does an outside edit that keeps the ID.
+        capture_open_quick(mut d,mut s,"third",false)
+        let edited = wsv_read(base,"Ideas")
+        edited.blocks[0].text = "Edited outside"
+        wsv_write(base,"Ideas",edited)
+        assert cdt_commit(mut d,mut s)
+        assert wsv_read(base,"Ideas").blocks.len() == 3 && wsv_read(base,"Ideas").blocks[0].text == "Edited outside"
+        cdt_close(mut d)
+    }
+}
+
+test "a picked buffer is known by ID even when its stamp looks the same" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let one = CaptureTarget { uid: "d_a", stamp: "same" }
+        assert capture_replaced(one,"d_b","same") && capture_replaced(one,"","same") && !capture_replaced(one,"d_a","other")
+        let none = CaptureTarget { stamp: "same" }
+        assert capture_replaced(none,"d_b","same") && capture_replaced(none,"","other") && !capture_replaced(none,"","same")
+
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+        capture_open_quick(mut d,mut s,"careful",false)
+        cdt_aim(mut d,mut s,"Log")
+        let doc = wsv_read(base,"Log")
+        doc.uid = .Some("d_Lag")
+        wsv_write(base,"Log",doc)
+        // Pretend that nothing about the file itself gives the swap away.
+        let target = capture_target(capture_panel_handle())
+        target.stamp = capture_look(base,"Log").stamp.clone()
+        Mac.assoc_set(capture_panel_handle(),Mac.sel(c"scratchCaptureTarget"),ns(std.json.encode(target)),1)
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "Replaced · Return to confirm" && d.name == "Work" && wsv_read(base,"Log").blocks.len() == 1
+        assert cdt_commit(mut d,mut s)
+        assert d.name == "Log" && wsv_read(base,"Log").blocks[1].text == "careful"
+        cdt_close(mut d)
+    }
+}
+
+priv fn cdt_large(uid: Option<str>, title: str) -> Document {
+    let doc = wsv_doc("",[wsv_block("b_header",title),wsv_block("b_long",std.text.repeat("word word word word\n",215000))])
+    doc.uid = uid.clone()
+    doc
+}
+
+test "a large picked buffer is known by its stamp, before and after opening" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+
+        // Unchanged, with and without an ID: one Return is enough.
+        let ids: Vec<Option<str>> = [.Some("d_big"),.None]
+        for uid in ids {
+            wsv_write(base,"Ideas",cdt_large(uid,"Header"))
+            let seen = capture_look(base,"Ideas")
+            assert seen.unread && seen.uid.is_empty() && !seen.stamp.is_empty()
+            capture_open_quick(mut d,mut s,"one more line",false)
+            cdt_aim(mut d,mut s,"Ideas")
+            assert cdt_commit(mut d,mut s)
+            assert d.name == "Ideas" && s.doc.blocks.len() == 3 && wsv_read(base,"Ideas").blocks[2].text == "one more line"
+            assert switch_to(mut d,mut s,"Work")
+        }
+
+        // Replaced while composing by another large note of the same length.
+        wsv_write(base,"Ideas",cdt_large(.Some("d_one"),"First!"))
+        capture_open_quick(mut d,mut s,"private",false)
+        cdt_aim(mut d,mut s,"Ideas")
+        wsv_write(base,"Ideas",cdt_large(.Some("d_two"),"Second"))
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "Replaced · Return to confirm" && cdt_draft() == "private" && d.name == "Work"
+        assert wsv_read(base,"Ideas").blocks.len() == 2
+
+        // Replaced again between the last look and opening it.
+        let seen = capture_look(base,"Ideas")
+        wsv_write(base,"Ideas",cdt_large(.Some("d_six"),"Third!"))
+        assert switch_to(mut d,mut s,"Ideas")
+        assert !capture_confirmed(d,mut s,capture_panel_handle(),seen)
+        assert cdt_badge() == "Replaced · Return to confirm" && cdt_draft() == "private" && s.doc.blocks.len() == 2
+        assert cdt_commit(mut d,mut s)
+        assert wsv_read(base,"Ideas").blocks[2].text == "private"
+
+        // A small note without an ID was read, so gaining one is a change even
+        // if the stamp hides it. The same goes for one that grows past the limit.
+        let doc = wsv_doc("",[wsv_block("b_small","Small")])
+        doc.uid = .None
+        wsv_write(base,"Log",doc)
+        let small = capture_look(base,"Log")
+        assert !small.unread && capture_replaced(small,"d_new",small.stamp)
+        capture_open_quick(mut d,mut s,"grown",false)
+        cdt_aim(mut d,mut s,"Log")
+        wsv_write(base,"Log",cdt_large(.Some("d_grown"),"Grown"))
+        assert !cdt_commit(mut d,mut s) && cdt_badge() == "Replaced · Return to confirm" && d.name == "Ideas"
+        assert cdt_commit(mut d,mut s)
+        assert d.name == "Log" && wsv_read(base,"Log").blocks[2].text == "grown"
+        cdt_close(mut d)
+    }
+}
+
+test "removed notes are never brought back without asking" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+        let today = capture_daily_name()
+        assert create_buffer(base,today,wsv_doc("d_day",[wsv_block("b_day","Morning")])) == ""
+        reload_buffers(mut d)
+        capture_open_quick(mut d,mut s,"evening",false)
+        cdt_aim(mut d,mut s,"Today’s Note")
+        std.sys.Fs.remove(buffer_path(base,today))?
+        assert !cdt_commit(mut d,mut s)
+        assert cdt_badge() == "Removed · Return to confirm" && cdt_draft() == "evening" && d.name == "Work"
+        assert !std.sys.Fs.exists(buffer_path(base,today))?
+        assert cdt_commit(mut d,mut s)
+        assert wsv_read(base,today).blocks[1].text == "evening"
+
+        // The current buffer's file is gone, with and without unsaved edits.
+        for edited in [false,true] {
+            assert switch_to(mut d,mut s,"Work")
+            let raw = std.sys.Fs.read_text(buffer_path(base,"Work"))?
+            capture_open_quick(mut d,mut s,"orphan",false)
+            if edited { set(d.panes[0].editor,c"insertText:",ns("More ")); changed(mut d,mut s) }
+            std.sys.Fs.remove(buffer_path(base,"Work"))?
+            for _ in 0..2 {
+                assert !cdt_commit(mut d,mut s)
+                assert cdt_badge() == "File not found" && cdt_draft() == "orphan" && s.doc.blocks.len() == 1
+                assert !std.sys.Fs.exists(buffer_path(base,"Work"))?
+            }
+            std.sys.write_text(buffer_path(base,"Work"),raw)?
+            if !edited {
+                assert cdt_commit(mut d,mut s)
+                assert wsv_read(base,"Work").blocks[1].text == "orphan"
+                undo(mut d,mut s,false)
+                assert flush(mut d,mut s)
+            }
+        }
+        cdt_close(mut d)
+    }
+}
+
+test "a failed capture leaves undo and redo exactly as they were" {
+    provide { Mac, std.sys.Host, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let dir = std.r#test.TempDir.with_prefix("scratch-destination")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = "${dir.path()}/pad.json"
+        let (d,s) = cdt_open(base,"Work")
+        assert create_buffer(base,"Locked/Note",wsv_doc("d_lock",[wsv_block("b_lock","Safe")])) == ""
+        reload_buffers(mut d)
+        assert switch_to(mut d,mut s,"Locked/Note")
+        command(mut d,mut s,"below",0,"")
+        undo(mut d,mut s,false)
+        assert flush(mut d,mut s) && s.history.redo.len() == 1
+        for i in 0..HISTORY_MAX_CHANGES - 1 {
+            push_change(mut s.history,cdt_change(i,100))
+        }
+        let bytes = s.history.bytes
+        let mark = s.history.generation
+        select_range(d.panes[0].editor,1,2)
+        capture_open_quick(mut d,mut s,"draft",false)
+        for _ in 0..2 {
+            wsv_lock(base,"Locked",true)
+            let sent = cdt_commit(mut d,mut s)
+            wsv_lock(base,"Locked",false)
+            assert !sent && cdt_draft() == "draft" && s.doc.blocks.len() == 1 && !s.dirty && !s.save_blocked
+            assert s.history.undo.len() == HISTORY_MAX_CHANGES - 1 && s.history.redo.len() == 1 && s.history.bytes == bytes
+            for i in 0..s.history.undo.len() { assert s.history.undo[i].index == i }
+            assert s.history.generation > mark && selected(d.panes[0].editor).start == 1 && selected(d.panes[0].editor).length == 2
+            mark = s.history.generation
+        }
+        undo(mut d,mut s,true)
+        assert s.doc.blocks.len() == 2
+        undo(mut d,mut s,false)
+        assert s.doc.blocks.len() == 1
+        // Success is one step, clears redo and trims as any other edit would.
+        assert cdt_commit(mut d,mut s)
+        assert s.history.redo.is_empty() && s.history.undo.len() == HISTORY_MAX_CHANGES
+        undo(mut d,mut s,false)
+        assert s.doc.blocks.len() == 1 && s.doc.blocks[0].text == "Safe"
+        cdt_close(mut d)
+    }
+}
+
+priv fn cdt_change(index: u64, bytes: u64) -> Change {
+    Change { index, kind: 9, prefix: 0, suffix: 0, removed: "", inserted: "", before: [], after: [], bytes }
+}
+
+test "an oversized or byte-full history survives a held append" {
+    let h = History {}
+    for i in 0..4 { push_change(mut h,cdt_change(i,HISTORY_MAX_BYTES / 4)) }
+    let last = h.undo.try_pop()
+    if last is .Some(c) { h.redo.push(move c) }
+    for size in [100u64,HISTORY_MAX_BYTES / 2,HISTORY_MAX_BYTES + 1] {
+        let held = capture_hold(mut h,size)
+        assert h.redo.is_empty()
+        if size > HISTORY_MAX_BYTES { assert h.undo.is_empty() && h.bytes == 0; clear_history(mut h) }
+        else {
+            let kept = h.undo.len()
+            push_change(mut h,cdt_change(9,size))
+            assert h.undo.len() == kept + 1
+        }
+        capture_restore(mut h,move held,size)
+        assert h.undo.len() == 3 && h.redo.len() == 1 && h.bytes == HISTORY_MAX_BYTES
+        for i in 0..3 { assert h.undo[i].index == i }
+    }
+    // A history at its entry limit gets its oldest entry back.
+    let full = History {}
+    for i in 0..HISTORY_MAX_CHANGES { push_change(mut full,cdt_change(i,10)) }
+    let held = capture_hold(mut full,10)
+    push_change(mut full,cdt_change(999,10))
+    assert full.undo.len() == HISTORY_MAX_CHANGES && full.undo[0].index == 1
+    capture_restore(mut full,move held,10)
+    assert full.undo.len() == HISTORY_MAX_CHANGES && full.undo[0].index == 0 && full.undo[199].index == 199
+}

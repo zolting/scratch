@@ -1,0 +1,188 @@
+namespace scratch
+
+const BUI_SKETCH_HEAD:f32 = 48.0
+const BUI_SKETCH_FOOT:f32 = 54.0
+
+@derive(Copy)
+priv struct BSketchSeg { x0:f32,y0:f32,x1:f32,y1:f32,width:f32,ink:ui.Color }
+
+/// The largest sheet that fits, never enlarging a small image past its pixels.
+priv fn bui_sketch_stage(b:Bui,window:ui.Size)->ui.Size {
+    let notice:f32=if b.error.is_empty() && b.notice.is_empty() {0.0} else {44.0}
+    let wide=std.num.max(1.0,window.w-32.0).to_f64()
+    let high=std.num.max(1.0,window.h-BUI_SKETCH_HEAD-BUI_SKETCH_FOOT-notice-8.0).to_f64()
+    let w=std.num.max(1.0,b.sketch.w)
+    let h=std.num.max(1.0,b.sketch.h)
+    let scale=std.num.min(wide/w,high/h)
+    // Tiny images still need room for a pointer.
+    if scale>1.0 { scale=std.num.min(scale,std.num.max(1.0,320.0/std.num.max(w,h))) }
+    ui.Size {w:std.num.max(1.0f64,w*scale).to_f32(),h:std.num.max(1.0f64,h*scale).to_f32()}
+}
+
+/// The same polyline the PNG backend strokes, in points on the sheet.
+priv fn bui_sketch_segments(mut out:Vec<BSketchSeg>,color:u64,width:f64,points:Vec<f64>,size:ui.Size,image:f64) {
+    let n=points.len()/2
+    if n==0 { return }
+    let w=size.w.to_f64()
+    let h=size.h.to_f64()
+    let ink=ui.Color.from_rgb(color.to_u32(),1.0)
+    let thick=std.num.max(0.5,width*w/std.num.max(1.0,image)).to_f32()
+    let x=(points[0]*w).to_f32()
+    let y=((1.0-points[1])*h).to_f32()
+    if n==1 { out.push(BSketchSeg {x0:x,y0:y,x1:x+0.05,y1:y,width:thick,ink}); return }
+    for i in 1..n {
+        let nx=(points[i*2]*w).to_f32()
+        let ny=((1.0-points[i*2+1])*h).to_f32()
+        out.push(BSketchSeg {x0:x,y0:y,x1:nx,y1:ny,width:thick,ink})
+        x=nx
+        y=ny
+    }
+}
+
+priv fn bui_sketch_ink(mut v:ui.View<BMsg>,segs:Vec<BSketchSeg>,size:ui.Size) {
+    let from:u64=0
+    while from<segs.len() {
+        let to=std.num.min(segs.len(),from+ui.canvas.CTX_STROKES)
+        v.canvas_static("ink-$from",size,|mut c| {
+            for i in from..to {
+                let s=segs[i]
+                c.line(ui.canvas.Pt.new(s.x0,s.y0),ui.canvas.Pt.new(s.x1,s.y1),ui.canvas.StrokeStyle {width:s.width,ink:s.ink,caps:ui.CAP_ROUND})
+            }
+        })
+        v.decorative()
+        from=to
+    }
+}
+
+priv fn bui_sketch_send(ev:ui.DragEvent)->Option<BMsg> {
+    let i=(ev.ratio_x().to_f64()*BUI_SKETCH_UNIT).to_u64()
+    let j=(ev.ratio_y().to_f64()*BUI_SKETCH_UNIT).to_u64()
+    match ev.kind {
+        .Start => .Some(BMsg {op:"sketch-down",i,j,value:"${std.num.max(1.0f32,ev.rect.w).to_u64()}"})
+        .Move => .Some(BMsg {op:"sketch-move",i,j})
+        // An interrupted stroke is kept. Undo removes it.
+        .End | .Cancel => .Some(BMsg {op:"sketch-up"})
+    }
+}
+
+priv fn bui_sketch_sheet(b:Bui,mut v:ui.View<BMsg>,size:ui.Size) {
+    let s=b.sketch
+    let paper=v.style(ui.Style {bg:.Some(if s.fresh {ui.Color.from_rgb(0xFFFFFF,1.0)} else {b.t.surface}),clip_children:true})
+    v.stack("sheet",ui.Box {w:.Fixed {pt:size.w},h:.Fixed {pt:size.h},style:paper},|mut v| {
+        if !s.image.is_none() && s.shown==s.leaf { v.image("source",size,s.image); v.decorative() }
+        // Finished strokes are replayed while the next one is drawn.
+        let stamp=((s.rev&0xFFFFFF)<<40)|(((size.w*8.0).to_u64()&0xFFFFF)<<20)|((size.h*8.0).to_u64()&0xFFFFF)
+        v.col_rev("done",stamp,ui.Box.fill(),|mut v| {
+            v.stack("layers",ui.Box.fill(),|mut v| {
+                let segs:Vec<BSketchSeg>=[]
+                for k in s.strokes { bui_sketch_segments(mut segs,k.color,k.width,k.points,size,s.w) }
+                bui_sketch_ink(mut v,segs,size)
+            })
+        })
+        if s.drawing {
+            v.stack("live",ui.Box.fill(),|mut v| {
+                let segs:Vec<BSketchSeg>=[]
+                bui_sketch_segments(mut segs,picture_color_at(s.color),s.width,s.points,size,s.w)
+                bui_sketch_ink(mut v,segs,size)
+            })
+        }
+        v.rect("pen",ui.Box.fill())
+        v.on_drag(bui_sketch_send)
+        v.describe(0,"Drawing canvas, ${s.strokes.len()} strokes")
+    })
+}
+
+/// A 28 point tool: a hit area that owns the name, and the face drawn over it.
+priv fn bui_sketch_tool(mut v:ui.View<BMsg>,key:str,label:str,t:ui.Theme,on:bool,off:bool,move msg:BMsg,face:|mut ui.View<BMsg>| -> ()) {
+    let dim=v.style(ui.Style {opacity:if off {0.35} else {1.0}})
+    v.stack(key,ui.Box {w:.Fixed {pt:28.0},h:.Fixed {pt:28.0},style:dim},|mut v| {
+        let hit=v.style(ui.Style {
+            font:ui.Font.sized(0.0,0),radius:8.0,focus_for:v.scope_id().child("press")
+            bg:.Some(if on {ui.Color.over_srgb(t.bg,t.text,0.12)} else {ui.Color.clear()})
+            hover_bg:.Some(ui.Color.over_srgb(t.bg,t.text,if on {0.12} else if off {0.0} else {0.06}))
+        })
+        v.button_box("press",label,.Fill,.Fill,hit,move msg)
+        v.describe(if off {ui.DISABLED} else if on {ui.SELECTABLE | ui.SELECTED} else {0},"")
+        v.row("face",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center},|mut v| {
+            v.decorative()
+            face(mut v)
+        })
+    })
+}
+
+priv fn bui_sketch_color_name(i:u64)->str {
+    match i { 0=>"Red",1=>"Black",2=>"Blue",3=>"Green",4=>"Yellow",_=>"White" }
+}
+
+priv fn bui_sketch_tools(b:Bui,mut v:ui.View<BMsg>) {
+    let s=b.sketch
+    let t=b.t
+    let pad=v.style(ui.Style.with_pad_xy(ui.Style {},14.0,0.0))
+    v.row("tools",ui.Box {h:.Fixed {pt:BUI_SKETCH_HEAD},align:.Center,gap:2.0,style:pad},|mut v| {
+        for i in 0..PICTURE_COLORS {
+            bui_sketch_tool(mut v,"color-$i",bui_sketch_color_name(i),t,i==s.color,false,BMsg {op:"sketch-color",i},|mut v| {
+                let dot=v.style(ui.Style {corners:.Circle,bg:.Some(ui.Color.from_rgb(picture_color_at(i).to_u32(),1.0))
+                    border_w:1.0,border:.Some(ui.Color.mix_srgb(t.bg,t.text,0.3))})
+                v.rect("dot",ui.Box {w:.Fixed {pt:16.0},h:.Fixed {pt:16.0},style:dot})
+            })
+        }
+        let line=v.style(ui.Style {bg:.Some(t.border)})
+        v.spacer("before",.Fixed {pt:6.0},.Fixed {pt:1.0})
+        v.rect("rule",ui.Box {w:.Fixed {pt:1.0},h:.Fixed {pt:18.0},style:line})
+        v.decorative()
+        v.spacer("after",.Fixed {pt:6.0},.Fixed {pt:1.0})
+        for i in 0..PICTURE_BRUSHES {
+            let size=picture_brush_points(i).to_f32()
+            bui_sketch_tool(mut v,"brush-$i","Brush ${size.to_u64()} points",t,i==s.brush,false,BMsg {op:"sketch-brush",i},|mut v| {
+                let dot=v.style(ui.Style {corners:.Circle,bg:.Some(if i==s.brush {t.text} else {t.muted})})
+                v.rect("dot",ui.Box {w:.Fixed {pt:size},h:.Fixed {pt:size},style:dot})
+            })
+        }
+        v.spacer("space",.Fill,.Fixed {pt:1.0})
+        bui_sketch_tool(mut v,"undo","Undo stroke",t,false,s.strokes.is_empty(),BMsg {op:"sketch-undo"},|mut v| {
+            v.system_symbol("icon","arrow.uturn.backward",16.0,13.0,0,.Color {color:t.text})
+        })
+        bui_sketch_tool(mut v,"redo","Redo stroke",t,false,s.redo.is_empty(),BMsg {op:"sketch-redo"},|mut v| {
+            v.system_symbol("icon","arrow.uturn.forward",16.0,13.0,0,.Color {color:t.text})
+        })
+    })
+}
+
+priv fn bui_sketch_foot(b:Bui,mut v:ui.View<BMsg>) {
+    let s=b.sketch
+    let t=b.t
+    let pad=v.style(ui.Style.with_pad_xy(ui.Style {},16.0,0.0))
+    v.row("foot",ui.Box {h:.Fixed {pt:BUI_SKETCH_FOOT},align:.Center,gap:8.0,style:pad},|mut v| {
+        let words=if s.asking {"Discard this drawing?"} else if !s.issue.is_empty() {s.issue.clone()}
+            else if s.fresh {""} else {"The original image is kept."}
+        let ink=if s.asking {t.text} else if !s.issue.is_empty() {bui_alert(t)} else {t.muted}
+        let face=v.style(ui.Style {font:ui.Font.sized(13.0,0),color:.Some(ink)})
+        v.text_box("words",words,.Fill,.Hug,face)
+        if s.asking {
+            bui_button(mut v,"discard","Discard",BMsg {op:"sketch-discard"},t,false)
+            bui_button(mut v,"keep","Keep Drawing",BMsg {op:"sketch-keep"},t,true)
+        } else {
+            bui_button(mut v,"cancel","Cancel",BMsg {op:"sketch-cancel"},t,false)
+            bui_button(mut v,"save",if s.fresh {"Add to Note"} else {"Save Copy"},BMsg {op:"sketch-save"},t,true)
+        }
+    })
+}
+
+priv fn bui_sketch(b:Bui,mut v:ui.View<BMsg>) {
+    let ground=v.style(ui.Style {bg:.Some(b.t.bg)})
+    let size=bui_sketch_stage(b,ui.Size {w:v.width(),h:v.height()})
+    v.col("sketch",ui.Box {h:.Fill,style:ground},|mut v| {
+        let cmd=ui.Mods {cmd:true}
+        v.key(.Escape,ui.Mods {},BMsg {op:if b.sketch.asking {"sketch-keep"} else {"sketch-cancel"}})
+        v.key(.Enter,cmd,BMsg {op:"sketch-save"})
+        v.key(.Char {ch:115},cmd,BMsg {op:"sketch-save"})
+        v.key(.Char {ch:122},cmd,BMsg {op:"sketch-undo"})
+        v.key(.Char {ch:122},ui.Mods {cmd:true,shift:true},BMsg {op:"sketch-redo"})
+        v.key(.Char {ch:121},cmd,BMsg {op:"sketch-redo"})
+        bui_sketch_tools(b,mut v)
+        v.row("stage",ui.Box {h:.Fill,align:.Center,justify:.Center},|mut v| {
+            if b.sketch.open { bui_sketch_sheet(b,mut v,size) }
+        })
+        bui_sketch_foot(b,mut v)
+    })
+}

@@ -1,0 +1,581 @@
+namespace scratch
+
+// Tools, History and Activity panels. Results are worked out when a message
+// arrives and kept in BTools, so drawing only reads. Notes are never written
+// here: changes are queued as the parent's own messages.
+
+const BT_PAGE:u64 = 300              // Rows drawn at a time.
+const BT_LINE:u64 = 400              // Bytes of one line that are drawn.
+const BT_BOLD:u8 = 1
+const BT_MONO:u8 = 4
+
+priv struct BtSpan { text:str, hit:bool = false }
+/// kind: 0 plain, 1 removed, 2 added, 3 skipped lines
+priv struct BtLine { kind:u8 = 0, a:u64 = 0, b:u64 = 0, spans:Vec<BtSpan> = [], mark:bool = false }
+priv struct BtTool { id:str, label:str, group:str }
+
+priv struct BTools {
+    tool:str = ""
+    at:u64 = 0                       // Block being read.
+    source:str = ""                  // Its text when the results were made.
+    lang:str = ""
+    picking:bool = false
+    page:u64 = 0
+    trouble:str = ""
+    said:str = ""                    // What the last action did.
+    query:str = ""                   // Search within the current tool.
+    json:BtJson = BtJson {}
+    table:BtTable = BtTable {}
+    convert:BtConvert = BtConvert {}
+    math:BtMath = BtMath {}
+    regex:BtRegex = BtRegex {}
+    compare:BtCompare = BtCompare {}
+    sql:BtSql = BtSql {}
+    lens:BtLens = BtLens {}
+    history:BtHistory = BtHistory {}
+    activity:BtActivity = BtActivity {}
+}
+
+priv fn bt_tools()->Vec<BtTool> {
+    [
+        BtTool {id:"json",label:"JSON",group:"Inspect"},
+        BtTool {id:"table",label:"Table",group:"Inspect"},
+        BtTool {id:"log",label:"Log",group:"Inspect"},
+        BtTool {id:"url",label:"URL",group:"Inspect"},
+        BtTool {id:"colors",label:"Colors",group:"Inspect"},
+        BtTool {id:"dates",label:"Dates",group:"Inspect"},
+        BtTool {id:"bytes",label:"Bytes",group:"Inspect"},
+        BtTool {id:"convert",label:"Format & convert",group:"Work"},
+        BtTool {id:"math",label:"Math",group:"Work"},
+        BtTool {id:"sql",label:"Query",group:"Work"},
+        BtTool {id:"regex",label:"Regex",group:"Work"},
+        BtTool {id:"compare",label:"Compare",group:"Work"},
+    ]
+}
+priv fn bt_tool_for(lang:str,last:str)->str {
+    match lang {
+        "JSON" => "json"
+        "CSV" => "table"
+        "Math" => "math"
+        _ => if last.is_empty() { "convert" } else { last.clone() }
+    }
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn bt_msg(op:str,i:u64)->BMsg { BMsg {op:op.clone(),i} }
+priv fn bt_say(op:str,text:str)->BMsg { BMsg {op:op.clone(),text:text.clone()} }
+/// A text field changed. `name` says which.
+priv fn bt_set(name:str,i:u64,move text:str)->BMsg { BMsg {op:"tools-set",i,value:name.clone(),text:move text} }
+
+/// The panel is opening. b.panel already names it.
+priv fn bui_tools_begin(mut b:Bui) needs { std.sys.Fs,Mac } {
+    b.tools.picking=false
+    b.tools.said=""
+    if b.panel=="history" { bt_history_load(mut b,0); return }
+    if b.panel=="activity" { bt_activity_load(mut b); return }
+    b.tools.at=b.active
+    b.tools.query=""
+    let lang=if b.active<b.s.doc.blocks.len() { b.s.doc.blocks[b.active].lang.clone() } else { "" }
+    b.tools.tool=bt_tool_for(lang,b.tools.tool)
+    b.tools.convert=BtConvert {ops:bt_ops(read_recipes(b.base) ?? [])}
+    b.tools.compare=BtCompare {}
+    bt_load(mut b)
+}
+
+priv fn bui_tools_on(mut b:Bui,move m:BMsg) needs { std.sys.Fs,Mac } {
+    if m.op=="tools-back" {
+        // A whole-document change closes the panel. Return to the same block.
+        b.panel="tools"
+        b.tools.at=m.i
+        bt_load(mut b)
+        b.pending.push(bt_msg("block",m.i))
+        return
+    }
+    if m.op!="tools-refresh" && m.op!="tools-history-refresh" { b.tools.said="" }
+    if m.op.starts_with("tools-history") { bt_history_on(mut b,m); return }
+    if m.op.starts_with("tools-activity") { bt_activity_on(mut b,m); return }
+    // Never act on results made from text that has since changed.
+    if m.op!="tools-refresh" && m.op!="tools-tool" && m.op!="tools-block" && bt_stale(b) {
+        bt_load(mut b)
+        b.tools.said="The block changed, so this was refreshed"
+        return
+    }
+    match m.op {
+        "tools-refresh" => bt_load(mut b)
+        "tools-tool" => { b.tools.tool=m.text.clone(); b.tools.query=""; b.tools.picking=false; bt_load(mut b) }
+        "tools-block" => { b.tools.at=m.i; b.tools.query=""; b.tools.picking=false; bt_load(mut b) }
+        "tools-pick" => b.tools.picking=!b.tools.picking
+        "tools-page" => b.tools.page=m.i
+        "tools-copy" => bt_copy(mut b,m.text)
+        "tools-use" => {
+            let (text,lang)=bt_output(b)
+            match m.text {
+                "copy" => bt_copy(mut b,text)
+                "insert" => bt_insert(mut b,text,lang)
+                _ => bt_apply(mut b,text,lang)
+            }
+        }
+        "tools-set" => bt_typed(mut b,m)
+        _ => {
+            if m.op.starts_with("tools-json") { bt_json_on(mut b,m) }
+            else if m.op.starts_with("tools-table") { bt_table_on(mut b,m) }
+            else if m.op.starts_with("tools-convert") { bt_convert_on(mut b,m) }
+            else if m.op.starts_with("tools-math") { bt_math_on(mut b,m) }
+            else if m.op.starts_with("tools-regex") { bt_regex_on(mut b,m) }
+            else if m.op.starts_with("tools-compare") { bt_compare_on(mut b,m) }
+            else if m.op.starts_with("tools-sql") { bt_sql_on(mut b,m) }
+            else { bt_lens_on(mut b,m) }
+        }
+    }
+}
+
+priv fn bt_stale(b:Bui)->bool {
+    if b.tools.at>=b.s.doc.blocks.len() { return true }
+    let block=b.s.doc.blocks[b.tools.at]
+    block.lang!=b.tools.lang || (block.lang!="Image" && block.text!=b.tools.source)
+}
+
+/// Read the block again and redo the current tool's work.
+priv fn bt_load(mut b:Bui) needs { Mac } {
+    let count=b.s.doc.blocks.len()
+    if b.tools.at>=count { b.tools.at=if count==0 { 0 } else { count-1 } }
+    b.tools.page=0
+    b.tools.trouble=""
+    if count==0 { b.tools.source=""; b.tools.lang=""; return }
+    let lang=b.s.doc.blocks[b.tools.at].lang.clone()
+    b.tools.source=if lang=="Image" { "" } else { b.s.doc.blocks[b.tools.at].text.clone() }
+    b.tools.lang=move lang
+    match b.tools.tool {
+        "json" => bt_json_load(mut b)
+        "table" => bt_table_load(mut b)
+        "convert" => bt_convert_load(mut b)
+        "math" => bt_math_load(mut b)
+        "regex" => bt_regex_load(mut b)
+        "compare" => bt_compare_load(mut b)
+        "sql" => bt_sql_load(mut b)
+        _ => bt_lens_load(mut b)
+    }
+}
+
+priv fn bt_typed(mut b:Bui,m:BMsg) needs { Mac } {
+    if m.value=="query" {
+        b.tools.query=m.text.clone()
+        b.tools.page=0
+        match b.tools.tool {
+            "json" => bt_json_show(mut b)
+            "table" => bt_table_show(mut b)
+            "log" => bt_log_show(mut b)
+            _ => {}
+        }
+        return
+    }
+    if m.value=="convert-filter" { b.tools.convert.filter=m.text.clone() }
+    else if m.value.starts_with("table") { bt_table_typed(mut b,m) }
+    else if m.value.starts_with("math") { bt_math_typed(mut b,m) }
+    else if m.value.starts_with("regex") { bt_regex_typed(mut b,m) }
+    else if m.value.starts_with("sql") { bt_sql_typed(mut b,m) }
+    else { bt_lens_typed(mut b,m) }
+}
+
+priv fn bt_copy(mut b:Bui,text:str) needs { Mac } {
+    if pg_clipboard_copy(text) { b.tools.said="Copied" }
+    else { b.pending.push(bt_say("error","Could not copy to the clipboard.")) }
+}
+/// What the current tool made, and the language it is in.
+priv fn bt_output(b:Bui)->(str,str) {
+    match b.tools.tool {
+        "json" => (b.tools.json.made.clone(),"JSON")
+        "table" => (ic_serialize(b.tools.table.data),"CSV")
+        "convert" => (b.tools.convert.output.clone() ?? "",b.tools.convert.lang.clone())
+        "math" => (b.tools.math.answer.clone(),"Text")
+        "regex" => (b.tools.regex.result.result_text.clone(),"")
+        "compare" => (pg_diff_unified_text(b.tools.compare.diff),"Diff")
+        "sql" => (bt_sql_csv(b.tools.sql.result),"CSV")
+        "url" => (lens_url_build(b.tools.lens.url),"Text")
+        _ => ("","")
+    }
+}
+/// Replacing drops pictures placed in the text, so those blocks are left alone.
+priv fn bt_can_replace(b:Bui)->bool {
+    if b.tools.at>=b.s.doc.blocks.len() { return false }
+    let block=b.s.doc.blocks[b.tools.at]
+    block.lang!="Image" && !(block.images is .Some(list) && !list.is_empty())
+}
+priv fn bt_apply(mut b:Bui,text:str,lang:str) {
+    if !bt_can_replace(b) { b.pending.push(bt_say("error","This block holds images. Add the result as a new block instead.")); return }
+    let at=b.tools.at
+    if !lang.is_empty() && lang!=b.tools.lang {
+        // Text and language together, so a single undo takes back both.
+        let next=b.s.doc.clone()
+        next.blocks[at].text=text.clone()
+        next.blocks[at].lang=lang.clone()
+        next.blocks[at].preview=.None
+        if !bt_restore(mut b,next) { return }
+        b.pending.push(bt_msg("tools-back",at))
+    } else if text!=b.tools.source {
+        b.pending.push(BMsg {op:"replace",i:at,text:text.clone()})
+        b.pending.push(bt_msg("tools-refresh",0))
+    }
+    b.tools.said="Replaced block ${at+1}. Undo brings it back"
+}
+/// Queue a whole document. False means it was refused and the reason shown.
+priv fn bt_restore(mut b:Bui,next:Document)->bool {
+    let text=std.bytes.Bytes.into_str(encode_document(next)) ?? ""
+    let why=""
+    if text.is_empty() || !valid(next) { why="This can’t be put back into the note" }
+    // Past this size the note's history is emptied instead of added to.
+    else if blocks_size(b.s.doc.blocks)+blocks_size(next.blocks)+4096>HISTORY_MAX_BYTES { why="Too large to undo, so nothing was changed" }
+    if !why.is_empty() { b.tools.said=move why; return false }
+    b.pending.push(BMsg {op:"restore-doc",text})
+    true
+}
+priv fn bt_insert(mut b:Bui,text:str,lang:str) {
+    let at=std.num.min(b.tools.at+1,b.s.doc.blocks.len())
+    b.pending.push(BMsg {op:"add",i:at,text:if lang.is_empty() { "Text" } else { lang.clone() },value:text.clone()})
+    b.pending.push(bt_msg("tools-refresh",0))
+    b.tools.said="Added as block ${at+1}"
+}
+
+// ---- Text ----------------------------------------------------------------
+
+/// One line, safe to draw.
+priv fn bt_line(text:str)->str {
+    let end=text.find("\n") ?? text.len()
+    let cut=text.floor_char_boundary(std.num.min(end,BT_LINE))
+    let out=text[0..cut].clone().replace("\t","    ").replace("\r","")
+    if cut<end { out.push("…") }
+    out
+}
+priv fn bt_count(n:u64)->str {
+    let raw="$n"
+    let out=""
+    for i in 0..raw.len() {
+        if i>0 && (raw.len()-i)%3==0 { out.push(",") }
+        out.push(raw[i..i+1])
+    }
+    out
+}
+priv fn bt_plural(n:u64,one:str,many:str)->str { "${bt_count(n)} ${if n==1 { one } else { many }}" }
+/// Changed parts of a comparison, with a gap between distant ones.
+priv fn bt_diff_lines(diff:PgDiff)->Vec<BtLine> {
+    let out:Vec<BtLine> = []
+    for k in 0..diff.ranges.len() {
+        let r=diff.ranges[k]
+        if k>0 || r.old_start>1 || r.new_start>1 {
+            out.push(BtLine {kind:3,spans:[BtSpan {text:"Line ${std.num.max(1u64,r.new_start)}"}]})
+        }
+        for j in r.start..r.end {
+            let op=diff.ops[j]
+            let line=BtLine {kind:op.kind,a:op.old_no,b:op.new_no}
+            let hot=op.hi_end>op.hi_start && op.hi_end<=op.text.len() && op.text.len()<=BT_LINE
+                && op.text.is_char_boundary(op.hi_start) && op.text.is_char_boundary(op.hi_end)
+                && !(op.hi_start==0 && op.hi_end==op.text.len())
+            if hot {
+                if op.hi_start>0 { line.spans.push(BtSpan {text:op.text[0..op.hi_start].clone().replace("\t","    ")}) }
+                line.spans.push(BtSpan {text:op.text[op.hi_start..op.hi_end].clone().replace("\t","    "),hit:true})
+                if op.hi_end<op.text.len() { line.spans.push(BtSpan {text:op.text[op.hi_end..].clone().replace("\t","    ")}) }
+            } else { line.spans.push(BtSpan {text:bt_line(op.text)}) }
+            out.push(move line)
+        }
+    }
+    move out
+}
+/// Whole notes are compared as text with a marker before each block. Show the
+/// marker as the block's language.
+priv fn bt_note_lines(move lines:Vec<BtLine>)->Vec<BtLine> {
+    for line in mut lines {
+        if line.kind==3 || line.spans.is_empty() || !line.spans[0].text.starts_with("∞∞∞") { continue }
+        let label=""
+        for k in 0..line.spans.len() { label.push(line.spans[k].text.clone()) }
+        line.spans=[BtSpan {text:label.replace("∞∞∞","")}]
+        line.mark=true
+    }
+    move lines
+}
+priv fn bt_change_text(added:u64,removed:u64)->str {
+    if removed==0 { return "${bt_plural(added,"line","lines")} added" }
+    if added==0 { return "${bt_plural(removed,"line","lines")} removed" }
+    "${bt_plural(added,"line","lines")} added, ${bt_count(removed)} removed"
+}
+priv fn bt_plain_lines(text:str)->Vec<BtLine> {
+    let out:Vec<BtLine> = []
+    let n=0u64
+    for line in std.text.lines(text) {
+        n+=1
+        out.push(BtLine {b:n,spans:[BtSpan {text:bt_line(line)}]})
+    }
+    move out
+}
+
+// ---- Colour --------------------------------------------------------------
+
+priv fn bt_night(t:ui.Theme)->bool { t.bg.r+t.bg.g+t.bg.b<1.0 }
+priv fn bt_good(t:ui.Theme)->ui.Color { ui.Color.from_rgb(if bt_night(t) { 0x7fd1a0u32 } else { 0x1c7a45u32 },1.0) }
+priv fn bt_bad(t:ui.Theme)->ui.Color { ui.Color.from_rgb(if bt_night(t) { 0xf0a29au32 } else { 0xb3372cu32 },1.0) }
+priv fn bt_warn(t:ui.Theme)->ui.Color { ui.Color.from_rgb(if bt_night(t) { 0xe6c07bu32 } else { 0x8a5a00u32 },1.0) }
+
+/// Text mixed into the page. Alpha blends in linear light, which would make the
+/// same step much stronger on a dark theme.
+priv fn bt_tone(t:ui.Theme,amount:f32)->ui.Color { ui.Color.mix_srgb(t.bg,t.text,amount) }
+
+// ---- Pieces --------------------------------------------------------------
+
+priv fn bt_text(mut v:ui.View<BMsg>,key:str,text:str,w:ui.Sizing,h:f32,size:f32,face:u8,color:ui.Color) {
+    let st=v.style(ui.Style {font:ui.Font.sized(size,face),color:.Some(color)})
+    v.text_box(key,text,w,.Fixed {pt:h},st)
+}
+priv fn bt_rule(mut v:ui.View<BMsg>,key:str,tall:bool,t:ui.Theme) {
+    let st=v.style(ui.Style {bg:.Some(t.border)})
+    v.rect(key,ui.Box {w:if tall { .Fixed {pt:1.0} } else { .Fill },h:if tall { .Fill } else { .Fixed {pt:1.0} },style:st})
+    v.decorative()
+}
+/// A quiet button. `on` marks the chosen one of a set.
+priv fn bt_chip(mut v:ui.View<BMsg>,key:str,label:str,on:bool,move msg:BMsg,t:ui.Theme) {
+    let st=v.style(ui.Style {
+        font:ui.Font.sized(12.0,0u8),pad:ui.Insets.xy(10.0,6.0),radius:7.0
+        bg:.Some(if on { bt_tone(t,0.09) } else { ui.Color.clear() })
+        hover_bg:.Some(bt_tone(t,if on { 0.12 } else { 0.06 }))
+        color:.Some(if on { t.text } else { t.muted }),hover_color:.Some(t.text)
+    })
+    v.button_box(key,label,.Hug,.Fixed {pt:28.0},st,move msg)
+    if on { v.describe(ui.SELECTED,"") }
+}
+/// A two-line row in a list.
+priv fn bt_item(mut v:ui.View<BMsg>,key:str,title:str,detail:str,on:bool,move msg:BMsg,t:ui.Theme) {
+    let st=v.style(ui.Style {
+        pad:ui.Insets.xy(10.0,if detail.is_empty() { 5.0 } else { 7.0 }),radius:8.0,clip_children:true
+        bg:.Some(if on { bt_tone(t,0.09) } else { ui.Color.clear() })
+        hover_bg:.Some(bt_tone(t,if on { 0.11 } else { 0.05 }))
+    })
+    v.col(key,ui.Box {w:.Fill,h:.Hug,gap:1.0,style:st}) { mut v =>
+        bt_text(mut v,"title",title,.Fill,18.0,13.0,0,if on { t.text } else { t.text.with_alpha(0.86) })
+        if !detail.is_empty() { bt_text(mut v,"detail",detail,.Fill,16.0,11.5,0,t.muted) }
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },title)
+}
+priv fn bt_field(mut v:ui.View<BMsg>,key:str,label:str,value:str,name:str,i:u64,w:ui.Sizing,mono:bool,t:ui.Theme) {
+    let id=v.scope_id().child(key)
+    let st=v.style(ui.Style {
+        font:ui.Font.sized(if mono { 12.5 } else { 13.0 },if mono { BT_MONO } else { 0u8 }),pad:ui.Insets.xy(10.0,6.0),radius:8.0,focus_for:id
+        bg:.Some(t.surface),color:.Some(if value.is_empty() { t.subtle } else { t.text }),border_w:1.0,border:.Some(t.border)
+    })
+    v.field(key,label,value,ui.FieldSpec {w,h:.Fixed {pt:32.0},style:st},|move text| bt_set(name,i,move text))
+}
+/// Centred words where a result would be.
+priv fn bt_empty(mut v:ui.View<BMsg>,title:str,detail:str,t:ui.Theme) {
+    v.col("empty",ui.Box {w:.Fill,h:.Fill,gap:4.0,align:.Center,justify:.Center,pad:ui.Insets.all(24.0)}) { mut v =>
+        let a=v.style(ui.Style {font:ui.Font.aligned(13.0,BT_BOLD,.Center),color:.Some(t.text)})
+        v.text_box("title",title,.Fill,.Hug,a)
+        if !detail.is_empty() {
+            let s=v.style(ui.Style {font:ui.Font.aligned(12.5,0u8,.Center),color:.Some(t.muted)})
+            v.text_box("detail",detail,.Fill,.Hug,s)
+        }
+    }
+}
+/// Rows to draw for a page, kept inside the list.
+priv fn bt_window(total:u64,page:u64)->(u64,u64) {
+    let last=if total==0 { 0 } else { (total-1)/BT_PAGE }
+    let from=std.num.min(page,last)*BT_PAGE
+    (from,std.num.min(total,from+BT_PAGE))
+}
+priv fn bt_pager(mut v:ui.View<BMsg>,total:u64,page:u64,t:ui.Theme) {
+    if total<=BT_PAGE { return }
+    let (from,to)=bt_window(total,page)
+    let at=from/BT_PAGE
+    v.row("pager",ui.Box {w:.Fill,h:.Fixed {pt:36.0},gap:4.0,align:.Center,pad:ui.Insets.xy(12.0,0.0)}) { mut v =>
+        bt_text(mut v,"place","${bt_count(from+1)}–${bt_count(to)} of ${bt_count(total)}",.Fill,18.0,12.0,0,t.muted)
+        if at>0 { bt_chip(mut v,"back","Previous",false,bt_msg("tools-page",at-1),t) }
+        if to<total { bt_chip(mut v,"next","Next",false,bt_msg("tools-page",at+1),t) }
+    }
+}
+/// Numbered lines, tinted where they were added or removed.
+priv fn bt_lines(mut v:ui.View<BMsg>,key:str,lines:Vec<BtLine>,page:u64,compare:bool,t:ui.Theme) {
+    let (from,to)=bt_window(lines.len(),page)
+    let good=bt_good(t)
+    let bad=bt_bad(t)
+    v.col(key,ui.Box.fill()) { mut v =>
+        v.scroll("rows-$from",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(0.0,8.0)}) { mut v =>
+            for i in from..to {
+                let line=lines[i]
+                if line.kind==3 {
+                    v.row_ix(i,ui.Box {w:.Fill,h:.Fixed {pt:28.0},align:.Center,pad:ui.Insets.xy(16.0,0.0)}) { mut v =>
+                        bt_text(mut v,"gap",line.spans[0].text,.Fill,16.0,11.5,0,t.subtle)
+                    }
+                    continue
+                }
+                let ink=if line.kind==1 { bad } else if line.kind==2 { good } else { t.text }
+                let base=if line.kind==0 { t.bg } else { ui.Color.mix_srgb(t.bg,ink,0.11) }
+                let st=v.style(ui.Style {clip_children:true,bg:.Some(if line.kind==0 { ui.Color.clear() } else { base })})
+                v.row_ix(i,ui.Box {w:.Fill,h:.Fixed {pt:20.0},align:.Center,pad:ui.Insets.xy(12.0,0.0),style:st}) { mut v =>
+                    let count=v.style(ui.Style {font:ui.Font.aligned(11.0,BT_MONO,.Right),color:.Some(t.subtle)})
+                    if compare { v.text_box("a",if line.a==0 { "" } else { "${line.a}" },.Fixed {pt:34.0},.Fixed {pt:18.0},count) }
+                    v.text_box("b",if line.b==0 { "" } else { "${line.b}" },.Fixed {pt:34.0},.Fixed {pt:18.0},count)
+                    // The sign carries the meaning when the tint does not.
+                    let sign=v.style(ui.Style {font:ui.Font.aligned(12.0,BT_MONO,.Center),color:.Some(ink)})
+                    v.text_box("sign",if line.kind==1 { "−" } else if line.kind==2 { "+" } else { "" },.Fixed {pt:24.0},.Fixed {pt:18.0},sign)
+                    if line.mark {
+                        let label=v.style(ui.Style {font:ui.Font.sized(11.5,BT_BOLD),color:.Some(t.muted)})
+                        v.text("mark",line.spans[0].text,label)
+                    }
+                    let face=v.style(ui.Style {font:ui.Font.sized(12.0,BT_MONO),color:.Some(t.text)})
+                    if !line.mark && line.spans.len()==1 && !line.spans[0].hit { v.text_box("text",line.spans[0].text,.Fill,.Fixed {pt:18.0},face) }
+                    let hot=v.style(ui.Style {radius:3.0,bg:.Some(ui.Color.mix_srgb(base,if line.kind==0 { bt_warn(t) } else { ink },0.26))})
+                    let cold=v.style(ui.Style {})
+                    for k in 0..(if line.mark || (line.spans.len()==1 && !line.spans[0].hit) { 0 } else { line.spans.len() }) {
+                        let span=line.spans[k]
+                        v.row_ix(k,ui.Box {w:.Hug,h:.Fixed {pt:18.0},align:.Center,style:if span.hit { hot } else { cold }}) { mut v => v.text("text",span.text,face) }
+                    }
+                }
+            }
+        }
+        bt_pager(mut v,lines.len(),page,t)
+    }
+}
+
+// ---- Panels --------------------------------------------------------------
+
+priv fn bui_tools(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let root=v.style(ui.Style {bg:.Some(t.bg),clip_children:true})
+    v.col("bui-tools",ui.Box {w:.Fill,h:.Fill,style:root}) { mut v =>
+        match b.panel {
+            "history" => bt_history(b,mut v)
+            "activity" => bt_activity(b,mut v)
+            _ => bt_panel(b,mut v)
+        }
+    }
+}
+/// Title on the left, the panel's own actions and Done on the right.
+priv fn bt_head(mut v:ui.View<BMsg>,title:str,detail:str,said:str,t:ui.Theme,actions:|mut ui.View<BMsg>| -> ()) {
+    v.row("head",ui.Box {w:.Fill,h:.Fixed {pt:56.0},gap:6.0,align:.Center,pad:ui.Insets {left:20.0,top:0.0,right:14.0,bottom:0.0}}) { mut v =>
+        v.col("name",ui.Box {w:.Fill,h:.Hug,gap:1.0}) { mut v =>
+            bt_text(mut v,"title",title,.Fill,20.0,15.0,BT_BOLD,t.text)
+            // What just happened takes the place of the detail, so nothing moves.
+            if !said.is_empty() { bt_text(mut v,"said",said,.Fill,16.0,12.0,0,t.text) }
+            else if !detail.is_empty() { bt_text(mut v,"detail",detail,.Fill,16.0,12.0,0,t.muted) }
+        }
+        actions(mut v)
+        bui_button(mut v,"done","Done",bt_say("panel",""),t,false)
+    }
+    bt_rule(mut v,"head-rule",false,t)
+}
+/// A list beside its detail, or above it when there isn't the width.
+priv fn bt_split(b:Bui,mut v:ui.View<BMsg>,which:str,stack:bool,w:f32) {
+    if stack {
+        v.col("split",ui.Box.fill()) { mut v =>
+            v.col("list",ui.Box {w:.Fill,h:.Fixed {pt:176.0}}) { mut v => bt_split_list(b,mut v,which) }
+            bt_rule(mut v,"list-rule",false,b.t)
+            v.col("detail",ui.Box.fill()) { mut v => bt_split_detail(b,mut v,which) }
+        }
+    } else {
+        v.row("split",ui.Box.fill()) { mut v =>
+            v.col("list",ui.Box {w:.Fixed {pt:w},h:.Fill}) { mut v => bt_split_list(b,mut v,which) }
+            bt_rule(mut v,"list-rule",true,b.t)
+            v.col("detail",ui.Box.fill()) { mut v => bt_split_detail(b,mut v,which) }
+        }
+    }
+}
+priv fn bt_split_list(b:Bui,mut v:ui.View<BMsg>,which:str) {
+    match which {
+        "history" => bt_history_list(b,mut v)
+        "activity" => bt_activity_list(b,mut v)
+        "convert" => bt_convert_list(b,mut v)
+        "colors" => bt_colors_list(b,mut v)
+        _ => bt_dates_list(b,mut v)
+    }
+}
+priv fn bt_split_detail(b:Bui,mut v:ui.View<BMsg>,which:str) {
+    match which {
+        "history" => bt_history_detail(b,mut v)
+        "activity" => bt_activity_detail(b,mut v)
+        "convert" => bt_convert_detail(b,mut v)
+        "colors" => bt_colors_detail(b,mut v)
+        _ => bt_dates_detail(b,mut v)
+    }
+}
+priv fn bt_side(b:Bui)->f32 { if b.width<900.0 { 200.0 } else { 264.0 } }
+priv fn bt_block_name(doc:Document,i:u64)->str {
+    if i>=doc.blocks.len() { return "No block" }
+    "${i+1}. ${revision_block_title(doc.blocks[i])}"
+}
+
+priv fn bt_panel(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    bt_head(mut v,"Tools",b.name,b.tools.said,t) { mut v => }
+    v.row("body",ui.Box.fill()) { mut v =>
+        let narrow=b.width<760.0
+        v.scroll("nav",ui.Box {w:.Fixed {pt:if narrow { 148.0 } else { 188.0 }},h:.Fill,gap:1.0,pad:ui.Insets.xy(8.0,10.0)}) { mut v =>
+            let tools=bt_tools()
+            for i in 0..tools.len() {
+                let tool=tools[i]
+                if i==0 || tools[i-1].group!=tool.group {
+                    v.row("head-${tool.group}",ui.Box {w:.Fill,h:.Fixed {pt:if i==0 { 22.0 } else { 34.0 }},align:.End,pad:ui.Insets {left:10.0,top:0.0,right:0.0,bottom:3.0}}) { mut v =>
+                        bt_text(mut v,"label",tool.group,.Fill,16.0,11.5,0,t.subtle)
+                    }
+                }
+                bt_item(mut v,tool.id,tool.label,"",tool.id==b.tools.tool,bt_say("tools-tool",tool.id),t)
+            }
+        }
+        bt_rule(mut v,"nav-rule",true,t)
+        v.col("work",ui.Box.fill()) { mut v =>
+            bt_source(b,mut v)
+            bt_rule(mut v,"source-rule",false,t)
+            if b.tools.picking { bt_blocks(b,mut v) }
+            else if bt_stale(b) {
+                v.col("stale",ui.Box {w:.Fill,h:.Fill,gap:10.0,align:.Center,justify:.Center}) { mut v =>
+                    let st=v.style(ui.Style {font:ui.Font.aligned(13.0,0u8,.Center),color:.Some(t.muted)})
+                    v.text_box("text","This block changed.",.Fill,.Hug,st)
+                    bui_button(mut v,"refresh","Refresh",bt_msg("tools-refresh",0),t,true)
+                }
+            }
+            else if b.tools.lang=="Image" { bt_empty(mut v,"Images have no text to work with","Choose another block above.",t) }
+            else {
+                match b.tools.tool {
+                    "json" => bt_json(b,mut v)
+                    "table" => bt_table(b,mut v)
+                    "convert" => bt_convert(b,mut v)
+                    "math" => bt_math(b,mut v)
+                    "regex" => bt_regex(b,mut v)
+                    "compare" => bt_compare(b,mut v)
+                    "sql" => bt_sql(b,mut v)
+                    _ => bt_lens(b,mut v)
+                }
+            }
+        }
+    }
+}
+/// Which block the tool reads.
+priv fn bt_source(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let count=b.s.doc.blocks.len()
+    let at=b.tools.at
+    v.row("source",ui.Box {w:.Fill,h:.Fixed {pt:44.0},gap:2.0,align:.Center,pad:ui.Insets.xy(10.0,0.0)}) { mut v =>
+        let st=v.style(ui.Style {
+            font:ui.Font.sized(13.0,0u8),pad:ui.Insets.xy(8.0,0.0),radius:7.0,color:.Some(t.text)
+            bg:.Some(ui.Color.clear()),hover_bg:.Some(bt_tone(t,0.06))
+        })
+        v.button_box("block",bt_block_name(b.s.doc,at),.Fill,.Fixed {pt:28.0},st,bt_msg("tools-pick",0))
+        v.describe(if b.tools.picking { ui.EXPANDED } else { 0u8 },"Choose a block")
+        if at>0 { bt_chip(mut v,"up","Previous",false,bt_msg("tools-block",at-1),t) }
+        if at+1<count { bt_chip(mut v,"down","Next",false,bt_msg("tools-block",at+1),t) }
+    }
+}
+priv fn bt_blocks(b:Bui,mut v:ui.View<BMsg>) {
+    v.scroll("blocks",ui.Box {w:.Fill,h:.Fill,gap:1.0,pad:ui.Insets.xy(10.0,8.0)}) { mut v =>
+        for i in 0..std.num.min(b.s.doc.blocks.len(),1000u64) {
+            bt_item(mut v,"block-$i",bt_block_name(b.s.doc,i),"",i==b.tools.at,bt_msg("tools-block",i),b.t)
+        }
+    }
+}
+/// The strip of controls above a tool's result.
+priv fn bt_bar(mut v:ui.View<BMsg>,key:str,body:|mut ui.View<BMsg>| -> ()) {
+    v.row(key,ui.Box {w:.Fill,h:.Fixed {pt:48.0},gap:6.0,align:.Center,pad:ui.Insets.xy(16.0,0.0)}) { mut v => body(mut v) }
+}
+/// Buttons that put a result to use.
+priv fn bt_results(b:Bui,mut v:ui.View<BMsg>,replace:bool) {
+    bui_button(mut v,"copy","Copy",bt_say("tools-use","copy"),b.t,false)
+    bui_button(mut v,"insert","Add below",bt_say("tools-use","insert"),b.t,false)
+    if replace && bt_can_replace(b) { bui_button(mut v,"replace","Replace",bt_say("tools-use","replace"),b.t,true) }
+}

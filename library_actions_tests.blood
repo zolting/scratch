@@ -1,0 +1,439 @@
+namespace scratch
+
+priv fn la_note(text: str) -> Document {
+    Document { blocks: [Block { lang: "Text", text: text.clone() }] }
+}
+
+priv fn la_read_doc(path: str) -> Document needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    std.json.decode(raw) ?? blank()
+}
+
+test "library archive copies Scratchpad, clears it and keeps undo" {
+    provide { std.sys.MemFs } {
+        let original = Document { blocks: [
+            Block { lang: "Markdown", text: "# Archive me\nCafé 🍐" },
+            Block { lang: "Math", text: "1 + 1" },
+            Block { lang: "Image", text: "image-1.png" },
+        ] }
+        std.sys.write_text("pad.json", std.json.encode(original))?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        // A pre-existing edit in Scratchpad history survives the archive clear.
+        record_edit(mut s.history, 0, original.blocks[0].text, "# Edited")
+        s.doc.blocks[0].text = "# Edited"
+        s.dirty = true
+        assert save(mut s).ok
+        assert library_archive_document("pad.json", mut s, "archive/Archived Scratch (2026-12-22)") == ""
+        assert buffer_names("pad.json") == ["Scratchpad", "archive/Archived Scratch (2026-12-22)"]
+        let archived = la_read_doc("pad.json.buffers/archive/Archived Scratch (2026-12-22).json")
+        assert valid(archived)
+        assert archived.blocks.len() == 3
+        assert archived.blocks[0].lang == "Markdown"
+        assert archived.blocks[0].text == "# Edited"
+        assert archived.blocks[1].text == "1 + 1"
+        assert archived.blocks[2].lang == "Image"
+        assert archived.blocks[2].text == "image-1.png"
+        let scratch = la_read_doc("pad.json")
+        assert valid(scratch)
+        assert scratch.blocks.len() == 1
+        assert scratch.blocks[0].lang == "Text"
+        assert scratch.blocks[0].text == ""
+        assert s.doc.blocks.len() == 1
+        assert s.doc.blocks[0].text == ""
+        assert !s.dirty
+        assert s.history.undo.len() == 2
+        assert undo_change(mut s.history, mut s.doc, false) is .Some(0)
+        assert s.doc.blocks.len() == 3
+        assert s.doc.blocks[0].text == "# Edited"
+        assert s.doc.blocks[2].lang == "Image"
+        assert undo_change(mut s.history, mut s.doc, false) is .Some(0)
+        assert s.doc.blocks.len() == 3
+        assert s.doc.blocks[0].text == original.blocks[0].text
+    }
+}
+
+test "library archive refuses overwrite, bad names and failed saves" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", std.json.encode(la_note("scratch")))?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        assert create_buffer("pad.json", "Taken", la_note("keep")) == ""
+        let taken_before = std.sys.Fs.read_text("pad.json.buffers/Taken.json")?
+        let overwrite = library_archive_document("pad.json", mut s, "Taken")
+        assert overwrite != ""
+        assert std.sys.Fs.read_text("pad.json.buffers/Taken.json")? == taken_before
+        assert std.sys.Fs.read_text("pad.json")? == std.json.encode(la_note("scratch"))
+        assert s.doc.blocks[0].text == "scratch"
+        assert s.history.undo.is_empty()
+        for bad in ["Scratchpad", "scratchpad", "Scratchpad/X", "", ".", "..", "../Evil", "A/../B", "A//B", "bad\nname", "/Abs", "trail."] {
+            let error = library_archive_document("pad.json", mut s, bad)
+            assert error != ""
+        }
+        assert buffer_names("pad.json") == ["Scratchpad", "Taken"]
+        let case_collision = library_archive_document("pad.json", mut s, "taken")
+        assert case_collision != ""
+        assert !std.sys.Fs.exists("pad.json.buffers/taken.json")?
+        assert std.sys.Fs.read_text("pad.json")? == std.json.encode(la_note("scratch"))
+
+        let blocked = Session { path: "pad.json", doc: la_note("keep me"), loaded: true, dirty: true }
+        std.sys.Fs.remove("pad.json")?
+        std.sys.Fs.make_dir_all("pad.json")?
+        let save_error = library_archive_document("pad.json", mut blocked, "ShouldNotExist")
+        assert save_error != ""
+        assert blocked.doc.blocks[0].text == "keep me"
+        assert blocked.dirty
+        assert blocked.history.undo.is_empty()
+        assert !std.sys.Fs.exists("pad.json.buffers/ShouldNotExist.json")?
+    }
+}
+
+test "library archive reverts Scratchpad when clearing cannot be saved" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", std.json.encode(la_note("keep scratch")))?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        // Keep the loaded document while making the scratch path unwritable.
+        s.watching = false
+        std.sys.Fs.remove("pad.json")?
+        std.sys.Fs.make_dir_all("pad.json")?
+        let error = library_archive_document("pad.json", mut s, "Archive/Copy")
+        assert error.starts_with("Archived the content")
+        assert s.doc.blocks[0].text == "keep scratch"
+        assert !s.dirty
+        assert s.history.undo.is_empty()
+        let archived = la_read_doc("pad.json.buffers/Archive/Copy.json")
+        assert archived.blocks[0].text == "keep scratch"
+    }
+}
+
+test "library archive refuses a stale clean Scratchpad after an external change" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", std.json.encode(la_note("original")))?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        std.sys.Fs.write_atomic("pad.json", std.json.encode(la_note("external")))?
+        assert disk_changed(s)
+        let error = library_archive_document("pad.json", mut s, "Archive/Stale")
+        assert error != ""
+        assert !std.sys.Fs.exists("pad.json.buffers/Archive/Stale.json")?
+        assert std.sys.Fs.read_text("pad.json")? == std.json.encode(la_note("external"))
+        assert s.doc.blocks[0].text == "original"
+    }
+}
+
+test "library folders create safely and delete only when empty" {
+    provide { std.sys.MemFs } {
+        assert library_create_folder("pad.json", "Projects/2026") == ""
+        let p1 = std.sys.Fs.lstat("pad.json.buffers/Projects")?
+        assert p1.kind is .Dir
+        let p2 = std.sys.Fs.lstat("pad.json.buffers/Projects/2026")?
+        assert p2.kind is .Dir
+        for bad in ["Projects/2026", "projects/2026", "PROJECTS", "", ".", "..", "A//B", "A/../B", "../Out", "/tmp/x", "bad\nname", "bad\\name", ".hidden", "x/.hidden", "Scratchpad", "folder.", "folder "] {
+            let error = library_create_folder("pad.json", bad)
+            assert error != ""
+        }
+        assert create_buffer("pad.json", "Projects/2026/Note", la_note("x")) == ""
+        assert library_delete_folder("pad.json", "Projects/2026") != ""
+        assert buffer_names("pad.json").contains("Projects/2026/Note")
+        assert library_move_to_recovery("pad.json", "Projects/2026/Note") == ""
+        assert library_delete_folder("pad.json", "Projects/2026") == ""
+        assert !std.sys.Fs.exists("pad.json.buffers/Projects/2026")?
+        let still = std.sys.Fs.lstat("pad.json.buffers/Projects")?
+        assert still.kind is .Dir
+        assert library_delete_folder("pad.json", "Projects") == ""
+        assert !std.sys.Fs.exists("pad.json.buffers/Projects")?
+        assert library_delete_folder("pad.json", "Missing") != ""
+        assert library_delete_folder("pad.json", "") != ""
+        assert library_delete_folder("pad.json", ".") != ""
+        assert library_delete_folder("pad.json", "..") != ""
+    }
+}
+
+test "library recovery restores bytes, refuses overwrite and protects Scratchpad" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", std.json.encode(la_note("home")))?
+        let doc = Document { blocks: [
+            Block { lang: "JSON", text: "{\"a\":1}" },
+            Block { lang: "Text", text: "Café" },
+        ] }
+        assert create_buffer("pad.json", "Work/Notes", doc) == ""
+        let original = std.sys.Fs.read_text("pad.json.buffers/Work/Notes.json")?
+        assert library_move_to_recovery("pad.json", "Work/Notes") == ""
+        assert !std.sys.Fs.exists("pad.json.buffers/Work/Notes.json")?
+        assert buffer_names("pad.json") == ["Scratchpad"]
+        let entries = library_trash_entries("pad.json")
+        assert entries.len() == 1
+        assert entries[0].name == "Work/Notes"
+        assert library_delete_folder("pad.json", "Work") == ""
+
+        // Existing destination is never overwritten.
+        assert create_buffer("pad.json", "Work/Notes", la_note("new")) == ""
+        let occupied = library_restore_entry("pad.json", entries[0].id)
+        assert occupied != ""
+        let kept = la_read_doc("pad.json.buffers/Work/Notes.json")
+        assert kept.blocks[0].text == "new"
+        assert library_trash_entries("pad.json").len() == 1
+
+        // Newer deletions sort first; an older entry still restores to its original name.
+        assert library_move_to_recovery("pad.json", "Work/Notes") == ""
+        let all = library_trash_entries("pad.json")
+        assert all.len() == 2
+        assert all[0].id > all[1].id
+        assert library_restore_entry("pad.json", entries[0].id) == ""
+        assert std.sys.Fs.read_text("pad.json.buffers/Work/Notes.json")? == original
+        assert buffer_names("pad.json") == ["Scratchpad", "Work/Notes"]
+        let left = library_trash_entries("pad.json")
+        assert left.len() == 1
+        assert left[0].name == "Work/Notes"
+
+        // Scratchpad and unsafe names are protected.
+        assert library_move_to_recovery("pad.json", "Scratchpad") != ""
+        assert std.sys.Fs.read_text("pad.json")? == std.json.encode(la_note("home"))
+        for bad in ["", ".", "..", "../Pad", "A/../B", "bad\nname", "/Abs", "A//B"] {
+            assert library_move_to_recovery("pad.json", bad) != ""
+        }
+        // Malformed entries without usable metadata/data are ignored.
+        std.sys.Fs.make_dir_all("pad.json.trash/entry-99")?
+        std.sys.write_text("pad.json.trash/entry-99/meta.json", "not json")?
+        assert library_trash_entries("pad.json").len() == 1
+    }
+}
+
+test "library actions refuse symlink traversal and special files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.write_text("outside/Secret.json", std.json.encode(la_note("secret")))?
+        std.sys.Fs.make_dir_all("pad.json.buffers")?
+        std.sys.Fs.symlink("../outside", "pad.json.buffers/link")?
+
+        assert library_create_folder("pad.json", "link/New") != ""
+        assert !std.sys.Fs.exists("outside/New")?
+        assert library_move_to_recovery("pad.json", "link/Secret") != ""
+        assert std.sys.Fs.exists("outside/Secret.json")?
+        assert library_trash_entries("pad.json").is_empty()
+        assert library_delete_folder("pad.json", "link") != ""
+
+        std.sys.Fs.make_dir_all("pad.json.buffers/Work")?
+        std.sys.Fs.symlink("../outside", "pad.json.buffers/Work/link")?
+        assert library_delete_folder("pad.json", "Work/link") != ""
+        assert std.sys.Fs.exists("outside")?
+        std.sys.Fs.make_dir_all("pad.json.trash/entry-1")?
+        std.sys.write_text("pad.json.trash/entry-1/meta.json", "{\"name\":\"Work/link/Out\"}")?
+        std.sys.write_text("pad.json.trash/entry-1/data.json", "{\"blocks\":[]}")?
+        let entries = library_trash_entries("pad.json")
+        assert entries.len() == 1
+        assert entries[0].name == "Work/link/Out"
+        assert library_restore_entry("pad.json", 1) != ""
+        assert !std.sys.Fs.exists("outside/Out.json")?
+
+        std.sys.Fs.symlink("../outside/Secret.json", "pad.json.buffers/Evil.json")?
+        assert library_move_to_recovery("pad.json", "Evil") != ""
+        assert std.sys.Fs.exists("outside/Secret.json")?
+
+        std.sys.write_text("p2.json", std.json.encode(la_note("home")))?
+        std.sys.Fs.make_dir_all("p2.json.buffers")?
+        std.sys.write_text("p2.json.buffers/Risky.json", std.json.encode(la_note("risky")))?
+        std.sys.Fs.symlink("../outside", "p2.json.trash")?
+        assert library_move_to_recovery("p2.json", "Risky") != ""
+        assert !std.sys.Fs.exists("outside/entry-1")?
+        assert std.sys.Fs.exists("p2.json.buffers/Risky.json")?
+        assert library_trash_entries("p2.json").is_empty()
+
+        std.sys.write_text("p3.json", std.json.encode(la_note("scratch")))?
+        let s3 = Session { path: "p3.json", doc: blank() }
+        assert load(mut s3).ok
+        std.sys.Fs.make_dir_all("p3.json.buffers")?
+        std.sys.Fs.symlink("../outside", "p3.json.buffers/link")?
+        assert library_destination_problem("p3.json", "link/Evil") != ""
+        assert library_archive_document("p3.json", mut s3, "link/Evil") != ""
+        assert !std.sys.Fs.exists("outside/Evil.json")?
+        assert s3.doc.blocks[0].text == "scratch"
+    }
+}
+
+test "library actions work on isolated host temporary storage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scratch-library-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = "${tmp.path()}/pad.json"
+        let outside = "${tmp.path()}/outside"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/Secret.json", std.json.encode(la_note("secret")))?
+        std.sys.Fs.make_dir_all("${base}.buffers")?
+        std.sys.Fs.symlink(outside, "${base}.buffers/link")?
+        assert library_create_folder(base, "link/New") != ""
+        assert !std.sys.Fs.exists("$outside/New")?
+        assert library_move_to_recovery(base, "link/Secret") != ""
+        assert !std.sys.Fs.exists("$outside/entry-1")?
+        assert library_create_folder(base, "Good") == ""
+        assert create_buffer(base, "Good/Note", la_note("real")) == ""
+        let original = std.sys.Fs.read_text("${base}.buffers/Good/Note.json")?
+        assert library_move_to_recovery(base, "Good/Note") == ""
+        assert !std.sys.Fs.exists("${base}.buffers/Good/Note.json")?
+        let entries = library_trash_entries(base)
+        assert entries.len() == 1
+        assert entries[0].name == "Good/Note"
+        assert library_restore_entry(base, entries[0].id) == ""
+        assert std.sys.Fs.read_text("${base}.buffers/Good/Note.json")? == original
+        assert library_delete_folder(base, "Good") != ""
+        assert library_move_to_recovery(base, "Good/Note") == ""
+        assert library_delete_folder(base, "Good") == ""
+        assert !std.sys.Fs.exists("${base}.buffers/Good")?
+    }
+}
+
+test "library archive picks existing root archive folder and formats date" {
+    provide { std.sys.MemFs } {
+        assert library_archive_folder("pad.json") == "archive"
+        std.sys.Fs.make_dir_all("pad.json.buffers/Archive")?
+        assert library_archive_folder("pad.json") == "Archive"
+        std.sys.Fs.symlink("../outside", "pad.json.buffers/archive")?
+        // The symlink is ignored; the real Archive directory is still chosen.
+        assert library_archive_folder("pad.json") == "Archive"
+    }
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let date = library_archive_date()
+        assert date.len() == 10
+        assert date.byte(4) == 45 && date.byte(7) == 45
+    }
+}
+
+test "library delete and restore preserve tabs and other undo history" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        std.sys.write_text("pad.json", std.json.encode(la_note("scratch")))?
+        assert create_buffer("pad.json", "Work", la_note("work")) == ""
+        assert create_buffer("pad.json", "Other", la_note("other")) == ""
+        d.name = "Scratchpad"
+        reload_buffers(mut d)
+        let s = Session { path: "pad.json", doc: blank(), loaded: false }
+        assert load(mut s).ok
+        reset_views(mut d, s.doc, 0, 0)
+        record_edit(mut s.history, 0, "scratch", "scratch2")
+        s.doc.blocks[0].text = "scratch2"
+        s.dirty = true
+        assert flush(mut d, mut s)
+        assert switch_to(mut d, mut s, "Work")
+        assert d.tabs.len() == 2
+        record_edit(mut s.history, 0, "work", "work2")
+        s.doc.blocks[0].text = "work2"
+        s.dirty = true
+        assert flush(mut d, mut s)
+        let error = perform_delete_buffer(mut d, mut s)
+        assert error == ""
+        assert d.name == "Scratchpad"
+        assert d.tabs.len() == 1
+        assert d.tabs[0].name == "Scratchpad"
+        assert s.path == "pad.json"
+        assert s.doc.blocks[0].text == "scratch2"
+        assert s.history.undo.len() == 1
+        assert !std.sys.Fs.exists("pad.json.buffers/Work.json")?
+        let entries = library_trash_entries("pad.json")
+        assert entries.len() == 1
+        assert entries[0].name == "Work"
+        let restore_error = perform_restore_buffer(mut d, mut s, entries[0].id)
+        assert restore_error == ""
+        assert d.name == "Work"
+        assert s.doc.blocks[0].text == "work2"
+        assert d.tabs.len() == 2
+        assert switch_to(mut d, mut s, "Scratchpad")
+        assert s.doc.blocks[0].text == "scratch2"
+        assert s.history.undo.len() == 1
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "library delete and restore preserve unsaved work when saving fails" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        std.sys.write_text("pad.json", std.json.encode(la_note("scratch")))?
+        assert create_buffer("pad.json", "Work", la_note("work")) == ""
+        assert create_buffer("pad.json", "Other", la_note("other")) == ""
+        d.name = "Scratchpad"
+        reload_buffers(mut d)
+        let s = Session { path: "pad.json", doc: blank(), loaded: false }
+        assert load(mut s).ok
+        reset_views(mut d, s.doc, 0, 0)
+        assert perform_delete_buffer(mut d, mut s) != ""
+        assert d.name == "Scratchpad"
+        assert library_trash_entries("pad.json").is_empty()
+        assert switch_to(mut d, mut s, "Work")
+        s.doc.blocks[0].text = "unsaved"
+        s.dirty = true
+        // Make a write fail without a disk-conflict prompt: a directory stands
+        // where the session will save, and watching is off so this is treated
+        // as an ordinary save failure rather than an external edit.
+        s.watching = false
+        s.path = "blocked.json"
+        std.sys.Fs.make_dir_all("blocked.json")?
+        let delete_error = perform_delete_buffer(mut d, mut s)
+        assert delete_error != ""
+        assert d.name == "Work"
+        assert s.doc.blocks[0].text == "unsaved"
+        assert s.dirty
+        assert d.tabs.len() == 2
+        assert library_trash_entries("pad.json").is_empty()
+        assert std.sys.Fs.exists("pad.json.buffers/Work.json")?
+
+        assert library_move_to_recovery("pad.json", "Other") == ""
+        let entries = library_trash_entries("pad.json")
+        assert entries.len() == 1
+        let restore_result = perform_restore_buffer(mut d, mut s, entries[0].id)
+        assert restore_result.starts_with("Restored ")
+        assert d.name == "Work"
+        assert s.doc.blocks[0].text == "unsaved"
+        assert s.dirty
+        assert std.sys.Fs.exists("pad.json.buffers/Other.json")?
+        assert library_trash_entries("pad.json").is_empty()
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "library archive from another tab keeps open tabs and their undo" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        std.sys.write_text("pad.json", std.json.encode(la_note("scratch")))?
+        assert create_buffer("pad.json", "Work", la_note("work")) == ""
+        d.name = "Scratchpad"
+        reload_buffers(mut d)
+        let s = Session { path: "pad.json", doc: blank(), loaded: false }
+        assert load(mut s).ok
+        reset_views(mut d, s.doc, 0, 0)
+        assert switch_to(mut d, mut s, "Work")
+        assert d.tabs.len() == 2
+        record_edit(mut s.history, 0, "work", "work2")
+        s.doc.blocks[0].text = "work2"
+        s.dirty = true
+        assert flush(mut d, mut s)
+        let error = perform_archive_scratch(mut d, mut s, "archive/Old Scratch")
+        assert error == ""
+        assert d.name == "Scratchpad"
+        assert d.tabs.len() == 2
+        assert s.doc.blocks[0].text == ""
+        assert s.history.undo.len() >= 1
+        let archived = la_read_doc("pad.json.buffers/archive/Old Scratch.json")
+        assert archived.blocks[0].text == "scratch"
+        assert switch_to(mut d, mut s, "Work")
+        assert s.doc.blocks[0].text == "work2"
+        assert s.history.undo.len() == 1
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

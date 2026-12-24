@@ -1,0 +1,1589 @@
+namespace scratch
+
+// Composable blocks: unique block names (Block.alias), JSON/Math references,
+// Markdown value references, bounded cycle detection and chart series.
+// This file contains pure helpers plus the display refresh used by the UI.
+
+pub const LINKED_TAG_NAME: u64 = 1040
+pub const LINKED_TAG_PREVIEW: u64 = 1041
+pub const LINKED_TAG_PLOT: u64 = 1042
+pub const LINKED_TAG_DEPENDENCIES: u64 = 1043
+
+const LINKED_MAX_NAME_BYTES: u64 = 64
+const LINKED_MAX_REF_DEPTH: u64 = 32
+const LINKED_MAX_REFS: u64 = 512
+const LINKED_MAX_BUDGET: u64 = 4096
+const LINKED_MAX_VALUES: u64 = 1024
+const LINKED_MAX_JSON_BYTES: u64 = 262144
+const LINKED_MAX_JSON_NODES: u64 = 50000
+const LINKED_MAX_JSON_DEPTH: u64 = 64
+const LINKED_MAX_PATH_DEPTH: u64 = 16
+const LINKED_MAX_MARKDOWN_REFS: u64 = 512
+const LINKED_MAX_RENDER_BYTES: u64 = 524288
+const LINKED_MAX_CHART_POINTS: u64 = 512
+const LINKED_MAX_SERIES: u64 = 8
+const LINKED_CHART_TEXT_POINTS: u64 = 32
+const LINKED_PREVIEW_BYTES: u64 = 4096
+
+priv struct LinkedError {
+    message: str
+}
+
+priv struct LinkedBudget {
+    steps: u64 = 0
+    nodes: u64 = 0
+}
+
+priv enum JVal {
+    Null
+    Bool { value: bool }
+    Num { value: f64 }
+    Str { value: str }
+    Arr { items: Vec<JVal> }
+    Obj { keys: Vec<str>, values: Vec<JVal> }
+}
+
+priv struct LinkedRef {
+    name: str
+    segs: Vec<str>
+    end: u64
+}
+
+priv struct LinkedSeries {
+    pub label: str
+    pub values: Vec<f64>
+}
+
+priv fn linked_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn linked_is_ident_part(b: u8) -> bool {
+    linked_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn linked_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn linked_utf8_step(src: str, i: u64) -> u64 {
+    let b = src.byte(i)
+    if b < 0x80 { 1 }
+    else if b < 0xE0 { 2 }
+    else if b < 0xF0 { 3 }
+    else { 4 }
+}
+
+priv fn linked_copy_char(mut out: str, src: str, i: u64) -> u64 {
+    let step = linked_utf8_step(src, i)
+    let stop = std.num.min(src.len(), i + step)
+    if stop <= i { return src.len() }
+    if stop - i == 1 {
+        let b = src.byte(i)
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push(src[i..stop])
+        }
+    } else {
+        out.push(src[i..stop])
+    }
+    stop
+}
+
+priv fn linked_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// Normalize a user-supplied block name. Returns "" when it cannot be used.
+priv fn linked_sanitize_alias(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let start = if trimmed.byte(0) == '@' { 1 } else { 0 }
+    let out = ""
+    let i = start
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 128 { return "" }
+        if linked_is_ident_part(b) {
+            std.text.push_byte(mut out, b)
+        } else if b == ' ' || b == '-' || b == '\t' {
+            std.text.push_byte(mut out, '_')
+        } else {
+            return ""
+        }
+        i += 1
+    }
+    if out.is_empty() || out.len() > LINKED_MAX_NAME_BYTES { return "" }
+    let first = out.byte(0)
+    if first >= '0' && first <= '9' {
+        let prefixed = "_"
+        prefixed.push(out)
+        return prefixed
+    }
+    out
+}
+
+priv fn linked_valid_alias(name: str) -> bool {
+    if name.is_empty() || name.len() > LINKED_MAX_NAME_BYTES { return false }
+    if !linked_is_ident_start(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !linked_is_ident_part(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Index of the block currently using `name`, skipping `ignore`.
+priv fn linked_alias_owner(doc: Document, name: str, ignore: u64) -> Option<u64> {
+    for i in 0..doc.blocks.len() {
+        if i == ignore { continue }
+        if doc.blocks[i].alias is .Some(other) && other == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn linked_block_by_alias(doc: Document, alias: str) -> Option<u64> {
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].alias is .Some(name) && name == alias {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Generate a free name based on `raw`, adding _2, _3, ... when needed.
+priv fn linked_unique_name(doc: Document, index: u64, raw: str) -> str {
+    let base = linked_sanitize_alias(raw)
+    if base.is_empty() { return "" }
+    if linked_alias_owner(doc, base, index).is_none() { return base }
+    loop (suffix: u64 = 2) {
+        if suffix > 10000 { break "" }
+        let candidate = "${base}_${suffix}"
+        if candidate.len() <= LINKED_MAX_NAME_BYTES {
+            if linked_alias_owner(doc, candidate, index).is_none() {
+                break candidate
+            }
+        }
+        continue(suffix + 1)
+    }
+}
+
+priv fn linked_block_name(doc: Document, index: u64) -> str {
+    if index >= doc.blocks.len() { return "block ?" }
+    if doc.blocks[index].alias is .Some(name) { return "@$name" }
+    "block ${index + 1}"
+}
+
+/// Set or clear one block's name. Names are unique across the document.
+priv fn linked_set_alias(mut doc: Document, index: u64, raw: str) -> Reply {
+    if index >= doc.blocks.len() { return reject("block index out of bounds") }
+    if raw.trim().is_empty() {
+        doc.blocks[index].alias = .None
+        return Reply { ok: true, error: "", index: index }
+    }
+    let name = linked_sanitize_alias(raw)
+    if name.is_empty() {
+        return reject("invalid name: use letters, digits and _ (max 64 bytes)")
+    }
+    if !linked_valid_alias(name) {
+        return reject("invalid name: use letters, digits and _ (max 64 bytes)")
+    }
+    if linked_alias_owner(doc, name, index) is .Some(other) {
+        return reject("name @$name is already used by block ${other + 1}")
+    }
+    doc.blocks[index].alias = .Some(name)
+    Reply { ok: true, error: "", index: index }
+}
+
+/// Suggested unique name for an unnamed block.
+priv fn linked_suggest_name(doc: Document, index: u64) -> str {
+    linked_unique_name(doc, index, "block${index + 1}")
+}
+
+// ---- JSON data references ------------------------------------------------
+
+priv fn linked_from_json(v: std.json.Value, depth: u64, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
+    budget.nodes += 1
+    if budget.nodes > LINKED_MAX_JSON_NODES {
+        fail LinkedError { message: "JSON data is too large" }
+    }
+    if depth > LINKED_MAX_JSON_DEPTH {
+        fail LinkedError { message: "JSON data is nested too deeply" }
+    }
+    match v {
+        .Null => JVal.Null,
+        .Bool { value } => JVal.Bool { value: value },
+        .Number { value } => {
+            let number = std.num.parse_f64(value.text) catch {
+                std.Malformed { .. } => fail LinkedError { message: "invalid JSON number" },
+            }
+            if !std.f64.is_finite(number) {
+                fail LinkedError { message: "JSON number is not finite" }
+            }
+            JVal.Num { value: number }
+        },
+        .Str { value } => JVal.Str { value: value.clone() },
+        .List { items } => {
+            if items.len() > LINKED_MAX_VALUES {
+                fail LinkedError { message: "JSON array is too large" }
+            }
+            let out: Vec<JVal> = []
+            for i in 0..items.len() {
+                out.push(linked_from_json(items[i].clone(), depth + 1, mut budget)?)
+            }
+            JVal.Arr { items: move out }
+        },
+        .Object { keys, values } => {
+            if keys.len() > LINKED_MAX_VALUES {
+                fail LinkedError { message: "JSON object has too many fields" }
+            }
+            let out_keys: Vec<str> = []
+            let out_values: Vec<JVal> = []
+            for i in 0..keys.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(linked_from_json(values[i].clone(), depth + 1, mut budget)?)
+            }
+            JVal.Obj { keys: move out_keys, values: move out_values }
+        },
+    }
+}
+
+priv fn linked_parse_json(text: str, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
+    if text.len() > LINKED_MAX_JSON_BYTES {
+        fail LinkedError { message: "JSON block exceeds 256 KiB" }
+    }
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail LinkedError { message: "invalid JSON" },
+    }
+    linked_from_json(value, 0, mut budget)?
+}
+
+priv fn linked_clone_jval(v: JVal) -> JVal {
+    match v {
+        .Null => JVal.Null,
+        .Bool { value } => JVal.Bool { value: value },
+        .Num { value } => JVal.Num { value: value },
+        .Str { value } => JVal.Str { value: value.clone() },
+        .Arr { items } => {
+            let out: Vec<JVal> = []
+            for item in items { out.push(linked_clone_jval(item)) }
+            JVal.Arr { items: move out }
+        },
+        .Obj { keys, values } => {
+            let out_keys: Vec<str> = []
+            let out_values: Vec<JVal> = []
+            for i in 0..keys.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(linked_clone_jval(values[i]))
+            }
+            JVal.Obj { keys: move out_keys, values: move out_values }
+        },
+    }
+}
+
+priv fn linked_extract_path(value: JVal, segs: Vec<str>, from: u64) -> JVal fails { LinkedError } {
+    if from >= segs.len() { return linked_clone_jval(value) }
+    if from >= LINKED_MAX_PATH_DEPTH {
+        fail LinkedError { message: "JSON reference path is too deep" }
+    }
+    let seg = segs[from].clone()
+    match value {
+        .Obj { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == seg {
+                    return linked_extract_path(linked_clone_jval(values[i]), segs, from + 1)?
+                }
+            }
+            fail LinkedError { message: "missing JSON field .$seg" }
+        },
+        .Arr { items } => {
+            if linked_all_digits(seg) {
+                let index = std.num.parse_u64(seg) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail LinkedError { message: "invalid JSON array index .$seg" },
+                }
+                if index >= items.len() {
+                    fail LinkedError { message: "JSON array index .$seg is out of bounds" }
+                }
+                return linked_extract_path(linked_clone_jval(items[index]), segs, from + 1)?
+            }
+            let out: Vec<JVal> = []
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let got = linked_extract_path(item, segs, from)?
+                match got {
+                    .Arr { items: inner } => {
+                        for j in 0..inner.len() {
+                            if out.len() >= LINKED_MAX_VALUES {
+                                fail LinkedError { message: "referenced JSON values exceed limit" }
+                            }
+                            out.push(linked_clone_jval(inner[j]))
+                        }
+                    },
+                    _ => {
+                        if out.len() >= LINKED_MAX_VALUES {
+                            fail LinkedError { message: "referenced JSON values exceed limit" }
+                        }
+                        out.push(got)
+                    },
+                }
+            }
+            JVal.Arr { items: move out }
+        },
+        _ => fail LinkedError { message: "cannot read .$seg from a non-object value" },
+    }
+}
+
+priv fn linked_ref_text(r: LinkedRef) -> str {
+    let out = "@"
+    out.push(r.name)
+    for i in 0..r.segs.len() {
+        out.push(".")
+        out.push(r.segs[i])
+    }
+    out
+}
+
+priv fn linked_parse_ref_from(src: str, at: u64) -> Option<LinkedRef> {
+    let n = src.len()
+    if at >= n || !linked_is_ident_start(src.byte(at)) { return .None }
+    let mut_end = at + 1
+    while mut_end < n && linked_is_ident_part(src.byte(mut_end)) { mut_end += 1 }
+    let name = src[at..mut_end].clone()
+    if name.len() > LINKED_MAX_NAME_BYTES { return .None }
+    let segs: Vec<str> = []
+    let i = mut_end
+    while i < n && src.byte(i) == '.' {
+        let start = i + 1
+        if start >= n || !linked_is_ident_part(src.byte(start)) { break }
+        let mut_end2 = start + 1
+        while mut_end2 < n && linked_is_ident_part(src.byte(mut_end2)) { mut_end2 += 1 }
+        segs.push(src[start..mut_end2].clone())
+        if segs.len() > LINKED_MAX_PATH_DEPTH { return .None }
+        i = mut_end2
+    }
+    .Some(LinkedRef { name: name, segs: move segs, end: i })
+}
+
+priv fn linked_parse_ref_at(src: str, at: u64) -> Option<LinkedRef> {
+    if at >= src.len() || src.byte(at) != '@' { return .None }
+    linked_parse_ref_from(src, at + 1)
+}
+
+priv fn linked_parse_pure_ref(inner: str) -> Option<LinkedRef> {
+    let text = inner.trim()
+    if text.is_empty() { return .None }
+    let start = if text.byte(0) == '@' { 1 } else { 0 }
+    if start >= text.len() { return .None }
+    let r = linked_parse_ref_from(text, start) ?? return .None
+    if r.end != text.len() { return .None }
+    .Some(r)
+}
+
+priv fn linked_num_literal(x: f64) -> str {
+    let shown: f64 = if x == 0.0 { 0.0 } else { x }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, shown)
+    if x < 0.0 {
+        let wrapped = "("
+        wrapped.push(out)
+        wrapped.push(")")
+        return wrapped
+    }
+    out
+}
+
+priv fn linked_format_number(x: f64) -> str {
+    if !std.f64.is_finite(x) { return "NaN" }
+    let literal = linked_num_literal(x)
+    let rendered = calculate(literal)
+    if rendered.starts_with("= ") { return rendered[2..].clone() }
+    literal
+}
+
+priv fn linked_val_to_literal(v: JVal, mut count: u64) -> str fails { LinkedError } {
+    match v {
+        .Num { value } => {
+            count += 1
+            if count > LINKED_MAX_VALUES {
+                fail LinkedError { message: "referenced array is too large" }
+            }
+            if !std.f64.is_finite(value) {
+                fail LinkedError { message: "referenced number is not finite" }
+            }
+            linked_num_literal(value)
+        },
+        .Arr { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(linked_val_to_literal(linked_clone_jval(items[i]), mut count)?)
+            }
+            out.push("]")
+            out
+        },
+        .Bool { value } => if value { "1" } else { "0" },
+        _ => fail LinkedError { message: "reference is not numeric" },
+    }
+}
+
+priv fn linked_jval_to_prose(v: JVal) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Num { value } => linked_format_number(value),
+        .Str { value } => value.clone(),
+        .Arr { .. } => {
+            let count: u64 = 0
+            let literal = try { linked_val_to_literal(linked_clone_jval(v), mut count)? } catch {
+                LinkedError { message } => return "[error: $message]",
+            }
+            let rendered = calculate(literal)
+            if rendered.starts_with("= ") { return rendered[2..].clone() }
+            literal
+        },
+        .Obj { keys, values } => {
+            let out = "{"
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(keys[i])
+                out.push(": ")
+                out.push(linked_jval_to_prose(linked_clone_jval(values[i])))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+// ---- Math references and bounded evaluation ------------------------------
+
+priv fn linked_cycle_label(doc: Document, path: Vec<u64>, target: u64) -> str {
+    let msg = "dependency cycle: "
+    let start: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        if !found && path[i] == target {
+            start = i
+            found = true
+        }
+    }
+    let first = true
+    for i in start..path.len() {
+        if !first { msg.push(" -> ") }
+        msg.push(linked_block_name(doc, path[i]))
+        first = false
+    }
+    if !first { msg.push(" -> ") }
+    msg.push(linked_block_name(doc, target))
+    msg
+}
+
+priv fn linked_eval_math_block_value(doc: Document, index: u64, segs: Vec<str>, rates: str, path: Vec<u64>, mut budget: LinkedBudget) -> f64 fails { LinkedError } {
+    if path.contains(index) {
+        fail LinkedError { message: linked_cycle_label(doc, path, index) }
+    }
+    if path.len() >= LINKED_MAX_REF_DEPTH {
+        fail LinkedError { message: "reference nesting exceeds ${LINKED_MAX_REF_DEPTH} blocks" }
+    }
+    if index >= doc.blocks.len() || doc.blocks[index].lang != "Math" {
+        fail LinkedError { message: "reference target is not a Math block" }
+    }
+    let extra: Option<str> = if segs.len() == 0 { .None }
+        else if segs.len() == 1 { .Some(segs[0].clone()) }
+        else { fail LinkedError { message: "Math value has no nested fields" } }
+    let block = doc.blocks[index]
+    if block.text.len() > 131072 {
+        fail LinkedError { message: "Expression sheet exceeds 128 KiB" }
+    }
+    let next = path.clone()
+    next.push(index)
+    let lines = std.text.lines(block.text)
+    let transformed: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = try { linked_transform_line(doc, lines[i], rates, next, mut budget)? } catch {
+            LinkedError { message } => fail LinkedError { message: "line ${i + 1}: $message" },
+        }
+        transformed.push(line)
+    }
+    let sheet = std.text.join(transformed, "\n")
+    if extra is .Some(name) {
+        sheet.push("\n")
+        sheet.push(name)
+    }
+    let rendered = calculate_with_rates(sheet, rates)
+    linked_numeric_result(rendered, linked_block_name(doc, index))?
+}
+
+priv fn linked_numeric_result(rendered: str, label: str) -> f64 fails { LinkedError } {
+    if !rendered.starts_with("= ") {
+        let message = if rendered.is_empty() { "$label has no result" } else { rendered.clone() }
+        fail LinkedError { message: message }
+    }
+    let body = rendered[2..].trim()
+    if body.is_empty() { fail LinkedError { message: "$label has no numeric result" } }
+    let parsed = std.num.parse_f64(body) catch {
+        std.Malformed { .. } => {
+            // A scalar reference cannot represent a dimension or currency.
+            // Reject the conversion instead of silently removing its unit.
+            fail LinkedError { message: "$label is not a plain number" }
+        },
+    }
+    if !std.f64.is_finite(parsed) {
+        fail LinkedError { message: "$label is not a finite number" }
+    }
+    parsed
+}
+
+priv fn linked_resolve_ref_value(doc: Document, r: LinkedRef, path: Vec<u64>, rates: str, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
+    let .Some(target) = linked_block_by_alias(doc, r.name) else {
+        fail LinkedError { message: "unknown reference ${linked_ref_text(r)}" }
+    }
+    if path.contains(target) {
+        fail LinkedError { message: linked_cycle_label(doc, path, target) }
+    }
+    let lang = doc.blocks[target].lang.clone()
+    if lang == "JSON" {
+        let local = LinkedBudget {}
+        let root = linked_parse_json(doc.blocks[target].text, mut local)?
+        return linked_extract_path(root, r.segs, 0)?
+    }
+    if lang == "Math" {
+        let value = linked_eval_math_block_value(doc, target, r.segs, rates, path, mut budget)?
+        return JVal.Num { value: value }
+    }
+    fail LinkedError { message: "${linked_ref_text(r)} is not a Math or JSON block" }
+}
+
+priv fn linked_math_text_needs(text: str) -> bool {
+    if text.contains("@") { return true }
+    if text.contains("avg") || text.contains("average") { return true }
+    false
+}
+
+priv fn linked_transform_line(doc: Document, line: str, rates: str, path: Vec<u64>, mut budget: LinkedBudget) -> str fails { LinkedError } {
+    if !linked_math_text_needs(line) { return line.clone() }
+    if line.len() > CALC_MAX_LINE_BYTES { return line.clone() }
+    let out = ""
+    let i: u64 = 0
+    let in_string = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_string {
+            if b == '\\' {
+                i = linked_copy_char(mut out, line, i)
+                if i < line.len() { i = linked_copy_char(mut out, line, i) }
+                continue
+            }
+            if b == '"' {
+                in_string = false
+                std.text.push_byte(mut out, b)
+                i += 1
+                continue
+            }
+            i = linked_copy_char(mut out, line, i)
+            continue
+        }
+        if b == '"' {
+            in_string = true
+            std.text.push_byte(mut out, b)
+            i += 1
+            continue
+        }
+        if b == '#' {
+            out.push(line[i..])
+            break
+        }
+        if b == '@' && i + 1 < line.len() && linked_is_ident_start(line.byte(i + 1)) {
+            let .Some(r) = linked_parse_ref_at(line, i) else {
+                std.text.push_byte(mut out, b)
+                i += 1
+                continue
+            }
+            budget.steps += 1
+            if budget.steps > LINKED_MAX_BUDGET {
+                fail LinkedError { message: "reference limit exceeded" }
+            }
+            let value = linked_resolve_ref_value(doc, r, path, rates, mut budget)?
+            let count: u64 = 0
+            let lit = linked_val_to_literal(value, mut count)?
+            if lit.len() > CALC_MAX_LINE_BYTES {
+                fail LinkedError { message: "referenced array expands beyond the line limit" }
+            }
+            out.push(lit)
+            i = r.end
+            continue
+        }
+        if linked_is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < line.len() && linked_is_ident_part(line.byte(i)) { i += 1 }
+            let word: view str = line[start..i]
+            if word == "avg" || word == "average" {
+                let j = i
+                while j < line.len() && (line.byte(j) == ' ' || line.byte(j) == '\t') { j += 1 }
+                if j < line.len() && line.byte(j) == '(' {
+                    out.push("mean")
+                    continue
+                }
+            }
+            out.push(word)
+            continue
+        }
+        i = linked_copy_char(mut out, line, i)
+    }
+    if out.len() > CALC_MAX_LINE_BYTES {
+        fail LinkedError { message: "referenced expression exceeds the line limit" }
+    }
+    out
+}
+
+/// Evaluate a Math block with @alias.field references. Returns one line result
+/// per input line, using the same formatting and variables as calculate_lines.
+priv fn linked_math_lines(doc: Document, index: u64, rates: str) -> Vec<str> {
+    if index >= doc.blocks.len() || doc.blocks[index].lang != "Math" {
+        return calc_one_byte_vec("Math block unavailable")
+    }
+    let text = doc.blocks[index].text
+    if !linked_math_text_needs(text) { return calculate_lines(text, rates) }
+    if text.len() > 131072 { return calc_one_byte_vec("Expression sheet exceeds 128 KiB") }
+    let lines = std.text.lines(text)
+    let transformed: Vec<str> = []
+    let errors: Vec<Option<str>> = []
+    let path: Vec<u64> = [index]
+    let budget = LinkedBudget {}
+    for i in 0..lines.len() {
+        let line = try { linked_transform_line(doc, lines[i], rates, path, mut budget)? } catch {
+            LinkedError { message } => {
+                transformed.push("")
+                let display = "line ${i + 1}: $message"
+                errors.push(.Some(display))
+                continue
+            },
+        }
+        transformed.push(line)
+        errors.push(.None)
+    }
+    let sheet = std.text.join(transformed, "\n")
+    let results = calculate_lines(sheet, rates)
+    if results.len() != lines.len() {
+        // Oversized-sheet style single error: preserve reference errors first.
+        for i in 0..errors.len() {
+            if errors[i] is .Some(msg) { return calc_one_byte_vec(msg) }
+        }
+        return results
+    }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if errors[i] is .Some(msg) {
+            out.push(msg.clone())
+        } else {
+            out.push(results[i].clone())
+        }
+    }
+    out
+}
+
+/// Final displayed result for a linked Math block.
+priv fn linked_math_result(doc: Document, index: u64, rates: str) -> str {
+    if index >= doc.blocks.len() || doc.blocks[index].lang != "Math" { return "" }
+    let text = doc.blocks[index].text
+    if !linked_math_text_needs(text) && rates.is_empty() && !text.contains("\n") {
+        return calculate(text)
+    }
+    let results = linked_math_lines(doc, index, rates)
+    let result = ""
+    for line in results {
+        if !line.is_empty() { result = line.clone() }
+    }
+    result
+}
+
+// ---- Named Math values and Markdown references ---------------------------
+
+priv fn linked_statement_assigns(statement: str, name: str) -> bool {
+    let text = statement.trim()
+    if text.is_empty() || !linked_is_ident_start(text.byte(0)) { return false }
+    let n = text.len()
+    let i: u64 = 1
+    while i < n && linked_is_ident_part(text.byte(i)) { i += 1 }
+    if text[0..i] != name { return false }
+    let j = i
+    while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t') { j += 1 }
+    if j >= n || text.byte(j) != '=' { return false }
+    if j + 1 < n && text.byte(j + 1) == '=' { return false }
+    true
+}
+
+priv fn linked_line_assigns(line: str, name: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let quote: u8 = 0
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        let b: u8 = if at_end { 0 } else { line.byte(i) }
+        if quote != 0 {
+            if !at_end && b == '\\' { i += 2; continue }
+            if at_end || b == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if !at_end && (b == '"' || b == '\'') {
+            quote = b
+            i += 1
+            continue
+        }
+        if !at_end && b == '(' { paren += 1 }
+        else if !at_end && b == ')' { if paren > 0 { paren -= 1 } }
+        else if !at_end && b == '[' { bracket += 1 }
+        else if !at_end && b == ']' { if bracket > 0 { bracket -= 1 } }
+        if at_end || (b == ';' && paren == 0 && bracket == 0) {
+            let part = line[start..i]
+            if linked_statement_assigns(part, name) { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Find the first Math block that assigns a named value `name`.
+priv fn linked_math_variable_block(doc: Document, name: str) -> Option<u64> {
+    if !linked_valid_alias(name) { return .None }
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].lang != "Math" { continue }
+        let text = doc.blocks[i].text
+        if text.len() > 262144 { continue }
+        let lines = text.split("\n")
+        for line in lines {
+            if linked_line_assigns(line, name) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn linked_resolve_markdown_ref(doc: Document, r: LinkedRef, owner: u64, rates: str, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
+    budget.steps += 1
+    if budget.steps > LINKED_MAX_BUDGET {
+        fail LinkedError { message: "reference limit exceeded" }
+    }
+    let path: Vec<u64> = [owner]
+    if linked_block_by_alias(doc, r.name) is .Some(target) {
+        if target == owner {
+            fail LinkedError { message: linked_cycle_label(doc, path, target) }
+        }
+        if target >= doc.blocks.len() { fail LinkedError { message: "reference target is unavailable" } }
+        let lang = doc.blocks[target].lang.clone()
+        if lang == "JSON" {
+            let local = LinkedBudget {}
+            let root = linked_parse_json(doc.blocks[target].text, mut local)?
+            return linked_extract_path(root, r.segs, 0)?
+        }
+        if lang == "Math" {
+            let value = linked_eval_math_block_value(doc, target, r.segs, rates, path, mut budget)?
+            return JVal.Num { value: value }
+        }
+        fail LinkedError { message: "${linked_ref_text(r)} is not a Math or JSON block" }
+    }
+    let .Some(target) = linked_math_variable_block(doc, r.name) else {
+        fail LinkedError { message: "unknown reference ${linked_ref_text(r)}" }
+    }
+    if !r.segs.is_empty() {
+        fail LinkedError { message: "named Math value ${r.name} has no field .${r.segs[0]}" }
+    }
+    let segs: Vec<str> = [r.name.clone()]
+    let value = linked_eval_math_block_value(doc, target, segs, rates, path, mut budget)?
+    JVal.Num { value: value }
+}
+
+priv fn linked_md_scan_fence(line: str) -> (u8, u64, bool) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    if i >= n { return (0u8, 0, false) }
+    let c = line.byte(i)
+    if c != '`' && c != '~' { return (0u8, 0, false) }
+    let start = i
+    while i < n && line.byte(i) == c { i += 1 }
+    let count = i - start
+    if count < 3 { return (0u8, 0, false) }
+    let j = i
+    while j < n && (line.byte(j) == ' ' || line.byte(j) == '\t' || line.byte(j) == '\r') { j += 1 }
+    (c, count, j == n)
+}
+
+priv fn linked_md_resolve_text(doc: Document, r: LinkedRef, owner: u64, rates: str, mut budget: LinkedBudget) -> str fails { LinkedError } {
+    let value = linked_resolve_markdown_ref(doc, r, owner, rates, mut budget)?
+    linked_jval_to_prose(value)
+}
+
+priv fn linked_markdown_needs(text: str) -> bool {
+    if text.contains("@") { return true }
+    if text.contains("{{") { return true }
+    false
+}
+
+priv fn linked_markdown_line(doc: Document, line: str, owner: u64, rates: str, mut budget: LinkedBudget, mut refs: u64, mut out: str) fails { LinkedError } {
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '`' {
+            let start = i
+            i += 1
+            while i < n && line.byte(i) == '`' { i += 1 }
+            let run = i - start
+            out.push(line[start..i])
+            // Copy inline code verbatim until a matching run of backticks.
+            while i < n {
+                if line.byte(i) == '`' {
+                    let j = i
+                    while j < n && line.byte(j) == '`' { j += 1 }
+                    if j - i == run {
+                        out.push(line[i..j])
+                        i = j
+                        break
+                    }
+                }
+                i = linked_copy_char(mut out, line, i)
+            }
+            continue
+        }
+        if b == '{' && i + 1 < n && line.byte(i + 1) == '{' {
+            let close = line.find_from("}}", i + 2) catch {
+                std.NotFound { .. } => n,
+            }
+            if close < n {
+                let inner = line[i + 2..close]
+                if !inner.trim().is_empty() {
+                    if linked_parse_pure_ref(inner) is .Some(r) {
+                        refs += 1
+                        if refs > LINKED_MAX_MARKDOWN_REFS {
+                            fail LinkedError { message: "too many Markdown references" }
+                        }
+                        let value = try { linked_md_resolve_text(doc, r, owner, rates, mut budget)? } catch {
+                            LinkedError { message } => "[error: $message]",
+                        }
+                        out.push(value)
+                        if out.len() > LINKED_MAX_RENDER_BYTES {
+                            fail LinkedError { message: "linked Markdown preview is too large" }
+                        }
+                        i = close + 2
+                        continue
+                    }
+                }
+                out.push(line[i..close + 2])
+                i = close + 2
+                continue
+            }
+        }
+        if b == '@' && (i == 0 || (!linked_is_ident_part(line.byte(i - 1)) && line.byte(i - 1) != '@')) {
+            if linked_parse_ref_at(line, i) is .Some(r) {
+                refs += 1
+                if refs > LINKED_MAX_MARKDOWN_REFS {
+                    fail LinkedError { message: "too many Markdown references" }
+                }
+                let resolved = try { linked_md_resolve_text(doc, r, owner, rates, mut budget)? } catch {
+                    LinkedError { message } => {
+                        if message.starts_with("unknown reference") {
+                            out.push("@")
+                            i += 1
+                            continue
+                        }
+                        "[error: $message]"
+                    },
+                }
+                out.push(resolved)
+                if out.len() > LINKED_MAX_RENDER_BYTES {
+                    fail LinkedError { message: "linked Markdown preview is too large" }
+                }
+                i = r.end
+                continue
+            }
+        }
+        i = linked_copy_char(mut out, line, i)
+    }
+}
+
+/// Substitute @name, {{name}} and {{@name.field}} references in Markdown.
+priv fn linked_markdown_render_with_rates(doc: Document, index: u64, rates: str) -> str {
+    if index >= doc.blocks.len() { return "" }
+    let text = doc.blocks[index].text
+    if !linked_markdown_needs(text) { return text.clone() }
+    let out = ""
+    let budget = LinkedBudget {}
+    let refs: u64 = 0
+    let fence_char: u8 = 0
+    let fence_count: u64 = 0
+    let i: u64 = 0
+    let failed = false
+    while i <= text.len() {
+        if i == text.len() && text.len() != 0 && text.byte(text.len() - 1) == '\n' { break }
+        let nl = text.find_from("\n", i) catch {
+            std.NotFound { .. } => text.len(),
+        }
+        let line = text[i..nl]
+        let (fchar, fcount, closed) = linked_md_scan_fence(line)
+        if fence_char != 0 {
+            out.push(line)
+            if fchar == fence_char && fcount >= fence_count && closed {
+                fence_char = 0
+                fence_count = 0
+            }
+        } else if fchar != 0 {
+            out.push(line)
+            fence_char = fchar
+            fence_count = fcount
+        } else {
+            let line_out = ""
+            try {
+                linked_markdown_line(doc, line, index, rates, mut budget, mut refs, mut line_out)?
+            } catch {
+                LinkedError { message } => {
+                    // Leave the line intact after a limit failure, but show the reason once.
+                    line_out = ""
+                    line_out.push("[error: $message] ")
+                    line_out.push(line)
+                    failed = true
+                },
+            }
+            out.push(line_out)
+            if out.len() > LINKED_MAX_RENDER_BYTES {
+                if nl < text.len() { out.push(text[nl..]) }
+                break
+            }
+        }
+        if nl >= text.len() {
+            break
+        }
+        out.push("\n")
+        i = nl + 1
+        if failed && out.len() > LINKED_MAX_RENDER_BYTES { break }
+    }
+    out
+}
+
+priv fn linked_markdown_render(doc: Document, index: u64) -> str {
+    linked_markdown_render_with_rates(doc, index, "")
+}
+
+// ---- Dependency inspection and reports -----------------------------------
+
+priv fn linked_references(doc: Document, index: u64) -> Vec<str> {
+    let refs: Vec<str> = []
+    if index >= doc.blocks.len() { return refs }
+    let block = doc.blocks[index]
+    if block.lang == "Math" {
+        let text = block.text
+        let lines = text.split("\n")
+        for line in lines {
+            let i: u64 = 0
+            let in_string = false
+            while i < line.len() {
+                let b = line.byte(i)
+                if in_string {
+                    if b == '\\' { i += 2; continue }
+                    if b == '"' { in_string = false }
+                    i += 1
+                    continue
+                }
+                if b == '"' { in_string = true; i += 1; continue }
+                if b == '#' { break }
+                if b == '@' && i + 1 < line.len() && linked_is_ident_start(line.byte(i + 1)) {
+                    if linked_parse_ref_at(line, i) is .Some(r) {
+                        let text_ref = linked_ref_text(r)
+                        if !refs.contains(text_ref.clone()) { refs.push(text_ref) }
+                        i = r.end
+                        continue
+                    }
+                }
+                i += 1
+            }
+        }
+        return refs
+    }
+    if block.lang == "Markdown" {
+        let text = block.text
+        let fence_char: u8 = 0
+        let fence_count: u64 = 0
+        let lines = text.split("\n")
+        for line in lines {
+            let (fchar, fcount, closed) = linked_md_scan_fence(line)
+            if fence_char != 0 {
+                if fchar == fence_char && fcount >= fence_count && closed {
+                    fence_char = 0
+                    fence_count = 0
+                }
+                continue
+            }
+            if fchar != 0 {
+                fence_char = fchar
+                fence_count = fcount
+                continue
+            }
+            let i: u64 = 0
+            let n = line.len()
+            while i < n {
+                if line.byte(i) == '`' {
+                    let start = i
+                    i += 1
+                    while i < n && line.byte(i) == '`' { i += 1 }
+                    let run = i - start
+                    while i < n {
+                        if line.byte(i) == '`' {
+                            let j = i
+                            while j < n && line.byte(j) == '`' { j += 1 }
+                            if j - i == run { i = j; break }
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                if line.byte(i) == '{' && i + 1 < n && line.byte(i + 1) == '{' {
+                    let close = line.find_from("}}", i + 2) catch {
+                        std.NotFound { .. } => n,
+                    }
+                    if close < n {
+                        let inner = line[i + 2..close]
+                        if linked_parse_pure_ref(inner) is .Some(r) {
+                            let text_ref = linked_ref_text(r)
+                            if !refs.contains(text_ref.clone()) { refs.push(text_ref) }
+                        }
+                        i = close + 2
+                        continue
+                    }
+                }
+                if line.byte(i) == '@' && (i == 0 || (!linked_is_ident_part(line.byte(i - 1)) && line.byte(i - 1) != '@')) {
+                    if linked_parse_ref_at(line, i) is .Some(r) {
+                        let text_ref = linked_ref_text(r)
+                        if !refs.contains(text_ref.clone()) { refs.push(text_ref) }
+                        i = r.end
+                        continue
+                    }
+                }
+                i += 1
+            }
+        }
+        return refs
+    }
+    refs
+}
+
+priv fn linked_dependencies(doc: Document, index: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let refs = linked_references(doc, index)
+    for i in 0..refs.len() {
+        let raw = refs[i].clone()
+        let start = if raw.starts_with("@") { 1 } else { 0 }
+        let r = linked_parse_ref_from(raw, start) ?? continue
+        let target: Option<u64> = if linked_block_by_alias(doc, r.name) is .Some(t) { .Some(t) }
+            else { linked_math_variable_block(doc, r.name) }
+        if target is .Some(t) {
+            if !out.contains(t) { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn linked_unresolved_references(doc: Document, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let refs = linked_references(doc, index)
+    for i in 0..refs.len() {
+        let raw = refs[i].clone()
+        let start = if raw.starts_with("@") { 1 } else { 0 }
+        let r = linked_parse_ref_from(raw, start) ?? continue
+        if linked_block_by_alias(doc, r.name).is_none() && linked_math_variable_block(doc, r.name).is_none() {
+            out.push(raw.clone())
+        }
+    }
+    out
+}
+
+priv fn linked_cycle_from(doc: Document, current: u64, path: Vec<u64>, mut budget: LinkedBudget) -> Option<Vec<u64>> {
+    budget.steps += 1
+    if budget.steps > LINKED_MAX_BUDGET { return .None }
+    if path.len() >= LINKED_MAX_REF_DEPTH { return .None }
+    if path.contains(current) {
+        let start: u64 = 0
+        for i in 0..path.len() {
+            if path[i] == current { start = i; break }
+        }
+        let cycle: Vec<u64> = []
+        for i in start..path.len() { cycle.push(path[i]) }
+        cycle.push(current)
+        return .Some(cycle)
+    }
+    let next = path.clone()
+    next.push(current)
+    let deps = linked_dependencies(doc, current)
+    for dep in deps {
+        let found = linked_cycle_from(doc, dep, next, mut budget)
+        if found is .Some(cycle) { return .Some(cycle) }
+    }
+    .None
+}
+
+priv fn linked_cycle_path(doc: Document, index: u64) -> Option<Vec<u64>> {
+    let budget = LinkedBudget {}
+    linked_cycle_from(doc, index, [], mut budget)
+}
+
+priv fn linked_cycle_text(doc: Document, cycle: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..cycle.len() {
+        if i > 0 { out.push(" -> ") }
+        out.push(linked_block_name(doc, cycle[i]))
+    }
+    out
+}
+
+/// Human-readable dependency summary for the Show Dependencies action.
+priv fn linked_dependency_report(doc: Document) -> str {
+    let out = ""
+    let entries: u64 = 0
+    let duplicate_names = linked_duplicate_names(doc)
+    if !duplicate_names.is_empty() {
+        out.push("Duplicate names: ")
+        out.push(std.text.join(duplicate_names, ", "))
+        out.push("\n")
+    }
+    for i in 0..doc.blocks.len() {
+        let refs = linked_references(doc, i)
+        if doc.blocks[i].alias.is_none() && refs.is_empty() { continue }
+        entries += 1
+        if entries > 200 {
+            out.push("… more blocks omitted\n")
+            break
+        }
+        out.push(linked_block_name(doc, i))
+        out.push(" (")
+        out.push(doc.blocks[i].lang)
+        out.push(")\n")
+        if !refs.is_empty() {
+            out.push("  uses: ")
+            out.push(std.text.join(refs, ", "))
+            out.push("\n")
+        }
+        let deps = linked_dependencies(doc, i)
+        if !deps.is_empty() {
+            out.push("  depends on: ")
+            for j in 0..deps.len() {
+                if j > 0 { out.push(", ") }
+                out.push(linked_block_name(doc, deps[j]))
+            }
+            out.push("\n")
+        }
+        let unresolved = linked_unresolved_references(doc, i)
+        if !unresolved.is_empty() {
+            out.push("  unresolved: ")
+            out.push(std.text.join(unresolved, ", "))
+            out.push("\n")
+        }
+        if linked_cycle_path(doc, i) is .Some(cycle) {
+            out.push("  cycle: ")
+            out.push(linked_cycle_text(doc, cycle))
+            out.push("\n")
+        }
+    }
+    if entries == 0 { return "(no named blocks or references)" }
+    out
+}
+
+priv fn linked_duplicate_names(doc: Document) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].alias is .Some(name) {
+            if !out.contains(name.clone()) && linked_alias_owner(doc, name, i) is .Some(_) {
+                out.push(name.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn linked_preview_text(doc: Document, index: u64, rates: str) -> str {
+    if index >= doc.blocks.len() { return "" }
+    let block = doc.blocks[index]
+    let out = ""
+    if block.alias is .Some(name) {
+        out.push("Name: @$name\n")
+    }
+    if block.lang == "Math" {
+        let results = linked_math_lines(doc, index, rates)
+        for i in 0..results.len() {
+            if i > 0 { out.push("\n") }
+            out.push(results[i])
+        }
+    } else if block.lang == "Markdown" {
+        if rates.is_empty() {
+            out.push(linked_markdown_render(doc, index))
+        } else {
+            out.push(linked_markdown_render_with_rates(doc, index, rates))
+        }
+    } else if block.lang == "JSON" {
+        let series = linked_plot_data(doc, index)
+        if series.is_empty() {
+            out.push("(no numeric series)")
+        } else {
+            out.push(linked_chart_text(series))
+        }
+    } else if block.alias.is_none() {
+        out.push("Select a named, Math, Markdown or JSON block")
+    }
+    if out.len() > LINKED_PREVIEW_BYTES {
+        let cut = out.floor_char_boundary(LINKED_PREVIEW_BYTES)
+        let head = out[0..cut].clone()
+        head.push("\n…")
+        return head
+    }
+    out
+}
+
+// ---- Chart series --------------------------------------------------------
+
+priv fn linked_all_numeric(items: Vec<JVal>) -> bool {
+    if items.is_empty() { return false }
+    for i in 0..items.len() {
+        if !(items[i] is .Num) { return false }
+    }
+    true
+}
+
+priv fn linked_series_from_arr(items: Vec<JVal>, label: str, mut out: Vec<LinkedSeries>) {
+    if out.len() >= LINKED_MAX_SERIES { return }
+    if linked_all_numeric(items) {
+        let values: Vec<f64> = []
+        for i in 0..std.num.min(items.len(), LINKED_MAX_CHART_POINTS) {
+            match items[i] {
+                .Num { value } => values.push(value),
+                _ => (),
+            }
+        }
+        if !values.is_empty() { out.push(LinkedSeries { label: label.clone(), values: move values }) }
+        return
+    }
+    // Array of objects: project each numeric field in first-seen order.
+    let fields: Vec<str> = []
+    for i in 0..items.len() {
+        match items[i] {
+            .Obj { keys, .. } => {
+                for k in 0..keys.len() {
+                    if !fields.contains(keys[k].clone()) { fields.push(keys[k].clone()) }
+                }
+            },
+            _ => (),
+        }
+    }
+    let all_objects = for item in items {
+        if !(item is .Obj) { break false }
+    } else { true }
+    if all_objects {
+        for fi in 0..fields.len() {
+            if out.len() >= LINKED_MAX_SERIES { return }
+            let field = fields[fi].clone()
+            let values: Vec<f64> = []
+            for i in 0..items.len() {
+                if values.len() >= LINKED_MAX_CHART_POINTS { break }
+                match items[i] {
+                    .Obj { keys, values: vals } => {
+                        for k in 0..keys.len() {
+                            if keys[k] == field {
+                                match vals[k] {
+                                    .Num { value } => values.push(value),
+                                    _ => (),
+                                }
+                                break
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if !values.is_empty() {
+                let series_label = if label.is_empty() { field.clone() } else { "$label.$field" }
+                out.push(LinkedSeries { label: series_label, values: move values })
+            }
+        }
+        return
+    }
+    // Nested arrays: collect scalar rows in order as separate series.
+    for i in 0..items.len() {
+        if out.len() >= LINKED_MAX_SERIES { break }
+        match items[i] {
+            .Arr { items: inner } => {
+                let row_label: str = if label.is_empty() { "series ${i + 1}" } else { "$label[${i + 1}]" }
+                linked_series_from_arr(linked_clone_jvals(inner), row_label, mut out)
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn linked_clone_jvals(src: Vec<JVal>) -> Vec<JVal> {
+    let out: Vec<JVal> = []
+    for i in 0..src.len() { out.push(linked_clone_jval(src[i].clone())) }
+    out
+}
+
+priv fn linked_collect_json_series(v: JVal, label: str, mut out: Vec<LinkedSeries>) {
+    if out.len() >= LINKED_MAX_SERIES { return }
+    match v {
+        .Arr { items } => linked_series_from_arr(items, label, mut out),
+        .Obj { keys, values } => {
+                    let numeric_values: Vec<f64> = []
+            let all_numeric = keys.len() > 0
+            for i in 0..keys.len() {
+                match values[i] {
+                    .Num { value } => numeric_values.push(value),
+                    _ => { all_numeric = false },
+                }
+            }
+            if all_numeric {
+                let values_copy: Vec<f64> = []
+                for i in 0..std.num.min(numeric_values.len(), LINKED_MAX_CHART_POINTS) {
+                    values_copy.push(numeric_values[i])
+                }
+                out.push(LinkedSeries { label: label.clone(), values: move values_copy })
+                return
+            }
+            for i in 0..keys.len() {
+                if out.len() >= LINKED_MAX_SERIES { return }
+                let key = keys[i].clone()
+                let child_label = if label.is_empty() { key.clone() } else { "$label.$key" }
+                match values[i] {
+                    .Arr { items } => linked_series_from_arr(linked_clone_jvals(items), child_label, mut out),
+                    .Obj { keys: k2, values: v2 } => linked_collect_json_series(
+                        JVal.Obj { keys: linked_clone_strs(k2), values: linked_clone_jvals(v2) }, child_label, mut out),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn linked_clone_strs(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn linked_series_from_reference(doc: Document, r: LinkedRef, rates: str, mut out: Vec<LinkedSeries>) {
+    if out.len() >= LINKED_MAX_SERIES { return }
+    let .Some(target) = linked_block_by_alias(doc, r.name) else { return }
+    let block = doc.blocks[target]
+    if block.lang == "JSON" {
+        let local = LinkedBudget {}
+        let root = linked_parse_json(block.text, mut local) catch {
+            LinkedError { .. } => return,
+        }
+        let projected = linked_extract_path(root, r.segs, 0) catch {
+            LinkedError { .. } => return,
+        }
+        let label = linked_ref_text(r)
+        match projected {
+            .Arr { items } => linked_series_from_arr(items, label, mut out),
+            .Obj { keys, values } => linked_collect_json_series(
+                JVal.Obj { keys: keys, values: values }, label, mut out),
+            .Num { value } => {
+                let single: Vec<f64> = [value]
+                out.push(LinkedSeries { label: label.clone(), values: move single })
+            },
+            _ => (),
+        }
+        return
+    }
+    if block.lang == "Math" {
+        let budget = LinkedBudget {}
+        let path: Vec<u64> = []
+        let value = linked_eval_math_block_value(doc, target, r.segs, rates, path, mut budget) catch {
+            LinkedError { .. } => return,
+        }
+        let single: Vec<f64> = [value]
+        out.push(LinkedSeries { label: linked_ref_text(r), values: move single })
+    }
+}
+
+/// Extract numeric series from the selected JSON block or its linked references.
+priv fn linked_plot_data(doc: Document, index: u64) -> Vec<LinkedSeries> {
+    let out: Vec<LinkedSeries> = []
+    if index >= doc.blocks.len() { return out }
+    let block = doc.blocks[index]
+    if block.lang == "JSON" {
+        let local = LinkedBudget {}
+        let root = linked_parse_json(block.text, mut local) catch {
+            LinkedError { .. } => return out,
+        }
+        let label = if block.alias is .Some(name) { "@$name" } else { "block ${index + 1}" }
+        linked_collect_json_series(root, label, mut out)
+        return out
+    }
+    let refs = linked_references(doc, index)
+    for i in 0..refs.len() {
+        if out.len() >= LINKED_MAX_SERIES { break }
+        let raw = refs[i].clone()
+        let start = if raw.starts_with("@") { 1 } else { 0 }
+        let r = linked_parse_ref_from(raw, start) ?? continue
+        linked_series_from_reference(doc, r, "", mut out)
+    }
+    out
+}
+
+priv fn linked_chart_text(series: Vec<LinkedSeries>) -> str {
+    if series.is_empty() { return "(no numeric data)\n" }
+    let out = ""
+    for si in 0..series.len() {
+        let s = series[si]
+        if si > 0 { out.push("\n") }
+        if s.values.is_empty() {
+            out.push(s.label)
+            out.push(" (empty)\n")
+            continue
+        }
+        let minv = s.values[0]
+        let maxv = s.values[0]
+        let max_abs = std.f64.abs(s.values[0])
+        for i in 1..s.values.len() {
+            if s.values[i] < minv { minv = s.values[i] }
+            if s.values[i] > maxv { maxv = s.values[i] }
+            if std.f64.abs(s.values[i]) > max_abs { max_abs = std.f64.abs(s.values[i]) }
+        }
+        out.push(s.label)
+        out.push(" (${s.values.len()} points, min ${linked_format_number(minv)}, max ${linked_format_number(maxv)})\n")
+        let count = std.num.min(s.values.len(), LINKED_CHART_TEXT_POINTS)
+        for i in 0..count {
+            let value = s.values[i]
+            let width: u64 = if max_abs <= 0.0 { 0 } else {
+                let scaled = (std.f64.abs(value) / max_abs * 20.0 + 0.5).to_u64()
+                if scaled == 0 && value != 0.0 { 1 } else { scaled }
+            }
+            out.push("  ")
+            out.push(linked_format_number(value))
+            out.push(" | ")
+            if width > 0 { out.push(std.text.repeat("█", width)) }
+            out.push("\n")
+        }
+        if s.values.len() > count {
+            out.push("  … ${s.values.len() - count} more points\n")
+        }
+    }
+    out
+}
+
+// ---- Display refresh -----------------------------------------------------
+
+priv fn linked_math_answer_lines(block: Block) -> Vec<str> {
+    block.text.split("\n")
+}
+
+priv fn linked_clear_answers(p: Pane) needs { Mac } {
+    if p.answers == 0 { return }
+    let labels = get(p.answers, c"subviews")
+    let count = get(labels, c"count")
+    for i in 0..count {
+        call(Mac.one(labels, Mac.sel(c"objectAtIndex:"), i), c"removeFromSuperview")
+    }
+}
+
+priv fn linked_paint_math(p: Pane, doc: Document, index: u64, rates: str, night: bool) needs { Mac } {
+    if p.root == 0 || p.result == 0 || p.answers == 0 { return }
+    let block = doc.blocks[index]
+    let results = linked_math_lines(doc, index, rates)
+    let result: str = ""
+    let summary: str = ""
+    for i in 0..results.len() {
+        let line = results[i]
+        if !line.is_empty() { result = line.clone() }
+        if summary.len() < 4096 {
+            summary.push(line)
+            summary.push("\n")
+        }
+    }
+    linked_clear_answers(p)
+    let labels_created: u64 = 0
+    if results.len() > 1 && results.len() <= 128 && !p.folded {
+        let lines = block.text.split("\n")
+        let offset: u64 = 0
+        for i in 0..std.num.min(lines.len(), results.len()) {
+            if !results[i].is_empty() {
+                let answer = label(p.answers, results[i])
+                set(answer, c"setTag:", offset)
+                set(answer, c"setAlignment:", 2)
+                set(answer, c"setFont:", Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"monospacedDigitSystemFontOfSize:weight:"), 13.0, 0.18))
+                set(answer, c"setTextColor:", if results[i].starts_with("=") { themed(T_POSITIVE, if night { 0x87DCC0 } else { 0x176E58 }) } else { accent(night) })
+                labels_created += 1
+            }
+            offset += 1 + utf16_width(lines[i])
+        }
+        set(p.answers, c"setHidden:", 0)
+        position_answers(p)
+    } else {
+        set(p.answers, c"setHidden:", 1)
+    }
+    set(p.result, c"setToolTip:", ns(summary.trim()))
+    set(p.result, c"setStringValue:", ns(result))
+    set(p.result, c"setSelectable:", 1)
+    set(p.result, c"setFont:", font(14.0, 0.35))
+    set(p.result, c"setTextColor:", if result.starts_with("=") { themed(T_POSITIVE, if night { 0x87DCC0 } else { 0x176E58 }) } else { accent(night) })
+    set(p.result, c"setHidden:", if !p.folded && labels_created == 0 { 0 } else { 1 })
+}
+
+priv fn linked_paint_markdown(p: Pane, doc: Document, index: u64, rates: str, night: bool) needs { Mac } {
+    if p.root == 0 || p.result == 0 { return }
+    let rendered = linked_markdown_render_with_rates(doc, index, rates)
+    let line = ""
+    let newline_seen = false
+    let i: u64 = 0
+    while i < rendered.len() {
+        let b = rendered.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            if !line.is_empty() && !newline_seen { line.push(" ") }
+        } else {
+            line.push(rendered[i..i + linked_utf8_step(rendered, i)])
+        }
+        if line.len() >= 160 { break }
+        i += linked_utf8_step(rendered, i)
+    }
+    set(p.result, c"setToolTip:", ns(rendered))
+    set(p.result, c"setStringValue:", ns(line))
+    set(p.result, c"setSelectable:", 1)
+    set(p.result, c"setFont:", font(12.5, 0.0))
+    set(p.result, c"setTextColor:", accent(night))
+    set(p.result, c"setHidden:", if p.folded || line.is_empty() { 1 } else { 0 })
+}
+
+/// Refresh displayed answers on the mounted dependent rows. This reads `doc`
+/// only (never edits it) and returns before touching views for documents with
+/// no linked Math or Markdown blocks.
+priv fn linked_refresh(d: Desk, doc: Document) needs { Mac } {
+    if d.live.is_empty() || doc.blocks.len() != d.panes.len() { return }
+    let visible = for i in d.live { if d.panes[i].reactive { break true } } else { false }
+    if !visible { return }
+    let night = dark()
+    let rates = exchange_effective_rates(d.settings)
+    for j in 0..d.live.len() {
+        let i = d.live[j]
+        if i >= d.panes.len() || i >= doc.blocks.len() { continue }
+        let p = d.panes[i]
+        if !p.reactive || p.folded || p.root == 0 || p.editor == 0 { continue }
+        let block = doc.blocks[i]
+        if block.lang == "Math" {
+            if linked_math_text_needs(block.text) {
+                linked_paint_math(p, doc, i, rates, night)
+            }
+        } else if block.lang == "Markdown" {
+            if linked_markdown_needs(block.text) {
+                linked_paint_markdown(p, doc, i, rates, night)
+            }
+        }
+    }
+}

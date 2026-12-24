@@ -1,0 +1,624 @@
+namespace scratch
+
+extern service TestInput {
+    fn key_event(cls: u64, sel: u64, kind: u64, x: f64, y: f64, mods: u64, time: f64, window: u64, ctx: u64, chars: u64, ignoring: u64, repeat_: bool, code: u16) -> u64 = "objc_msgSend";
+    fn mouse_event(cls: u64, sel: u64, kind: u64, x: f64, y: f64, mods: u64, time: f64, window: u64, ctx: u64, evnum: u64, click: u64, pressure: f64) -> u64 = "objc_msgSend";
+}
+
+priv fn ms_test_key(d: Desk, mods: u64, code: u64, chars: str, ignoring: str) -> u64 needs { Mac, TestInput } {
+    let win = get(d.window, c"windowNumber")
+    TestInput.key_event(Mac.cls(c"NSEvent"), Mac.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+        10, 0.0, 0.0, mods, 0.0, win, 0, ns(chars), ns(ignoring), false, code.to_u16())
+}
+
+priv fn ms_test_mouse(d: Desk, kind: u64, x: f64, y: f64, mods: u64) -> u64 needs { Mac, TestInput } {
+    let win = get(d.window, c"windowNumber")
+    TestInput.mouse_event(Mac.cls(c"NSEvent"), Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+        kind, x, y, mods, 0.0, win, 0, 1, 1, 0.0)
+}
+
+priv fn ms_test_press(mut d: Desk, mut s: Session, mods: u64, code: u64, key: str, chars: str) -> bool needs { Mac } {
+    selection_handle_key(mut d, mut s, mods, code, key, ns(chars))
+}
+
+test "multiselect utf16 helpers and rectangle geometry" {
+    provide { Mac } {
+        let text = "a😀b"
+        assert ms_utf16_len(text) == 4
+        assert ms_byte_at(text, 0, false) == 0
+        assert ms_byte_at(text, 1, false) == 1
+        assert ms_byte_at(text, 4, false) == 6
+        assert ms_slice_utf16(text, 1, 2) == "😀"
+        let doc = Document { blocks: [
+            Block { lang: "Text", text: "α😀x\nβy" },
+            Block { lang: "Image", text: "photo.png" },
+            Block { lang: "Text", text: "one\ntwo\nthree" },
+        ] }
+        let rect = ms_rect_ranges(doc, 0, 0, 0, 0, 1, 1)
+        assert rect.len() == 2
+        assert rect[0].block == 0 && rect[1].block == 0
+        assert ms_slice_utf16(doc.blocks[0].text, ms_start(rect[0]), ms_end(rect[0]) - ms_start(rect[0])) == "α"
+        assert ms_slice_utf16(doc.blocks[0].text, ms_start(rect[1]), ms_end(rect[1]) - ms_start(rect[1])) == "β"
+        let across = ms_rect_ranges(doc, 0, 1, 0, 2, 1, 1)
+        assert across.len() == 3
+        assert across[0].block == 0 && across[1].block == 2 && across[2].block == 2
+        assert ms_slice_utf16(doc.blocks[2].text, ms_start(across[1]), ms_end(across[1]) - ms_start(across[1])) == "o"
+        let wide = ms_rect_ranges(doc, 0, 0, 2, 0, 0, 3)
+        // Column 2 lands inside the emoji surrogate pair; snapping to the
+        // scalar boundary keeps the full character instead of splitting it.
+        assert ms_start(wide[0]) == 1
+        assert ms_end(wide[0]) == 3
+        assert ms_slice_utf16(doc.blocks[0].text, 1, 2) == "😀"
+    }
+}
+
+test "two-stage select all selects across blocks and skips images" {
+    provide { Mac, std.sys.MemFs, TestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "a😀" },
+            Block { lang: "Text", text: "mid" },
+            Block { lang: "Image", text: "pic.png" },
+            Block { lang: "Text", text: "z" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        let first = ms_test_key(d, 0x100000, 0, "a", "a")
+        assert selection_event(mut d, mut s, first)
+        let p0 = d.panes[0].editor
+        assert selected(p0).start == 0 && selected(p0).length == 3
+        assert !d.multi.active
+        assert d.multi.stage == 1
+        let second = ms_test_key(d, 0x100000, 0, "a", "a")
+        assert selection_event(mut d, mut s, second)
+        assert d.multi.active && d.multi.all_doc
+        assert d.multi.ranges.len() == 3
+        for r in d.multi.ranges { assert r.block != 2 }
+        // Native TextKit selections exist on every visible editable block.
+        for i in [0u64, 1, 3] {
+            let ranges = get(d.panes[i].editor, c"selectedRanges")
+            assert get(ranges, c"count") == 1
+            let r = Mac.range(Mac.one(ranges, Mac.sel(c"objectAtIndex:"), 0), Mac.sel(c"rangeValue"))
+            assert r.start == 0 && r.length == ms_utf16_len(s.doc.blocks[i].text)
+        }
+        // Copy serializes block boundaries as a blank line and omits the image block.
+        let pasteboard = get(Mac.cls(c"NSPasteboard"), c"pasteboardWithUniqueName")
+        assert pasteboard != 0
+        d.pasteboard = pasteboard
+        defer call(pasteboard, c"releaseGlobally")
+        let copy = ms_test_key(d, 0x100000, 8, "c", "c")
+        assert selection_event(mut d, mut s, copy)
+        let copied = read_string(Mac.one(pasteboard, Mac.sel(c"stringForType:"), ns("public.utf8-plain-text")))
+        assert copied == "a😀\n\nmid\n\nz"
+        // Typing replaces all selected editable blocks and is one undo step.
+        let quote = ms_test_key(d, 0, 12, "q", "q")
+        assert selection_event(mut d, mut s, quote)
+        assert s.doc.blocks[0].text == "q"
+        assert s.doc.blocks[1].text == "q"
+        assert s.doc.blocks[2].text == "pic.png" && s.doc.blocks[2].lang == "Image"
+        assert s.doc.blocks[3].text == "q"
+        assert !d.multi.active
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "a😀"
+        assert s.doc.blocks[1].text == "mid"
+        assert s.doc.blocks[3].text == "z"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "multicursor across blocks types, deletes and clears on external change" {
+    provide { Mac, std.sys.MemFs, TestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "one" },
+            Block { lang: "Image", text: "pic.png" },
+            Block { lang: "Text", text: "two" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        // Seed a cursor in block 0 and block 2 directly through the shared model.
+        let ranges: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 3, head: 3, extent: 3 },
+            SelRange { block: 2, anchor: 3, head: 3, extent: 3 },
+        ]
+        ms_activate(mut d, mut s, ranges, false, false)
+        assert d.multi.active && d.multi.ranges.len() == 2
+        assert ms_test_press(mut d, mut s, 0, 11, "!", "!")
+        assert s.doc.blocks[0].text == "one!"
+        assert s.doc.blocks[2].text == "two!"
+        assert s.doc.blocks[1].text == "pic.png"
+        assert d.multi.active && d.multi.ranges.len() == 2
+        assert ms_test_press(mut d, mut s, 0, 51, "", "")
+        assert s.doc.blocks[0].text == "one"
+        assert s.doc.blocks[2].text == "two"
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "one!"
+        assert s.doc.blocks[2].text == "two!"
+        // An external document change invalidates the ranges.
+        s.doc.blocks[0].text = "changed"
+        assert !ms_test_press(mut d, mut s, 0, 12, "q", "q")
+        assert !d.multi.active
+        selection_reset(mut d)
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "shift block selection, rectangle selection and movement" {
+    provide { Mac, std.sys.MemFs, TestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "abc" },
+            Block { lang: "Text", text: "def" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 1)
+        assert ms_test_press(mut d, mut s, 0x120000, 125, "", "")
+        assert d.multi.active && d.multi.single_span
+        assert d.multi.ranges.len() == 1
+        assert ms_start(d.multi.ranges[0]) == 1 && ms_end(d.multi.ranges[0]) == 3
+        assert ms_test_press(mut d, mut s, 0x120000, 125, "", "")
+        assert d.multi.ranges.len() == 2
+        assert ms_start(d.multi.ranges[0]) == 1 && ms_end(d.multi.ranges[0]) == 3
+        assert ms_start(d.multi.ranges[1]) == 0 && ms_end(d.multi.ranges[1]) == 3
+        assert ms_test_press(mut d, mut s, 0, 53, "", "")
+        assert !d.multi.active
+        // Rectangle selection across two lines of a single block.
+        s.doc = Document { blocks: [Block { lang: "Text", text: "ab\ncd" }] }
+        reset_views(mut d, s.doc, 0, 0)
+        let ranges = ms_rect_ranges(s.doc, 0, 0, 0, 0, 1, 1)
+        assert ranges.len() == 2
+        ms_activate(mut d, mut s, ranges, false, false)
+        assert d.multi.active && d.multi.ranges.len() == 2
+        // Typing replaces each rectangular row and keeps multiple carets.
+        assert ms_test_press(mut d, mut s, 0, 7, "x", "x")
+        assert s.doc.blocks[0].text == "xb\nxd"
+        assert d.multi.active && d.multi.ranges.len() == 2
+        assert ms_test_press(mut d, mut s, 0, 53, "", "")
+        assert !d.multi.active
+        selection_reset(mut d)
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "multiblock emoji replacement and cluster deletion are one undo" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "a👩‍🎨b" },
+            Block { lang: "Text", text: "x😀y" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        let ranges: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 1, head: 6, extent: 7 },
+            SelRange { block: 1, anchor: 1, head: 3, extent: 4 },
+        ]
+        ms_activate(mut d, mut s, ranges, false, false)
+        assert ms_test_press(mut d, mut s, 0, 6, "Z", "Z")
+        assert s.doc.blocks[0].text == "aZb"
+        assert s.doc.blocks[1].text == "xZy"
+        selection_reset(mut d)
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "a👩‍🎨b"
+        assert s.doc.blocks[1].text == "x😀y"
+        // Backspace deletes the whole composed emoji cluster, not one scalar.
+        reset_views(mut d, s.doc, 0, 0)
+        let carets: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 6, head: 6, extent: 7 },
+            SelRange { block: 1, anchor: 3, head: 3, extent: 4 },
+        ]
+        ms_activate(mut d, mut s, carets, false, false)
+        assert ms_test_press(mut d, mut s, 0, 51, "", "")
+        assert s.doc.blocks[0].text == "ab"
+        assert s.doc.blocks[1].text == "xy"
+        // Forward delete at the start of the emoji cluster does the same.
+        selection_reset(mut d)
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "a👩‍🎨b"
+        assert s.doc.blocks[1].text == "x😀y"
+        reset_views(mut d, s.doc, 0, 0)
+        let starts: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 1, head: 1, extent: 7 },
+            SelRange { block: 1, anchor: 1, head: 1, extent: 4 },
+        ]
+        ms_activate(mut d, mut s, starts, false, false)
+        assert ms_test_press(mut d, mut s, 0, 117, "", "")
+        assert s.doc.blocks[0].text == "ab"
+        assert s.doc.blocks[1].text == "xy"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "cross-block copy cut and paste share one history step" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "abcd" },
+            Block { lang: "Text", text: "efgh" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        let pb = get(Mac.cls(c"NSPasteboard"), c"pasteboardWithUniqueName")
+        assert pb != 0
+        d.pasteboard = pb
+        defer call(pb, c"releaseGlobally")
+        let ranges: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 1, head: 3, extent: 4 },
+            SelRange { block: 1, anchor: 1, head: 3, extent: 4 },
+        ]
+        ms_activate(mut d, mut s, ranges, false, false)
+        assert ms_test_press(mut d, mut s, 0x100000, 8, "c", "")
+        assert read_string(Mac.one(pb, Mac.sel(c"stringForType:"), ns("public.utf8-plain-text"))) == "bc\nfg"
+        assert ms_test_press(mut d, mut s, 0x100000, 7, "x", "")
+        assert s.doc.blocks[0].text == "ad"
+        assert s.doc.blocks[1].text == "eh"
+        selection_reset(mut d)
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "abcd"
+        assert s.doc.blocks[1].text == "efgh"
+        // Paste into two block carets replaces each caret with the clipboard.
+        reset_views(mut d, s.doc, 0, 1)
+        ms_set_clipboard(d, "XY")
+        let carets: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 1, head: 1, extent: 4 },
+            SelRange { block: 1, anchor: 1, head: 1, extent: 4 },
+        ]
+        ms_activate(mut d, mut s, carets, false, false)
+        assert ms_test_press(mut d, mut s, 0x100000, 9, "v", "")
+        assert s.doc.blocks[0].text == "aXYbcd"
+        assert s.doc.blocks[1].text == "eXYfgh"
+        selection_reset(mut d)
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "abcd"
+        assert s.doc.blocks[1].text == "efgh"
+        // Restore the user's clipboard text.
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "virtualized selection painting refresh and reset" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: Vec.filled(300, Block { lang: "Text", text: "row" }) }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        assert ms_test_press(mut d, mut s, 0x100000, 0, "a", "")
+        assert ms_test_press(mut d, mut s, 0x100000, 0, "a", "")
+        assert d.multi.active && d.multi.all_doc
+        assert d.multi.ranges.len() == 300
+        assert d.live.len() < 16
+        show_rows(mut d, s.doc, 7000.0)
+        selection_refresh(mut d)
+        assert d.live.len() < 18
+        for i in d.live {
+            let ranges = get(d.panes[i].editor, c"selectedRanges")
+            assert get(ranges, c"count") == 1
+            let r = Mac.range(Mac.one(ranges, Mac.sel(c"objectAtIndex:"), 0), Mac.sel(c"rangeValue"))
+            assert r.start == 0 && r.length == 3
+        }
+        // Mutating a mounted editor externally invalidates the stored selection.
+        let mount = d.live[0]
+        set(d.panes[mount].editor, c"setString:", ns("different"))
+        selection_refresh(mut d)
+        assert !d.multi.active
+        selection_reset(mut d)
+        assert d.multi.ranges.is_empty()
+        assert !d.multi.active
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "keyboard motion, block cursor extension and doc edges" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "abc" },
+            Block { lang: "Text", text: "def" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 3)
+        // At the end of block 0, Option-Cmd-Down extends a cursor to block 1.
+        assert ms_test_press(mut d, mut s, 0x180000, 125, "", "")
+        assert d.multi.active && d.multi.ranges.len() == 2
+        assert ms_test_press(mut d, mut s, 0, 11, "!", "!")
+        assert s.doc.blocks[0].text == "abc!"
+        assert s.doc.blocks[1].text == "def!"
+        // Shift+Right extends every caret within its block.
+        assert ms_test_press(mut d, mut s, 0x20000, 124, "", "")
+        assert ms_start(d.multi.ranges[0]) == 4 && ms_end(d.multi.ranges[0]) == 4
+        // Right without shift collapses a document-wide span to the last block end.
+        selection_reset(mut d)
+        reset_views(mut d, s.doc, 0, 1)
+        assert ms_test_press(mut d, mut s, 0x100000, 0, "a", "")
+        assert ms_test_press(mut d, mut s, 0x100000, 0, "a", "")
+        assert d.multi.all_doc
+        assert ms_test_press(mut d, mut s, 0, 124, "", "")
+        assert !d.multi.active
+        assert d.active == 1
+        assert selected(d.panes[1].editor).start == 4
+        // Ctrl+Home and Ctrl+End move to the first/last editable block edges.
+        assert ms_test_press(mut d, mut s, 0x40000, 115, "", "")
+        assert d.active == 0
+        assert selected(d.panes[0].editor).start == 0
+        assert ms_test_press(mut d, mut s, 0x40000, 119, "", "")
+        assert d.active == 1
+        assert selected(d.panes[1].editor).start == 4
+        // Ctrl+Shift+Home selects from the caret back to block 0 start.
+        assert ms_test_press(mut d, mut s, 0x60000, 115, "", "")
+        assert d.multi.active && d.multi.single_span
+        assert d.multi.ranges.len() == 2
+        assert ms_start(d.multi.ranges[0]) == 0 && ms_end(d.multi.ranges[1]) == 4
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "pointer alt click and rectangular drag use native selections" {
+    provide { Mac, std.sys.MemFs, TestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "abc" },
+            Block { lang: "Text", text: "def" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        // Build window coordinates for a caret using the same TextKit mapping.
+        let e0 = d.panes[0].editor
+        let r0 = Mac.caret_rect(e0, Mac.sel(c"firstRectForCharacterRange:actualRange:"), 2, 0, 0)
+        let w0 = Mac.convert(d.window, Mac.sel(c"convertRectFromScreen:"), r0.x, r0.y, 1.0, 1.0)
+        let e1 = d.panes[1].editor
+        let r1 = Mac.caret_rect(e1, Mac.sel(c"firstRectForCharacterRange:actualRange:"), 1, 0, 0)
+        let w1 = Mac.convert(d.window, Mac.sel(c"convertRectFromScreen:"), r1.x, r1.y, 1.0, 1.0)
+        let alt = 0x80000
+        let down = ms_test_mouse(d, 1, w0.x + 0.5, w0.y + 4.0, alt)
+        assert selection_event(mut d, mut s, down)
+        let up = ms_test_mouse(d, 2, w0.x + 0.5, w0.y + 4.0, alt)
+        assert selection_event(mut d, mut s, up)
+        let down2 = ms_test_mouse(d, 1, w1.x + 0.5, w1.y + 4.0, alt)
+        assert selection_event(mut d, mut s, down2)
+        let up2 = ms_test_mouse(d, 2, w1.x + 0.5, w1.y + 4.0, alt)
+        assert selection_event(mut d, mut s, up2)
+        // The initial caret plus the two Alt+clicked points remain.
+        assert d.multi.active && d.multi.ranges.len() == 3
+        assert ms_test_press(mut d, mut s, 0, 6, "Z", "Z")
+        assert s.doc.blocks[0].text == "ZabZc"
+        assert s.doc.blocks[1].text == "dZef"
+        selection_reset(mut d)
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "abc"
+        assert s.doc.blocks[1].text == "def"
+        // Alt+Shift drag across the two lines of a single block.
+        selection_reset(mut d)
+        s.doc = Document { blocks: [Block { lang: "Text", text: "ab\ncd" }] }
+        reset_views(mut d, s.doc, 0, 0)
+        let e = d.panes[0].editor
+        let a = Mac.caret_rect(e, Mac.sel(c"firstRectForCharacterRange:actualRange:"), 0, 0, 0)
+        let aw = Mac.convert(d.window, Mac.sel(c"convertRectFromScreen:"), a.x, a.y, 1.0, 1.0)
+        let b = Mac.caret_rect(e, Mac.sel(c"firstRectForCharacterRange:actualRange:"), 4, 0, 0)
+        let bw = Mac.convert(d.window, Mac.sel(c"convertRectFromScreen:"), b.x, b.y, 1.0, 1.0)
+        let mods = 0x80000 | 0x20000
+        assert selection_event(mut d, mut s, ms_test_mouse(d, 1, aw.x + 0.5, aw.y + 4.0, mods))
+        assert selection_event(mut d, mut s, ms_test_mouse(d, 6, bw.x - 0.5, bw.y + 4.0, mods))
+        assert selection_event(mut d, mut s, ms_test_mouse(d, 2, bw.x - 0.5, bw.y + 4.0, mods))
+        assert d.multi.active && d.multi.ranges.len() == 2
+        assert ms_test_press(mut d, mut s, 0, 7, "X", "X")
+        assert s.doc.blocks[0].text == "Xb\nXd"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "same-length external edit invalidates stored selection hashes" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "abcd" },
+            Block { lang: "Text", text: "efgh" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        let ranges: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 0, head: 4, extent: 4 },
+            SelRange { block: 1, anchor: 0, head: 4, extent: 4 },
+        ]
+        ms_activate(mut d, mut s, ranges, false, false)
+        assert d.multi.active
+        s.doc.blocks[0].text = "wxyz"
+        assert !ms_test_press(mut d, mut s, 0, 6, "q", "q")
+        assert !d.multi.active
+        assert s.doc.blocks[0].text == "wxyz"
+        // Mounted editors with same-length changes are caught by refresh too.
+        reset_views(mut d, s.doc, 0, 0)
+        let ranges2: Vec<SelRange> = [
+            SelRange { block: 0, anchor: 0, head: 4, extent: 4 },
+            SelRange { block: 1, anchor: 0, head: 4, extent: 4 },
+        ]
+        ms_activate(mut d, mut s, ranges2, false, false)
+        set(d.panes[0].editor, c"insertText:", ns("ZZ"))
+        selection_refresh(mut d)
+        assert !d.multi.active
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "empty block uses two-stage select all tracking" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "" },
+            Block { lang: "Text", text: "tail" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        assert ms_test_press(mut d, mut s, 0x100000, 0, "a", "")
+        assert !d.multi.active && d.multi.stage == 1
+        assert selected(d.panes[0].editor).length == 0
+        assert ms_test_press(mut d, mut s, 0x100000, 0, "a", "")
+        assert d.multi.active && d.multi.all_doc
+        assert d.multi.ranges.len() == 2
+        assert d.multi.ranges[0].extent == 0
+        assert ms_test_press(mut d, mut s, 0, 7, "x", "x")
+        assert s.doc.blocks[0].text == "x"
+        assert s.doc.blocks.len() == 1
+        selection_reset(mut d)
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == ""
+        assert s.doc.blocks[1].text == "tail"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "multiple edits keep inline image identity through delete and undo" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "😀\u{FFFC}b\u{FFFC}", images: .Some(["one.png", "two.png"]) },
+            Block { lang: "Text", text: "xy" }
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        ms_activate(mut d, mut s, [
+            SelRange { block: 0, anchor: 2, head: 3 },
+            SelRange { block: 0, anchor: 4, head: 4 },
+            SelRange { block: 1, anchor: 1, head: 1 }
+        ], false, false)
+        ms_apply_multi_edit(mut d, mut s, "x", 0)
+        assert s.doc.blocks[0].text == "😀xbx\u{FFFC}"
+        assert inline_at(d.panes[0].editor, 5) == "two.png"
+        assert valid(s.doc) && s.doc.blocks[1].text == "xxy"
+        undo(mut d, mut s, false)
+        assert inline_at(d.panes[0].editor, 2) == "one.png"
+        assert inline_at(d.panes[0].editor, 4) == "two.png"
+        assert s.doc.blocks[1].text == "xy"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "select all across empty blocks collapses once and preserves the first creation time" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let stamp = "2020-01-01T00:00:00.000Z"
+        let blocks: Vec<Block> = []
+        for i in 0..300 {
+            blocks.push(Block { lang: "Text", text: if i % 2 == 0 { "a" } else { "" }, created: .Some(stamp.clone()) })
+        }
+        let s = Session { path: "pad", doc: Document { blocks: move blocks }, loaded: true }
+        reset_views(mut d, s.doc, 1, 0)
+        menu_action(mut d, mut s, 169)
+        menu_action(mut d, mut s, 169)
+        assert d.multi.ranges.len() == 300
+        assert ms_test_press(mut d, mut s, 0, 7, "x", "X")
+        assert s.doc.blocks.len() == 1
+        assert s.doc.blocks[0].text == "X"
+        assert s.doc.blocks[0].created == .Some(stamp)
+        undo(mut d, mut s, false)
+        assert s.doc.blocks.len() == 300
+        assert s.doc.blocks[1].text == ""
+        undo(mut d, mut s, true)
+        assert s.doc.blocks.len() == 1
+        assert s.doc.blocks[0].text == "X"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "shift arrows replace a cross-block span through an emoji in one undo step" {
+    provide { Mac, std.sys.MemFs, TestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [
+            Block { lang: "Text", text: "ab" },
+            Block { lang: "Text", text: "🍎cd" },
+        ] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 2)
+        let right = ms_test_key(d, MOD_SHIFT, 124, "", "")
+        assert shortcut(mut d, mut s, right)
+        assert shortcut(mut d, mut s, right)
+        assert d.multi.active && d.multi.span_head_block == 1 && d.multi.span_head_offset == 2
+        let q = ms_test_key(d, 0, 12, "q", "q")
+        assert shortcut(mut d, mut s, q)
+        assert s.doc.blocks.len() == 1 && s.doc.blocks[0].text == "abqcd"
+        undo(mut d, mut s, false)
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[0].text == "ab" && s.doc.blocks[1].text == "🍎cd"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "rectangle over ten thousand emoji lines preserves surrogate boundaries" {
+    let doc = Document { blocks: [Block { lang: "Text", text: std.text.repeat("a🍎b\n", 10000) }] }
+    let rows = ms_rect_ranges(doc, 0, 9999, 3, 0, 0, 2)
+    assert rows.len() == 10000
+    for i in 0..rows.len() {
+        assert rows[i].anchor == 5 * i + 1 && rows[i].head == 5 * i + 3
+    }
+}
+
+test "copying carets deduplicates lines and preserves empty lines and Unicode" {
+    let doc = Document { blocks: [
+        Block { lang: "Text", text: "abc🍎\n\nlast\n" },
+        Block { lang: "Text", text: "βcd" },
+    ] }
+    let carets: Vec<SelRange> = []
+    for pos in [0u64, 2, 5, 6, 7, 11, 12] { carets.push(SelRange { block: 0, anchor: pos, head: pos }) }
+    carets.push(SelRange { block: 1, anchor: 0, head: 0 })
+    assert ms_copy_text(doc, false, carets) == "abc🍎\n\nlast\n\nβcd"
+    let mixed: Vec<SelRange> = [SelRange { block: 0, anchor: 5, head: 3 }, SelRange { block: 0, anchor: 7, head: 7 }, SelRange { block: 1, anchor: 0, head: 1 }]
+    assert ms_copy_text(doc, false, mixed) == "🍎\nβ"
+    assert ms_copy_text(doc, true, mixed) == "🍎\n\n\n\nβ"
+}
+
+test "grouped motion respects graphemes words and neighboring blocks" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let doc = Document { blocks: [Block { lang: "Text", text: "abc🍎\nfoo🍎" }, Block { lang: "Text", text: "xy" }] }
+        let carets: Vec<SelRange> = [SelRange { block: 0, anchor: 3, head: 3 }, SelRange { block: 0, anchor: 9, head: 9 }]
+        let right = ms_move_group(doc, carets, 124, true, false)
+        assert right[0].head == 5 && right[1].head == 11
+        let down = ms_move_group(doc, carets, 125, false, false)
+        assert down[0].head == 9 && down[1].block == 1 && down[1].head == 2
+        let left = ms_move_group(doc, carets, 123, false, true)
+        assert left[0].head == 0 && left[1].head == 6
+        let (words, _) = ms_edit_block(doc.blocks[0], carets, "", 4)
+        assert words.text == "🍎\n🍎"
+    }
+}

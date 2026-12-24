@@ -1,0 +1,402 @@
+namespace scratch
+
+test "Blood UI block commands preserve IDs across a split, undo, redo and reopening" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        ag_ensure(mut b.s.doc)
+        let uid=b.s.doc.blocks[0].uid.clone()
+        bui_edit_action(mut b,BMsg {op:"replace",text:"Draft"})
+        bui_edit_action(mut b,BMsg {op:"split",text:"right"})
+        assert b.s.doc.blocks.len()==2 && b.active==1 && tile_enabled(b.s.doc)
+        let tokens=b.s.doc.tiles.clone()
+        let other=b.s.doc.blocks[1].uid.clone()
+        assert other.is_some() && other!=uid
+        bui_undo(mut b,false)
+        assert b.s.doc.blocks.len()==1 && b.s.doc.tiles.is_none() && b.s.doc.blocks[0].text=="Draft"
+        bui_undo(mut b,true)
+        assert b.s.doc.tiles==tokens && b.s.doc.blocks[1].uid==other
+        bui_edit_action(mut b,BMsg {op:"move",i:1,j:0})
+        assert b.s.doc.blocks[0].uid==other
+        bui_undo(mut b,false)
+        bui_edit_action(mut b,BMsg {op:"duplicate",i:0})
+        assert b.s.doc.blocks.len()==3 && b.s.doc.blocks[1].uid!=uid
+        bui_edit_action(mut b,BMsg {op:"drop",i:1})
+        assert bui_store_save(mut b)
+        let next=Bui {base:"pad"}
+        assert bui_store_start(mut next)
+        assert next.s.doc.blocks.len()==2 && next.s.doc.blocks[0].uid==uid && next.s.doc.blocks[1].uid==other
+        assert next.s.doc.tiles==tokens
+    }
+}
+
+test "Blood UI preview and fold persist independently of text undo" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        bui_edit_action(mut b,BMsg {op:"lang",text:"Markdown"})
+        bui_edit_action(mut b,BMsg {op:"replace",text:"# Draft"})
+        assert bui_store_save(mut b)
+        let gen=b.generation
+        let n=b.s.history.undo.len()
+        bui_edit_action(mut b,BMsg {op:"preview"})
+        bui_edit_action(mut b,BMsg {op:"fold"})
+        assert b.s.dirty && b.generation==gen+2 && b.s.history.undo.len()==n
+        assert bui_store_save(mut b)
+        let next=Bui {base:"pad"}
+        assert bui_store_start(mut next)
+        assert next.s.doc.blocks[0].folded==.Some(true) && next.s.doc.blocks[0].preview==.Some(true)
+    }
+}
+
+test "Blood UI desktop dialogs honor cancellation, import and export" {
+    provide {Mac,std.sys.MemFs,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        bui_file(mut b,"import")
+        assert b.pending.is_empty() && b.error.is_empty()
+        std.sys.Fs.write_atomic("Draft.md","# Wildflowers") ?? { assert false; return }
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["Draft.md"]))
+        bui_file(mut b,"import")
+        assert b.error.is_empty() && b.pending.len()==2
+        bui_store_on(mut b,BMsg {op:"refresh"})
+        bui_store_on(mut b,BMsg {op:"open",text:"Draft"})
+        assert b.name=="Draft" && b.s.doc.blocks[0].lang=="Markdown" && b.s.doc.blocks[0].text=="# Wildflowers"
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("out.txt"))
+        bui_file(mut b,"export")
+        let content=std.sys.Fs.read_text("out.txt") ?? ""
+        assert content.contains("# Wildflowers")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("pad"))
+        bui_file(mut b,"export")
+        assert !b.error.is_empty()
+    }
+}
+
+test "Blood UI refuses local undo for a project move" {
+    provide {Mac,std.sys.MemFs} {
+    let b=Bui {}
+    record_blocks(mut b.s.history,0,[Block {lang:"Text",text:"must remain at destination"}],b.s.doc.blocks)
+    b.s.history.undo[0].project_move=.Some("d_destination")
+    bui_undo(mut b,false)
+    assert !b.error.is_empty() && b.s.history.undo.len()==1 && !b.s.dirty
+    }
+}
+
+test "Blood UI editor shortcuts reach the document through the root scene" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        ag_ensure(mut b.s.doc)
+        bui_editor_sync(mut b)
+        bui_library_sync(mut b)
+        let scene=ui.Scene.new<BMsg>(b.width,b.height)
+        let sh=ui.FakeShell {}
+        let _=scene.step_with(b,mut sh,ui.OutlineText {},bui_draw)
+        assert scene.rect_of(bui_blocks_body_id(b,0)).is_some()
+        scene.input_with(mut b,.Key {key:.Enter,mods:ui.Mods {cmd:true}},bui_draw,bui_receive)
+        assert !b.pending.is_empty()
+        let command=b.pending.try_remove(0) ?? return
+        assert command.op=="add" && command.i==1
+        bui_edit_action(mut b,move command)
+        assert b.s.doc.blocks.len()==2 && b.active==1 && b.s.dirty
+    }
+}
+
+priv fn bit_frame(mut b:Bui,mut w:ui.Scene<BMsg>,mut sh:ui.Window) needs {ui.WindowHost,ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock} {
+    for _ in 0..12 {
+        if !b.pending.is_empty() { bui_drain(mut b,mut sh,mut w) }
+        if b.reset { bui_prepare(mut b,mut sh,mut w) }
+        bui_stress_scene(mut b,mut w,mut sh)
+    }
+}
+
+test "Blood UI window types Unicode, adds a block, undoes, saves and reopens" {
+    provide {Mac,ui.WindowHost,ui.desktop.Host.Memory,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let sh=ui.Window.open(880.0,520.0,"Scratch test",.Dark,.Headless {})
+        assert sh.is_open()
+        defer sh.close()
+        let w=ui.Scene.new<BMsg>(880.0,520.0)
+        let b=Bui {base:"pad",width:880.0,height:520.0}
+        assert bui_store_start(mut b)
+        bit_frame(mut b,mut w,mut sh)
+        assert !w.focused().is_none()
+        w.input_with(mut b,.Commit {text:"Québec 🍁"},bui_draw,bui_receive)
+        bit_frame(mut b,mut w,mut sh)
+        assert b.s.doc.blocks[0].text=="Québec 🍁"
+        w.input_with(mut b,.Key {key:.Enter,mods:ui.Mods {cmd:true}},bui_draw,bui_receive)
+        bui_drain(mut b,mut sh,mut w)
+        bui_flush_input(mut b,mut w,mut sh)
+        assert b.active==1 && b.s.doc.blocks.len()==2
+        w.input_with(mut b,.Commit {text:"second"},bui_draw,bui_receive)
+        bit_frame(mut b,mut w,mut sh)
+        assert b.s.doc.blocks[1].text=="second"
+        w.input_with(mut b,.Key {key:.Char {ch:122},mods:ui.Mods {cmd:true}},bui_draw,bui_receive)
+        bit_frame(mut b,mut w,mut sh)
+        assert b.s.doc.blocks[1].text.is_empty()
+        assert b.s.doc.blocks[0].text=="Québec 🍁"
+        assert bui_store_save(mut b)
+        let other=Bui {base:"pad"}
+        assert bui_store_start(mut other)
+        assert other.s.doc.blocks.len()==2 && other.s.doc.blocks[0].text=="Québec 🍁" && other.s.doc.blocks[1].text.is_empty()
+    }
+}
+
+test "Blood UI Rex shortcuts split before, focus neighbors and preserve tile order through undo" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad",width:1700.0}
+        assert bui_store_start(mut b)
+        b.prefs.rex_layout=true
+        assert bui_key_down(mut b,.Left,ui.Mods {cmd:true,shift:true})
+        let split=b.pending.try_remove(0) ?? {assert false; return}
+        bui_edit_action(mut b,move split)
+        b.pending=[]
+        let ids=tile_ids(b.s.doc)
+        let layout=tile_tokens(b.s.doc,ids)
+        assert layout[0]==ids[1] && layout[1]==ids[0] && b.active==1
+        assert bui_key_down(mut b,.Right,ui.Mods {cmd:true,opt:true})
+        assert b.pending.len()==1 && b.pending[0].op=="block" && b.pending[0].i==0
+        bui_undo(mut b,false)
+        assert b.s.doc.blocks.len()==1 && !tile_enabled(b.s.doc)
+        bui_undo(mut b,true)
+        assert b.s.doc.tiles==.Some(layout.clone())
+    }
+}
+
+test "Blood UI honors shortcut overrides and jumps to UTF-8 source lines" {
+    provide {Mac,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        b.keymap=compile_keymap("Custom","cmd+k=find")
+        assert bui_key_down(mut b,.Char {ch:107},ui.Mods {cmd:true})
+        assert b.pending[0].op=="panel" && b.pending[0].text=="find"
+        b.panel="find"
+        assert !bui_key_down(mut b,.Char {ch:107},ui.Mods {cmd:true})
+        b.panel=""
+        bui_edit_action(mut b,BMsg {op:"replace",text:"Å🌙\nline two"})
+        bui_edit_action(mut b,BMsg {op:"block",j:2})
+        assert bed_sel(b.editor.rows[0]).caret==7 && b.store.cursor==4
+    }
+}
+
+test "Blood UI leaves room for the three macOS window buttons" {
+    for width in [480.0f32,720.0,1100.0] {
+        for side in [false,true] {
+            let b=Bui {width,sidebar:side,tabs:["Scratchpad"]}
+            let scene=ui.Scene.new<BMsg>(width,500.0)
+            let sh=ui.FakeShell {}
+            let _=scene.step_with(b,mut sh,ui.OutlineText {},bui_draw)
+            let workspace=ui.key("root").child("workspace")
+            let at=if side && width>=720.0 {
+                workspace.child("bui-sidebar").child("body").child("top").child("switcher")
+            } else {
+                workspace.child("main").child("bui-header").child("bar").child(if width>=720.0 {"sidebar"} else {"projects"})
+            }
+            let rect=scene.rect_of(at) ?? { assert false; return }
+            assert rect.x>=BUI_TRAFFIC && rect.w>=26.0
+        }
+    }
+}
+
+test "Blood UI edits occurrences together across emoji and undo restores the selected words" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+        bedt_app_settle(mut b,mut sh,mut w)
+        let original="Sky 🌛 Sky\nSky"
+        bedt_app_event(mut b,mut sh,mut w,.Commit {text:original.clone()})
+        bui_editor_select(mut b,0,0,3)
+        assert bui_key_down(mut b,.Char {ch:108},ui.Mods {cmd:true,shift:true})
+        bui_drain(mut b,mut sh,mut w)
+        assert bui_many(b,0) && b.editor.many.points.len()==3
+        bedt_app_event(mut b,mut sh,mut w,.Commit {text:"É"})
+        assert b.s.doc.blocks[0].text=="É 🌛 É\nÉ"
+        bedt_app_event(mut b,mut sh,mut w,.Commit {text:"té"})
+        assert b.s.doc.blocks[0].text=="Été 🌛 Été\nÉté"
+        bui_undo(mut b,false)
+        bui_undo(mut b,false)
+        assert b.s.doc.blocks[0].text==original && !bui_many(b,0)
+    }
+}
+
+test "Blood UI split, join, line move and comment use one history step per action" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+        bui_edit_action(mut b,BMsg {op:"lang",text:"Blood"})
+        bui_edit_action(mut b,BMsg {op:"replace",text:"alpha\nβeta"})
+        bedt_app_settle(mut b,mut sh,mut w)
+        bui_editor_select(mut b,0,6,6)
+        bui_seam(mut b,0,false)
+        bedt_app_settle(mut b,mut sh,mut w)
+        assert b.s.doc.blocks.len()==2 && b.s.doc.blocks[1].text=="βeta"
+        bui_seam(mut b,1,true)
+        bedt_app_settle(mut b,mut sh,mut w)
+        assert b.s.doc.blocks.len()==1 && b.s.doc.blocks[0].text=="alpha\nβeta"
+        bui_editor_select(mut b,0,6,6)
+        bui_line_edit(mut b,mut w,0,156)
+        assert b.s.doc.blocks[0].text=="βeta\nalpha"
+        bui_line_edit(mut b,mut w,0,164)
+        assert b.s.doc.blocks[0].text=="// βeta\nalpha"
+        bui_undo(mut b,false)
+        assert b.s.doc.blocks[0].text=="βeta\nalpha"
+    }
+}
+
+test "Blood UI keeps repeated characters during a burst of panel input" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=Bui {base:"pad"}
+        assert bui_store_start(mut b)
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+        bedt_app_settle(mut b,mut sh,mut w)
+        bui_panel(mut b,"new")
+        w.invalidate()
+        let name="letterpress"
+        let ns=1000000u64
+        for ch in name.chars() {
+            bui_flush_input(mut b,mut w,mut sh)
+            let ev=ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:ch.to_i32(),b:0,mods:0,t_ns:ns}
+            assert sh.route_event_with(ev,mut w,mut b,bui_draw,bui_receive)
+            if !b.pending.is_empty() { bui_drain(mut b,mut sh,mut w) }
+            ns+=1000000
+        }
+        assert b.search.field.value==name
+    }
+}
+
+test "Blood UI updates tile geometry and breakpoints during modal resize before the next input" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let b=bbt_note(["Text","Markdown"],1100.0,740.0)
+        b.s.doc.tiles=.Some(["b_t0","b_t1","right:500"])
+        b.s.doc.blocks[1].preview=.Some(true)
+        b.s.doc.blocks[1].text="# Proof\n\nPrint notes"
+        b.tabs=["Scratchpad"]
+        let sh=ui.Window.open(b.width,b.height,"Live resize",.Dark,.Headless {})
+        assert sh.is_open()
+        defer sh.close()
+        let scene=ui.Scene.open<BMsg>(512,b.width,b.height)
+        let slot=std.hot.box_new<Vec<BLive>>(Vec.with_capacity<BLive>(1))
+        assert slot!=0
+        defer std.hot.box_drop<Vec<BLive>>(slot)
+        let buf1=std.buf.filled<ui.engine.HostEvent>(8,ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0})
+        bui_present(mut b,mut sh,mut scene)
+        assert scene.reads_viewport()
+        for (w,h) in [(820i32,550i32),(600,390),(1280,800),(1280,800)] {
+            assert sh.post_event(ui.engine.EV_RESIZE,0,w*16,h*16)
+            assert sh.post_event(ui.engine.EV_KEY,0,13,36)
+            let ev=std.buf.slice_mut<ui.engine.HostEvent>(mut buf1,0,8)
+            let (n,resized)=bui_poll(mut b,mut sh,mut scene,slot,0,mut ev)
+            assert resized && n==1 && ev[0].kind==ui.engine.EV_KEY
+            assert b.width==w.to_f32() && b.height==h.to_f32()
+            let right=bbt_rect(scene,bbt_card(1))
+            let left=bbt_rect(scene,bbt_card(0))
+            assert (right.x+right.w+8.0-b.width).abs()<=1.0
+            assert (right.y+right.h+8.0+bui_library_foot(b)-b.height).abs()<=1.0
+            assert (left.x-8.0-bui_library_side(b)).abs()<=1.0
+            assert !b.s.dirty && b.pending.is_empty()
+        }
+        for panel in ["settings","agents","activity"] {
+            b.panel=panel.clone()
+            scene.invalidate()
+            bui_present(mut b,mut sh,mut scene)
+            let page=ui.key("root").child(if panel=="activity" {"bui-tools"} else {panel})
+            for (w,h) in [(520i32,412i32),(1024,680)] {
+                assert sh.post_event(ui.engine.EV_RESIZE,0,w*16,h*16)
+                let events=std.buf.slice_mut<ui.engine.HostEvent>(mut buf1,0,8)
+                let (_,live)=bui_poll(mut b,mut sh,mut scene,slot,0,mut events)
+                let bounds=bbt_rect(scene,page)
+                assert live && bounds.w==w.to_f32() && bounds.y+bounds.h==h.to_f32()
+                if panel=="settings" {
+                    assert scene.rect_of(page.child("main").child("tabs")).is_some()==(w<720)
+                }
+            }
+        }
+    }
+}
+
+test "Blood UI keeps room for the editor beside a wide sidebar and reference during modal resize" {
+    let b=Bui {width:1900.0}
+    b.library.side=640.0
+    b.reference.open=true
+    let previous=0.0f32
+    for width in 900..1500 {
+        b.width=width.to_f32()
+        let main=bui_lib_room(b)
+        assert main>=BLIB_MAIN_MIN && main>=previous
+        assert main+bui_library_side(b)+bui_reference_width(b)==b.width
+        previous=main
+    }
+    b.width=1900.0
+    assert bui_library_side(b)==640.0
+}
+
+test "Blood UI anchors the block menu to its button beside a reference and during modal resize" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let sh=ui.Window.open(1255.0,800.0,"Block menu",.Light,.Headless {})
+        assert sh.is_open()
+        defer sh.close()
+        let slot=std.hot.box_new<Vec<BLive>>(Vec.with_capacity<BLive>(1))
+        defer std.hot.box_drop<Vec<BLive>>(slot)
+        let buf1=std.buf.filled<ui.engine.HostEvent>(4,ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0})
+        for tiled in [false,true] {
+            let b=bbt_note(["Markdown","Text"],1255.0,800.0)
+            b.reference.open=true
+            b.library.side=222.0
+            b.s.doc.blocks[0].preview=.Some(true)
+            b.s.doc.blocks[0].text="# Night shoot"
+            if tiled { b.s.doc.tiles=.Some(["b_t0","b_t1","right:500"]) }
+            let scene=ui.Scene.open<BMsg>(512,b.width,b.height)
+            bui_present(mut b,mut sh,mut scene)
+            let dot=bbt_rect(scene,bbt_more(0))
+            assert dot.w>0.0
+            scene.input_with(mut b,.Down {x:dot.x+13.0,y:dot.y+13.0},bui_draw,bui_receive)
+            scene.input_with(mut b,.Up {x:dot.x+13.0,y:dot.y+13.0},bui_draw,bui_receive)
+            assert b.pending.len()==1
+            let trigger=b.pending[0].clone()
+            b.pending=[]
+            bui_blocks_view(mut b,move trigger)
+            scene.invalidate()
+            bui_present(mut b,mut sh,mut scene)
+            for width in [0i32,1460,810,640,1255] {
+                if width!=0 {
+                    assert sh.post_event(ui.engine.EV_RESIZE,0,width*16,800*16)
+                    let events=std.buf.slice_mut<ui.engine.HostEvent>(mut buf1,0,4)
+                    let (_,live)=bui_poll(mut b,mut sh,mut scene,slot,0,mut events)
+                    assert live
+                }
+                let area=bbt_rect(scene,bui_blocks_root())
+                let button=bbt_rect(scene,bbt_more(0))
+                let menu=bbt_rect(scene,bbt_panel())
+                assert menu.w==BUI_BLOCK_MENU && bbt_inside(menu,area)
+                assert (menu.x+menu.w-button.x-button.w).abs()<=1.0
+                assert (menu.y-button.y-button.h-4.0).abs()<=1.0
+            }
+        }
+    }
+}

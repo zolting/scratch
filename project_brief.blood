@@ -1,0 +1,641 @@
+namespace scratch
+
+// A brief is an ordinary Folio note. Folio only resolves names inside one
+// buffer, so each reference gets a read-only copy in the brief. The copy is
+// keyed by the original's stable ID and carries a fingerprint in `origin`.
+// Refreshing never overwrites a copy that someone has edited.
+const BRIEF_KEY:str="b_ref_"
+const BRIEF_MARK:str="brief:"
+const BRIEF_MISSING:str="**Missing source** · "
+
+priv struct BriefNote { name:str, doc:Document, ok:bool=false }
+
+/// Notes read during one pass, and the block IDs of the whole library once
+/// something had to be searched for.
+priv struct BriefReader {
+    notes:Vec<BriefNote> = []
+    scanned:bool = false
+    names:Vec<str> = []
+    ids:Vec<str> = []
+    blocks:Vec<Vec<str>> = []
+}
+priv struct BriefHit { name:str="", uid:str="", index:u64=0, problem:str="" }
+priv struct BriefExcerpt { key:str, label:str, block:Block, missing:bool=false }
+@derive(Copy)
+priv struct BriefChange { changed:bool=false, kept:u64=0 }
+
+// ---- Resolving references --------------------------------------------------
+
+priv fn brief_note(d:Desk,s:Session,name:str,mut reader:BriefReader)->u64 needs { std.sys.Fs } {
+    for i in 0..reader.notes.len() { if reader.notes[i].name==name { return i } }
+    let note=BriefNote {name:name.clone(),doc:Document {blocks:[]}}
+    if name==d.name { note.doc=s.doc.clone(); note.ok=true }
+    else {
+        let file=Session {path:buffer_path(d.base,name),doc:blank()}
+        if read_snapshot(mut file).ok && file.disk.is_some() { note.doc=std.mem.replace(mut file.doc,blank()); note.ok=true }
+    }
+    reader.notes.push(move note)
+    reader.notes.len()-1
+}
+
+priv fn brief_scan(d:Desk,s:Session,mut reader:BriefReader) needs { Mac,std.sys.Fs } {
+    if reader.scanned { return }
+    reader.scanned=true
+    for name in buffer_names(d.base) {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let file=Session {path:buffer_path(d.base,name),doc:blank()}
+        if name==d.name { file.doc=s.doc.clone() }
+        else if !read_snapshot(mut file).ok || file.disk.is_none() { continue }
+        let blocks:Vec<str> = []
+        for block in file.doc.blocks { if block.uid is .Some(id) { blocks.push(id.clone()) } }
+        reader.names.push(name.clone())
+        reader.ids.push(file.doc.uid.clone() ?? "")
+        reader.blocks.push(move blocks)
+    }
+}
+
+/// Block a reference stands for. A reference to a whole note shows its opening.
+priv fn brief_index(doc:Document,block:str)->Option<u64> {
+    if !block.is_empty() { return ag_index(doc,block) }
+    for i in 0..doc.blocks.len() { if !doc.blocks[i].text.trim().is_empty() { return .Some(i) } }
+    if doc.blocks.is_empty() { .None } else { .Some(0) }
+}
+
+priv fn brief_hit(note:BriefNote,index:u64)->BriefHit {
+    BriefHit {name:note.name.clone(),uid:note.doc.uid.clone() ?? "",index}
+}
+
+/// The saved name counts only while it still holds the saved note. Otherwise
+/// follow the IDs. Two notes with the same ID are ambiguous, so neither wins.
+priv fn brief_find(d:Desk,s:Session,item:ProjectRef,search:bool,mut reader:BriefReader)->BriefHit needs { Mac,std.sys.Fs } {
+    let problem="“${item.note}” is missing"
+    let at=brief_note(d,s,item.note,mut reader)
+    if reader.notes[at].ok {
+        if workspace_same(reader.notes[at].doc,item.uid,WorkspaceView {block:item.block.clone()}) {
+            if brief_index(reader.notes[at].doc,item.block) is .Some(i) { return brief_hit(reader.notes[at],i) }
+            problem="The block is no longer in “${item.note}”"
+        } else { problem="“${item.note}” is now a different note" }
+    }
+    if !search { return BriefHit {problem} }
+    brief_scan(d,s,mut reader)
+    let found=std.u64.MAX
+    let count=0u64
+    // A block that moved to another note keeps its ID, so look for it first.
+    if !item.block.is_empty() {
+        for i in 0..reader.names.len() { if reader.blocks[i].contains(item.block) { found=i; count+=1 } }
+    }
+    if count!=1 && !item.uid.is_empty() {
+        let same=0u64
+        let whole=std.u64.MAX
+        for i in 0..reader.names.len() {
+            if reader.ids[i]!=item.uid { continue }
+            if !item.block.is_empty() && !reader.blocks[i].contains(item.block) { continue }
+            whole=i; same+=1
+        }
+        if same>0 { found=whole; count=same }
+    }
+    if count>1 { return BriefHit {problem:"More than one note has the ID of “${item.note}”"} }
+    if count==0 { return BriefHit {problem} }
+    let name=reader.names[found].clone()
+    let next=brief_note(d,s,name,mut reader)
+    if !reader.notes[next].ok { return BriefHit {problem} }
+    let .Some(i)=brief_index(reader.notes[next].doc,item.block) else { return BriefHit {problem} }
+    brief_hit(reader.notes[next],i)
+}
+
+/// Follow a found reference in the project book. True when it changed.
+priv fn brief_follow(mut item:ProjectRef,hit:BriefHit)->bool {
+    if hit.name.is_empty() { return false }
+    let changed=false
+    if item.note!=hit.name { item.note=hit.name.clone(); changed=true }
+    if !hit.uid.is_empty() && item.uid!=hit.uid { item.uid=hit.uid.clone(); changed=true }
+    changed
+}
+
+// ---- Copies ----------------------------------------------------------------
+
+priv fn brief_key(item:ProjectRef)->str {
+    "$BRIEF_KEY${revision_hash_text(if item.block.is_empty() { item.uid.clone() } else { item.block.clone() })}"
+}
+
+priv fn brief_print(block:Block)->str {
+    let files=std.text.join(block.images.clone() ?? [],"\n")
+    "$BRIEF_MARK${revision_signature("${block.lang}\n$files\n${block.text}")}"
+}
+
+priv fn brief_copy(block:Block)->bool {
+    (block.uid ?? "").starts_with(BRIEF_KEY) && (block.origin ?? "").starts_with(BRIEF_MARK)
+}
+
+/// Checkboxes in a copy would only change the copy.
+priv fn brief_boxes(text:str)->str {
+    let lines=text.split("\n")
+    let fence=MdFence {}
+    for i in 0..lines.len() {
+        if md_fence_line(lines[i],mut fence) || fence.ch!=0 { continue }
+        let at=fp_task(lines[i])
+        if at==std.u64.MAX { continue }
+        let mark=if lines[i].byte(at)==' ' { "☐" } else { "☑" }
+        lines[i]="${lines[i][0..at-1]}$mark${lines[i][at+2..]}"
+    }
+    std.text.join(lines,"\n")
+}
+
+/// Values are resolved in the source note, because its block names mean
+/// something else, or nothing, inside the brief. That also rules out cycles.
+priv fn brief_excerpt(doc:Document,index:u64,base:str)->Block needs { Mac } {
+    let b=doc.blocks[index]
+    let out=Block {lang:b.lang.clone(),text:b.text.clone(),images:b.images.clone(),assets:b.assets.clone(),width:b.width}
+    if b.lang=="Folio" {
+        out.text=folio_frozen(doc,index,base,false) ?? "This page could not be shown."
+        out.lang="Markdown"
+        out.images=.None
+        out.assets=.None
+    } else if b.lang=="Markdown" { out.text=linked_markdown_render(doc,index) }
+    else if b.lang=="Math" && b.text.contains("@") { out.lang="Text" }
+    if out.lang=="Markdown" { out.text=brief_boxes(out.text) }
+    out
+}
+
+priv fn brief_notice(problem:str)->Block {
+    Block {lang:"Markdown",text:"$BRIEF_MISSING${problem.replace("\n"," ")}"}
+}
+
+priv fn brief_alias(doc:Document,label:str)->str {
+    let out=""
+    for i in 0..label.len() {
+        let b=label.byte(i)
+        if out.len()>=40 { break }
+        if b<128 && linked_is_ident_part(b) { std.text.push_byte(mut out,b) }
+        else if !out.is_empty() && !out.ends_with("_") { out.push("_") }
+    }
+    while out.ends_with("_") { out=out[0..out.len()-1].clone() }
+    linked_unique_name(doc,std.u64.MAX,if out.is_empty() { "excerpt" } else { out.clone() })
+}
+
+priv fn brief_page(doc:Document)->Option<u64> {
+    for i in 0..doc.blocks.len() { if doc.blocks[i].lang=="Folio" && !brief_copy(doc.blocks[i]) { return .Some(i) } }
+    .None
+}
+
+/// Whether any block other than `skip` uses the name.
+priv fn brief_mentions(doc:Document,alias:str,skip:u64)->bool {
+    let name="@$alias"
+    for i in 0..doc.blocks.len() {
+        if i==skip { continue }
+        let text:view str=doc.blocks[i].text
+        let from=0u64
+        loop {
+            let at=text.find_from(name,from) ?? break
+            from=at+name.len()
+            if from>=text.len() || !linked_is_ident_part(text.byte(from)) { return true }
+        }
+    }
+    false
+}
+
+priv fn brief_include(mut doc:Document,alias:str,image:bool) {
+    let .Some(i)=brief_page(doc) else { return }
+    if brief_mentions(doc,alias,std.u64.MAX) { return }
+    let text=std.text.trim_end(doc.blocks[i].text)
+    if !text.is_empty() { text.push("\n\n") }
+    text.push(if image { "::show @$alias\n" } else { "::include @$alias\n" })
+    doc.blocks[i].text=move text
+}
+
+priv fn brief_uninclude(mut doc:Document,alias:str) {
+    let .Some(i)=brief_page(doc) else { return }
+    let kept:Vec<str> = []
+    for line in doc.blocks[i].text.split("\n") {
+        if line.trim()=="::include @$alias" || line.trim()=="::show @$alias" { continue }
+        kept.push(line.clone())
+    }
+    doc.blocks[i].text=std.text.join(kept,"\n")
+}
+
+priv fn brief_find_copy(doc:Document,key:str)->Option<u64> {
+    let .Some(i)=ag_index(doc,key) else { return .None }
+    if brief_copy(doc.blocks[i]) { .Some(i) } else { .None }
+}
+
+/// Bring the copies in line with the references. Pure, so an unchanged brief
+/// stays clean and a changed one is a single undo step.
+priv fn brief_sync(mut doc:Document,items:Vec<BriefExcerpt>,seed:str)->BriefChange {
+    let result=BriefChange {}
+    for item in items {
+        let next=item.block.clone()
+        next.uid=.Some(item.key.clone())
+        next.origin=.Some(brief_print(next))
+        if brief_find_copy(doc,item.key) is .Some(i) {
+            let old=doc.blocks[i].clone()
+            let edited=old.origin!=.Some(brief_print(old))
+            if !edited && old.origin==next.origin { continue }
+            // A source that stays missing keeps its first notice.
+            if !edited && item.missing && old.text.starts_with(BRIEF_MISSING) { continue }
+            next.alias=old.alias.clone()
+            next.folded=old.folded
+            next.created=old.created.clone()
+            if old.width.is_some() { next.width=old.width }
+            let same=brief_print(old)==brief_print(next)
+            doc.blocks[i]=move next
+            result.changed=true
+            if edited && !same {
+                old.uid=.Some("b_${seed}_${result.kept}")
+                old.alias=.None
+                old.origin=.None
+                old.folded=.None
+                doc.blocks.insert(i+1,move old) ?? ()
+                result.kept+=1
+            }
+            continue
+        }
+        if ag_index(doc,item.key).is_some() { continue }
+        let alias=brief_alias(doc,item.label)
+        let image=next.lang=="Image"
+        // An include left behind by a deleted copy picks its name up again.
+        next.alias=.Some(alias.clone())
+        next.folded=.Some(true)
+        doc.blocks.push(move next)
+        brief_include(mut doc,alias,image)
+        result.changed=true
+    }
+    let i=doc.blocks.len()
+    while i>0 {
+        i-=1
+        if !brief_copy(doc.blocks[i]) { continue }
+        let key=doc.blocks[i].uid.clone() ?? ""
+        let wanted=for item in items { if item.key==key { break true } } else { false }
+        if wanted { continue }
+        result.changed=true
+        let alias=doc.blocks[i].alias.clone() ?? ""
+        let edited=doc.blocks[i].origin!=.Some(brief_print(doc.blocks[i]))
+        if !edited && !alias.is_empty() { brief_uninclude(mut doc,alias) }
+        if edited || (!alias.is_empty() && brief_mentions(doc,alias,i)) || doc.blocks.len()==1 {
+            // Someone's edits or formulas still need it. Make it theirs.
+            doc.blocks[i].uid=.Some("b_${seed}_own_$i")
+            doc.blocks[i].origin=.None
+            continue
+        }
+        let _=doc.blocks.try_remove(i)
+    }
+    result
+}
+
+// ---- The brief -------------------------------------------------------------
+
+/// The project whose brief is this document.
+priv fn brief_owner(d:Desk,uid:str)->Option<u64> {
+    if uid.is_empty() { return .None }
+    for i in 0..d.projects.book.items.len() { if d.projects.book.items[i].brief==uid { return .Some(i) } }
+    .None
+}
+
+priv struct BriefPlan { items:Vec<BriefExcerpt> = [], moved:bool=false, lost:u64=0 }
+
+/// Only `search` may read the rest of the library. Everything else reads the
+/// notes the references name.
+priv fn brief_collect(mut d:Desk,s:Session,k:u64,search:bool)->BriefPlan needs { Mac,std.sys.Fs } {
+    let reader=BriefReader {}
+    let plan=BriefPlan {}
+    for r in 0..d.projects.book.items[k].refs.len() {
+        let item=d.projects.book.items[k].refs[r].clone()
+        let key=brief_key(item)
+        if plan.items.find_index(|e| e.key==key).is_some() { continue }
+        let known=if brief_find_copy(s.doc,key) is .Some(i) { s.doc.blocks[i].text.starts_with(BRIEF_MISSING) } else { false }
+        let hit=brief_find(d,s,item,search,mut reader)
+        if brief_follow(mut d.projects.book.items[k].refs[r],hit) { plan.moved=true }
+        let label=if item.label.is_empty() { leaf_name(item.note) } else { item.label.clone() }
+        if hit.name.is_empty() {
+            if !known { plan.lost+=1 }
+            plan.items.push(BriefExcerpt {key,label,block:brief_notice(hit.problem),missing:true})
+            continue
+        }
+        let at=brief_note(d,s,hit.name,mut reader)
+        // Quoting a page that quotes this one would grow on every refresh.
+        let nested=brief_owner(d,hit.uid).is_some() && (reader.notes[at].doc.blocks[hit.index].lang=="Folio" || brief_copy(reader.notes[at].doc.blocks[hit.index]))
+        let block=if nested { Block {lang:"Markdown",text:"A brief can’t be shown inside a brief. Open “${hit.name}” instead."} }
+            else { brief_excerpt(reader.notes[at].doc,hit.index,d.base) }
+        plan.items.push(BriefExcerpt {key,label,block:move block})
+    }
+    move plan
+}
+
+priv fn brief_refresh(mut d:Desk,mut s:Session,search:bool) needs { Mac,std.sys.Fs } {
+    let .Some(k)=brief_owner(d,s.doc.uid.clone() ?? "") else { return }
+    sync_edit(mut d,mut s)
+    let plan=brief_collect(mut d,s,k,search)
+    if plan.moved { let _=proj_write(mut d) }
+    let before=s.doc.blocks.clone()
+    let change=brief_sync(mut s.doc,plan.items,ag_uuid())
+    if !change.changed { return }
+    if !valid(s.doc) {
+        s.doc.blocks=move before
+        status(d,"Could not refresh the brief")
+        return
+    }
+    let after=s.doc.blocks.clone()
+    s.doc.blocks=before.clone()
+    let view=workspace_capture_view(d,s.doc)
+    s.doc.blocks=after.clone()
+    record_owned_blocks(mut s.history,0,move before,move after)
+    s.dirty=true
+    workspace_apply_view(mut d,mut s,view)
+    if change.kept>0 { status(d,"Refreshed the brief · your edits to excerpts were kept as separate blocks") }
+    else if plan.lost>0 { status(d,"${if plan.lost==1 { "1 source is" } else { "${plan.lost} sources are" }} missing · Project → References… can look for moved notes") }
+}
+
+/// Safe to call after every switch. It never switches notes itself.
+priv fn proj_refresh(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } { brief_refresh(mut d,mut s,false) }
+
+// A project remembers its brief by ID. Opening it reads a few likely notes and
+// never the whole library. When the known brief can't be found, nothing takes
+// its place until the person says so.
+const BRIEF_NEAR:u64=64
+const BRIEF_NEAR_BYTES:u64=4194304
+const BRIEF_ASK_NONE:u64=0
+const BRIEF_ASK_FIND:u64=1
+const BRIEF_ASK_REPLACE:u64=2
+
+priv fn brief_holds(d:Desk,s:Session,name:str,uid:str)->bool needs { std.sys.Fs } {
+    if name==d.name { return (s.doc.uid.clone() ?? "")==uid }
+    let file=Session {path:buffer_path(d.base,name),doc:blank()}
+    read_snapshot(mut file).ok && file.disk.is_some() && (file.doc.uid.clone() ?? "")==uid
+}
+
+/// Where the known brief is now, or "". Looks at its own name, the note on
+/// screen, and the tabs and layout that recorded its ID. A small project is
+/// then checked note by note, within a fixed budget.
+priv fn brief_locate(d:Desk,s:Session,k:u64)->str needs { Mac,std.sys.Fs } {
+    let folder=d.projects.book.items[k].folder.clone()
+    let uid=d.projects.book.items[k].brief.clone()
+    if uid.is_empty() { return "" }
+    let likely:Vec<str> = ["$folder/Brief"]
+    if (s.doc.uid.clone() ?? "")==uid { likely.insert(0,d.name.clone()) ?? () }
+    for tab in d.tabs { if tab.uid==uid { likely.push(tab.name.clone()) } }
+    for item in d.projects.book.items[k].layout.buffers { if item.id==uid { likely.push(item.name.clone()) } }
+    let seen:Vec<str> = []
+    for name in likely {
+        if !proj_contains(folder,name) || seen.contains(name) { continue }
+        seen.push(name.clone())
+        if brief_holds(d,s,name,uid) { return name.clone() }
+    }
+    let near:Vec<str> = []
+    let bytes=0u64
+    for name in d.names {
+        if !proj_contains(folder,name) || seen.contains(name) { continue }
+        if near.len()==BRIEF_NEAR { return "" }
+        let stat=std.sys.Fs.lstat(buffer_path(d.base,name)) ?? continue
+        bytes+=stat.len
+        if bytes>BRIEF_NEAR_BYTES { return "" }
+        near.push(name.clone())
+    }
+    for name in near {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        if brief_holds(d,s,name,uid) { return name.clone() }
+    }
+    ""
+}
+
+priv fn brief_adopt(mut d:Desk,mut s:Session,k:u64,name:str)->bool needs { Mac,std.sys.Fs } {
+    if !switch_to(mut d,mut s,name) { return false }
+    if ag_assign(mut s.doc) { s.dirty=true }
+    if !save_editor(mut d,mut s,false) { return false }
+    let old=d.projects.book.items[k].brief.clone()
+    d.projects.book.items[k].brief=s.doc.uid.clone() ?? ""
+    if !proj_write(mut d) {
+        d.projects.book.items[k].brief=move old
+        status(d,"Could not save the project")
+        return false
+    }
+    proj_refresh(mut d,mut s)
+    true
+}
+
+/// A folder that is gone was moved or renamed. Making a note would bring back
+/// the old path and split the project in two.
+priv fn brief_folder_ok(d:Desk,k:u64)->bool needs { Mac,std.sys.Fs } {
+    if proj_directory(d.base,d.projects.book.items[k].folder) { return true }
+    status(d,"The folder “${d.projects.book.items[k].folder}” is missing. Nothing was created.")
+    false
+}
+
+priv fn brief_create(mut d:Desk,mut s:Session,k:u64,name:str)->bool needs { Mac,std.sys.Fs } {
+    if !flush(mut d,mut s) { return false }
+    let uid="d_${ag_uuid()}"
+    let title=leaf_name(d.projects.book.items[k].folder)
+    let page=Block {lang:"Folio",text:"# $title\n\n",automatic:.Some(false),created:.Some(creation_time()),uid:.Some("b_${ag_uuid()}")}
+    if !d.projects.book.items[k].refs.is_empty() { page.preview=.Some(true) }
+    // Saving can wait on a dialog, and creating a note creates its folder.
+    if !brief_folder_ok(d,k) { return false }
+    let error=create_buffer(d.base,name,Document {uid:.Some(uid.clone()),blocks:[move page]})
+    if !error.is_empty() { status(d,error); return false }
+    d.projects.book.items[k].brief=move uid
+    let stored=proj_write(mut d)
+    reload_buffers(mut d)
+    if !switch_to(mut d,mut s,name) { return false }
+    proj_refresh(mut d,mut s)
+    if !stored { status(d,"Could not save the project") }
+    true
+}
+
+/// The explicit repair, and the only one that reads the whole library. Two
+/// notes with the ID are ambiguous, and a brief outside its project stays put.
+priv fn brief_search(mut d:Desk,mut s:Session,k:u64)->bool needs { Mac,std.sys.Fs } {
+    let uid=d.projects.book.items[k].brief.clone()
+    let folder=d.projects.book.items[k].folder.clone()
+    let catalog=WorkspaceCatalog {}
+    workspace_scan(d,s,mut catalog)
+    let found:Vec<str> = []
+    for i in 0..catalog.ids.len() { if catalog.ids[i]==uid { found.push(catalog.names[i].clone()) } }
+    if found.is_empty() { status(d,"The original brief is not in this library"); return false }
+    if found.len()>1 { status(d,"More than one note has the ID of the original brief: ${std.text.join(found,", ")}"); return false }
+    if !proj_contains(folder,found[0]) { status(d,"The original brief is now “${found[0]}”. Move it back into $folder to use it here."); return false }
+    if !d.names.contains(found[0]) { reload_buffers(mut d) }
+    if !switch_to(mut d,mut s,found[0]) { return false }
+    proj_refresh(mut d,mut s)
+    true
+}
+
+/// Act on the answer about a missing brief. Without one, nothing changes.
+priv fn brief_recover(mut d:Desk,mut s:Session,k:u64,answer:u64)->bool needs { Mac,std.sys.Fs } {
+    let name="${d.projects.book.items[k].folder}/Brief"
+    if d.projects.busy || answer==BRIEF_ASK_NONE {
+        status(d,"The original brief is missing. Nothing was replaced.")
+        return false
+    }
+    if !brief_folder_ok(d,k) { return false }
+    if answer==BRIEF_ASK_FIND { return brief_search(mut d,mut s,k) }
+    if answer!=BRIEF_ASK_REPLACE { return false }
+    if name==d.name || library_buffer_path_occupied(d.base,name) { return brief_adopt(mut d,mut s,k,name) }
+    brief_create(mut d,mut s,k,name)
+}
+
+priv fn proj_brief(mut d:Desk,mut s:Session,id:str)->bool needs { Mac,std.sys.Fs } {
+    let .Some(k)=proj_index(d,id) else { return false }
+    if !brief_folder_ok(d,k) { return false }
+    let name="${d.projects.book.items[k].folder}/Brief"
+    let taken=name==d.name || library_buffer_path_occupied(d.base,name)
+    if d.projects.book.items[k].brief.is_empty() {
+        return if taken { brief_adopt(mut d,mut s,k,name) } else { brief_create(mut d,mut s,k,name) }
+    }
+    let here=brief_locate(d,s,k)
+    if !here.is_empty() {
+        if !switch_to(mut d,mut s,here) { return false }
+        proj_refresh(mut d,mut s)
+        return true
+    }
+    // While a project is opening there is nobody to ask.
+    let answer=if d.projects.busy { BRIEF_ASK_NONE } else { brief_ask(name,taken) }
+    brief_recover(mut d,mut s,k,answer)
+}
+
+// ---- Pinning and the reference list ----------------------------------------
+
+/// What to call a block: its name, its first heading, then its first words.
+/// Folio directives and rules say nothing about the content.
+priv fn brief_title(block:Block)->str {
+    if block.lang=="Image" { return "Image" }
+    if block.alias is .Some(name) && !name.is_empty() { return name.clone() }
+    if block.lang=="Folio" || block.lang=="Markdown" {
+        let end=block.text.floor_char_boundary(std.num.min(4096,block.text.len()))
+        let head:str=block.text[0..end].clone()
+        let first=""
+        let fence=MdFence {}
+        for line in head.split("\n") {
+            let text=line.trim()
+            if md_fence_line(line,mut fence) || fence.ch!=0 || text.is_empty() { continue }
+            if text.starts_with("#") { let title=outline_title(text); if title!="Untitled" { return title } }
+            if first.is_empty() && !text.starts_with("::") && !text.starts_with("---") && !text.starts_with("|") { first=outline_title(text) }
+        }
+        if !first.is_empty() { return first }
+        if block.lang=="Folio" { return "Folio page" }
+    }
+    choice_block_title(block.text)
+}
+
+/// Reference to the active block, saved to disk with its stable ID. An excerpt
+/// stands for its original.
+priv fn brief_target(mut d:Desk,mut s:Session)->Option<ProjectRef> needs { Mac,std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    if d.active>=s.doc.blocks.len() { return .None }
+    let block=s.doc.blocks[d.active].clone()
+    let owner=brief_owner(d,s.doc.uid.clone() ?? "")
+    if owner is .Some(k) {
+        if brief_copy(block) {
+            for item in d.projects.book.items[k].refs { if brief_key(item)==(block.uid ?? "") { return .Some(item.clone()) } }
+        }
+        if block.lang=="Folio" { status(d,"A brief can’t be pinned to a brief"); return .None }
+    }
+    if block.text.trim().is_empty() { status(d,"Choose a block with something in it"); return .None }
+    if ag_assign(mut s.doc) { s.dirty=true }
+    if !flush(mut d,mut s) { return .None }
+    .Some(ProjectRef {
+        note:d.name.clone(),uid:s.doc.uid.clone() ?? "",block:workspace_uid(s.doc,d.active),
+        label:brief_title(block)
+    })
+}
+
+/// Empty on success, otherwise why nothing was pinned.
+priv fn brief_pin_to(mut d:Desk,k:u64,item:ProjectRef)->str needs { std.sys.Fs } {
+    if d.projects.book.items[k].brief==item.uid && !item.uid.is_empty() { return "This block is already in the brief" }
+    let key=brief_key(item)
+    for have in d.projects.book.items[k].refs { if brief_key(have)==key { return "Already pinned" } }
+    d.projects.book.items[k].refs.push(item.clone())
+    if proj_write(mut d) { return "" }
+    let _=d.projects.book.items[k].refs.try_remove(d.projects.book.items[k].refs.len()-1)
+    "Could not save the project"
+}
+
+/// Project the reference commands act on: the open one, else the note's own.
+priv fn brief_project(d:Desk)->str {
+    if d.projects.book.active.is_empty() { proj_owner(d,d.name) } else { d.projects.book.active.clone() }
+}
+
+priv fn proj_pin(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    let id=brief_project(d)
+    if id.is_empty() { id=brief_choose_project(mut d) }
+    let .Some(k)=proj_index(d,id) else { return }
+    let .Some(item)=brief_target(mut d,mut s) else { return }
+    let problem=brief_pin_to(mut d,k,item)
+    status(d,if problem.is_empty() { "Pinned to the ${leaf_name(d.projects.book.items[k].folder)} brief" } else { problem })
+}
+
+priv fn brief_remove(mut d:Desk,mut s:Session,k:u64,r:u64)->bool needs { Mac,std.sys.Fs } {
+    let .Some(old)=d.projects.book.items[k].refs.try_remove(r) else { return false }
+    if !proj_write(mut d) {
+        d.projects.book.items[k].refs.insert(r,move old) ?? ()
+        status(d,"Could not save the project")
+        return false
+    }
+    proj_refresh(mut d,mut s)
+    true
+}
+
+priv fn brief_relink(mut d:Desk,mut s:Session,k:u64,r:u64,item:ProjectRef)->str needs { Mac,std.sys.Fs } {
+    if d.projects.book.items[k].brief==item.uid { return "Choose a block outside the brief" }
+    let key=brief_key(item)
+    for i in 0..d.projects.book.items[k].refs.len() {
+        if i!=r && brief_key(d.projects.book.items[k].refs[i])==key { return "Already pinned" }
+    }
+    let old=d.projects.book.items[k].refs[r].clone()
+    d.projects.book.items[k].refs[r]=item.clone()
+    if !proj_write(mut d) { d.projects.book.items[k].refs[r]=move old; return "Could not save the project" }
+    proj_refresh(mut d,mut s)
+    ""
+}
+
+priv fn brief_open(mut d:Desk,mut s:Session,k:u64,r:u64)->bool needs { Mac,std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    let item=d.projects.book.items[k].refs[r].clone()
+    let reader=BriefReader {}
+    let hit=brief_find(d,s,item,true,mut reader)
+    if hit.name.is_empty() { status(d,hit.problem); return false }
+    if brief_follow(mut d.projects.book.items[k].refs[r],hit) { let _=proj_write(mut d) }
+    // One step from here to the block, so Go Back needs one press. Opening the
+    // note on the way would otherwise record its last position as well.
+    workspace_visit(mut d)
+    let navigating=d.workspace.navigating
+    d.workspace.navigating=true
+    let ok=proj_visit(mut d,mut s,hit.name)
+    if ok && brief_index(s.doc,item.block) is .Some(i) { go_to_block(mut d,mut s,i) }
+    d.workspace.navigating=navigating
+    if ok { workspace_visit(mut d) }
+    ok
+}
+
+/// Show the original beside the work, at its block, without leaving the note.
+priv fn brief_beside(mut d:Desk,mut s:Session,k:u64,r:u64)->bool needs { Mac,std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    let reader=BriefReader {}
+    let hit=brief_find(d,s,d.projects.book.items[k].refs[r].clone(),true,mut reader)
+    if hit.name.is_empty() { status(d,hit.problem); return false }
+    if brief_follow(mut d.projects.book.items[k].refs[r],hit) { let _=proj_write(mut d) }
+    workspace_set_reference(mut d,mut s,hit.name)
+    if d.workspace.side_missing { return false }
+    reference_show(d.workspace.side_text,d.workspace.side_scroll,hit.index,0)
+    true
+}
+
+/// Project and reference an excerpt in the open brief stands for.
+priv fn brief_origin(d:Desk,doc:Document,index:u64)->Option<(u64,u64)> {
+    if index>=doc.blocks.len() || !brief_copy(doc.blocks[index]) { return .None }
+    let k=brief_owner(d,doc.uid.clone() ?? "") ?? return .None
+    let key=doc.blocks[index].uid.clone() ?? ""
+    for r in 0..d.projects.book.items[k].refs.len() {
+        if brief_key(d.projects.book.items[k].refs[r])==key { return .Some((k,r)) }
+    }
+    .None
+}
+
+/// Whether Open Excerpt Source has something to open. Cheap enough for a menu.
+priv fn proj_can_open_source(d:Desk,doc:Document)->bool { brief_origin(d,doc,d.active).is_some() }
+
+/// Jump from an excerpt to its original. False when `index` is not an excerpt,
+/// so the caller can fall back to its usual behavior. Back returns to the brief.
+priv fn proj_source(mut d:Desk,mut s:Session,index:u64)->bool needs { Mac,std.sys.Fs } {
+    let .Some(at)=brief_origin(d,s.doc,index) else { return false }
+    let _=brief_open(mut d,mut s,at.0,at.1)
+    true
+}

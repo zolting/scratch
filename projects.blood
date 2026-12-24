@@ -1,0 +1,389 @@
+namespace scratch
+
+@derive(std.Json)
+priv struct ProjectRef {
+    note:str = ""
+    uid:str = ""
+    block:str = ""
+    label:str = ""
+}
+@derive(std.Json)
+priv struct Project {
+    id:str = ""
+    folder:str = ""
+    archived:bool = false
+    epoch:u64 = 1
+    brief:str = ""
+    inbox:str = ""
+    refs:Vec<ProjectRef> = []
+    layout:NamedLayout = NamedLayout {}
+    expanded:Vec<str> = []
+}
+@derive(std.Json)
+priv struct ProjectBook {
+    version:u64 = 1
+    items:Vec<Project> = []
+    active:str = ""
+    home:NamedLayout = NamedLayout {}
+}
+priv struct Projects {
+    book:ProjectBook = ProjectBook {}
+    busy:bool = false
+    loaded:bool = false
+    broken:bool = false
+    dirty:bool = false
+    stamp:str = ""
+    saved:str = ""
+    since:u64 = 0
+    source:Option<u64> = .None
+    /// The file on disk holds something this session didn't write.
+    conflict:bool=false
+    /// The project that last failed to open because its folder or notes are gone.
+    lost:str=""
+    /// The project the user asked to start again with a new Brief.
+    fresh:str=""
+}
+
+priv fn proj_contains(folder:str,name:str)->bool {
+    !folder.is_empty() && name.len()>folder.len()+1 && name.starts_with(folder) && name.byte(folder.len())==47
+}
+
+priv fn proj_index(d:Desk,id:str)->Option<u64> {
+    if !id.is_empty() {
+        for i in 0..d.projects.book.items.len() {
+            if d.projects.book.items[i].id==id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn proj_folder(d:Desk)->str {
+    let .Some(i)=proj_index(d,d.projects.book.active) else { return "" }
+    d.projects.book.items[i].folder.clone()
+}
+
+priv fn proj_owner(d:Desk,name:str)->str {
+    if !name.contains("/") { return "" }
+    for p in d.projects.book.items {
+        if proj_contains(p.folder,name) { return p.id.clone() }
+    }
+    ""
+}
+
+priv fn proj_path_ok(folder:str)->bool {
+    library_valid_folder_path(folder) && safe_name("$folder/Brief") && tree_visible_name(folder)
+}
+
+// Validate in linear time, even for manifests with thousands of sibling roots.
+// Use folded paths for collision checks, exact paths for access checks.
+priv fn proj_valid(book:ProjectBook)->bool {
+    if book.version!=1 || book.items.len()>4096 { return false }
+    let roots:Set<str> = Set.new()
+    let ids:Set<str> = Set.new()
+    let active=book.active.is_empty()
+    for p in book.items {
+        if !pact_id_ok(p.id) || p.epoch==0 || !proj_path_ok(p.folder) || !ids.insert(p.id.clone()) { return false }
+        if !roots.insert(std.text.ascii_lower_str(p.folder)) { return false }
+        if p.id==book.active && !p.archived { active=true }
+        for r in p.refs {
+            if !r.note.is_empty() && r.note!="Scratchpad" && !safe_name(r.note) { return false }
+        }
+    }
+    for p in book.items {
+        let path=std.text.ascii_lower_str(p.folder)
+        for i in 0..path.len() {
+            if path.byte(i)==47 && roots.contains(path[0..i]) { return false }
+        }
+    }
+    active
+}
+
+priv fn proj_load(mut d:Desk) needs { Mac,std.sys.Fs } {
+    d.projects=Projects {loaded:true}
+    if !library_base_ok(d.base) { return }
+    let path="${d.base}.projects"
+    if library_file_status(path)==0 && !(std.sys.Fs.exists(path) ?? true) { return }
+    d.projects.broken=true
+    let .Some(file)=proj_read(path) else { return }
+    let .Some(book)=proj_decode(file.raw) else { return }
+    d.projects.book=move book
+    d.projects.stamp=file.stamp.clone()
+    d.projects.saved=file.raw.clone()
+    d.projects.broken=false
+}
+
+priv struct ProjectFile { raw:str, stamp:str }
+
+/// The bytes on disk and the stamp they belong to. None if the file changed
+/// during the read, or isn't a regular text file of a sensible size.
+priv fn proj_read(path:str)->Option<ProjectFile> needs { std.sys.Fs } {
+    let st=std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) || st.len>16777216 { return .None }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16777216) ?? return .None
+    let raw=bytes.to_str() ?? return .None
+    if (std.sys.Fs.lstat(path) ?? return .None)!=st { return .None }
+    .Some(ProjectFile {raw:move raw,stamp:search_stamp_key(st)})
+}
+
+priv fn proj_decode(raw:str)->Option<ProjectBook> {
+    let book:ProjectBook=std.json.decode(raw) ?? return .None
+    if proj_valid(book) { .Some(move book) } else { .None }
+}
+
+// Never replace a corrupt, newer or externally modified book on an idle save.
+// Sync tools rewrite files without changing them, so a new stamp alone is not
+// a conflict. This never asks anything. proj_resolve does.
+priv fn proj_write(mut d:Desk)->bool needs { std.sys.Fs } {
+    if d.projects.broken || !library_base_ok(d.base) || !proj_valid(d.projects.book) { return false }
+    let path="${d.base}.projects"
+    let st=std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => {
+        if !d.projects.stamp.is_empty() || (std.sys.Fs.exists(path) ?? true) { d.projects.conflict=true; return false }
+        return proj_commit(mut d,path)
+    } }
+    if d.projects.stamp.is_empty() || d.projects.stamp!=search_stamp_key(st) {
+        let same=false
+        if !d.projects.stamp.is_empty() && proj_read(path) is .Some(file) && file.raw==d.projects.saved {
+            d.projects.stamp=file.stamp.clone()
+            same=true
+        }
+        if !same { d.projects.conflict=true; return false }
+    }
+    d.projects.conflict=false
+    proj_commit(mut d,path)
+}
+
+priv fn proj_commit(mut d:Desk,path:str)->bool needs { std.sys.Fs } {
+    let raw=std.json.encode(d.projects.book)
+    if raw.len()>16777216 { return false }
+    if !d.projects.stamp.is_empty() && d.projects.saved==raw { return true }
+    std.sys.Fs.write_atomic(path,raw) ?? return false
+    let st=std.sys.Fs.lstat(path) ?? return false
+    d.projects.stamp=search_stamp_key(st)
+    d.projects.saved=move raw
+    d.projects.loaded=true
+    d.projects.conflict=false
+    true
+}
+
+// ---- Conflicts -------------------------------------------------------------
+
+/// Write a version that is about to be set aside beside the library. Empty
+/// when no complete copy could be made.
+priv fn proj_set_aside(d:Desk,raw:str)->str needs { Mac,std.sys.Fs } {
+    let path="${d.base}.projects.copy-${ag_uuid()}"
+    let file=std.sys.Fs.open(path,std.sys.OpenHow.CreateNew) ?? return ""
+    let bytes=std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let ok=try { std.sys.Fs.write_all(file,bytes)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move file) ?? return ""
+    if !ok || (std.sys.Fs.read_text(path) ?? return "")!=raw { return "" }
+    path
+}
+
+/// Access revoked in either version stays revoked.
+priv fn proj_epochs(mut book:ProjectBook,other:ProjectBook) {
+    let seen:Map<str,u64> = Map.new()
+    for p in other.items { seen.insert(p.id.clone(),p.epoch) }
+    for p in mut book.items { if seen.lookup(p.id) is .Some(epoch) { p.epoch=std.num.max(p.epoch,epoch) } }
+}
+
+/// Keep this session's projects. The version on disk is copied first.
+priv fn proj_keep_session(mut d:Desk)->bool needs { Mac,std.sys.Fs } {
+    let path="${d.base}.projects"
+    let (stamp,saved,book)=(d.projects.stamp.clone(),d.projects.saved.clone(),d.projects.book.clone())
+    if std.sys.Fs.exists(path) ?? true {
+        let .Some(file)=proj_read(path) else { return false }
+        if proj_set_aside(d,file.raw).is_empty() { return false }
+        if proj_decode(file.raw) is .Some(other) { proj_epochs(mut d.projects.book,other) }
+        d.projects.stamp=file.stamp.clone()
+        d.projects.saved=file.raw.clone()
+    } else { d.projects.stamp=""; d.projects.saved="" }
+    if proj_write(mut d) { d.projects.dirty=false; return true }
+    d.projects.stamp=move stamp
+    d.projects.saved=move saved
+    d.projects.book=move book
+    d.projects.conflict=true
+    false
+}
+
+/// Take the projects on disk. This session's version is copied first. The
+/// screen stays put if its project is still there under the same folder.
+priv fn proj_take_disk(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    if d.projects.busy || !flush(mut d,mut s) { return false }
+    let .Some(file)=proj_read("${d.base}.projects") else { return false }
+    let .Some(book)=proj_decode(file.raw) else { return false }
+    let _=resume_keep_view(mut d,mut s)
+    if proj_set_aside(d,std.json.encode(d.projects.book)).is_empty() { return false }
+    proj_epochs(mut book,d.projects.book)
+    let id=d.projects.book.active.clone()
+    let stays=id.is_empty()
+    for p in book.items { if p.id==id && !p.archived && p.folder==proj_folder(d) { stays=true } }
+    book.active=if stays { id.clone() } else { "" }
+    if !stays { proj_leave(mut d,mut s) }
+    let before=std.mem.replace(mut d.projects.book,move book)
+    if !stays {
+        reload_buffers(mut d)
+        d.projects.busy=true
+        let ok=proj_restore_view(mut d,mut s,"")
+        d.projects.busy=false
+        if !ok { d.projects.book=move before; proj_arrive(mut d,mut s); return false }
+    }
+    d.projects.stamp=file.stamp.clone()
+    d.projects.saved=file.raw.clone()
+    d.projects.conflict=false
+    d.projects.dirty=false
+    prg_sweep(mut d,true)
+    proj_invalidate(mut d)
+    if !stays { proj_refresh(mut d,mut s); proj_arrive(mut d,mut s) }
+    if !proj_write(mut d) { d.projects.dirty=true }
+    true
+}
+
+/// Ask which version wins after a real change on disk. True when there is no
+/// conflict left. Only call this for something the user just did.
+priv fn proj_resolve(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
+    if !d.projects.conflict || proj_write(mut d) || !d.projects.conflict { return true }
+    let readable=if proj_read("${d.base}.projects") is .Some(file) { proj_decode(file.raw).is_some() } else { false }
+    let buttons:Vec<str> = ["Keep This Session’s Version"]
+    if readable { buttons.push("Reload from Disk") }
+    buttons.push("Cancel")
+    let choice=get(workspace_alert("The project list changed outside Scratch",
+        if readable { "Choose which projects and layouts to use. Scratch keeps a copy of the other version beside your library. Your notes are not affected." }
+        else { "The version on disk is missing or can’t be read. Scratch can save the projects and layouts from this session, and keeps a copy of any file it replaces. Your notes are not affected." },
+        buttons),c"runModal")
+    if choice==1000 {
+        if proj_keep_session(mut d) { status(d,"Kept this session’s projects"); return true }
+    } else if choice==1001 && readable {
+        if proj_take_disk(mut d,mut s) { status(d,"Reloaded projects from disk"); return true }
+    } else { return false }
+    alert("The project list is unchanged","Scratch could not save both versions. Check that the library folder is writable, then try again.")
+    false
+}
+
+/// Why the last write failed, for the status line.
+priv fn proj_write_problem(d:Desk)->str {
+    if d.projects.conflict { "Project list changed outside Scratch · Use the Project menu to resolve" }
+    else { "Project layout could not be saved. Scratch will keep trying." }
+}
+
+// ---- Missing folders -------------------------------------------------------
+
+/// The project folder is there under the exact name the library lists. After a
+/// rename in Finder it isn't, and nothing may quietly make it again.
+priv fn proj_present(d:Desk,folder:str)->bool needs { std.sys.Fs } {
+    proj_directory(d.base,folder) && (d.outline.tree_folders.contains(folder) || proj_exact_folder(d.base,folder))
+}
+
+priv fn proj_lose(mut d:Desk,id:str) needs { Mac,std.sys.Fs } {
+    let .Some(i)=proj_index(d,id) else { return }
+    d.projects.lost=id.clone()
+    let folder=d.projects.book.items[i].folder.clone()
+    let what=if proj_present(d,folder) { "notes are missing or replaced" } else { "folder is missing" }
+    status(d,"${leaf_name(folder)} stays closed because its $what · Project → Manage Project → Locate Folder…")
+}
+
+priv fn proj_invalidate(mut d:Desk) {
+    d.outline.tree_dirty=true
+    d.outline.first=std.u64.MAX
+    d.outline.rev+=1
+    d.width=0.0
+}
+
+// macOS can resolve a different spelling to the same folder. Promotion must
+// use the spelling that the library enumerates or its notes won't match.
+priv fn proj_exact_folder(base:str,folder:str)->bool needs { std.sys.Fs } {
+    let parent=buffers_dir(base)
+    for part in folder.split("/") {
+        let entries=std.sys.Fs.list(parent) ?? return false
+        let found=for entry in entries { if entry.name==part { break true } } else { false }
+        if !found { return false }
+        parent.push("/")
+        parent.push(part)
+    }
+    true
+}
+
+priv fn proj_create(mut d:Desk,mut s:Session,folder:str)->str needs { Mac,std.sys.Fs } {
+    if !d.projects.loaded { proj_load(mut d) }
+    if d.projects.broken || !library_base_ok(d.base) || !proj_path_ok(folder) { return "" }
+    let id="p_${ag_uuid()}"
+    d.projects.book.items.push(Project {id:id.clone(),folder:folder.clone()})
+    let created:Vec<str> = []
+    if !proj_valid(d.projects.book) || !library_ensure_folder_chain(d.base,folder,448,mut created)
+        || !proj_exact_folder(d.base,folder) || !proj_write(mut d) {
+        let _=d.projects.book.items.try_remove(d.projects.book.items.len()-1)
+        library_remove_empty_dirs(created)
+        return ""
+    }
+    proj_invalidate(mut d)
+    id
+}
+
+priv fn proj_open(mut d:Desk,mut s:Session,id:str)->bool needs { Mac,std.sys.Fs } {
+    if d.projects.busy || d.projects.broken { return false }
+    if !id.is_empty() {
+        let .Some(i)=proj_index(d,id) else { return false }
+        if d.projects.book.items[i].archived { status(d,"Restore this project to reopen it"); return false }
+    }
+    let old=d.projects.book.active.clone()
+    if old==id { return true }
+    if proj_index(d,id) is .Some(i) && !proj_present(d,d.projects.book.items[i].folder) { proj_lose(mut d,id); return false }
+    sync_edit(mut d,mut s)
+    if !flush(mut d,mut s) {
+        if s.dirty { status(d,"This note has unsaved changes. Project unchanged.") }
+        return false
+    }
+    if !resume_keep_view(mut d,mut s) { status(d,"Could not record your place. Project unchanged."); return false }
+    // The place is safe in memory. A file that can't be written now must not
+    // hold the user here.
+    let _=proj_write(mut d)
+    proj_leave(mut d,mut s)
+    d.projects.busy=true
+    d.projects.book.active=id.clone()
+    if !proj_restore_view(mut d,mut s,id) {
+        d.projects.book.active=old
+        d.projects.busy=false
+        proj_arrive(mut d,mut s)
+        if !id.is_empty() && !s.dirty { proj_lose(mut d,id) }
+        return false
+    }
+    d.projects.busy=false
+    if d.projects.lost==id { d.projects.lost="" }
+    proj_invalidate(mut d)
+    proj_refresh(mut d,mut s)
+    proj_arrive(mut d,mut s)
+    if !proj_write(mut d) { d.projects.dirty=true; status(d,proj_write_problem(d)) }
+    true
+}
+
+priv fn proj_visit(mut d:Desk,mut s:Session,name:str)->bool needs { Mac,std.sys.Fs } {
+    let owner=proj_owner(d,name)
+    if !d.projects.busy && owner!=d.projects.book.active && !proj_open(mut d,mut s,owner) { return false }
+    switch_to(mut d,mut s,name)
+}
+
+priv fn proj_start(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    if d.projects.broken { status(d,"Project settings unreadable. Your notes are still available in Library."); return }
+    if d.projects.book.items.is_empty() { return }
+    let id=d.projects.book.active.clone()
+    d.projects.busy=true
+    let ok=proj_restore_view(mut d,mut s,id)
+    if !ok {
+        d.projects.book.active=""
+        let _=proj_restore_view(mut d,mut s,"")
+        proj_lose(mut d,id)
+    }
+    d.projects.busy=false
+    proj_refresh(mut d,mut s)
+    proj_arrive(mut d,mut s)
+}
+
+priv fn proj_promote(mut d:Desk,mut s:Session,folder:str) needs { Mac,std.sys.Fs } {
+    let id=proj_create(mut d,mut s,folder)
+    if id.is_empty() {
+        alert("Cannot create project","Use the folder’s exact spelling and choose a writable location outside any existing or archived project. Projects cannot be nested.")
+        return
+    }
+    reload_buffers(mut d)
+    if proj_open(mut d,mut s,id) { proj_sidebar_show(mut d,mut s) }
+}

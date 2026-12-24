@@ -1,0 +1,188 @@
+namespace scratch
+
+priv fn fsrc_test(args:Vec<str>)->u8 needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
+    let all:Vec<str>=["folio","render","--source"]
+    for a in args { all.push(a.clone()) }
+    folio_render_cli(all)
+}
+
+test "Folio source imports CSV exactly, records provenance and renders offline" {
+    provide { std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Test,std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/w/raw")?
+        let csv="item,cost\nfilm,22\npaper,20\n"
+        std.sys.write_text("/w/raw/items.csv",csv)?
+        std.sys.write_text("/w/page.folio","Order {{sum(@items.cost)}} from {{first(@items_source.kind)}}\n")?
+        assert fsrc_test(["file","/w/raw/items.csv","/w/items.csv","--max-age","1h"])==0
+        assert std.sys.Fs.read_text("/w/items.csv")?==csv
+        let meta=fsrc_load("/w/items.csv")?
+        assert meta.origin=="raw/items.csv" && meta.rows==2 && meta.columns==["item","cost"]
+        assert meta.sha256==fsrc_hash(csv) && meta.retrieved_at=="1970-01-01T00:00:00Z" && meta.max_age_seconds==3600
+        let page:Vec<str>=["folio","render","/w/page.folio","items=/w/items.csv","--sources","--strict"]
+        assert folio_render_cli(["folio","render","/w/page.folio","items=/w/items.csv","items_source=/w/items.csv.source.json","--sources","--strict"])==0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Order 42 from file")
+        std.sys.write_text("/w/page.folio","Order {{sum(@items.cost)}}\n")?
+        assert folio_render_cli(page)==0
+        // The same page is no longer complete once its data has aged.
+        std.sys.Clock.Test.advance(std.time.seconds(7200))
+        assert folio_render_cli(page)==1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("@items: stale /w/items.csv")
+        page.push("--as-of")
+        page.push("1970-01-01T00:30:00Z")
+        assert folio_render_cli(page)==0
+        assert fsrc_test(["status","/w/items.csv"])==1
+        assert fsrc_test(["status","/w/items.csv","--max-age","1d"])==0
+    }
+}
+
+test "Folio source refresh keeps good data on failure and never discards edits" {
+    provide { std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Test,std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/w/raw")?
+        std.sys.write_text("/w/raw/a.json","[{\"n\":1}]")?
+        assert fsrc_test(["file","/w/raw/a.json","/w/a.json"])==0
+        assert fsrc_test(["file","/w/raw/a.json","/w/a.json"])==2
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert fsrc_test(["refresh","/w/a.json"])==0
+        let same=fsrc_load("/w/a.json")?
+        assert same.retrieved_at=="1970-01-01T00:01:00Z" && same.changed_at=="1970-01-01T00:00:00Z"
+        std.sys.write_text("/w/raw/a.json","[{\"n\":")?
+        assert fsrc_test(["refresh","/w/a.json"])==2
+        assert std.sys.Fs.read_text("/w/a.json")?=="[{\"n\":1}]"
+        std.sys.write_text("/w/raw/a.json","[{\"n\":2}]")?
+        assert fsrc_test(["refresh","/w/a.json","--dry-run"])==0
+        assert std.sys.Fs.read_text("/w/a.json")?=="[{\"n\":1}]"
+        std.sys.write_text("/w/a.json","[{\"n\":9}]")?
+        assert fsrc_test(["status","/w/a.json"])==1
+        assert fsrc_test(["refresh","/w/a.json"])==2
+        assert std.sys.Fs.read_text("/w/a.json")?=="[{\"n\":9}]"
+        assert fsrc_test(["refresh","/w/a.json","--replace"])==0
+        assert std.sys.Fs.read_text("/w/a.json")?=="[{\"n\":2}]"
+        // One missing source does not stop another, but the run still fails.
+        std.sys.Fs.remove("/w/a.json")?
+        assert fsrc_test(["refresh","/w/none.json","/w/a.json"])==2
+        assert std.sys.Fs.read_text("/w/a.json")?=="[{\"n\":2}]"
+    }
+}
+
+test "Folio source records grant no access" {
+    provide { std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Fixed,std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/w/data")?
+        std.sys.write_text("/w/secret.json","[{\"n\":1}]")?
+        assert fsrc_test(["file","/w/secret.json","/w/data/a.json"])==0
+        let meta=fsrc_load("/w/data/a.json")?
+        assert meta.origin=="/w/secret.json"
+        assert fsrc_test(["refresh","/w/data/a.json"])==2
+        assert fsrc_test(["refresh","/w/data/a.json","--allow","sqlite,git"])==2
+        assert fsrc_test(["refresh","/w/data/a.json","--allow","file"])==0
+        // A relative origin cannot climb out of the folder unnoticed.
+        meta.origin="../secret.json"
+        std.sys.write_text("/w/data/a.json.source.json",fsrc_encode(meta))?
+        assert fsrc_test(["refresh","/w/data/a.json"])==2
+        for kind in ["sqlite","git","http","stdin","shell"] {
+            meta.kind=kind.clone()
+            meta.origin="https://example.com/a.json?"
+            std.sys.write_text("/w/data/a.json.source.json",fsrc_encode(meta))?
+            assert fsrc_test(["refresh","/w/data/a.json"])==2
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Pass that address with --url")
+        meta.kind="http"
+        std.sys.write_text("/w/data/a.json.source.json",fsrc_encode(meta))?
+        assert fsrc_test(["refresh","/w/data/a.json","--url","https://example.org/a.json?t=1"])==2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not match")
+        assert fsrc_test(["http","http://example.com/a.json","/w/data/b.json"])==2
+        assert fsrc_test(["http","https://me:pw@example.com/a.json","/w/data/b.json"])==2
+        assert fsrc_url_origin("https://example.com/a.json?token=s")=="https://example.com/a.json?"
+    }
+}
+
+test "Folio source reads JSON lines and saved MCP results from a pipe" {
+    provide { std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Fixed,std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"id\":12345678901234567890,\"n\":1.10}\n\n{\"id\":2,\"n\":2}\n")
+        assert fsrc_test(["stdin","/a.json","--as","jsonl"])==0
+        assert std.sys.Fs.read_text("/a.json")?.contains("12345678901234567890")
+        assert fsrc_load("/a.json")?.rows==2
+        assert fsrc_test(["refresh","/a.json"])==2
+        std.sys.Stdio.Capture.feed_text("{\"id\":3,\"n\":3}\n")
+        assert fsrc_test(["refresh","/a.json","--stdin"])==0
+        assert fsrc_load("/a.json")?.rows==1
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"structuredContent\":{\"items\":[{\"k\":\"a\"},{\"k\":\"b\"}]}}}")
+        assert fsrc_test(["stdin","/b.json","--mcp","--select","items"])==0
+        assert fsrc_load("/b.json")?.rows==2
+        std.sys.Stdio.Capture.feed_text("{\"content\":[{\"type\":\"text\",\"text\":\"k,v\\na,1\\n\"}]}")
+        assert fsrc_test(["stdin","/c.csv","--mcp"])==0
+        assert std.sys.Fs.read_text("/c.csv")?=="k,v\na,1\n"
+        std.sys.Stdio.Capture.feed_text("{\"content\":[{\"type\":\"text\",\"text\":\"[]\"}],\"isError\":true}")
+        assert fsrc_test(["stdin","/d.json","--mcp"])==2
+        assert !std.sys.Fs.exists("/d.json")?
+        std.sys.Stdio.Capture.feed_text("a,b\n1,2\n")
+        assert fsrc_test(["stdin","/e.csv","--repalce"])==2
+        assert fsrc_age("0h").is_none() && fsrc_age("2x").is_none() && fsrc_age("7d")==.Some(604800)
+    }
+}
+
+test "Folio source runs one read-only SQLite query and keeps its order" {
+    provide { std.sys.Host } {
+        let dir=std.r#test.TempDir.with_prefix("folio-source")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let root=dir.path().clone()
+        let db="$root/shop.db"
+        let make=std.sys.command("/usr/bin/sqlite3")
+        for a in [db.clone(),"create table t(id integer,name text); insert into t values(1,'a'),(3,'it''s'),(2,null);"] { std.sys.arg(mut make,a) }
+        assert std.sys.Process.run_status(make)?.status is .Code { code:0 }
+        let meta=FsrcMeta {kind:"sqlite",limit:3,query:"select id,name from t order by id desc; "}
+        assert std.json.Value.parse(fsrc_sqlite(db,meta)?.text)?.encode()=="[{\"id\":3,\"name\":\"it's\"},{\"id\":2,\"name\":null},{\"id\":1,\"name\":\"a\"}]"
+        meta.query="select * from t where id>9"
+        assert fsrc_sqlite(db,meta)?.text=="[]\n"
+        for bad in ["delete from t","select readfile('/etc/hosts')","select 1); delete from t; --","select 1); attach '/tmp/x.db' as x; --",".shell true"] {
+            meta.query=bad.clone()
+            let refused=try { fsrc_sqlite(db,meta)?; false } catch { FsrcError { .. } => true }
+            assert refused
+        }
+        meta.query="select * from t"
+        meta.limit=2
+        let limited=try { fsrc_sqlite(db,meta)?; false } catch { FsrcError { message } => message.contains("more than 2 rows") }
+        assert limited
+        meta.limit=3
+        assert fsrc_sqlite(db,meta)?.text.contains("it's")
+        let absent=try { fsrc_sqlite("$root/none.db",meta)?; false } catch { FsrcError { .. } => true }
+        assert absent && !std.sys.Fs.exists("$root/none.db")?
+    }
+}
+
+test "Folio source reads committed Git data without running repository programs" {
+    provide { std.sys.Host } {
+        let dir=std.r#test.TempDir.with_prefix("folio-source")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let root=dir.path().clone()
+        std.sys.write_text("$root/data.csv","k,v\né,1\n")?
+        let steps:Vec<Vec<str>>=[
+            ["init","-q"],["add","data.csv"],
+            ["-c","user.name=A \"B\" C","-c","user.email=a@example.com","-c","commit.gpgsign=false","commit","-q","-m","First, \"quoted\""],
+            ["config","core.fsmonitor","touch $root/ran"],["config","log.showSignature","true"],["config","gpg.program","touch"]
+        ]
+        for step in steps {
+            let cmd=std.sys.command("/usr/bin/git")
+            for a in ["-C",root.clone()] { std.sys.arg(mut cmd,a) }
+            for a in step { std.sys.arg(mut cmd,a) }
+            assert std.sys.Process.run_status(cmd)?.status is .Code { code:0 }
+        }
+        std.sys.write_text("$root/data.csv","k,v\nlocal,2\n")?
+        let meta=FsrcMeta {kind:"git",git_view:"file",git_path:"data.csv",git_rev:"HEAD",limit:10}
+        let got=fsrc_git(root,meta)?
+        assert got.text=="k,v\né,1\n" && got.commit.len()==40
+        meta.git_view="log"
+        let log=std.json.Value.parse(fsrc_git(root,meta)?.text)?
+        assert log.len()==1 && log.at(0)?.get("subject")?.as_str()==.Some("First, \"quoted\"") && log.at(0)?.get("author")?.as_str()==.Some("A \"B\" C")
+        meta.git_view="files"
+        assert std.json.Value.parse(fsrc_git(root,meta)?.text)?.encode()=="[{\"path\":\"data.csv\",\"bytes\":9}]"
+        std.sys.Fs.write("$root/data.csv",[0xF0u8,0x9F,0x98,0x0A])?
+        let cmd=std.sys.command("/usr/bin/git")
+        for a in ["-C",root.clone(),"-c","core.fsmonitor=false","-c","user.name=A","-c","user.email=a@example.com","-c","commit.gpgsign=false","commit","-qam","Binary"] { std.sys.arg(mut cmd,a) }
+        assert std.sys.Process.run_status(cmd)?.status is .Code { code:0 }
+        meta.git_view="file"
+        let damaged=try { fsrc_git(root,meta)?; false } catch { FsrcError { .. } => true }
+        assert damaged
+        meta.git_rev="--output=$root/ran"
+        let refused=try { fsrc_git(root,meta)?; false } catch { FsrcError { .. } => true }
+        assert refused && !std.sys.Fs.exists("$root/ran")?
+    }
+}

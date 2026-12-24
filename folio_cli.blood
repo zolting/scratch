@@ -1,0 +1,100 @@
+namespace scratch
+
+// Local compilation is deliberately separate from the live agent protocol.
+// Only paths explicitly supplied by the caller are opened. A document can
+// never name a file, reach into the running library or cause an edit.
+const FOLIO_RENDER_HELP:str = "scratch folio render FILE|- [name=FILE ...] [--json] [--strict] [--sources [--as-of TIME]]\nWrite Markdown or a JSON page with source actions and checks. Bind local JSON, CSV, Markdown, Mermaid or Folio blocks by name. Use - for UTF-8 standard input. Strict mode returns 1 for diagnostics, missing answers and unsuccessful checks.\n--sources verifies the provenance record beside each named file and reports stale or edited data. It never contacts an origin.\nscratch folio render --source --help explains how to save and refresh those files."
+
+priv fn folio_cli_error(message:str,json:bool)->u8 needs { std.sys.Stdio } {
+    if json { agc_line(ag_err(message)) } else { agc_err(message) }
+    2
+}
+
+priv fn folio_render_cli(args:Vec<str>)->u8 needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
+    if args.len()>2 && args[2]=="--source" { return folio_source_cli(args,3) }
+    let json=args.contains("--json")
+    let sources=args.contains("--sources")
+    let as_of=""
+    if args.contains("--help") { agc_line(FOLIO_RENDER_HELP); return 0 }
+    let doc=Document {blocks:[]}
+    let bytes=0u64
+    let paths:Vec<str>=[]
+    let i=1u64
+    while i+1<args.len() {
+        i+=1
+        let arg=args[i]
+        if arg=="--json" || arg=="--strict" || arg=="--sources" { continue }
+        if arg=="--as-of" {
+            if i+1>=args.len() || !sources { return folio_cli_error("Use --as-of TIME with --sources",json) }
+            i+=1
+            as_of=args[i].clone()
+            continue
+        }
+        let path=arg.clone()
+        let alias:Option<str> = .None
+        let lang="Folio"
+        if !doc.blocks.is_empty() {
+            let split=arg.find("=") ?? return folio_cli_error("Use name=FILE for each source block",json)
+            let name=arg[0..split].clone()
+            if !linked_valid_alias(name) || linked_block_by_alias(doc,name).is_some() { return folio_cli_error("Invalid or repeated block name: $name",json) }
+            alias=.Some(move name)
+            path=arg[split+1..].clone()
+            lang=fsrc_lang(path)
+        }
+        if doc.blocks.len()>=65 { return folio_cli_error("Bind at most 64 sources",json) }
+        let text=if path=="-" && doc.blocks.is_empty() {
+            agc_read_stdin() ?? return folio_cli_error("Expected a UTF-8 document on stdin",json)
+        } else { std.sys.Fs.read_text(path) ?? return folio_cli_error("Cannot read UTF-8 from $path",json) }
+        bytes+=text.len()
+        if bytes>4194304 || text.len()>524288 { return folio_cli_error("Limit is 512 KiB per block and 4 MiB total",json) }
+        paths.push(move path)
+        doc.blocks.push(Block {uid:.Some("local-${doc.blocks.len()}"),alias:move alias,lang:move lang,text:move text})
+    }
+    if doc.blocks.is_empty() { return folio_cli_error(FOLIO_RENDER_HELP,json) }
+    let page=folio_page(doc,0)
+    let pass=page.diagnostics.is_empty()
+    for a in page.actions { if a.kind=="input" { pass=false; break } }
+    for c in page.actions { if c.kind=="check" && c.after!="passed" { pass=false; break } }
+    // Provenance is checked against the bytes that were just rendered.
+    let records:Vec<str>=[]
+    let problems:Vec<str>=[]
+    if sources {
+        let now=try { fsrc_now(as_of)? } catch { FsrcError { message } => return folio_cli_error(message,json) }
+        for b in 1..doc.blocks.len() {
+            if paths[b].ends_with(FSRC_SUFFIX) { continue }
+            let name=doc.blocks[b].alias ?? ""
+            let st=fsrc_status_text(paths[b],doc.blocks[b].text,now,0)
+            if st.state=="stale" || st.state=="modified" || st.state=="invalid" { pass=false }
+            if !fsrc_status_ok(st) { problems.push("@$name: ${fsrc_status_line(paths[b],st)}") }
+            if json { records.push(fsrc_status_json(name,paths[b],st)) }
+        }
+    }
+    if json {
+        let report=if sources { "\"sources\":[${std.text.join(records,",")}]," } else { "" }
+        agc_line(ag_ok("{\"complete\":$pass,$report\"checks\":${ag_folio_checks(doc,page)},\"page\":${std.json.encode(page)}}"))
+    } else {
+        agc_line(page.text)
+        for problem in page.diagnostics { agc_err(problem) }
+        for problem in problems { agc_err(problem) }
+    }
+    if !pass && args.contains("--strict") { 1 } else { 0 }
+}
+
+test "Folio offline render needs no library and checks named sources" {
+    provide { std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Fixed,std.sys.Stdio.Capture } {
+        std.sys.write_text("brief.folio","Order {{sum(@items.cost)}}\n")?
+        std.sys.write_text("items.json","[{\"cost\":22},{\"cost\":20}]")?
+        assert folio_render_cli(["folio","render","brief.folio","items=items.json","--strict"])==0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Order 42")
+        std.sys.write_text("detail.MMD","flowchart LR\nA --> B")?
+        std.sys.write_text("map.folio","::mermaid\nflowchart LR\nN --> M\n%% folio embed N 300 140 @child\n::end")?
+        assert folio_render_cli(["folio","render","map.folio","child=detail.MMD","--strict"])==0
+        let form="::data\n::let who = ?\n::end\n::component card\ninput bind=who | Name\n::end\n::mermaid\nflowchart LR\nN --> M\n%% folio embed N 240 120 use card\n::end"
+        std.sys.write_text("form.folio",form)?
+        assert folio_render_cli(["folio","render","form.folio","--strict"])==1
+        std.sys.write_text("form.folio",form.replace("= ?","= \"Ada\""))?
+        assert folio_render_cli(["folio","render","form.folio","--strict"])==0
+        assert folio_render_cli(["folio","render","brief.folio","--strict"])==1
+        assert folio_render_cli(["folio","render","brief.folio","items=items.json","items=items.json"])==2
+    }
+}

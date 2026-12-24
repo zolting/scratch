@@ -1,0 +1,313 @@
+namespace scratch
+
+// Dense, empty and expanding patterns: exact totals with bounded work.
+
+priv fn fl_desk(blocks: Vec<Block>, query: str) -> (Desk, Session) needs { Mac, std.sys.Fs } {
+    let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let d = build_desk()
+    d.base = "pad"
+    let s = Session { path: "pad", loaded: true, doc: Document { blocks: clone_blocks(blocks) } }
+    reset_views(mut d, s.doc, 0, 0)
+    d.find_options.regex = true
+    set(d.search, c"setStringValue:", ns(query))
+    (d, s)
+}
+
+priv fn fl_done(d: Desk) needs { Mac } {
+    call(d.window, c"close")
+    call(d.window, c"release")
+}
+
+/// Run idle passes until counting ends, and check that each one is short.
+priv fn fl_settle(mut d: Desk, mut s: Session) -> u64 needs { Mac } {
+    let passes: u64 = 0
+    find_tick(mut d, mut s, 1000)
+    find_tick(mut d, mut s, 9000000000)
+    while d.find.scanning || d.find.jump || d.find.back {
+        let before = d.find.walk.at
+        find_tick(mut d, mut s, 9000000000)
+        if d.find.walk.text != 0 && d.find.walk.at > before {
+            // One pass takes a bounded number of steps, each at most one unit
+            // of text here because nothing longer is skipped.
+            assert d.find.walk.at - before <= (FIND_SLICE / FIND_STEP_COST + MATCH_BATCH) * 8
+        }
+        passes += 1
+        assert passes < 10000
+    }
+    passes
+}
+
+priv fn fl_border(text: str) -> bool {
+    for n in 1..text.len() { if text[0..n] == text[text.len() - n..text.len()] { return true } }
+    false
+}
+
+test "window check is exact, follows case and never reads a long query" {
+    // Every string of up to seven letters over three, against the definition.
+    let letters = ["a", "b", "A"]
+    let exact = FindOptions { match_case: true }
+    for n in 1..8 {
+        let total: u64 = 1
+        for _ in 0..n { total *= 3 }
+        for i in 0..total {
+            let text = ""
+            let rest = i
+            for _ in 0..n { text.push(letters[rest % 3]); rest = rest / 3 }
+            assert find_windowed(text, exact) != fl_border(text)
+            assert find_windowed(text, FindOptions {}) != fl_border(std.text.ascii_lower_str(text))
+        }
+    }
+    assert find_windowed("${std.text.repeat("a", FIND_WINDOW_QUERY - 1)}b", exact)
+    assert !find_windowed("${std.text.repeat("a", FIND_WINDOW_QUERY)}b", exact)
+    // Comparing every prefix here would take over a billion steps.
+    for _ in 0..1000 { assert !find_windowed("${std.text.repeat("a", 50000)}b", exact) }
+}
+
+test "a long pasted literal still finds the match before the caret" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let needle = "${std.text.repeat("a", 50000)}b"
+        let (d, s) = fl_desk([Block { lang: "Text", text: "$needle $needle c" }], needle)
+        d.find_options.regex = false
+        find_open(mut d, false)
+        let _ = fl_settle(mut d, mut s)
+        select_range(d.panes[0].editor, 100003, 0)
+        find_next(mut d, mut s, true)
+        assert selected(d.panes[0].editor).start == 50002 && selected(d.panes[0].editor).length == 50001
+        find_next(mut d, mut s, true)
+        assert selected(d.panes[0].editor).start == 0 && find_totals(d).hits == 2
+        fl_done(d)
+    }
+}
+
+test "an expression that only matches empty positions counts nothing to step through" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = fl_desk([Block { lang: "Text", text: std.text.repeat("ab🌍 ", 40000) }, Block { lang: "Text", text: "tail" }], r"(?=\S)|(?=\s)")
+        find_open(mut d, true)
+        // One slice cannot finish 160,000 steps, so Next waits for the scan.
+        find_next(mut d, mut s, false)
+        assert d.find.scanning && d.find.jump && d.find.hit.is_none()
+        find_next(mut d, mut s, true)
+        assert d.find.scanning && d.find.back && !d.find.jump
+        assert fl_settle(mut d, mut s) >= 2
+        assert find_totals(d).hits == 0 && find_totals(d).edits == 160004 && find_totals(d).blocks == 2
+        assert find_count_text(d) == "Empty matches" && d.find.walk.text == 0
+        assert !flag(d.next, c"isEnabled") && !flag(d.find.one, c"isEnabled") && flag(d.find.all, c"isEnabled")
+        // Known totals answer Next without reading the text again.
+        let visits = d.find.visits
+        find_next(mut d, mut s, false)
+        find_next(mut d, mut s, true)
+        assert d.find.hit.is_none() && !d.find.scanning && d.find.visits == visits
+        // Replace All reports the same total.
+        set(d.find.field, c"setStringValue:", ns("-"))
+        find_replace_all(mut d, mut s)
+        assert d.find.message == "Replaced 160,004 in 2 blocks" && s.history.undo.len() == 1
+        assert s.doc.blocks[1].text == "-t-a-i-l"
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[1].text == "tail"
+        fl_done(d)
+    }
+}
+
+test "real matches among many empty ones have exact totals, positions and steps" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        // A match, 60,000 empty positions, then two more matches.
+        let text = "7${std.text.repeat("e\u{301}", 30000)}42 9"
+        let (d, s) = fl_desk([Block { lang: "Text", text: text.clone() }, Block { lang: "Text", text: "x 5" }], r"\d*")
+        find_open(mut d, true)
+        let _ = fl_settle(mut d, mut s)
+        assert find_totals(d).hits == 4 && find_totals(d).edits == count_matches(d.find.pattern, ns(text), 60005) + 4
+        let starts: [u64; 4] = [0, 60001, 60004, 2]
+        assert selected(d.panes[0].editor).start == 0 && find_count_text(d) == "1 of 4"
+        for i in 1..9 {
+            find_next(mut d, mut s, false)
+            let _ = fl_settle(mut d, mut s)
+            assert selected(d.panes[d.active].editor).start == starts[i % 4] && find_count_text(d) == "${i % 4 + 1} of 4"
+        }
+        for i in 0..8 {
+            find_next(mut d, mut s, true)
+            let _ = fl_settle(mut d, mut s)
+            assert find_count_text(d) == "${4 - i % 4} of 4"
+        }
+        // Next with the bar closed opens it only while there is still counting to do.
+        find_close(mut d)
+        focus(mut d, 0, 1, 0)
+        find_next(mut d, mut s, false)
+        let _ = fl_settle(mut d, mut s)
+        assert d.active == 0 && selected(d.panes[0].editor).start == 60001 && selected(d.panes[0].editor).length == 2
+        fl_done(d)
+    }
+}
+
+test "more than twenty thousand real matches beside empty ones stay distinct" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = fl_desk([Block { lang: "Text", text: std.text.repeat("7 ab ", 25000) }], r"\d*")
+        find_open(mut d, false)
+        let _ = fl_settle(mut d, mut s)
+        // Each repeat has one number and four empty positions, plus the end.
+        assert find_totals(d).hits == 25000 && find_totals(d).edits == 125001
+        assert find_count_text(d) == "1 of 25,000"
+        // An edit in the middle of a long count starts that block again.
+        find_forget(mut d.find, 1)
+        find_rescan(mut d.find)
+        find_scan(mut d, mut s, 1)
+        assert d.find.walk.text != 0
+        let before = s.doc.blocks[0].text.clone()
+        s.doc.blocks[0].text.push("8")
+        record_edit(mut s.history, 0, before, s.doc.blocks[0].text)
+        let _ = fl_settle(mut d, mut s)
+        assert find_totals(d).hits == 25001 && d.find.walk.text == 0
+        fl_done(d)
+    }
+}
+
+test "moving to another match during a long scan leaves no block uncounted" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let (d, s) = fl_desk(Vec.filled(40, Block { lang: "Text", text: std.text.repeat("needle in hay ", 4000) }), "needle")
+        d.find_options.regex = false
+        focus(mut d, 20, 0, 0)
+        find_open(mut d, false)
+        find_begin(mut d, mut s)
+        assert d.find.scanning && d.active == 20
+        find_next(mut d, mut s, true)
+        assert d.active == 19
+        let _ = fl_settle(mut d, mut s)
+        assert find_totals(d).hits == 160000 && d.find.known == 40
+        fl_done(d)
+    }
+}
+
+test "measured expansions agree with Foundation for captures, escapes and Unicode" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let patterns = [
+            r"(\w)(\w)?", r"(🌍+)|(é)", r"(a)(b)(c)(d)(e)(f)(g)(h)(i)", r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(🌍)(k)?",
+            r"(?=(.*))\w", r"(?:)", r"^|\d+", r"[a-z]*"
+        ]
+        let templates = [
+            "", "x", r"$0", r"$1", r"$2$1", r"$1$1$1", r"$9", r"$10", r"$11", r"$12", r"$100", r"$01", r"$", r"$$1", r"$x", r"$ 1", r"\$1", r"\\$1", r"\\\$1", r"a\",
+            r"\🌍$1", r"\é", r"é🌍$0é", "$$0\n$$1", r"\n", "e\u{301}$$1\u{301}", r"$1🌍2", r"$-1", r"\🌍a$1", r"\🌍$1$1", r"\🌍\$1", r"\🌍\\$1",
+            r"\🌍🌍$1", r"\🌍🌍🌍a$1", r"\🌍🌍🌍$1$1", r"\🌍", r"\🌍\", r"\🌍$", r"\🌍\🌍$1", r"$1\🌍$1\🌍$1", r"\語$1", "\\🌍\u{FE0F}$$1", r"$\1"
+        ]
+        for text in ["abcdefghi🌍k ab", "🌍🌍 é e\u{301} 42", "", "\r\n a"] {
+            let source = ns(text)
+            let units = get(source, c"length")
+            for find in patterns {
+                let re = compile_find(find, true, false, true)
+                assert re != 0
+                let found = Mac.matches(re, Mac.sel(c"matchesInString:options:range:"), source, 24, 0, units)
+                for template in templates {
+                    let size = template_size(re, true, template)
+                    for i in 0..get(found, c"count") {
+                        let hit = Mac.one(found, Mac.sel(c"objectAtIndex:"), i)
+                        let whole = Mac.matches(re, Mac.sel(c"replacementStringForResult:inString:offset:template:"), hit, source, 0, ns(template))
+                        assert expansion_units(hit, size) == get(whole, c"length")
+                        assert expansion_start(re, hit, source, true, template, 256) == read_string(whole)
+                    }
+                    let after = get(source, c"mutableCopy")
+                    let count = Mac.replace_template(re, Mac.sel(c"replaceMatchesInString:options:range:withTemplate:"), after, 0, 0, units, ns(template))
+                    let length = get(after, c"length")
+                    if length != units {
+                        assert !expansion_exceeds(re, source, units, count, size, length)
+                        assert expansion_exceeds(re, source, units, count, size, length - 1)
+                    }
+                    call(after, c"release")
+                }
+            }
+            // A plain replacement is never read as a template.
+            let plain = compile_find("a", false, false, true)
+            assert template_size(plain, false, r"$1\🌍").literal == 5
+        }
+    }
+}
+
+test "building many replacements in order matches Foundation exactly" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let source = std.text.repeat("ab 🌍 e\u{301}7\r\n", 200)
+        for find in [r"\w", r"\d*", r"(?=\S)", r"^", r"$", r"(🌍)|(b)", r"(?s).", r"\b", r"(?=(..))\w", r"7\r\n\z", r"\Gab ", r"\G\d*"] {
+            for template in ["", "x", r"[$0]", r"$1$2-", r"\🌍$1", "語"] {
+                let re = compile_find(find, true, false, true)
+                let text = ns(source)
+                let units = get(text, c"length")
+                let want = get(get(text, c"mutableCopy"), c"autorelease")
+                let count = Mac.replace_template(re, Mac.sel(c"replaceMatchesInString:options:range:withTemplate:"), want, 0, 0, units, ns(template))
+                if replace_in_order(re, text, units, count, ns(template)) is .Some(got) { assert read_string(got) == read_string(want) }
+                else { assert find.starts_with(r"\G") }
+            }
+        }
+        // Through Replace All, past the point where it takes over.
+        let h = History {}
+        let doc = Document { blocks: [Block { lang: "Text", text: std.text.repeat("a🌍 ", REPLACE_IN_ORDER + 1) }] }
+        let r = replace_all(mut h, mut doc, 0, true, r"(a)", "$$1$$1", true, false, true)
+        assert r.ok && r.count == REPLACE_IN_ORDER + 1 && h.undo.len() == 1
+        assert doc.blocks[0].text == std.text.repeat("aa🌍 ", REPLACE_IN_ORDER + 1)
+        assert undo_change(mut h, mut doc, false).is_some() && doc.blocks[0].text == std.text.repeat("a🌍 ", REPLACE_IN_ORDER + 1)
+    }
+}
+
+test "large capture expansions are refused before they are built" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        // 4,000 copies of a 400,000-unit block is 1.6 billion units.
+        let text = std.text.repeat("wide 🌍 ", 50000)
+        let template = std.text.repeat("$1", 4000)
+        let doc = Document { blocks: [Block { lang: "Text", text: text.clone() }] }
+        let h = History {}
+        let all = replace_all(mut h, mut doc, 0, true, r"(?s)(.+)", template, true, false, true)
+        assert !all.ok && all.error == "Replacement exceeds the undo history limit."
+        let one = replace_next(mut h, mut doc, 0, true, 0, r"(?s)(.+)", template, true, false, true)
+        assert !one.ok && one.error == "Replacement exceeds the undo history limit."
+        // The capture can be far longer than the text it replaces.
+        let ahead = replace_all(mut h, mut doc, 0, true, r"(?s)w(?=(.*))", "$1", true, false, true)
+        assert !ahead.ok
+        assert doc.blocks[0].text == text && h.undo.is_empty() && h.generation == 0
+        // The preview reads only the start of the same expansion.
+        let re = compile_find(r"(?s)(.+)", true, false, true)
+        let source = ns(text)
+        let hit = Mac.matches(re, Mac.sel(c"firstMatchInString:options:range:"), source, 24, 0, get(source, c"length"))
+        let start = expansion_start(re, hit, source, true, template, 256)
+        assert start.starts_with("wide 🌍 wide 🌍 ") && start.ends_with("…") && utf16_width(start) <= 257
+        let long = expansion_start(re, hit, source, false, std.text.repeat("🌍", 500000), 255)
+        assert long == "${std.text.repeat("🌍", 127)}…"
+    }
+}
+
+test "replacements that fit are not refused by their template or their block" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let h = History {}
+        // The template is larger than the history limit allows for its matches,
+        // but a group that never takes part leaves nothing behind.
+        let doc = Document { blocks: [Block { lang: "Text", text: std.text.repeat("ab ", 20000) }] }
+        let r = replace_all(mut h, mut doc, 0, true, r"a(z)?", "x${std.text.repeat("$1", 1000)}", true, false, true)
+        assert r.ok && r.count == 20000 && doc.blocks[0].text == std.text.repeat("xb ", 20000)
+        // Replacing text with itself costs no history, whatever its size.
+        let big = std.text.repeat("same text ", 900000)
+        let large = Document { blocks: [Block { lang: "Text", text: big.clone() }] }
+        let same = replace_all(mut h, mut large, 0, true, r"(?s)(.+)", "$1", true, false, true)
+        assert same.ok && !same.changed && same.count == 1 && large.blocks[0].text == big
+        let grown = replace_all(mut h, mut large, 0, true, r"(?s)(.+)", "$1!", true, false, true)
+        assert !grown.ok && large.blocks[0].text == big
+        // Three-byte text is still measured exactly after it is built.
+        let wide = Document { blocks: [Block { lang: "Text", text: std.text.repeat("a", 2000) }] }
+        let three = replace_all(mut h, mut wide, 0, true, "a", std.text.repeat("語", 2700), false, false, true)
+        assert three.ok && wide.blocks[0].text.len() == 16200000
+        let over = Document { blocks: [Block { lang: "Text", text: std.text.repeat("a", 2000) }] }
+        assert !replace_all(mut h, mut over, 0, true, "a", std.text.repeat("語", 2800), false, false, true).ok
+        assert over.blocks[0].text.len() == 2000
+    }
+}

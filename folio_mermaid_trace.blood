@@ -1,0 +1,198 @@
+namespace scratch
+
+// Run details for `::mermaid from ROWS workflow`: the tool, time, tokens and
+// error each row reports. Folio reads what is recorded and never contacts an
+// agent. The words go through the generated Mermaid, so exports keep them;
+// only their type and colour are native.
+
+const FMTR_MAX_AMOUNT:f64 = 1000000000000.0
+const FMTR_MAX_NOTES:u64 = 4
+
+priv struct FmtrPart { kind:str, text:str }
+priv struct FmtrStep { parts:Vec<FmtrPart> = [], failed:bool = false }
+priv struct FmtrTrace {
+    on:bool = false
+    // Too big with details: keep the totals and leave the nodes plain.
+    plain:bool = false
+    tool:Option<u64> = .None
+    latency:Option<u64> = .None
+    tokens:Option<u64> = .None
+    error:Option<u64> = .None
+    steps:Vec<FmtrStep> = []
+    failed:u64 = 0
+    ms:f64 = 0.0
+    timed:bool = false
+    count:u64 = 0
+    counted:bool = false
+    notes:Vec<str> = []
+}
+
+/// A named column, else one with the usual name that has no other role.
+priv fn fmtr_column(plan:FmdPlan,rows:FmdRows,role:str,usual:str,taken:Vec<u64>)->Option<u64> fails { FvError } {
+    let given=fmd_given(plan,role)
+    if !given.is_empty() { return .Some(fmd_named(rows,given[0])?) }
+    let .Some(at)=fmd_field(rows,usual) else { return .None }
+    if taken.contains(at) { .None } else { .Some(at) }
+}
+priv fn fmtr_open(plan:FmdPlan,rows:FmdRows,taken:Vec<u64>,mut t:FmtrTrace) fails { FvError } {
+    t.tool=fmtr_column(plan,rows,"tool","tool",taken)?
+    t.latency=fmtr_column(plan,rows,"latency","latency_ms",taken)?
+    t.tokens=fmtr_column(plan,rows,"tokens","tokens",taken)?
+    t.error=fmtr_column(plan,rows,"error","error",taken)?
+    t.on=t.tool.is_some() || t.latency.is_some() || t.tokens.is_some() || t.error.is_some()
+}
+
+// ---- Words -----------------------------------------------------------------
+
+priv fn fmtr_grouped(n:u64)->str {
+    let digits="$n"
+    let out=""
+    for i in 0..digits.len() {
+        if i>0 && (digits.len()-i)%3==0 { out.push(",") }
+        out.push(digits[i..i+1])
+    }
+    out
+}
+priv fn fmtr_tokens(n:u64)->str { if n==1 { "1 token" } else { "${fmtr_grouped(n)} tokens" } }
+/// Three figures at most, in the largest unit that reads naturally. Each unit
+/// is rounded before it is chosen, so 999.6 ms is 1 s and never 1000 ms.
+priv fn fmtr_time(ms:f64)->str {
+    if ms>0.0 && ms<0.1 { return "under 0.1 ms" }
+    if ms<9.95 {
+        let tenths=(ms*10.0+0.5).floor().to_u64()
+        return if tenths%10==0 { "${tenths/10} ms" } else { "${tenths/10}.${tenths%10} ms" }
+    }
+    let whole=(ms+0.5).floor().to_u64()
+    if whole<1000 { return "$whole ms" }
+    if whole<9995 {
+        let part=(whole+5)/10
+        let rest=part%100
+        if rest==0 { return "${part/100} s" }
+        return if rest%10==0 { "${part/100}.${rest/10} s" } else { "${part/100}.${if rest<10 { "0" } else { "" }}$rest s" }
+    }
+    if whole<59950 {
+        let tenths=(whole+50)/100
+        return if tenths%10==0 { "${tenths/10} s" } else { "${tenths/10}.${tenths%10} s" }
+    }
+    let secs=(whole+500)/1000
+    if secs<3600 { return if secs%60==0 { "${secs/60} min" } else { "${secs/60} min ${secs%60} s" } }
+    let mins=(secs+30)/60
+    if mins%60==0 { "${fmtr_grouped(mins/60)} h" } else { "${fmtr_grouped(mins/60)} h ${mins%60} min" }
+}
+
+// ---- Cells -----------------------------------------------------------------
+
+/// A blank amount is not known yet. Anything else that is no amount is an
+/// error in a column the author chose, and a note in one Folio found itself.
+priv fn fmtr_amount(rows:FmdRows,r:u64,c:u64,whole:bool,named:bool,mut notes:Vec<str>)->Option<f64> fails { FvError } {
+    let text=fmd_cell(rows,r,c)?.trim().clone()
+    if text.is_empty() { return .None }
+    if fmd_decimal(text) is .Some(n) {
+        let value=std.num.parse_f64(fe_dec_text(n)) ?? -1.0
+        if value>=0.0 && value<=FMTR_MAX_AMOUNT && (!whole || value.floor()==value) { return .Some(value) }
+    }
+    let message="${fmd_at(rows,r,c)} is ${fmd_say(text)}. Use ${if whole { "a whole number" } else { "a number" }} from 0 to 1 trillion"
+    if named { fail fmd_bad(message) }
+    if notes.len()<FMTR_MAX_NOTES { notes.push(move message) }
+    .None
+}
+priv fn fmtr_failed(status:str)->bool {
+    let word=fw_slug(status)
+    word=="failed" || word=="error"
+}
+/// Read one row and add its lines after the ID, label and status.
+priv fn fmtr_step(plan:FmdPlan,rows:FmdRows,r:u64,status:str,move parts:Vec<FmtrPart>,mut t:FmtrTrace)->Vec<str> fails { FvError } {
+    let step=FmtrStep {parts:move parts,failed:fmtr_failed(status)}
+    let lines:Vec<str> = []
+    let tool=if t.tool is .Some(c) { fmd_short(fmd_words(fmd_cell(rows,r,c)?),40) } else { "" }
+    let amounts:Vec<str> = []
+    // Zero before a step starts is a placeholder, not a measurement.
+    let stage=fmd_stage(status)
+    let begun=step.failed || stage=="done" || stage=="active"
+    if t.latency is .Some(c) {
+        if fmtr_amount(rows,r,c,false,!fmd_given(plan,"latency").is_empty(),mut t.notes)? is .Some(ms) && (begun || ms>0.0) {
+            amounts.push(fmtr_time(ms))
+            t.ms+=ms
+            t.timed=true
+        }
+    }
+    if t.tokens is .Some(c) {
+        if fmtr_amount(rows,r,c,true,!fmd_given(plan,"tokens").is_empty(),mut t.notes)? is .Some(n) && (begun || n>0.0) {
+            amounts.push(fmtr_tokens(n.to_u64()))
+            t.count+=n.to_u64()
+            t.counted=true
+        }
+    }
+    let facts=std.text.join(amounts," · ")
+    // Always its own line, so growing numbers never move the tool.
+    if !tool.is_empty() { step.parts.push(FmtrPart {kind:"facts",text:tool.clone()}); lines.push(move tool) }
+    if !facts.is_empty() { step.parts.push(FmtrPart {kind:"facts",text:facts.clone()}); lines.push(move facts) }
+    if t.error is .Some(c) {
+        // JSON tools also report errors as true or false.
+        let words=fmd_short(fmd_words(fmd_cell(rows,r,c)?),80)
+        if !words.is_empty() && words!="false" {
+            let line=if words=="true" { "Error" } else { "Error: $words" }
+            // A step that carried on after an error has not failed.
+            if stage!="done" && stage!="active" { step.failed=true }
+            step.parts.push(FmtrPart {kind:"error",text:line.clone()})
+            lines.push(move line)
+        }
+    }
+    if step.failed { t.failed+=1 }
+    t.steps.push(move step)
+    if t.plain { [] } else { lines }
+}
+priv fn fmtr_caption(t:FmtrTrace)->str {
+    let out=""
+    if t.failed>0 { out.push(" · ${t.failed} failed") }
+    if t.counted { out.push(" · ${fmtr_tokens(t.count)}") }
+    // Steps can overlap, so this is not how long the run took.
+    if t.timed { out.push(" · ${fmtr_time(t.ms)} total step time") }
+    out
+}
+
+// ---- Paint -----------------------------------------------------------------
+
+priv fn fmtr_squeeze(text:str)->str { text.replace(" ","") }
+priv fn fmtr_type(kind:str,stage:str,failed:bool)->str {
+    match kind {
+        "name" => "size=13 weight=semibold color=text",
+        "label" => "size=12 weight=medium color=text",
+        "status" => {
+            let tone=if failed { "red" } else { match stage { "done" => "positive", "active" => "blue", "stuck" => "orange", _ => "muted" } }
+            "size=11 weight=semibold color=$tone"
+        }
+        "error" => "size=11 weight=medium color=red",
+        _ => "size=11 weight=medium color=muted",
+    }
+}
+/// Set each line in its own type. The flowchart reader may have wrapped a
+/// line, so match its words and leave anything unexpected as it was drawn.
+/// Smaller type always fits the space measured for the usual size.
+priv fn fmtr_paint(mut ui:FolioComponent,stages:Vec<str>,t:FmtrTrace) {
+    if !t.on { return }
+    let none=std.u64.MAX
+    let at=none
+    let part=0u64
+    let seen=""
+    for n in mut ui.nodes {
+        if n.source_line>0 {
+            at=if n.source_line<=t.steps.len() { n.source_line-1 } else { none }
+            part=0
+            seen=""
+            if at!=none && t.steps[at].failed { fm_repaint_node(mut n,"fill=red/10 stroke=red/75 thick=1.5") }
+            continue
+        }
+        if t.plain || at==none || n.kind!="label" || part>=t.steps[at].parts.len() { continue }
+        let want=fmtr_squeeze(t.steps[at].parts[part].text)
+        seen.push(fmtr_squeeze(n.text))
+        if !want.starts_with(seen) { at=none; continue }
+        let style=""
+        for token in n.style.split(" ") {
+            if token.starts_with("size=") || token.starts_with("weight=") || token.starts_with("color=") { continue }
+            style.push("$token ")
+        }
+        n.style="$style${fmtr_type(t.steps[at].parts[part].kind,stages[at],t.steps[at].failed)}"
+        if seen.len()==want.len() { part+=1; seen="" }
+    }
+}

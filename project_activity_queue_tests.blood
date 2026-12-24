@@ -1,0 +1,220 @@
+namespace scratch
+
+priv fn pactq_edit(base:str,name:str,text:str) needs { std.sys.Fs } {
+    let doc=pactt_read(base,name)
+    doc.blocks[0].text=text.clone()
+    pactt_write(base,name,doc)
+}
+/// Whether reading in steps gives exactly what a whole decode gives.
+priv fn pactq_same(path:str)->bool needs { std.sys.Fs } {
+    let s=Session {path:path.clone(),doc:blank()}
+    let ok=read_snapshot(mut s).ok
+    let st=std.sys.Fs.lstat(path) ?? return !ok
+    let r=PactRead {path:path.clone(),stamp:search_stamp_key(st),size:st.len,array:"blocks"}
+    while pacr_step(mut r) {}
+    if !ok { return r.phase==4 }
+    let whole=pact_note("N",r.stamp,s.doc)
+    r.phase==3 && r.note.sig==whole.sig && r.note.uid==whole.uid && std.json.encode(r.note.blocks)==std.json.encode(whole.blocks)
+}
+
+test "project activity reads large notes in steps with identical fingerprints" {
+    provide { std.sys.MemFs } {
+        let path="big.json"
+        let mixed=std.text.repeat("Line \"q\" \\ tab\t é 漢字 😀 \u{0001}\u{007F}\n",9000)
+        let doc=Document {uid:.Some("d_1"),metadata:.Some("{\"a\":[1]}"),source_name:.Some("a\"b"),tiles:.Some(["x"]),blocks:[
+            Block {lang:"Text",text:"small",uid:.Some("b_1"),folded:.Some(true)},
+            Block {lang:"Markdown",text:mixed,uid:.Some("b_2"),alias:.Some("text"),created:.Some("2026-01-01T00:00:00Z"),automatic:.Some(false)},
+            Block {lang:"Text",text:std.text.repeat("漢",60000)},
+            Block {lang:"Text",text:std.text.repeat("a\u{FFFC}",30000),images:.Some(Vec.filled(30000,""))},
+            Block {lang:"Text",text:""}]}
+        let raw=std.bytes.Bytes.into_str(encode_document(doc)) ?? ""
+        std.sys.write_text(path,raw)?
+        assert pactq_same(path)
+        // Spacing and escapes that another program might write.
+        let spaced=raw.replace("\"text\":","\"text\" :\n ").replace("},{","} , {")
+        spaced=spaced.replace("漢","\\u6f22").replace("😀","\\uD83D\\uDE00")
+        std.sys.write_text(path,spaced)?
+        assert pactq_same(path)
+        // Both ways refuse the same files.
+        for bad in [raw[0..raw.len()-1].clone(),raw.replace("},{","}{"),raw.replace("},{","},,{"),raw.replace("\"lang\":\"Markdown\"","\"lang\":\"Nope\""),
+            raw.replace("\u{FFFC}\"","\""),raw.replace("漢\"","\\uD83D\""),raw.replace("\"blocks\":","\"other\":"),"$raw]","{\"blocks\":[]}"] {
+            std.sys.write_text(path,bad)?
+            assert pactq_same(path)
+        }
+    }
+}
+
+test "project activity reports edits made elsewhere to a closed note while the project was open" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        // Closed and edited elsewhere: news. Open and edited here: not news.
+        pactq_edit(d.base,"Trip/Rates","13 per copy")
+        s.doc.blocks[0].text="edited here"
+        s.dirty=true
+        assert save(mut s).ok
+        pactt_return_from(mut d,mut s)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].name=="Rates" && d.activity.changes[0].counts.edited==1
+
+        // Seen in a tab, then edited elsewhere after switching away from it.
+        assert switch_to(mut d,mut s,"Trip/Rates")
+        assert switch_to(mut d,mut s,"Trip/Plan")
+        pactt_drain(mut d)
+        proj_activity_tick(mut d)
+        pactt_drain(mut d)
+        pactq_edit(d.base,"Trip/Rates","15")
+        pactt_return_from(mut d,mut s)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].name=="Rates" && d.activity.changes[0].known
+
+        // Saved here and then edited elsewhere before that version was read:
+        // still reported, without details.
+        assert switch_to(mut d,mut s,"Trip/Rates")
+        s.doc.blocks[0].text="saved here"
+        s.dirty=true
+        assert switch_to(mut d,mut s,"Trip/Plan")
+        pactq_edit(d.base,"Trip/Rates","16")
+        pactt_return_from(mut d,mut s)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].kind=="edited" && !d.activity.changes[0].known
+
+        // Something Scratch wrote for the user is not news.
+        pactq_edit(d.base,"Trip/Rates","17")
+        proj_activity_saw(mut d,"Trip/Rates")
+        pactt_return_from(mut d,mut s)
+        assert d.activity.changes.is_empty()
+
+        // A new or missing file that nobody opened is.
+        assert create_buffer(d.base,"Trip/Fresh",pactt_doc(["fresh"])).is_empty()
+        std.sys.Fs.remove(buffer_path(d.base,"Trip/Rates"))?
+        pactt_return_from(mut d,mut s)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].kind=="gone"
+        reload_buffers(mut d)
+        pactt_return_from(mut d,mut s)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].kind=="new" && d.activity.changes[0].name=="Fresh"
+    }
+}
+priv fn pactt_return_from(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    proj_leave(mut d,mut s)
+    proj_arrive(mut d,mut s)
+    pactt_drain(mut d)
+}
+
+test "project activity keeps the baseline of a closed note that was renamed here" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        let doc=pactt_read(d.base,"Trip/Rates")
+        doc.blocks[1].text="edited elsewhere"
+        assert create_buffer(d.base,"Trip/Costs",doc).is_empty()
+        std.sys.Fs.remove(buffer_path(d.base,"Trip/Rates"))?
+        reload_buffers(mut d)
+        pactt_return_from(mut d,mut s)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].name=="Costs" && d.activity.changes[0].kind=="edited"
+    }
+}
+
+test "project activity loses no baseline on rapid switches, quitting or a crash" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        // Leaving a first visit at once still records it.
+        proj_arrive(mut d,mut s)
+        proj_leave(mut d,mut s)
+        assert d.activity.parked.len()==1 && revision_kind(pact_path(d.base,"p_trip"))==0
+        proj_activity_flush(mut d)
+        let (first,bad)=pact_load(d.base,"p_trip")
+        assert !bad && first.is_some() && d.activity.parked.is_empty()
+        if first is .Some(v) { assert v.notes.len()==2 }
+
+        pactq_edit(d.base,"Trip/Rates","13")
+        // Hop back and forth with no idle turns at all.
+        for i in 0..40 {
+            d.projects.book.active=if i%2==0 { "p_trip" } else { "p_other" }
+            proj_arrive(mut d,mut s)
+            proj_leave(mut d,mut s)
+        }
+        assert d.activity.parked.len()<=2
+        d.projects.book.active="p_trip"
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].name=="Rates" && !d.activity.changes[0].known
+
+        // A run that was parked but not written yet is used on return.
+        proj_leave(mut d,mut s)
+        assert !d.activity.parked.is_empty()
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.changes.is_empty()
+
+        // Stopping anywhere before the last step leaves the old record whole.
+        let path=pact_path(d.base,"p_trip")
+        let before=std.sys.Fs.read_text(path)?
+        pactq_edit(d.base,"Trip/Rates","14")
+        proj_leave(mut d,mut s)
+        d.activity.parked[0].now[0].uid=std.text.repeat("x",PACT_SEND*2)
+        while d.activity.parked[0].sent<=PACT_SEND {
+            assert std.sys.Fs.read_text(path)?==before
+            assert pact_unit(mut d)
+        }
+        assert std.sys.Fs.read_text(path)?==before && revision_kind(pact_part(d.base,"p_trip"))==2
+        d.activity.parked=[]
+        proj_arrive(mut d,mut s)
+        pactt_drain(mut d)
+        assert d.activity.changes.len()==1 && d.activity.changes[0].counts.edited==1
+        proj_leave(mut d,mut s)
+        proj_activity_flush(mut d)
+        let (last,wrong)=pact_load(d.base,"p_trip")
+        assert !wrong && last.is_some() && revision_kind(pact_part(d.base,"p_trip"))==0
+    }
+}
+
+test "project activity has a small window until there is something to list" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=pactt_open("lib.json")
+        defer pactt_shut(d)
+        proj_arrive(mut d,mut s)
+        let ui=pact_window(d)
+        defer { call(ui.window,c"close"); call(ui.window,c"release") }
+        pact_fill(mut ui,d,s)
+        for step in 0..2 {
+            assert ui.bare && bounds(ui.root).w==PACW_BARE_W && bounds(ui.root).h==PACW_BARE_H
+            for v in [ui.subtitle,ui.list,ui.split,ui.title,ui.detail,ui.card,ui.open,ui.accept,ui.reject,ui.undo,ui.back,ui.next] { assert flag(v,c"isHidden") }
+            let text:str=read_string(get(ui.notice,c"stringValue"))
+            assert text==if step==0 { "Checking this project’s notes…" } else { "Changes made while you’re away will appear here on your next visit." }
+            assert pactt_apart(pactt_frame(ui.heading),pactt_frame(ui.notice)) && pactt_apart(pactt_frame(ui.notice),pactt_frame(ui.done))
+            pactt_drain(mut d)
+            pact_fill(mut ui,d,s)
+        }
+        assert ui.filled==PACW_DONE
+        let done=ui.done
+        let _=get(done,c"retain")
+        defer call(done,c"release")
+        pactt_propose(mut d,"Trip/Rates",0,"14")
+        pact_fill(mut ui,d,s)
+        assert !ui.bare && bounds(ui.root).w==1040.0
+        for v in [ui.subtitle,ui.list,ui.split,ui.title,ui.open,ui.accept,ui.card] { assert !flag(v,c"isHidden") }
+        let row=[pactt_frame(ui.reject),pactt_frame(ui.accept),pactt_frame(ui.open),pactt_frame(ui.done)]
+        for i in 0..row.len() {
+            assert row[i].h>=28.0 && row[i].h<=32.0
+            if i>0 { assert row[i].x-row[i-1].x-row[i-1].w>=8.0 }
+        }
+        // Only the main action is filled, and Done still closes.
+        assert ui.filled==PACW_ACCEPT && ui.done!=done && get(done,c"superview")==0
+        assert get(ui.done,c"tag")==PACW_DONE && flag(ui.done,c"isEnabled") && !flag(ui.done,c"isHidden")
+        assert !pact_press(mut ui,mut d,mut s,PACW_REJECT,0)
+        let text:str=read_string(get(ui.notice,c"stringValue"))
+        assert ui.bare && text.contains("discarded")
+    }
+}

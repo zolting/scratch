@@ -1,0 +1,638 @@
+namespace scratch
+
+// architecture and architecture-beta. An edge a:R -- L:b asks for b in the
+// cell to the right of a. Every group is laid out on its own, innermost first,
+// then takes one cell of its parent, so it never encloses an outsider.
+
+const FMA_TILE:f64 = 60.0
+const FMA_PAD:f64 = 22.0
+
+priv struct FmaItem {
+    id:str
+    // 0 group, 1 service, 2 junction
+    kind:u64
+    icon:str = ""
+    badge:str = ""
+    label:str = ""
+    inside:str = ""
+    parent:u64 = FMA_NONE
+    line:u64 = 0
+    // Offset in the parent until fma_settle makes it absolute.
+    x:f64 = 0.0
+    y:f64 = 0.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+    // Center line the ports share, inside the item.
+    ax:f64 = 0.0
+    ay:f64 = 0.0
+}
+/// `hint` marks an align statement, written as invisible facing edges.
+priv struct FmaEdge {
+    a:u64 = 0
+    b:u64 = 0
+    from:str
+    to:str
+    side_a:u64 = 0
+    side_b:u64 = 0
+    group_a:bool = false
+    group_b:bool = false
+    head_a:bool = false
+    head_b:bool = false
+    hint:bool = false
+    label:str = ""
+    line:u64 = 0
+}
+/// An edge seen from one container: the two children its ends are in.
+@derive(Copy)
+priv struct FmaLink { a:u64, b:u64, edge:u64 }
+priv struct FmaModel {
+    items:Vec<FmaItem> = []
+    edges:Vec<FmaEdge> = []
+    ids:Map<str,u64>
+    title:str = ""
+    name:str = ""
+    error:str = ""
+}
+priv struct FmaRead { s:str, at:u64 = 0, error:str = "" }
+
+// ---- Reading ----
+
+priv fn fma_need(mut r:FmaRead,what:str) {
+    if r.error.is_empty() {
+        let near=mer_snippet(r.s,r.at)
+        r.error=if near.is_empty() { "Expected $what" } else { "Expected $what near '$near'" }
+    }
+}
+priv fn fma_take(mut r:FmaRead,text:str)->bool {
+    let at=mer_skip_ws(r.s,r.at)
+    if !mer_at(r.s,at,text) { return false }
+    r.at=at+text.len()
+    true
+}
+priv fn fma_id(mut r:FmaRead)->str {
+    r.at=mer_skip_ws(r.s,r.at)
+    let end=r.at
+    while end<r.s.len() && (fma_word_byte(r.s.byte(end)) || r.s.byte(end)=='-') { end+=1 }
+    // A dash at the end belongs to what follows.
+    while end>r.at && r.s.byte(end-1)=='-' { end-=1 }
+    if end==r.at { fma_need(mut r,"an id"); return "" }
+    if end-r.at>64 { fma_need(mut r,"an id of at most 64 bytes"); return "" }
+    let id=r.s[r.at..end].clone()
+    r.at=end
+    id
+}
+/// Quoted text at the cursor, with \" and \' escapes.
+priv fn fma_quoted(mut r:FmaRead)->str {
+    let mark=r.s.byte(r.at)
+    let end=r.at+1
+    while end<r.s.len() && r.s.byte(end)!=mark { end+=if r.s.byte(end)=='\\' { 2u64 } else { 1 } }
+    if end>=r.s.len() { fma_need(mut r,"a closing quote"); return "" }
+    let inner=r.s[r.at+1..end].clone()
+    let raw=inner.replace("\\\"","\"").replace("\\'","'")
+    r.at=end+1
+    raw
+}
+/// `[Label]` or `["Label"]`. Empty when there is none.
+priv fn fma_title(mut r:FmaRead)->str {
+    if !fma_take(mut r,"[") { return "" }
+    r.at=mer_skip_ws(r.s,r.at)
+    let raw=""
+    if r.at<r.s.len() && (r.s.byte(r.at)=='"' || r.s.byte(r.at)=='\'') {
+        raw=fma_quoted(mut r)
+        if !fma_take(mut r,"]") { fma_need(mut r,"]") }
+    } else {
+        let end=r.s.find_from("]",r.at) ?? r.s.len()
+        if end==r.s.len() || end==r.at || r.s[r.at..end].contains("[") { fma_need(mut r,"a label and ]"); return "" }
+        raw=r.s[r.at..end].clone()
+        r.at=end+1
+    }
+    if raw.len()>FMA_MAX_LABEL { fma_need(mut r,"a shorter label") }
+    fma_text(raw)
+}
+priv fn fma_parent(mut r:FmaRead)->str {
+    let at=mer_skip_ws(r.s,r.at)
+    if mer_at(r.s,at,"in") && at+2<r.s.len() && r.s.byte(at+2)<=32 { r.at=at+2; return fma_id(mut r) }
+    ""
+}
+priv fn fma_side(mut r:FmaRead)->u64 {
+    for k in 0..4u64 { if fma_take(mut r,match k { 0 => "L", 1 => "R", 2 => "T", _ => "B" }) { return k } }
+    fma_need(mut r,"a side: L, R, T or B")
+    0
+}
+priv fn fma_declare(mut m:FmaModel,mut r:FmaRead,kind:u64,line:u64) {
+    let item=FmaItem {id:fma_id(mut r),kind,line}
+    let at=mer_skip_ws(r.s,r.at)
+    if kind==1 && at<r.s.len() && (r.s.byte(at)=='"' || r.s.byte(at)=='\'') {
+        r.at=at
+        item.badge=fmx_wrap(fma_text(fma_quoted(mut r)),13.0,FMA_TILE-10.0,3)
+    } else if kind<2 && fma_take(mut r,"(") {
+        let end=r.s.find_from(")",r.at) ?? r.s.len()
+        if end==r.s.len() || end==r.at || end-r.at>96 { fma_need(mut r,"an icon name and )"); return }
+        item.icon=ascii_lower(r.s[r.at..end])
+        r.at=end+1
+    }
+    if kind<2 { item.label=fma_title(mut r) }
+    item.inside=fma_parent(mut r)
+    if !r.error.is_empty() { return }
+    if m.ids.contains(item.id) { r.error="The id '${item.id}' is already in use"; return }
+    if m.items.len()>=FMA_MAX_ITEMS { r.error="Too many services. Split the diagram."; return }
+    m.ids.insert(item.id.clone(),m.items.len())
+    m.items.push(move item)
+}
+priv fn fma_link(mut m:FmaModel,mut r:FmaRead,line:u64) {
+    let e=FmaEdge {from:fma_id(mut r),to:"",line}
+    e.group_a=fma_take(mut r,"{group}")
+    if !fma_take(mut r,":") { fma_need(mut r,"a declaration or an edge such as a:R -- L:b"); return }
+    e.side_a=fma_side(mut r)
+    e.head_a=fma_take(mut r,"<") || fma_take(mut r,">")
+    if !fma_take(mut r,"--") {
+        if !fma_take(mut r,"-") { fma_need(mut r,"-- or -[label]-"); return }
+        e.label=fmx_wrap(fma_title(mut r),12.0,150.0,3)
+        if e.label.is_empty() { fma_need(mut r,"an edge label such as -[reads]-"); return }
+        if !fma_take(mut r,"-") { fma_need(mut r,"- after the edge label"); return }
+    }
+    e.head_b=fma_take(mut r,">") || fma_take(mut r,"<")
+    e.side_b=fma_side(mut r)
+    if !fma_take(mut r,":") { fma_need(mut r,": before the second id"); return }
+    e.to=fma_id(mut r)
+    e.group_b=fma_take(mut r,"{group}")
+    m.edges.push(move e)
+}
+priv fn fma_align(mut m:FmaModel,mut r:FmaRead,line:u64) {
+    let way=fma_id(mut r)
+    if way!="row" && way!="column" { fma_need(mut r,"row or column"); return }
+    let seen:Vec<str>=[]
+    while mer_skip_ws(r.s,r.at)<r.s.len() && r.error.is_empty() {
+        let id=fma_id(mut r)
+        if seen.contains(id) { r.error="align lists '$id' more than once"; return }
+        if !seen.is_empty() {
+            m.edges.push(FmaEdge {from:seen[seen.len()-1].clone(),to:id.clone(),side_a:if way=="row" { 1 } else { 3 },side_b:if way=="row" { 0 } else { 2 },hint:true,line})
+        }
+        seen.push(id)
+    }
+    if seen.len()<2 { fma_need(mut r,"at least two ids to align") }
+}
+priv fn fma_statement(mut m:FmaModel,line:str,no:u64) {
+    let word=mer_first_word(line)
+    if word=="title" { m.title=line[5..].trim().clone(); return }
+    let r=FmaRead {s:line.clone(),at:word.len()}
+    match word {
+        "group" => fma_declare(mut m,mut r,0,no),
+        "service" => fma_declare(mut m,mut r,1,no),
+        "junction" => fma_declare(mut m,mut r,2,no),
+        "align" => fma_align(mut m,mut r,no),
+        _ => { r.at=0; fma_link(mut m,mut r,no) },
+    }
+    if r.error.is_empty() && mer_skip_ws(r.s,r.at)<r.s.len() && !mer_at(r.s,mer_skip_ws(r.s,r.at),"%%") { fma_need(mut r,"the end of the line") }
+    if r.error.is_empty() && m.edges.len()>FMA_MAX_EDGES { r.error="Too many edges. Split the diagram." }
+    if !r.error.is_empty() { m.error="Line $no: ${r.error}" }
+}
+
+/// Names may be used before they are declared, except a group's own parent.
+priv fn fma_resolve(mut m:FmaModel) {
+    for i in 0..m.items.len() {
+        let up=m.items[i].inside.clone()
+        if up.is_empty() { continue }
+        let p=m.ids.lookup(up) ?? FMA_NONE
+        let at="Line ${m.items[i].line}"
+        if p==i { m.error="$at: '$up' cannot contain itself"; return }
+        if p==FMA_NONE || m.items[i].kind==0 && p>i { m.error="$at: declare the group '$up' first"; return }
+        if m.items[p].kind!=0 { m.error="$at: '$up' is not a group"; return }
+        m.items[i].parent=p
+    }
+    for i in 0..m.items.len() {
+        let depth=0u64
+        let p=m.items[i].parent
+        while p!=FMA_NONE { depth+=1; p=m.items[p].parent }
+        if depth>FMA_MAX_DEPTH { m.error="Line ${m.items[i].line}: groups are nested too deeply"; return }
+    }
+    for e in mut m.edges {
+        for second in [false,true] {
+            let id=if second { e.to.clone() } else { e.from.clone() }
+            let k=m.ids.lookup(id) ?? FMA_NONE
+            if k==FMA_NONE { m.error="Line ${e.line}: '$id' is not declared"; return }
+            if m.items[k].kind==0 { m.error="Line ${e.line}: '$id' is a group. Connect a service inside it and add {group}."; return }
+            if second { e.b=k } else { e.a=k }
+        }
+        if e.hint { continue }
+        let pa=m.items[e.a].parent
+        let pb=m.items[e.b].parent
+        if (e.group_a || e.group_b) && pa==pb && pa!=FMA_NONE { m.error="Line ${e.line}: {group} needs services in two different groups"; return }
+        // Outside a group there is no border to meet.
+        if pa==FMA_NONE { e.group_a=false }
+        if pb==FMA_NONE { e.group_b=false }
+    }
+}
+priv fn fma_parse(source:str,skip:u64)->FmaModel {
+    let m=FmaModel {ids:Map.new<str,u64>()}
+    let no=0u64
+    let prose=false
+    for raw in source.split("\n") {
+        no+=1
+        let line=if no==1 { raw[skip..].trim() } else { raw.trim() }
+        if prose { if line.contains("}") { prose=false }; continue }
+        if line.is_empty() || line.starts_with("%%") { continue }
+        if line.starts_with("accTitle") && line[8..].trim().starts_with(":") { m.name=line[line.find(":") ?? 0..][1..].trim().clone(); continue }
+        if line.starts_with("accDescr") {
+            let rest=line[8..].trim()
+            if rest.starts_with(":") { continue }
+            if rest.starts_with("{") { prose=!rest.contains("}"); continue }
+        }
+        fma_statement(mut m,line,no)
+        if !m.error.is_empty() { return m }
+    }
+    if prose { m.error="Unclosed accDescr"; return m }
+    if m.items.is_empty() { m.error="Add a service, for example service api(server)[API]"; return m }
+    fma_resolve(mut m)
+    m
+}
+
+// ---- Placing ----
+
+priv fn fma_size(mut n:FmaItem) {
+    if n.kind==2 { n.w=20.0; n.h=20.0; n.ax=10.0; n.ay=10.0; return }
+    if n.kind==0 { n.label=fmx_wrap(n.label,13.0,320.0,2); return }
+    n.label=fmx_wrap(n.label,13.0,132.0,3)
+    n.w=std.num.max(FMA_TILE,fmx_width(n.label,13.0))
+    n.h=FMA_TILE+if n.label.is_empty() { 0.0 } else { 7.0+fmx_rows(n.label)*16.0 }
+    n.ax=n.w*0.5
+    n.ay=FMA_TILE*0.5
+}
+priv fn fma_band(n:FmaItem)->f64 { if n.label.is_empty() && n.icon.is_empty() { 0.0 } else { std.num.max(20.0,fmx_rows(n.label)*16.0)+8.0 } }
+
+/// The child of `level` that holds `i`, or none.
+priv fn fma_child(m:FmaModel,i:u64,level:u64)->u64 {
+    let k=i
+    while m.items[k].parent!=level { if m.items[k].parent==FMA_NONE { return FMA_NONE }; k=m.items[k].parent }
+    k
+}
+priv fn fma_cell(x:i64,y:i64)->u64 { ((x+100000)*1000000+y+100000).to_u64() }
+
+/// Cells from `side_a` of one end to the other end.
+priv fn fma_step(e:FmaEdge)->(i64,i64) {
+    let x=(fma_dx(e.side_a)-fma_dx(e.side_b)).to_i64()
+    let y=(fma_dy(e.side_a)-fma_dy(e.side_b)).to_i64()
+    if x==0 && y==0 { return if e.side_a<2 { (0,1) } else { (1,0) } }
+    (std.num.clamp(x,-1,1),std.num.clamp(y,-1,1))
+}
+
+/// Place what `u` links to. Several children on one side fan out around it in
+/// source order.
+priv fn fma_follow(m:FmaModel,links:Vec<FmaLink>,u:u64,hints:bool,mut col:Vec<i64>,mut row:Vec<i64>,mut set:Vec<bool>,mut used:Set<u64>,mut order:Vec<u64>) {
+    let to:Vec<u64>=[]
+    let via:Vec<u64>=[]
+    let dx:Vec<i64>=[]
+    let dy:Vec<i64>=[]
+    for k in 0..links.len() {
+        let l=links[k]
+        if m.edges[l.edge].hint!=hints || l.a!=u && l.b!=u { continue }
+        let other=if l.a==u { l.b } else { l.a }
+        if set[other] || to.contains(other) { continue }
+        let (x,y)=fma_step(m.edges[l.edge])
+        to.push(other)
+        via.push(k)
+        dx.push(if l.a==u { x } else { -x })
+        dy.push(if l.a==u { y } else { -y })
+    }
+    for i in 0..to.len() {
+        let across=dx[i]==0 || dy[i]==0
+        let rank=0i64
+        let count=0i64
+        for j in 0..to.len() {
+            if dx[j]==dx[i] && dy[j]==dy[i] { count+=1; if j<i { rank+=1 } }
+        }
+        let fan=if across { rank-(count-1)/2 } else { 0 }
+        let x=col[u]+dx[i]+if dx[i]==0 { fan } else { 0 }
+        let y=row[u]+dy[i]+if dx[i]!=0 { fan } else { 0 }
+        // Reached the same way by several placed items: line up with the middle one.
+        let level:Vec<i64>=[]
+        let edge=m.edges[links[via[i]].edge]
+        let mine=if links[via[i]].a==u { edge.side_b } else { edge.side_a }
+        for l in links {
+            let e=m.edges[l.edge]
+            if e.hint || fma_dx(e.side_a)+fma_dx(e.side_b)!=0.0 || fma_dy(e.side_a)+fma_dy(e.side_b)!=0.0 { continue }
+            if l.b==to[i] && set[l.a] && e.side_b==mine { level.push(if dx[i]!=0 { row[l.a] } else { col[l.a] }) }
+            if l.a==to[i] && set[l.b] && e.side_a==mine { level.push(if dx[i]!=0 { row[l.b] } else { col[l.b] }) }
+        }
+        if across && !hints && level.len()>1 {
+            level.sort()
+            if dx[i]!=0 { y=level[(level.len()-1)/2] } else { x=level[(level.len()-1)/2] }
+        }
+        let px=x
+        let py=y
+        let step=0i64
+        while used.contains(fma_cell(px,py)) {
+            step+=1
+            if across && !hints {
+                // Beside the taken cell, nearest first, later before earlier.
+                let d=if step%2==1 { (step+1)/2 } else { -step/2 }
+                if dx[i]!=0 { py=y+d } else { px=x+d }
+            } else { px=x+dx[i]*step; py=y+dy[i]*step }
+        }
+        col[to[i]]=px
+        row[to[i]]=py
+        set[to[i]]=true
+        used.insert(fma_cell(px,py))
+        order.push(to[i])
+    }
+}
+
+/// Where a leaf's center line falls inside the child `top` that holds it.
+priv fn fma_inset(m:FmaModel,leaf:u64,top:u64,upright:bool)->f64 {
+    let v=if upright { m.items[leaf].ay } else { m.items[leaf].ax }
+    let k=leaf
+    while k!=top { v+=if upright { m.items[k].y } else { m.items[k].x }; k=m.items[k].parent }
+    v
+}
+
+/// Turn one axis of cells into distances. Items joined along the other axis
+/// line up port to port, so those edges run straight.
+priv fn fma_spread(mut m:FmaModel,kids:Vec<u64>,cell:Vec<i64>,links:Vec<FmaLink>,upright:bool)->f64 {
+    let lines:Vec<i64>=[]
+    for k in kids { if !lines.contains(cell[k]) { lines.push(cell[k]) } }
+    lines.sort()
+    let at=0.0f64
+    for n in 0..lines.len() {
+        let gap=if n==0 { 0.0f64 } else { 54.0 }
+        let place:Map<u64,f64>=Map.new<u64,f64>()
+        for start in kids {
+            if cell[start]!=lines[n] || place.contains(start) { continue }
+            place.insert(start,-if m.items[start].kind==0 { (if upright { m.items[start].h } else { m.items[start].w })*0.5 } else { fma_inset(m,start,start,upright) })
+            let queue:Vec<u64>=[start]
+            let q=0u64
+            while q<queue.len() {
+                let u=queue[q]
+                q+=1
+                for l in links {
+                    if l.a!=u && l.b!=u { continue }
+                    let e=m.edges[l.edge]
+                    let along=if upright { e.side_a<2 && e.side_b<2 } else { e.side_a>1 && e.side_b>1 }
+                    let v=if l.a==u { l.b } else { l.a }
+                    if !along || e.side_a==e.side_b || cell[v]!=lines[n] || place.contains(v) { continue }
+                    let mine=fma_inset(m,if l.a==u { e.a } else { e.b },u,upright)
+                    let theirs=fma_inset(m,if l.a==u { e.b } else { e.a },v,upright)
+                    place.insert(v,(place.lookup(u) ?? 0.0)+mine-theirs)
+                    queue.push(v)
+                }
+            }
+        }
+        if n>0 {
+            for l in links {
+                let e=m.edges[l.edge]
+                let lo=std.num.min(cell[l.a],cell[l.b])
+                let hi=std.num.max(cell[l.a],cell[l.b])
+                if e.label.is_empty() || lo!=lines[n-1] || hi!=lines[n] { continue }
+                gap=std.num.max(gap,if upright { fmx_rows(e.label)*15.0+44.0 } else { fmx_width(e.label,12.0)+44.0 })
+            }
+        }
+        let lo=std.f64.INFINITY
+        let hi=std.f64.NEG_INFINITY
+        for k in kids {
+            let v=place.lookup(k) ?? continue
+            lo=std.num.min(lo,v)
+            hi=std.num.max(hi,v+if upright { m.items[k].h } else { m.items[k].w })
+        }
+        at+=gap
+        for k in kids {
+            let v=place.lookup(k) ?? continue
+            if upright { m.items[k].y=at+v-lo } else { m.items[k].x=at+v-lo }
+        }
+        at+=hi-lo
+    }
+    at
+}
+
+/// Lay out one container and return its content size.
+priv fn fma_level(mut m:FmaModel,level:u64)->(f64,f64) {
+    let kids:Vec<u64>=[]
+    for i in 0..m.items.len() { if m.items[i].parent==level { kids.push(i) } }
+    if kids.is_empty() { return (0.0,0.0) }
+    let links:Vec<FmaLink>=[]
+    for i in 0..m.edges.len() {
+        let a=fma_child(m,m.edges[i].a,level)
+        let b=fma_child(m,m.edges[i].b,level)
+        if a!=FMA_NONE && b!=FMA_NONE && a!=b { links.push(FmaLink {a,b,edge:i}) }
+    }
+    let col:Vec<i64>=[]
+    let row:Vec<i64>=[]
+    let set:Vec<bool>=[]
+    for _ in m.items { col.push(0); row.push(0); set.push(false) }
+    // Each connected part from its own origin, then side by side in shelves.
+    let parts:Vec<Vec<u64>>=[]
+    let area=0i64
+    let widest=1i64
+    for start in kids {
+        if set[start] { continue }
+        let used=Set.new<u64>()
+        used.insert(fma_cell(0,0))
+        set[start]=true
+        let order:Vec<u64>=[start]
+        let hint=0u64
+        let edge=0u64
+        while edge<order.len() {
+            if hint<order.len() { hint+=1; let u=order[hint-1]; fma_follow(m,links,u,true,mut col,mut row,mut set,mut used,mut order) }
+            else { edge+=1; let u=order[edge-1]; fma_follow(m,links,u,false,mut col,mut row,mut set,mut used,mut order) }
+        }
+        let (x0,y0,x1,y1)=(0i64,0i64,0i64,0i64)
+        for k in order { x0=std.num.min(x0,col[k]); y0=std.num.min(y0,row[k]); x1=std.num.max(x1,col[k]); y1=std.num.max(y1,row[k]) }
+        for k in order { col[k]-=x0; row[k]-=y0 }
+        area+=(x1-x0+1)*(y1-y0+1)
+        widest=std.num.max(widest,x1-x0+1)
+        parts.push(move order)
+    }
+    let limit=std.num.max(widest,std.f64.sqrt(area.to_f64()*2.0).ceil().to_i64())
+    let (cx,cy,shelf)=(0i64,0i64,0i64)
+    for part in parts {
+        let (w,h)=(0i64,0i64)
+        for k in part { w=std.num.max(w,col[k]+1); h=std.num.max(h,row[k]+1) }
+        if cx>0 && cx+w>limit { cx=0; cy+=shelf; shelf=0 }
+        for k in part { col[k]+=cx; row[k]+=cy }
+        cx+=w
+        shelf=std.num.max(shelf,h)
+    }
+    let w=fma_spread(mut m,kids,col,links,false)
+    let h=fma_spread(mut m,kids,row,links,true)
+    (w,h)
+}
+priv fn fma_layout(mut m:FmaModel)->(f64,f64) {
+    for n in mut m.items { fma_size(mut n) }
+    for back in 0..m.items.len() {
+        let g=m.items.len()-1-back
+        if m.items[g].kind!=0 { continue }
+        let (w,h)=fma_level(mut m,g)
+        let band=fma_band(m.items[g])
+        let name=fmx_width(m.items[g].label,13.0)+if m.items[g].icon.is_empty() { 0.0 } else { 26.0 }
+        let full=std.num.max(std.num.max(w,name),72.0)
+        for i in 0..m.items.len() {
+            if m.items[i].parent!=g { continue }
+            m.items[i].x+=FMA_PAD+(full-w)*0.5
+            m.items[i].y+=FMA_PAD+band
+        }
+        m.items[g].w=full+FMA_PAD*2.0
+        m.items[g].h=std.num.max(h,30.0)+band+FMA_PAD*2.0
+        m.items[g].ax=m.items[g].w*0.5
+        m.items[g].ay=m.items[g].h*0.5
+    }
+    let size=fma_level(mut m,FMA_NONE)
+    // Children still hold offsets while their parent is made absolute.
+    let spots:Vec<(f64,f64)>=[]
+    for i in 0..m.items.len() {
+        let x=0.0f64
+        let y=0.0f64
+        let k=i
+        while k!=FMA_NONE { x+=m.items[k].x; y+=m.items[k].y; k=m.items[k].parent }
+        spots.push((x,y))
+    }
+    for i in 0..spots.len() { m.items[i].x=spots[i].0; m.items[i].y=spots[i].1 }
+    size
+}
+
+// ---- Drawing ----
+
+/// Icons on a 24 by 24 grid. Mermaid's five come first. Names from an icon
+/// pack get the nearest of these, since nothing is ever fetched.
+priv fn fma_icon(name:str)->(str,str) {
+    let colon=name.find(":") ?? name.len()
+    let short=if colon<name.len() { name[colon+1..].clone() } else { name.clone() }
+    let kind=match short { "cloud" | "database" | "disk" | "internet" | "server" => short.clone(), _ => "" }
+    if kind.is_empty() {
+        let table:Vec<str>=[
+            "queue:queue sqs kafka rabbit bus stream event kinesis sns","function:lambda function serverless worker",
+            "shield:shield lock key auth iam secur firewall vault cognito","user:user person people account customer client",
+            "database:database aurora dynamo rds sql postgres redis mongo cache table elasti","disk:s3 glacier storage bucket disk file ebs efs blob",
+            "internet:gateway internet globe web cdn cloudfront route network dns browser","server:server ec2 vm compute docker kubernetes container host","cloud:cloud"
+        ]
+        for line in table {
+            let k=line.find(":") ?? 0
+            let words=line[k+1..].clone()
+            for part in words.split(" ") { if kind.is_empty() && short.contains(part) { kind=line[0..k].clone() } }
+        }
+    }
+    match kind {
+        "cloud" => ("blue","M 7 18 A 4 4 0 0 1 6.5 10 A 6 6 0 0 1 18 9.5 A 4.3 4.3 0 0 1 17.5 18 Z"),
+        "database" => ("teal","M 4 6 A 8 3 0 1 0 20 6 A 8 3 0 1 0 4 6 M 4 6 V 18 A 8 3 0 0 0 20 18 V 6 M 4 12 A 8 3 0 0 0 20 12"),
+        "disk" => ("orange","M 5 3 H 19 V 21 H 5 Z M 8 10 A 4 4 0 1 0 16 10 A 4 4 0 1 0 8 10 M 11.7 10 H 12.3 M 8 17.5 H 12"),
+        "internet" => ("green","M 3 12 A 9 9 0 1 0 21 12 A 9 9 0 1 0 3 12 M 3 12 H 21 M 12 3 C 7.5 7 7.5 17 12 21 M 12 3 C 16.5 7 16.5 17 12 21"),
+        "server" => ("violet","M 4 4 H 20 V 11 H 4 Z M 4 13 H 20 V 20 H 4 Z M 7 7.5 H 7.6 M 7 16.5 H 7.6 M 11 7.5 H 17 M 11 16.5 H 17"),
+        "function" => ("orange","M 7 4 H 9.5 L 17 20 H 19 M 11.3 8 L 6 20"),
+        "user" => ("pink","M 8 8 A 4 4 0 1 0 16 8 A 4 4 0 1 0 8 8 M 4 20 C 5 12.5 19 12.5 20 20"),
+        "shield" => ("red","M 12 3 L 19 6 V 11 C 19 16 16 19 12 21 C 8 19 5 16 5 11 V 6 Z M 9 12 L 11 14 L 15 10"),
+        "queue" => ("pink","M 3 7 H 7 V 17 H 3 Z M 10 7 H 14 V 17 H 10 Z M 17 12 H 22 M 19.5 9.5 L 22 12 L 19.5 14.5"),
+        _ => ("muted","M 12 3 L 20 7.5 V 16.5 L 12 21 L 4 16.5 V 7.5 Z M 4 7.5 L 12 12 L 20 7.5 M 12 12 V 21"),
+    }
+}
+/// Move and scale icon data. Arcs keep their flags.
+priv fn fma_glyph(d:str,x:f64,y:f64,scale:f64)->str {
+    let out:Vec<str>=[]
+    let c:u8='M'
+    let n=0u64
+    for t in d.split(" ") {
+        if t.byte(0)>='A' { c=t.byte(0); n=0; out.push(t.clone()); continue }
+        let v=fg_float(t) ?? 0.0
+        let part=if c=='A' { n%7 } else if c=='H' { 5 } else if c=='V' { 6 } else { 5+n%2 }
+        out.push(match part { 0 | 1 => "${fmx_at(v*scale)}", 2 | 3 | 4 => t.clone(), 5 => "${fmx_at(x+v*scale)}", _ => "${fmx_at(y+v*scale)}" })
+        n+=1
+    }
+    std.text.join(out,",")
+}
+
+priv fn fma_port(m:FmaModel,i:u64,side:u64,border:bool)->FmaPort {
+    let n=m.items[i]
+    let p=FmaPort {x:n.x+n.ax,y:n.y+n.ay,dx:fma_dx(side),dy:fma_dy(side),own:i}
+    if border && n.parent!=FMA_NONE {
+        let g=m.items[n.parent]
+        if side==0 { p.x=g.x } else if side==1 { p.x=g.x+g.w } else if side==2 { p.y=g.y } else { p.y=g.y+g.h }
+    } else if n.kind==1 {
+        if side==3 { p.y=n.y+n.h+3.0 } else { p.x+=p.dx*FMA_TILE*0.5; p.y+=p.dy*FMA_TILE*0.5 }
+    }
+    p
+}
+/// Tiles and labels that edges go around.
+priv fn fma_blocks(m:FmaModel)->Vec<FmaBox> {
+    let out:Vec<FmaBox>=[]
+    for i in 0..m.items.len() {
+        let n=m.items[i]
+        if n.kind==0 { continue }
+        if n.kind==2 { out.push(FmaBox {x:n.x+2.0,y:n.y+2.0,w:16.0,h:16.0,own:i,soft:true}) }
+        else {
+            out.push(FmaBox {x:n.x+n.ax-FMA_TILE*0.5,y:n.y,w:FMA_TILE,h:FMA_TILE,own:i})
+            if !n.label.is_empty() { let w=fmx_width(n.label,13.0); out.push(FmaBox {x:n.x+n.ax-w*0.5,y:n.y+FMA_TILE,w,h:n.h-FMA_TILE,own:i}) }
+        }
+    }
+    out
+}
+/// A group's icon and name, clear of the edges that enter its top.
+priv fn fma_draw_title(mut ui:FolioComponent,n:FmaItem,routes:Vec<FmaRoute>,mut taken:Vec<FmaBox>) {
+    if n.label.is_empty() && n.icon.is_empty() { return }
+    let gap=if n.icon.is_empty() { 0.0f64 } else { 26.0 }
+    let w=gap+fmx_width(n.label,13.0)
+    let h=std.num.max(20.0,fmx_rows(n.label)*16.0)
+    let x=fma_title_at(n.x+14.0,n.x+n.w-14.0,n.x+16.0,n.y+10.0,w,h+2.0,routes)
+    let y=n.y+12.0+h*0.5
+    if gap>0.0 { let (tone,d)=fma_icon(n.icon); fm_draw(mut ui,"path","d=${fma_glyph(d,x,y-9.6,0.8)} stroke=$tone thick=1.3","") }
+    if !n.label.is_empty() { fm_label(mut ui,fmx_at(x+gap),fmx_at(y),n.label,"size=13 weight=semibold color=muted anchor=left") }
+    taken.push(FmaBox {x,y:n.y+10.0,w,h})
+}
+priv fn fma_draw_item(mut ui:FolioComponent,n:FmaItem) {
+    if n.kind==0 {
+        let tone=if n.icon.is_empty() { "muted" } else { fma_icon(n.icon).0 }
+        fm_rect(mut ui,fmx_at(n.x),fmx_at(n.y),fmx_at(n.w),fmx_at(n.h),"radius=14 fill=$tone/5 stroke=$tone/38 thick=1.1 dash=5,4")
+        return
+    }
+    if n.kind==2 { fm_draw(mut ui,"circle","x=${fmx_at(n.x+10.0)} y=${fmx_at(n.y+10.0)} r=3.2 fill=muted",""); return }
+    let left=n.x+n.ax-FMA_TILE*0.5
+    let (tone,d)=fma_icon(n.icon)
+    if !n.badge.is_empty() { tone="accent" }
+    // An opaque base keeps group fills and edges from showing through.
+    fm_rect(mut ui,fmx_at(left),fmx_at(n.y),FMA_TILE,FMA_TILE,"radius=14 fill=paper")
+    fm_rect(mut ui,fmx_at(left),fmx_at(n.y),FMA_TILE,FMA_TILE,"radius=14 fill=$tone/12 stroke=$tone/55 thick=1.25")
+    if n.badge.is_empty() { fm_draw(mut ui,"path","d=${fma_glyph(d,left+13.2,n.y+13.2,1.4)} stroke=$tone thick=1.7","") }
+    else { fm_label(mut ui,fmx_at(n.x+n.ax),fmx_at(n.y+n.ay),n.badge,"size=13 weight=semibold color=text") }
+    if !n.label.is_empty() { fm_label(mut ui,fmx_at(n.x+n.ax),fmx_at(n.y+FMA_TILE+7.0),n.label,"size=13 weight=medium color=text anchor=top") }
+}
+/// Straight edges claim their line first. The rest then bend around them.
+priv fn fma_route_all(from:Vec<FmaPort>,to:Vec<FmaPort>,boxes:Vec<FmaBox>)->Vec<FmaRoute> {
+    let out:Vec<FmaRoute>=[]
+    let none:Vec<FmaRoute>=[]
+    for k in 0..from.len() {
+        let r=fma_route(from[k],to[k],boxes,none)
+        out.push(if r.pts.len()==4 { r } else { FmaRoute {} })
+    }
+    for k in 0..from.len() { if out[k].pts.is_empty() { out[k]=fma_route(from[k],to[k],boxes,out) } }
+    out
+}
+priv fn fma_architecture(source:str,skip:u64)->FmResult {
+    let m=fma_parse(source,skip)
+    if !m.error.is_empty() { return fm_fail(m.error) }
+    let (w,h)=fma_layout(mut m)
+    let taken=fma_blocks(m)
+    let from:Vec<FmaPort>=[]
+    let to:Vec<FmaPort>=[]
+    let labels:Vec<str>=[]
+    let heads:Vec<str>=[]
+    for e in m.edges {
+        if e.hint { continue }
+        let a=fma_port(m,e.a,e.side_a,e.group_a)
+        let b=fma_port(m,e.b,e.side_b,e.group_b)
+        // Both ends at one port: open the loop a little.
+        if e.a==e.b && e.side_a==e.side_b { a.x-=a.dy*12.0; a.y-=a.dx*12.0; b.x+=b.dy*12.0; b.y+=b.dx*12.0 }
+        from.push(a)
+        to.push(b)
+        labels.push(e.label.clone())
+        heads.push(if e.head_a && e.head_b { " arrow=both" } else if e.head_b { " arrow=end" } else if e.head_a { " arrow=start" } else { "" })
+    }
+    let routes=fma_route_all(from,to,taken)
+    let (dx,dy,pw,ph)=fma_page(w,h,routes,labels)
+    for n in mut m.items { n.x+=dx; n.y+=dy }
+    for r in mut routes { for i in 0..r.pts.len() { r.pts[i]+=if i%2==0 { dx } else { dy } } }
+    let ui=fm_canvas(fmx_at(pw),fmx_at(ph))
+    let services=0u64
+    for n in m.items { if n.kind==0 { fma_draw_item(mut ui,n) } else if n.kind==1 { services+=1 } }
+    for k in 0..routes.len() { fm_draw(mut ui,"path","d=${fma_curve(routes[k].pts)} stroke=muted/85 thick=1.55${heads[k]}","") }
+    for n in m.items { if n.kind!=0 { fma_draw_item(mut ui,n) } }
+    taken=fma_blocks(m)
+    for n in m.items { if n.kind==0 { fma_draw_title(mut ui,n,routes,mut taken) } }
+    for k in 0..routes.len() { fma_edge_label(mut ui,routes[k].pts,labels[k],mut taken) }
+    let title=if !m.name.is_empty() { m.name.clone() } else if !m.title.is_empty() { m.title.clone() } else { "Architecture · $services ${if services==1 { "service" } else { "services" }} · ${routes.len()} ${if routes.len()==1 { "connection" } else { "connections" }}" }
+    FmResult {ui:move ui,title}
+}

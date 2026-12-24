@@ -1,0 +1,128 @@
+namespace scratch
+
+// Safe lookups for references and history. A saved name counts only while it
+// still holds the saved note. Searching the library by ID is left to something
+// the user asked for, and an ID that two notes share finds neither.
+
+priv struct BRefFound {
+    mark:BRefMark
+    doc:Document = Document {blocks:[]}
+    index:u64 = 0
+    problem:str = ""
+    /// The note is the right one, but the block is not in it.
+    lost:bool = false
+}
+
+/// Without any identity, as when a note was just picked by name, all is well.
+/// A file seen before that had no ID counts while it is untouched, or while it
+/// holds the saved block.
+priv fn bref_same(doc:Document,disk:Option<std.sys.Stat>,mark:BRefMark)->bool {
+    if disk.is_some() && disk==mark.disk { return true }
+    if mark.uid.is_empty() { return mark.disk.is_none() || ag_index(doc,mark.block).is_some() }
+    workspace_same(doc,mark.uid,WorkspaceView {block:mark.block.clone()})
+}
+
+/// Read a note and check that it is the one in `mark`.
+priv fn bref_read(b:Bui,mark:BRefMark)->BRefFound needs {std.sys.Fs} {
+    let out=BRefFound {mark:mark.clone()}
+    let name=mark.name.clone()
+    if name==b.name && b.s.loaded { out.doc=b.s.doc.clone(); out.mark.disk=b.s.disk }
+    else {
+        if name!="Scratchpad" && library_buffer_file_path(b.base,name).is_none() {
+            out.problem="“$name” is missing."
+            return out
+        }
+        let file=Session {path:buffer_path(b.base,name),doc:blank()}
+        if !read_snapshot(mut file).ok { out.problem="“$name” could not be opened."; return out }
+        if file.disk.is_none() {
+            // The Scratchpad has no file until something is written in it.
+            if name!="Scratchpad" { out.problem="“$name” is missing."; return out }
+            out.doc=std.mem.replace(mut file.doc,blank())
+            return out
+        }
+        out.mark.disk=file.disk
+        out.doc=std.mem.replace(mut file.doc,blank())
+    }
+    if !bref_same(out.doc,out.mark.disk,mark) {
+        out.doc=Document {blocks:[]}
+        out.mark.disk=mark.disk
+        out.problem="“$name” is now a different note."
+        return out
+    }
+    if out.doc.uid is .Some(uid) && !uid.is_empty() { out.mark.uid=uid.clone() }
+    if brief_index(out.doc,mark.block) is .Some(i) { out.index=i }
+    else { out.lost=true; out.problem="That block is no longer in “$name”." }
+    out
+}
+
+/// `read`, then the whole library by ID if that fails. A block keeps its ID
+/// when it moves to another note, so with `follow` it is looked for first.
+priv fn bref_find(b:Bui,mark:BRefMark,follow:bool)->BRefFound needs {Mac,std.sys.Fs} {
+    let first=bref_read(b,mark)
+    if first.problem.is_empty() || (first.lost && !follow) { return first }
+    if mark.uid.is_empty() && (mark.block.is_empty() || !follow) { return first }
+    let block_name=""
+    let block_uid=""
+    let blocks=0u64
+    let note_name=""
+    let notes=0u64
+    for name in buffer_names(b.base) {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let found=bref_read(b,BRefMark {name:name.clone()})
+        if !found.problem.is_empty() { continue }
+        let holds=!mark.block.is_empty() && ag_index(found.doc,mark.block).is_some()
+        if follow && holds { blocks+=1; block_name=name.clone(); block_uid=found.mark.uid.clone() }
+        if !mark.uid.is_empty() && found.mark.uid==mark.uid && (!follow || mark.block.is_empty() || holds) { notes+=1; note_name=name.clone() }
+    }
+    let next=mark.clone()
+    if blocks==1 { next.name=move block_name; next.uid=move block_uid; next.disk=.None }
+    else if notes==1 { next.name=move note_name }
+    else {
+        if blocks>1 || notes>1 { first.problem="More than one note has the ID of “${mark.name}”." }
+        return first
+    }
+    let found=bref_read(b,next)
+    if found.problem.is_empty() || found.lost { found } else { first }
+}
+
+/// Why the store would refuse to open this note, or "".
+priv fn bref_shut(b:Bui,name:str)->str {
+    if bui_store_project(b.book,bui_store_owner(b.book,name)) is .Some(i) && b.book.items[i].archived {
+        return "“$name” is in an archived project."
+    }
+    ""
+}
+
+/// Resolve a `[[link]]` from the note that holds it: its folder, its project,
+/// the library root, then a unique leaf. Exact spelling wins over a case match,
+/// and two candidates in one step never guess.
+priv fn bref_resolve(b:Bui,from:str,title:str)->str needs {Mac} {
+    if reserved_name(title) { return "Scratchpad" }
+    if !safe_name(title) { return "" }
+    let folder=if bui_store_project(b.book,bui_store_owner(b.book,from)) is .Some(i) { b.book.items[i].folder.clone() } else { "" }
+    for exact in [true,false] {
+        let keys:Vec<str> = []
+        for name in b.names { keys.push(if exact {name.clone()} else {proj_wiki_fold(name)}) }
+        for base in [tree_parent(from),folder.clone(),""] {
+            let path=if base.is_empty() {title.clone()} else {"$base/$title"}
+            let (n,name)=proj_wiki_pick(b.names,keys,if exact {path} else {proj_wiki_fold(path)},false)
+            if n==1 { return name }
+            if n>1 { return "" }
+        }
+        let (n,name)=proj_wiki_pick(b.names,keys,if exact {title.clone()} else {proj_wiki_fold(title)},true)
+        if n==1 { return name }
+        if n>1 { return "" }
+    }
+    ""
+}
+
+/// The note and block key a link stands for. A name may itself contain #.
+priv fn bref_target(b:Bui,from:str,link:str)->(str,str) needs {Mac} {
+    let name=bref_resolve(b,from,link.trim())
+    if !name.is_empty() { return (name,"") }
+    let at=link.len()
+    while at>0 && link.byte(at-1)!=35 { at-=1 }
+    if at==0 { return ("","") }
+    (bref_resolve(b,from,link[0..at-1].trim()),link[at..].trim().clone())
+}

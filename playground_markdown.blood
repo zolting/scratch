@@ -1,0 +1,523 @@
+namespace scratch
+
+// Parsing never performs I/O. The native preview resolves local images
+// separately. Plain text output keeps the alternative text.
+
+pub const PG_MD_MAX_BYTES: u64 = 131072
+pub const PG_MD_MAX_LINES: u64 = 4000
+pub const PG_MD_MAX_BLOCKS: u64 = 2000
+pub const PG_MD_MAX_RUNS: u64 = 256
+
+pub struct PgMdRun {
+    pub start:u64 = 0 // byte offset of an image within the input run
+    pub kind: u8 // 0 text, 1 code, 2 strong, 3 em, 4 strong_em, 5 strike, 6 link, 7 image, 8 note link
+    pub text: str
+    pub href: str
+}
+
+pub struct PgMdBlock {
+    pub row: u64 = 0
+    pub last_row: u64 = 0
+    pub kind: u8 // 0 heading, 1 paragraph, 2 code, 3 quote, 4 bullet, 5 ordered, 6 task, 7 hr
+    pub level: u8
+    pub marker: str
+    pub checked: bool
+    pub runs: Vec<PgMdRun>
+}
+
+pub struct PgMdDoc {
+    pub blocks: Vec<PgMdBlock> = []
+    pub truncated: bool = false
+}
+
+pub struct PgMdItem {
+    pub ok: bool = false
+    pub kind: u8 = 4
+    pub level: u8 = 0
+    pub marker: str = ""
+    pub checked: bool = false
+    pub rest: str = ""
+}
+
+priv fn pg_utf8_len(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+priv fn pg_prefix_bytes(text: str, max_bytes: u64) -> (str, bool) {
+    if text.len() <= max_bytes { return (text.clone(), false) }
+    let cut = text.floor_char_boundary(max_bytes)
+    (text[0..cut].clone(), true)
+}
+
+priv fn pg_md_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn pg_md_flush(mut buf: str, mut runs: Vec<PgMdRun>) {
+    if buf.is_empty() { return }
+    let piece = buf.clone()
+    buf = ""
+    runs.push(PgMdRun { kind: 0, text: piece, href: "" })
+}
+
+priv fn pg_md_find_from(text: str, needle: str, from: u64) -> u64 {
+    if from >= text.len() { return std.u64.MAX }
+    let tail = text[from..]
+    let pos = tail.find(needle) ?? std.u64.MAX
+    if pos == std.u64.MAX { return std.u64.MAX }
+    from + pos
+}
+
+priv fn pg_md_push(mut runs: Vec<PgMdRun>, kind: u8, text: str, href: str) {
+    if text.is_empty() && kind != 0 && kind != 7 { return }
+    runs.push(PgMdRun { kind, text: text.clone(), href: href.clone() })
+}
+
+/// Target and label of a note link body. Local @block and #heading references
+/// belong to Folio, so they are never note links. `\\|` is the table spelling.
+priv fn md_wiki_parts(inner: str) -> Option<(str, str)> {
+    let bar = inner.find("|") ?? inner.len()
+    let target = inner[0..bar].trim()
+    if bar < inner.len() && target.ends_with("\\") { target = target[0..target.len() - 1].trim() }
+    if target.is_empty() || target.starts_with("@") || target.starts_with("#") { return .None }
+    let label = if bar < inner.len() { inner[bar + 1..].trim() } else { "" }
+    .Some((target.clone(), if label.is_empty() { target.clone() } else { label.clone() }))
+}
+
+/// A whole `[[note#block|label]]` at `from`: its end, target and label. The
+/// body is short and stays on one line. `[[1]](url)` is an ordinary link.
+priv fn md_wiki_span(text: str, from: u64) -> Option<(u64, str, str)> {
+    if from + 4 >= text.len() || text.byte(from) != 91 || text.byte(from + 1) != 91 { return .None }
+    let stop = std.num.min(text.len(), from + 1026)
+    let i = from + 2
+    while i < stop {
+        let b = text.byte(i)
+        if b == 91 || b == 10 || b == 13 { return .None }
+        if b == 93 { break }
+        i += 1
+    }
+    if i + 1 >= text.len() || text.byte(i) != 93 || text.byte(i + 1) != 93 { return .None }
+    if i + 2 < text.len() && text.byte(i + 2) == 40 { return .None }
+    let inner = text[from + 2..i]
+    if inner.contains("\u{FFFC}") { return .None }
+    let .Some(parts) = md_wiki_parts(inner) else { return .None }
+    let (target, label) = parts
+    .Some((i + 2, target, label))
+}
+
+/// Emphasis keeps its text as written unless it wraps a note link.
+priv fn pg_md_styled(mut runs: Vec<PgMdRun>, kind: u8, inner: str) {
+    if inner.contains("[[") {
+        let parts = pg_md_inline(inner)
+        let linked = false
+        for run in parts { if run.kind == 8 { linked = true } }
+        if linked {
+            for run in parts { pg_md_push(mut runs, if run.kind == 0 { kind } else { run.kind }, run.text, run.href) }
+            return
+        }
+    }
+    pg_md_push(mut runs, kind, inner, "")
+}
+
+priv fn pg_md_inline(text: str) -> Vec<PgMdRun> {
+    let runs: Vec<PgMdRun> = []
+    let buf = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if runs.len() >= PG_MD_MAX_RUNS {
+            buf.push(text[i..])
+            break
+        }
+        let b = text.byte(i)
+        if b == 92 && i + 1 < n {
+            let step = pg_utf8_len(text.byte(i + 1))
+            let end = std.num.min(n, i + 1 + step)
+            buf.push(text[i + 1..end])
+            i = end
+            continue
+        }
+        if b == 96 {
+            let ticks: u64 = 0
+            while i + ticks < n && text.byte(i + ticks) == 96 { ticks += 1 }
+            let delim: str = ""
+            for _ in 0..ticks { delim.push("`") }
+            let close = pg_md_find_from(text, delim, i + ticks)
+            if close != std.u64.MAX {
+                let inner = text[i + ticks..close].trim()
+                pg_md_flush(mut buf, mut runs)
+                pg_md_push(mut runs, 1, inner, "")
+                i = close + ticks
+                continue
+            }
+        }
+        if b == 33 && i + 1 < n && text.byte(i + 1) == 91 {
+            let close = pg_md_find_from(text, "](", i + 2)
+            if close != std.u64.MAX {
+                let end = md_image_end(text,close+2)
+                if end != std.u64.MAX {
+                    let alt = text[i + 2..close].clone()
+                    let url = text[close + 2..end].clone()
+                    pg_md_flush(mut buf, mut runs)
+                    runs.push(PgMdRun {kind:7,text:alt,href:url,start:i})
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        if md_wiki_span(text, i) is .Some(link) {
+            let (end, target, label) = link
+            pg_md_flush(mut buf, mut runs)
+            pg_md_push(mut runs, 8, label, target)
+            i = end
+            continue
+        }
+        if b == 91 {
+            let close = pg_md_find_from(text, "](", i + 1)
+            if close != std.u64.MAX {
+                let end = pg_md_find_from(text, ")", close + 2)
+                if end != std.u64.MAX {
+                    let label = text[i + 1..close].clone()
+                    let url = text[close + 2..end].clone()
+                    pg_md_flush(mut buf, mut runs)
+                    pg_md_push(mut runs, 6, label, url)
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        if b == 60 {
+            let close = pg_md_find_from(text, ">", i + 1)
+            if close != std.u64.MAX {
+                let inner = text[i + 1..close].clone()
+                let lower = std.text.ascii_lower_str(inner)
+                let ok = (lower.starts_with("http://") || lower.starts_with("https://") || (inner.contains("@") && !inner.contains(" ")))
+                if ok && inner.len() <= 2048 {
+                    pg_md_flush(mut buf, mut runs)
+                    pg_md_push(mut runs, 6, inner, inner)
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        if b == 126 && i + 1 < n && text.byte(i + 1) == 126 {
+            let close = pg_md_find_from(text, "~~", i + 2)
+            if close != std.u64.MAX && close > i + 2 {
+                let inner = text[i + 2..close].clone()
+                pg_md_flush(mut buf, mut runs)
+                pg_md_styled(mut runs, 5, inner)
+                i = close + 2
+                continue
+            }
+        }
+        if b == 42 || b == 95 {
+            let doubled = i + 1 < n && text.byte(i + 1) == b
+            let good_open = b != 95 || (i == 0 || !pg_md_alnum(text.byte(i - 1)))
+            let good_next = !(b == 95 && i + 1 < n && pg_md_alnum(text.byte(i + 1)))
+            if doubled && good_open && good_next {
+                let delim = if b == 42 { "**" } else { "__" }
+                let close = pg_md_find_from(text, delim, i + 2)
+                if close != std.u64.MAX && close > i + 2 {
+                    let inner = text[i + 2..close].clone()
+                    pg_md_flush(mut buf, mut runs)
+                    pg_md_styled(mut runs, 2, inner)
+                    i = close + 2
+                    continue
+                }
+            }
+            if good_open && !doubled {
+                let delim = if b == 42 { "*" } else { "_" }
+                let close = pg_md_find_from(text, delim, i + 1)
+                if close != std.u64.MAX && close > i + 1 {
+                    let close_ok = b != 95 || close + 1 >= n || !pg_md_alnum(text.byte(close + 1))
+                    if close_ok {
+                        let inner = text[i + 1..close].clone()
+                        pg_md_flush(mut buf, mut runs)
+                        pg_md_styled(mut runs, 3, inner)
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+        }
+        let step = pg_utf8_len(b)
+        let end = std.num.min(n, i + step)
+        buf.push(text[i..end])
+        i = end
+    }
+    pg_md_flush(mut buf, mut runs)
+    runs
+}
+
+priv fn pg_md_blank(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != 32 && b != 9 && b != 13 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn pg_md_leading(line: str, max_spaces: u64) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && i < max_spaces && line.byte(i) == 32 { i += 1 }
+    i
+}
+
+priv fn pg_md_heading(line: str) -> (u8, str) {
+    let i = pg_md_leading(line, 3)
+    let start = i
+    while i < line.len() && line.byte(i) == 35 { i += 1 }
+    let level = i - start
+    if level < 1 || level > 6 { return (0, "") }
+    if i < line.len() && line.byte(i) != 32 && line.byte(i) != 9 { return (0, "") }
+    let rest = line[i..].trim()
+    let clean = ""
+    let end = rest.len()
+    let k: u64 = 0
+    while k < end && rest.byte(end - 1 - k) == 35 { k += 1 }
+    if k > 0 && (k == end || rest.byte(end - k - 1) == 32) {
+        clean.push(rest[0..end - k].trim())
+    } else {
+        clean.push(rest)
+    }
+    (level.to_u8(), clean)
+}
+
+priv fn pg_md_hr(line: str) -> bool {
+    let ch: u8 = 0
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32 || b == 9 || b == 13 { i += 1; continue }
+        if b != 45 && b != 42 && b != 95 { return false }
+        if ch == 0 { ch = b }
+        if b != ch { return false }
+        count += 1
+        i += 1
+    }
+    count >= 3
+}
+
+priv fn pg_md_fence(line: str) -> (bool, u8, u64, str) {
+    let i = pg_md_leading(line, 3)
+    if i >= line.len() { return (false, 0, 0, "") }
+    let ch = line.byte(i)
+    if ch != 96 && ch != 126 { return (false, 0, 0, "") }
+    let start = i
+    while i < line.len() && line.byte(i) == ch { i += 1 }
+    let count = i - start
+    if count < 3 { return (false, 0, 0, "") }
+    let info = line[i..].trim()
+    (true, ch, count, info.clone())
+}
+
+priv fn pg_md_quote(line: str) -> (bool, str) {
+    let i = pg_md_leading(line, 3)
+    if i >= line.len() || line.byte(i) != 62 { return (false, "") }
+    i += 1
+    if i < line.len() && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+    (true, line[i..].clone())
+}
+
+priv fn pg_md_item(line: str) -> PgMdItem {
+    let n = line.len()
+    let indent = pg_md_leading(line, 24)
+    if indent >= n { return PgMdItem {} }
+    let level = std.num.min(8u64, indent / 2).to_u8()
+    let b = line.byte(indent)
+    if b == 45 || b == 42 || b == 43 {
+        if indent + 1 >= n { return PgMdItem {} }
+        let gap = line.byte(indent + 1)
+        if gap != 32 && gap != 9 { return PgMdItem {} }
+        let k = indent + 1
+        while k < n && (line.byte(k) == 32 || line.byte(k) == 9) { k += 1 }
+        if k + 3 < n && line.byte(k) == 91 && (line.byte(k + 2) == 93) && line.byte(k + 3) == 32 {
+            let mark = line.byte(k + 1)
+            if mark == 32 || mark == 120 || mark == 88 {
+                let checked = mark != 32
+                return PgMdItem {
+                    ok: true, kind: 6, level,
+                    marker: if checked { "☑" } else { "☐" }, checked,
+                    rest: line[k + 4..].trim().clone(),
+                }
+            }
+        }
+        return PgMdItem { ok: true, kind: 4, level, marker: "•", checked: false, rest: line[k..].trim().clone() }
+    }
+    if b >= 48 && b <= 57 {
+        let k = indent
+        let num: u64 = 0
+        let digits: u64 = 0
+        while k < n && line.byte(k) >= 48 && line.byte(k) <= 57 && digits < 9 {
+            num = num * 10 + (line.byte(k) - 48).to_u64()
+            k += 1
+            digits += 1
+        }
+        if digits == 0 || k >= n { return PgMdItem {} }
+        let delim = line.byte(k)
+        if delim != 46 && delim != 41 { return PgMdItem {} }
+        k += 1
+        if k >= n || (line.byte(k) != 32 && line.byte(k) != 9) { return PgMdItem {} }
+        while k < n && (line.byte(k) == 32 || line.byte(k) == 9) { k += 1 }
+        return PgMdItem {
+            ok: true, kind: 5, level, marker: "${num}.",
+            checked: false, rest: line[k..].trim().clone(),
+        }
+    }
+    PgMdItem {}
+}
+
+priv fn pg_md_block_start(line: str) -> bool {
+    if pg_md_blank(line) { return true }
+    if pg_md_hr(line) { return true }
+    let (h, _) = pg_md_heading(line)
+    if h > 0 { return true }
+    let (f, _, _, _) = pg_md_fence(line)
+    if f { return true }
+    let (q, _) = pg_md_quote(line)
+    if q { return true }
+    pg_md_item(line).ok
+}
+
+priv fn pg_md_code_block(text: str, lang: str) -> PgMdBlock {
+    let runs: Vec<PgMdRun> = []
+    runs.push(PgMdRun { kind: 1, text: text.clone(), href: "" })
+    PgMdBlock { kind: 2, level: 0, marker: lang.clone(), checked: false, runs }
+}
+
+priv fn pg_md_text_block(kind: u8, level: u8, marker: str, checked: bool, text: str) -> PgMdBlock {
+    PgMdBlock { kind, level, marker: marker.clone(), checked, runs: pg_md_inline(text) }
+}
+
+priv fn pg_md_parse(source: str) -> PgMdDoc {
+    let (prefix, cut) = pg_prefix_bytes(source, PG_MD_MAX_BYTES)
+    let truncated = cut
+    let lines = pg_split_lines(prefix)
+    let total_lines = lines.len()
+    if total_lines > PG_MD_MAX_LINES {
+        lines.truncate(PG_MD_MAX_LINES)
+        truncated = true
+    }
+    let blocks: Vec<PgMdBlock> = []
+    let i: u64 = 0
+    let n = lines.len()
+    while i < n {
+        if blocks.len() >= PG_MD_MAX_BLOCKS {
+            truncated = true
+            break
+        }
+        let first=i+1
+        let line = lines[i]
+        if pg_md_blank(line) {
+            i += 1
+            continue
+        }
+        let (is_fence, fch, flen, info) = pg_md_fence(line)
+        if is_fence {
+            i += 1
+            let code = ""
+            while i < n {
+                let (close_ok, ch2, len2, rest2) = pg_md_fence(lines[i])
+                if close_ok && ch2 == fch && len2 >= flen && rest2.is_empty() {
+                    i += 1
+                    break
+                }
+                if !code.is_empty() { code.push("\n") }
+                code.push(lines[i])
+                i += 1
+            }
+            blocks.push(pg_md_code_block(code, info))
+            blocks[blocks.len()-1].row=first
+            blocks[blocks.len()-1].last_row=i
+            continue
+        }
+        if pg_md_hr(line) {
+            let runs: Vec<PgMdRun> = []
+            runs.push(PgMdRun { kind: 0, text: "────────────────────────────────", href: "" })
+            blocks.push(PgMdBlock { kind: 7, level: 0, marker: "", checked: false, runs })
+            i += 1
+            blocks[blocks.len()-1].row=first
+            blocks[blocks.len()-1].last_row=i
+            continue
+        }
+        let (level, heading) = pg_md_heading(line)
+        if level > 0 {
+            blocks.push(pg_md_text_block(0, level, "", false, heading))
+            i += 1
+            blocks[blocks.len()-1].row=first
+            blocks[blocks.len()-1].last_row=i
+            continue
+        }
+        let (quoted, qtext) = pg_md_quote(line)
+        if quoted {
+            let joined = qtext.clone()
+            i += 1
+            while i < n {
+                let (more, text2) = pg_md_quote(lines[i])
+                if !more { break }
+                joined.push("\n")
+                joined.push(text2)
+                i += 1
+            }
+            blocks.push(pg_md_text_block(3, 0, "", false, joined))
+            blocks[blocks.len()-1].row=first
+            blocks[blocks.len()-1].last_row=i
+            continue
+        }
+        let item = pg_md_item(line)
+        if item.ok {
+            let part=pg_md_text_block(item.kind, item.level, item.marker, item.checked, item.rest)
+            blocks.push(move part)
+            i += 1
+            blocks[blocks.len()-1].row=first
+            blocks[blocks.len()-1].last_row=i
+            continue
+        }
+        let para = line.trim().clone()
+        i += 1
+        while i < n && !pg_md_block_start(lines[i]) {
+            para.push(" ")
+            para.push(lines[i].trim())
+            i += 1
+        }
+        blocks.push(pg_md_text_block(1, 0, "", false, para))
+        blocks[blocks.len()-1].row=first
+        blocks[blocks.len()-1].last_row=i
+    }
+    PgMdDoc { blocks: move blocks, truncated }
+}
+
+priv fn pg_md_plain(doc: PgMdDoc) -> str {
+    let out = ""
+    for block in doc.blocks {
+        if block.kind == 2 {
+            for run in block.runs {
+                out.push(run.text)
+                out.push("\n")
+            }
+            continue
+        }
+        if block.kind == 7 {
+            out.push("---\n")
+            continue
+        }
+        if block.kind != 0 && !block.marker.is_empty() {
+            out.push(block.marker)
+            out.push(" ")
+        }
+        for run in block.runs {
+            if run.kind == 7 {
+                out.push("[image: ")
+                out.push(if run.text.is_empty() { run.href.clone() } else { run.text.clone() })
+                out.push("]")
+            } else {
+                out.push(run.text)
+            }
+        }
+        out.push("\n")
+    }
+    out
+}

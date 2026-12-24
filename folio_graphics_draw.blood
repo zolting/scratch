@@ -1,0 +1,583 @@
+namespace scratch
+
+// Native side of Folio graphics: placing pins, mapping canvases and plots, and
+// painting shapes, gradients and shadows. Called by folio_ui_draw.
+
+// ---- Placement ----
+
+/// Page point of a drawing position. None when `along` has no path to follow.
+priv fn fud_base(boxes:Vec<FudBox>,i:u64)->Option<FgMat> {
+    let p=boxes[i].parent
+    let m=boxes[p].m
+    if boxes[p].kind is .Shape && boxes[i].spec.along is .Some(t) {
+        let (x,y,heading)=fg_along(boxes[p].shape.line,t) ?? return .None
+        if !boxes[i].spec.follow { return .Some(FgMat { e:x,f:y,..m }) }
+        let c=std.f64.cos(fg_rad(heading))
+        let s=std.f64.sin(fg_rad(heading))
+        let k=std.f64.sqrt(std.f64.abs(m.a*m.d-m.b*m.c))
+        return .Some(FgMat { a:k*c,b:k*s,c: -k*s,d:k*c,e:x,f:y })
+    }
+    .Some(m)
+}
+/// `x` and `y` in units, with percents taken of the view.
+priv fn fud_units(boxes:Vec<FudBox>,i:u64)->(f64,f64) {
+    let s=boxes[i].spec
+    let x=s.x
+    let y=s.y
+    let c=boxes[i].canvas
+    if c==std.u64.MAX || !s.x_part && !s.y_part { return (x,y) }
+    let v=boxes[c].spec
+    if boxes[c].kind is .Plot {
+        if v.xrange.len()==2 && s.x_part { x=v.xrange[0]+(v.xrange[1]-v.xrange[0])*x/100.0 }
+        if v.yrange.len()==2 && s.y_part { y=v.yrange[0]+(v.yrange[1]-v.yrange[0])*y/100.0 }
+    } else {
+        let box:Vec<f64>=if v.view.len()==4 { v.view.clone() } else { [0.0,0.0,100.0,100.0] }
+        if s.x_part { x=box[0]+box[2]*x/100.0 }
+        if s.y_part { y=box[1]+box[3]*y/100.0 }
+    }
+    (x,y)
+}
+
+/// Settle an element that sits on top of its parent, inside its edges.
+priv fn fud_pin(mut boxes:Vec<FudBox>,i:u64) {
+    let b=boxes[i].style
+    let spec_x=boxes[i].spec.x
+    let spec_y=boxes[i].spec.y
+    let host=if boxes[i].canvas!=std.u64.MAX { boxes[i].canvas } else { boxes[i].parent }
+    let hx=boxes[host].x
+    let hy=boxes[host].y
+    let hw=boxes[host].w
+    let hh=boxes[host].h
+    if b.at is .Fill {
+        boxes[i].x=hx
+        boxes[i].y=hy
+        boxes[i].w=hw
+        boxes[i].h=hh
+        return
+    }
+    let px=0.0
+    let py=0.0
+    let anchor=b.anchor
+    if b.at is .Unset {
+        let .Some(m)=fud_base(boxes,i) else { boxes[i].w=0.0; boxes[i].h=0.0; return }
+        let (ux,uy)=fud_units(boxes,i)
+        let (x,y)=fg_map(m,ux,uy)
+        px=x
+        py=y
+        if anchor is .Unset { anchor=.Center }
+    } else {
+        let iw=std.num.max(0.0,hw-boxes[host].px*2.0)
+        let ih=std.num.max(0.0,hh-boxes[host].py*2.0)
+        let (u,v)=fg_spot_at(b.at)
+        px=hx+boxes[host].px+iw*u+(if boxes[i].spec.x_part { iw*spec_x/100.0 } else { spec_x })
+        py=hy+boxes[host].py+ih*v+(if boxes[i].spec.y_part { ih*spec_y/100.0 } else { spec_y })
+        if anchor is .Unset { anchor=b.at }
+    }
+    let (au,av)=fg_spot_at(anchor)
+    let w=boxes[i].w
+    let h=boxes[i].h
+    boxes[i].x=std.num.max(hx,std.num.min(hx+hw-w,px-w*au)).floor()
+    boxes[i].y=std.num.max(hy,std.num.min(hy+hh-h,py-h*av)).floor()
+}
+
+/// Map a canvas or plot now that its size is known.
+priv fn fud_canvas(mut boxes:Vec<FudBox>,i:u64) needs { Mac } {
+    let x=boxes[i].x+boxes[i].px
+    let y=boxes[i].y+boxes[i].py
+    let w=std.num.max(1.0,boxes[i].w-boxes[i].px*2.0)
+    let h=std.num.max(1.0,boxes[i].h-boxes[i].py*2.0)
+    if boxes[i].kind is .Canvas {
+        let v:Vec<f64>=if boxes[i].spec.view.len()==4 { boxes[i].spec.view.clone() } else { [0.0,0.0,100.0,100.0] }
+        let kx=w/v[2]
+        let ky=h/v[3]
+        if boxes[i].spec.fit==0 { kx=std.num.min(kx,ky); ky=kx }
+        else if boxes[i].spec.fit==1 { kx=std.num.max(kx,ky); ky=kx }
+        boxes[i].m=FgMat { a:kx,d:ky,e:x+w*0.5-(v[0]+v[2]*0.5)*kx,f:y+h*0.5-(v[1]+v[3]*0.5)*ky }
+        boxes[i].clip=Rect { x:boxes[i].x,y:boxes[i].y,w:boxes[i].w,h:boxes[i].h }
+        return
+    }
+    let xr=boxes[i].spec.xrange.clone()
+    let yr=boxes[i].spec.yrange.clone()
+    if xr.len()!=2 || yr.len()!=2 {
+        let (seen,any)=fud_extent(mut boxes,i)
+        if xr.len()!=2 { let (a,b)=if any { fg_range(seen.x,seen.x+seen.w,true) } else { fg_range(0.0,0.0,true) }; xr=[a,b] }
+        if yr.len()!=2 { let (a,b)=if any { fg_range(seen.y,seen.y+seen.h,false) } else { fg_range(0.0,0.0,true) }; yr=[a,b] }
+    }
+    boxes[i].spec.xrange=xr.clone()
+    boxes[i].spec.yrange=yr.clone()
+    // Room for the axes, from the widest number each will show.
+    let left:f64=2.0
+    let right:f64=2.0
+    let top:f64=6.0
+    let bottom:f64=6.0
+    for k in boxes[i].kids {
+        let s=boxes[k].spec
+        let title=fud_measure(boxes[k].label,100000.0).h
+        if s.side==0 || s.side==2 {
+            let side=(if s.ticks>0.0 || !s.labels.is_empty() { 20.0 } else { 2.0 })+(if title>0.0 { title+4.0 } else { 0.0 })
+            if s.side==0 { bottom=std.num.max(bottom,side) } else { top=std.num.max(top,side) }
+            left=std.num.max(left,12.0)
+            right=std.num.max(right,14.0)
+        } else {
+            let widest=0.0
+            for tick in fgd_ticks(s,yr[0],yr[1]) { widest=std.num.max(widest,fud_measure(fgd_axis_text(boxes[k],tick.1),100000.0).w) }
+            if s.side==1 { left=std.num.max(left,widest+8.0) } else { right=std.num.max(right,widest+8.0) }
+            top=std.num.max(top,if title>0.0 { title+12.0 } else { 9.0 })
+            bottom=std.num.max(bottom,9.0)
+        }
+    }
+    let pw=std.num.max(1.0,w-left-right)
+    let ph=std.num.max(1.0,h-top-bottom)
+    boxes[i].clip=Rect { x:x+left,y:y+top,w:pw,h:ph }
+    let kx=pw/(xr[1]-xr[0])
+    let ky=ph/(yr[1]-yr[0])
+    boxes[i].m=FgMat { a:kx,d: -ky,e:x+left-xr[0]*kx,f:y+top+ph+yr[0]*ky }
+}
+
+/// Bounds of everything a plot draws, in its own units.
+priv fn fud_extent(mut boxes:Vec<FudBox>,canvas:u64)->(Rect,bool) {
+    let x0=0.0
+    let x1=0.0
+    let y0=0.0
+    let y1=0.0
+    let any=false
+    boxes[canvas].m=FgMat {}
+    // Riders on a path are placed by it and have no position of their own.
+    let rides:Set<u64>=Set.new<u64>()
+    for i in canvas+1..boxes.len() {
+        if boxes[i].canvas!=canvas || boxes[i].hidden { continue }
+        if !(boxes[i].style.at is .Unset) || boxes[i].spec.x_part || boxes[i].spec.y_part { continue }
+        if boxes[i].spec.along.is_some() || rides.contains(boxes[i].parent) { let _=rides.insert(i); continue }
+        let m=boxes[boxes[i].parent].m
+        let s=boxes[i].spec
+        let area=Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+        if boxes[i].kind is .Axis { continue }
+        if boxes[i].kind is .Group { boxes[i].m=fg_group(m,s.x,s.y,s.rotate,s.sx,s.sy); continue }
+        if boxes[i].kind is .Shape && !(s.kind is .Dot) {
+            boxes[i].m=m
+            let shape=fg_shape(s,m,false)
+            if shape.line.is_empty() { continue }
+            area=fg_bounds(shape.line)
+            if !shape.area.is_empty() {
+                let b=fg_bounds(shape.area)
+                area=Rect { x:std.num.min(area.x,b.x),y:std.num.min(area.y,b.y),w:std.num.max(area.w,b.w),h:std.num.max(area.h,b.h) }
+            }
+        } else { boxes[i].m=m; let (x,y)=fg_map(m,s.x,s.y); area.x=x; area.y=y }
+        if !any { x0=area.x; x1=area.x+area.w; y0=area.y; y1=area.y+area.h; any=true }
+        x0=std.num.min(x0,area.x)
+        x1=std.num.max(x1,area.x+area.w)
+        y0=std.num.min(y0,area.y)
+        y1=std.num.max(y1,area.y+area.h)
+    }
+    (Rect { x:x0,y:y0,w:x1-x0,h:y1-y0 },any)
+}
+
+/// Settle one drawn element: its units, outline and bounds.
+priv fn fud_trace(mut boxes:Vec<FudBox>,i:u64,mut ink:u64) needs { Mac } {
+    let canvas=boxes[i].canvas
+    let c=Rect { x:boxes[canvas].x,y:boxes[canvas].y,w:boxes[canvas].w,h:boxes[canvas].h }
+    if boxes[i].kind is .Axis { boxes[i].x=c.x; boxes[i].y=c.y; boxes[i].w=c.w; boxes[i].h=c.h; return }
+    let .Some(base)=fud_base(boxes,i) else { boxes[i].hidden=true; fud_hide(mut boxes,i); return }
+    let (x,y)=fud_units(boxes,i)
+    boxes[i].spec.x=x
+    boxes[i].spec.y=y
+    boxes[i].m=base
+    let s=boxes[i].spec
+    if boxes[i].kind is .Group {
+        boxes[i].m=fg_group(base,x,y,s.rotate,s.sx,s.sy)
+        boxes[i].x=c.x
+        boxes[i].y=c.y
+        return
+    }
+    let bounds=Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+    if boxes[i].kind is .Label {
+        let (px,py)=fg_map(base,x,y)
+        // Diagram typography follows the same view transform as its geometry.
+        if boxes[canvas].diagram {
+            boxes[i].label=fud_font_scale(boxes[i].label,base.a,true)
+            boxes[i].extra=fud_font_scale(boxes[i].extra,base.a,true)
+        }
+        // Settle labels against the authored drawing, not the moving window.
+        let frame=c
+        if boxes[canvas].resting is .Some(r) {
+            let mat=boxes[canvas].m
+            let (ox,oy)=fg_map(mat,r.x,r.y)
+            frame=Rect {x:ox,y:oy,w:r.w*mat.a,h:r.h*mat.d}
+        }
+        let size=fud_measure(boxes[i].label,std.num.max(40.0,frame.w-8.0))
+        let anchor:FgSpot=if boxes[i].style.anchor is .Unset { .Center } else { boxes[i].style.anchor }
+        let (u,v)=fg_spot_at(anchor)
+        let bx=px-size.w*u
+        let by=py-size.h*v
+        let turn=fgd_label_turn(boxes[i],base)
+        // A label near an edge moves in rather than losing letters.
+        if turn==0.0 && px>=frame.x && px<=frame.x+frame.w && py>=frame.y && py<=frame.y+frame.h {
+            bx=std.num.max(frame.x+2.0,std.num.min(frame.x+frame.w-size.w-2.0,bx))
+            by=std.num.max(frame.y+1.0,std.num.min(frame.y+frame.h-size.h-1.0,by))
+        }
+        // Kept for painting; a turned label rotates about its anchor.
+        boxes[i].label_h=size.h
+        boxes[i].natural=size.w
+        boxes[i].clip=Rect { x:bx,y:by,w:px,h:py }
+        boxes[i].need=turn
+        bounds=Rect { x:bx,y:by,w:size.w,h:size.h }
+    } else {
+        let shape=fg_shape(s,base,s.stroke is .Unset && (!(s.fill is .Unset | .Clear) || boxes[i].gradient.is_some()))
+        ink+=shape.count
+        if ink>FG_MAX_INK { shape=FgShape {} }
+        bounds=fg_bounds(shape.line)
+        boxes[i].shape=move shape
+    }
+    let x0=std.num.clamp(bounds.x,c.x,c.x+c.w)
+    let y0=std.num.clamp(bounds.y,c.y,c.y+c.h)
+    boxes[i].x=x0
+    boxes[i].y=y0
+    boxes[i].w=std.num.clamp(bounds.x+bounds.w,c.x,c.x+c.w)-x0
+    boxes[i].h=std.num.clamp(bounds.y+bounds.h,c.y,c.y+c.h)-y0
+}
+priv fn fud_hide(mut boxes:Vec<FudBox>,from:u64) {
+    for i in from+1..boxes.len() { if boxes[boxes[i].parent].hidden { boxes[i].hidden=true } }
+}
+
+/// The largest part of a control that no later surface covers. Pointer events
+/// use it, so a click on an overlay never reaches what is behind.
+priv fn fud_uncovered(boxes:Vec<FudBox>,i:u64,area:Rect)->Rect {
+    let r=area
+    // A slider maps x to a value, so it only ever loses height.
+    let slider=boxes[i].kind is .Slider
+    for j in i+1..boxes.len() {
+        let b=boxes[j]
+        if b.hidden || fud_graphic(b.kind) || b.type.fade<=0.0 { continue }
+        if b.gradient.is_none() && (b.fill.is_none() || b.fill_a<0.3) { continue }
+        if b.x>=r.x+r.w || b.x+b.w<=r.x || b.y>=r.y+r.h || b.y+b.h<=r.y { continue }
+        let best=Rect { x:r.x,y:r.y,w:0.0,h:0.0 }
+        let up=Rect { h:std.num.max(0.0,b.y-r.y),..r }
+        let down=Rect { y:b.y+b.h,h:std.num.max(0.0,r.y+r.h-b.y-b.h),..r }
+        let left=Rect { w:std.num.max(0.0,b.x-r.x),..r }
+        let right=Rect { x:b.x+b.w,w:std.num.max(0.0,r.x+r.w-b.x-b.w),..r }
+        for option in [up,down,left,right] {
+            if slider && option.w!=r.w { continue }
+            if option.w*option.h>best.w*best.h { best=option }
+        }
+        r=best
+        if r.w<=0.0 || r.h<=0.0 { return Rect { x:0.0,y:0.0,w:0.0,h:0.0 } }
+    }
+    r
+}
+
+// ---- Colour ----
+
+/// Colours inside a drawing. Unlike text they are used as given.
+priv fn fgd_tone(t:FudTheme,want:FudInk,ground:u64)->u64 {
+    match want {
+        .Hex { rgb } => rgb, .Accent => t.accent, .Positive => t.positive, .Paper => t.paper,
+        .Hue { hue } => fg_hue_rgb(hue,fud_dark(ground)),
+        .Muted => fud_mix(fud_ink_on(t,ground),ground,0.5),
+        .Surface => fud_mix(ground,fud_ink_on(t,ground),0.08),
+        .Unset | .Clear | .Text => fud_ink_on(t,ground),
+    }
+}
+/// Solid stops. A clear stop borrows its neighbour's colour so it fades cleanly.
+priv fn fgd_stops(g:FgGradient,t:FudTheme,ground:u64)->Vec<(u64,f64,f64)> {
+    let out:Vec<(u64,f64,f64)>=[]
+    let n=g.stops.len()
+    for i in 0..n {
+        let s=g.stops[i]
+        if !(s.ink is .Clear) { out.push((fgd_tone(t,s.ink,ground),s.a,s.at)); continue }
+        let near=ground
+        for k in 0..n { let j=n-1-k; if j>i && !(g.stops[j].ink is .Clear) { near=fgd_tone(t,g.stops[j].ink,ground) } }
+        for k in 0..i { if !(g.stops[k].ink is .Clear) { near=fgd_tone(t,g.stops[k].ink,ground) } }
+        out.push((near,0.0,s.at))
+    }
+    out
+}
+/// One colour to judge text against: the gradient's average over its length.
+priv fn fg_gradient_ground(g:FgGradient,t:FudTheme,ground:u64)->u64 {
+    let stops=fgd_stops(g,t,ground)
+    let r=0.0
+    let gr=0.0
+    let b=0.0
+    for k in 0..16 {
+        let at=(k.to_f64()+0.5)/16.0
+        let c=fud_mix(ground,stops[0].0,stops[0].1)
+        for i in 0..stops.len() {
+            if stops[i].2>at { break }
+            c=fud_mix(ground,stops[i].0,stops[i].1)
+            if i+1<stops.len() && stops[i+1].2>at {
+                let part=(at-stops[i].2)/std.num.max(0.0001,stops[i+1].2-stops[i].2)
+                c=fud_mix(c,fud_mix(ground,stops[i+1].0,stops[i+1].1),part)
+            }
+        }
+        r+=fud_channel(c,16)
+        gr+=fud_channel(c,8)
+        b+=fud_channel(c,0)
+    }
+    (r/16.0).to_u64()*65536+(gr/16.0).to_u64()*256+(b/16.0).to_u64()
+}
+
+// ---- Native paint ----
+
+priv fn fgd_save() needs { Mac } { call(Mac.cls(c"NSGraphicsContext"),c"saveGraphicsState") }
+priv fn fgd_restore() needs { Mac } { call(Mac.cls(c"NSGraphicsContext"),c"restoreGraphicsState") }
+
+/// Address of a C array of doubles that lives until the pool drains.
+priv fn fgd_doubles(values:Vec<f64>)->u64 needs { Mac } {
+    let b=std.bytes.Bytes.new()
+    for v in values { b.push_u64_le(std.f64.to_bits(v)) }
+    get(Mac.string(Mac.cls(c"NSData"),Mac.sel(c"dataWithBytes:length:"),b.view_of(),0),c"bytes")
+}
+
+/// Fill a native path with a gradient. `round` ends a radial one at the edge of
+/// a circle; otherwise it ends at the corners.
+priv fn fgd_gradient(path:u64,g:FgGradient,t:FudTheme,ground:u64,fade:f64,round:bool) needs { Mac } {
+    let colors=make(c"NSMutableArray")
+    let places:Vec<f64>=[]
+    // AppKit's radial gradient reaches the corners of the path's box.
+    let k=if round && g.radial { std.f64.sqrt(0.5) } else { 1.0 }
+    let last:(u64,f64)=(0,0.0)
+    for s in fgd_stops(g,t,ground) {
+        set(colors,c"addObject:",fud_rgb(s.0,s.1*fade))
+        places.push(s.2*k)
+        last=(s.0,s.1*fade)
+    }
+    if k<1.0 { set(colors,c"addObject:",fud_rgb(last.0,last.1)); places.push(1.0) }
+    let space=get(Mac.cls(c"NSColorSpace"),c"sRGBColorSpace")
+    let made=Mac.three(get(Mac.cls(c"NSGradient"),c"alloc"),Mac.sel(c"initWithColors:atLocations:colorSpace:"),colors,fgd_doubles(places),space)
+    if made==0 { return }
+    // These two bindings are chosen for their argument registers: floats and
+    // objects travel separately, so order between them doesn't matter.
+    if g.radial { let _=Mac.tile_popup(made,Mac.sel(c"drawInBezierPath:relativeCenterPosition:"),path,g.fx*2.0-1.0,1.0-g.fy*2.0,0) }
+    else { let _=Mac.blend(made,Mac.sel(c"drawInBezierPath:angle:"),90.0-g.angle,path) }
+    call(made,c"release")
+}
+
+priv fn fgd_shadow_set(s:FgShadow,t:FudTheme,ground:u64,fade:f64) needs { Mac } {
+    let shade=get(get(Mac.cls(c"NSShadow"),c"new"),c"autorelease")
+    let a=if s.ink is .Clear { 0.0 } else { s.a*fade }
+    // Dark pages swallow black shadows.
+    if s.ink is .Hex { rgb } { if rgb==0 && fud_dark(t.paper) { a=std.num.min(1.0,a*1.8) } }
+    set(shade,c"setShadowColor:",tint(rgb(fgd_tone(t,s.ink,ground)),a))
+    Mac.scalar(shade,Mac.sel(c"setShadowBlurRadius:"),s.blur)
+    Mac.size(shade,Mac.sel(c"setShadowOffset:"),s.x,-s.y)
+    call(shade,c"set")
+}
+/// A shadow outside `path` only, so see-through fills stay clean.
+priv fn fgd_shadow_behind(path:u64,s:FgShadow,t:FudTheme,ground:u64,fade:f64) needs { Mac } {
+    fgd_save()
+    let outside=Mac.rgba(Mac.cls(c"NSBezierPath"),Mac.sel(c"bezierPathWithRect:"),-20000.0,-20000.0,40000.0,40000.0)
+    set(outside,c"appendBezierPath:",path)
+    set(outside,c"setWindingRule:",1)
+    call(outside,c"addClip")
+    fgd_shadow_set(s,t,ground,fade)
+    call(rgb(0),c"setFill")
+    call(path,c"fill")
+    fgd_restore()
+}
+
+priv fn fgd_path(runs:Vec<FgRun>,canvas:f64)->u64 needs { Mac } {
+    let path=get(Mac.cls(c"NSBezierPath"),c"bezierPath")
+    for run in runs {
+        let n=run.pts.len()/2
+        if n<2 { continue }
+        Mac.size(path,Mac.sel(c"moveToPoint:"),run.pts[0],canvas-run.pts[1])
+        for i in 1..n { Mac.size(path,Mac.sel(c"lineToPoint:"),run.pts[i*2],canvas-run.pts[i*2+1]) }
+        if run.closed { call(path,c"closePath") }
+    }
+    path
+}
+
+priv fn fgd_stroke(runs:Vec<FgRun>,s:FgSpec,thick:f64,color:u64,canvas:f64) needs { Mac } {
+    if thick<=0.0 || runs.is_empty() { return }
+    let line=runs.clone()
+    let whole=if s.arrow_start || s.arrow_end { fg_length(runs) } else { 0.0 }
+    let head=std.num.min(whole*0.5,std.num.max(7.0,thick*3.6))
+    if whole>0.0 {
+        // The line stops inside the head, so its end never pokes through.
+        line=fg_cut(runs,if s.arrow_start { head*0.9 } else { 0.0 },if s.arrow_end { whole-head*0.9 } else { whole })
+    }
+    let path=fgd_path(line,canvas)
+    Mac.scalar(path,Mac.sel(c"setLineWidth:"),thick)
+    set(path,c"setLineCapStyle:",if s.cap!=9 { s.cap } else if s.dash.is_empty() { 1 } else { 0 })
+    set(path,c"setLineJoinStyle:",if s.kind is .Rect { 0 } else { 1 })
+    let sum=0.0
+    for d in s.dash { sum+=d }
+    if sum>0.0 { let _=Mac.tile_popup(path,Mac.sel(c"setLineDash:count:phase:"),fgd_doubles(s.dash),0.0,0.0,s.dash.len()) }
+    call(color,c"setStroke")
+    call(path,c"stroke")
+    if whole<=0.0 { return }
+    if s.arrow_end { fgd_head(runs,whole,whole-head,head,color,canvas) }
+    if s.arrow_start { fgd_head(runs,0.0,head,head,color,canvas) }
+}
+/// Arrowhead with its tip at length `tip`, pointing away from length `tail`.
+priv fn fgd_head(runs:Vec<FgRun>,tip:f64,tail:f64,size:f64,color:u64,canvas:f64) needs { Mac } {
+    let whole=std.num.max(0.0001,fg_length(runs))
+    let .Some((x,y,_))=fg_along(runs,tip/whole) else { return }
+    let .Some((bx,by,_))=fg_along(runs,tail/whole) else { return }
+    let long=std.f64.hypot(x-bx,y-by)
+    if long<=0.0 { return }
+    let ux=(x-bx)/long
+    let uy=(y-by)/long
+    let wing=size*0.42
+    let cx=x-ux*size
+    let cy=y-uy*size
+    let path=fgd_path([FgRun { pts:[x,y,cx-uy*wing,cy+ux*wing,cx+uy*wing,cy-ux*wing],closed:true }],canvas)
+    call(color,c"setFill")
+    call(path,c"fill")
+}
+
+priv fn fgd_shape(b:FudBox,canvas:f64) needs { Mac } {
+    let s=b.spec
+    let fade=b.type.fade
+    if b.shape.line.is_empty() { return }
+    let area=if b.shape.area.is_empty() { b.shape.line.clone() } else { b.shape.area.clone() }
+    let bare=s.fill is .Unset && s.stroke is .Unset && b.gradient.is_none()
+    let solid=b.shape.closed || !b.shape.area.is_empty()
+    let fill=s.fill
+    let fill_a=s.fill_a
+    let stroke=s.stroke
+    let stroke_a=s.stroke_a
+    if bare {
+        if solid { fill=.Accent } else { stroke=.Text }
+        if !b.shape.area.is_empty() { fill_a=0.22; stroke=.Accent }
+    }
+    let painted=!(fill is .Unset | .Clear) || b.gradient.is_some()
+    if painted {
+        let path=fgd_path(area,canvas)
+        if b.shadow is .Some(drop) { fgd_shadow_behind(path,drop,b.t,b.ground,fade) }
+        if b.gradient is .Some(g) { fgd_gradient(path,g,b.t,b.ground,fade,s.kind is .Circle | .Dot | .Arc) }
+        else { call(fud_rgb(fgd_tone(b.t,fill,b.ground),fill_a*fade),c"setFill"); call(path,c"fill") }
+    }
+    if stroke is .Unset | .Clear { return }
+    let line=if s.trim_a!=0.0 || s.trim_b!=1.0 { fg_trim(b.shape.line,s.trim_a,s.trim_b) } else { b.shape.line.clone() }
+    if !painted && b.shadow is .Some(drop) { fgd_shadow_set(drop,b.t,b.ground,fade) }
+    fgd_stroke(line,s,if s.thick>=0.0 { s.thick } else { 1.5 },fud_rgb(fgd_tone(b.t,stroke,b.ground),stroke_a*fade),canvas)
+}
+
+/// Degrees a label is turned, kept upright when it follows a path.
+priv fn fgd_label_turn(b:FudBox,m:FgMat)->f64 {
+    let turn=b.spec.rotate
+    if b.spec.follow && b.spec.along.is_some() {
+        let heading=std.f64.atan2(m.b,m.a)*180.0/std.f64.PI
+        if heading>90.0 { heading-=180.0 } else if heading< -90.0 { heading+=180.0 }
+        turn+=heading
+    }
+    turn
+}
+priv fn fgd_label(b:FudBox,canvas:f64) needs { Mac } {
+    let w=b.natural
+    let h=b.label_h
+    let x=b.clip.x
+    let y=canvas-b.clip.y-h
+    if b.need!=0.0 {
+        // The anchor stays put and the words turn around it.
+        let turn=get(Mac.cls(c"NSAffineTransform"),c"transform")
+        let ax=b.clip.w
+        let ay=canvas-b.clip.h
+        Mac.size(turn,Mac.sel(c"translateXBy:yBy:"),ax,ay)
+        Mac.scalar(turn,Mac.sel(c"rotateByDegrees:"),-b.need)
+        Mac.size(turn,Mac.sel(c"translateXBy:yBy:"),-ax,-ay)
+        call(turn,c"concat")
+    }
+    if b.extra!=0 {
+        for k in 0..12 {
+            let a=k.to_f64()*std.f64.PI/6.0
+            fud_draw_text(b.extra,x+2.0*std.f64.cos(a),y+2.0*std.f64.sin(a),w,h)
+        }
+    }
+    if b.shadow is .Some(drop) { fgd_shadow_set(drop,b.t,b.ground,b.type.fade) }
+    fud_draw_text(b.label,x,y,w,h)
+}
+
+// ---- Axes ----
+
+/// Tick positions with their words.
+priv fn fgd_ticks(s:FgSpec,low:f64,high:f64)->Vec<(f64,str)> {
+    let out:Vec<(f64,str)>=[]
+    let a=std.num.min(low,high)
+    let b=std.num.max(low,high)
+    if !s.labels.is_empty() {
+        for i in 0..s.labels.len() { if i.to_f64()>=a && i.to_f64()<=b { out.push((i.to_f64(),s.labels[i].clone())) } }
+        return out
+    }
+    let widest=std.num.max(std.f64.abs(a),std.f64.abs(b))
+    for v in fg_ticks(a,b,s.ticks) { out.push((v,fg_tick_text(v,fg_step(a,b,s.ticks),widest,s.prefix,s.unit))) }
+    out
+}
+priv fn fgd_axis_text(b:FudBox,text:str)->u64 needs { Mac } {
+    fud_attributed(text,if b.style.size>=0.0 { b.style.size } else { 11.0 },450.0,b.fg,.Start,true,b.type)
+}
+priv fn fgd_axis(b:FudBox,plot:FudBox,canvas:f64) needs { Mac } {
+    let s=b.spec
+    let c=plot.clip
+    let across=s.side==0 || s.side==2
+    let range=if across { plot.spec.xrange.clone() } else { plot.spec.yrange.clone() }
+    if range.len()!=2 { return }
+    let ink=fud_ink_on(b.t,b.ground)
+    let thin=fud_rgb(fud_mix(b.ground,ink,0.13),b.type.fade)
+    let firm=fud_rgb(fud_mix(b.ground,ink,0.32),b.type.fade)
+    let edge=if s.side==0 { c.y+c.h } else if s.side==2 { c.y } else if s.side==1 { c.x } else { c.x+c.w }
+    let done= -100000.0
+    let ticks=fgd_ticks(s,range[0],range[1])
+    // A reversed range runs right to left; walk it left to right all the same.
+    if across && range[0]>range[1] { ticks.reverse() }
+    for tick in ticks {
+        let part=(tick.0-range[0])/(range[1]-range[0])
+        let at=if across { c.x+c.w*part } else { c.y+c.h*(1.0-part) }
+        if s.grid {
+            if across { fud_fill(at.floor(),canvas-c.y-c.h,1.0,c.h,0.0,thin) } else { fud_fill(c.x,canvas-at.floor()-1.0,c.w,1.0,0.0,thin) }
+        }
+        let text=fgd_axis_text(b,tick.1)
+        let size=fud_measure(text,100000.0)
+        if across {
+            let x=std.num.max(plot.x+1.0,std.num.min(plot.x+plot.w-size.w-1.0,at-size.w*0.5))
+            // Crowded names give way to the ones before them.
+            if x<done+6.0 { continue }
+            done=x+size.w
+            let y=if s.side==0 { edge+5.0 } else { edge-5.0-size.h }
+            fud_draw_text(text,x,canvas-y-size.h,size.w,size.h)
+        } else {
+            let x=if s.side==1 { edge-size.w-6.0 } else { edge+6.0 }
+            fud_draw_text(text,x,canvas-at-size.h*0.5,size.w,size.h)
+        }
+    }
+    if s.side==0 { fud_fill(c.x,canvas-edge.floor()-1.0,c.w,1.0,0.0,firm) }
+    if s.side==2 { fud_fill(c.x,canvas-edge.floor(),c.w,1.0,0.0,firm) }
+    if b.label==0 { return }
+    let size=fud_measure(b.label,100000.0)
+    let w=std.num.min(size.w,plot.w)
+    if across {
+        let y=if s.side==0 { plot.y+plot.h-plot.py-size.h } else { plot.y+plot.py }
+        fud_draw_text(b.label,c.x+(c.w-w)*0.5,canvas-y-size.h,w,size.h)
+    } else {
+        fud_draw_text(b.label,if s.side==1 { plot.x+plot.px } else { plot.x+plot.w-plot.px-w },canvas-plot.y-plot.py-size.h,w,size.h)
+    }
+}
+
+priv fn fgd_graphic(boxes:Vec<FudBox>,i:u64,canvas:f64) needs { Mac } {
+    let b=boxes[i]
+    if b.kind is .Group | .Point || b.type.fade<=0.0 { return }
+    let host=boxes[b.canvas]
+    fgd_save()
+    let radius=if host.style.radius>=0.0 { host.style.radius } else if host.fill.is_some() || host.gradient.is_some() || host.stroke.is_some() { 12.0 } else { 0.0 }
+    call(fud_round(host.x,canvas-host.y-host.h,host.w,host.h,radius),c"addClip")
+    if b.kind is .Axis { fgd_axis(b,host,canvas) }
+    else if b.kind is .Label { fgd_label(b,canvas) }
+    else {
+        // A time cursor follows the horizontal scale, independent of
+        // path length, slope, chart aspect ratio or missing samples.
+        if b.spec.reveal<1.0 {
+            let c=host.clip
+            let mask=Mac.rgba(Mac.cls(c"NSBezierPath"),Mac.sel(c"bezierPathWithRect:"),c.x,canvas-c.y-c.h,c.w*b.spec.reveal,c.h)
+            call(mask,c"addClip")
+        }
+        if host.kind is .Plot {
+            // Data stops at the axes. Markers may straddle them, but not leave.
+            let c=host.clip
+            let more=if b.spec.kind is .Dot { std.num.max(4.0,b.spec.r)+1.0 } else { 1.0 }
+            let box=Mac.rgba(Mac.cls(c"NSBezierPath"),Mac.sel(c"bezierPathWithRect:"),c.x-more,canvas-c.y-c.h-more,c.w+more*2.0,c.h+more*2.0)
+            call(box,c"addClip")
+        }
+        fgd_shape(b,canvas)
+    }
+    fgd_restore()
+}

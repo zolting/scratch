@@ -1,0 +1,195 @@
+namespace scratch
+
+// Pinch zooms about the pointer. Option-scroll does the same with a wheel.
+// Once a diagram has moved, scrolling over it pans. A smart magnify or an
+// Option-double-click zooms in, or returns to the authored view.
+//
+// Plain data, so tests can drive gestures AppKit won't synthesize.
+@derive(Copy)
+priv struct FmGesture {
+    // 30 magnify, 32 smart magnify, 22 scroll, 1 Option-double-click
+    kind:u64
+    // Window coordinates
+    x:f64
+    y:f64
+    dx:f64 = 0.0
+    dy:f64 = 0.0
+    amount:f64 = 0.0
+    option:bool = false
+    precise:bool = true
+    // NSEventPhase: 1 began, 4 changed, 8 ended, 16 cancelled, 32 may begin
+    phase:u64 = 0
+    momentum:u64 = 0
+    // The event waited longer than a frame in the queue.
+    late:bool = false
+}
+
+const FM_CAMERA_PAN:u64 = 1
+const FM_CAMERA_ZOOM:u64 = 2
+/// Swallow the rest of a gesture whose diagram was reset under it.
+const FM_CAMERA_HOLD:u64 = 3
+/// Frames a busy gesture may skip in a row. Its end always paints.
+const FM_CAMERA_SKIP:f64 = 2.0
+
+@derive(Copy)
+priv struct FmCameraHit { index:u64,px:f64,py:f64 }
+
+/// The canvas of figure `index` inside its image, as painted.
+priv fn fm_camera_box(p:Pane,index:u64)->Option<Rect> needs { Mac } {
+    let photo=p.reader_photos[index]
+    let .Some(ui)=photo.ui else { return .None }
+    let .Some(at)=fm_camera_canvas(ui) else { return .None }
+    let hits=Mac.assoc_get(inline_image(p.reader,photo.at),Mac.sel(c"scratchFolioLayout"))
+    if at>=get(hits,c"count") { return .None }
+    let r=Mac.rect(Mac.one(hits,Mac.sel(c"objectAtIndex:"),at),Mac.sel(c"rectValue"))
+    if r.w<1.0 || r.h<1.0 { return .None }
+    .Some(r)
+}
+
+priv fn fm_camera_hit(p:Pane,wx:f64,wy:f64)->Option<FmCameraHit> needs { Mac } {
+    let v=p.reader
+    let pt=Mac.local(v,Mac.sel(c"convertRect:fromView:"),wx,wy,0.0,0.0,0)
+    let clip=Mac.rect(v,Mac.sel(c"visibleRect"))
+    if clip.w>0.0 && clip.h>0.0 && (pt.x<clip.x || pt.y<clip.y || pt.x>=clip.x+clip.w || pt.y>=clip.y+clip.h) { return .None }
+    for k in 0..p.reader_photos.len() {
+        let .Some(box)=fm_camera_box(p,k) else { continue }
+        let rect=inline_bounds(v,p.reader_photos[k].at)
+        let px=pt.x-rect.x-box.x
+        let py=pt.y-rect.y-box.y
+        if px>=0.0 && py>=0.0 && px<box.w && py<box.h { return .Some(FmCameraHit {index:k,px,py}) }
+    }
+    .None
+}
+
+// One scroll belongs to one diagram from the first touch until its momentum
+// dies, even when the page or the pointer moves. A page scroll that glides
+// over a zoomed diagram therefore stays a page scroll.
+priv fn fm_camera_claim(window:u64,reader:u64,index:u64,mode:u64) needs { Mac } {
+    let value=if mode==0 { 0 } else { Mac.rgba(Mac.cls(c"NSValue"),Mac.sel(c"valueWithRect:"),reader.to_f64(),index.to_f64(),mode.to_f64(),0.0) }
+    Mac.assoc_set(window,Mac.sel(c"scratchFolioGesture"),value,1)
+}
+priv fn fm_camera_claimed(window:u64,reader:u64)->Option<(u64,u64)> needs { Mac } {
+    let value=Mac.assoc_get(window,Mac.sel(c"scratchFolioGesture"))
+    if value==0 { return .None }
+    let r=Mac.rect(value,Mac.sel(c"rectValue"))
+    if r.x!=reader.to_f64() { return .None }
+    .Some((r.y.to_u64(),r.w.to_u64()))
+}
+
+/// Paint now, or note the camera and let the next event of a busy gesture
+/// paint for both. Gestures end with an event of their own, which never waits.
+priv fn fm_camera_move(p:Pane,index:u64,c:FmCamera,wait:bool) needs { Mac } {
+    let image=inline_image(p.reader,p.reader_photos[index].at)
+    if image==0 { return }
+    let shown=fm_camera_shown(image)
+    let skipped=0.0
+    if fm_camera_read(image,c"scratchFolioCameraNext") is .Some((_,n)) { skipped=n }
+    if wait && skipped<FM_CAMERA_SKIP {
+        fm_camera_write(image,c"scratchFolioCameraNext",c,skipped+1.0)
+        return
+    }
+    if c.z==shown.z && c.x==shown.x && c.y==shown.y {
+        Mac.assoc_set(image,Mac.sel(c"scratchFolioCameraNext"),0,1)
+        return
+    }
+    let _=fm_camera_paint(p,index,c)
+}
+
+/// Handle one gesture on a reader. True when the page must not see it.
+priv fn fm_camera_apply(p:Pane,window:u64,g:FmGesture)->bool needs { Mac } {
+    let ending=(g.phase | g.momentum) & 24 != 0
+    let wait=g.late && !ending && (g.phase | g.momentum) & 4 != 0
+    let index=0u64
+    let mode=0u64
+    let px=0.0
+    let py=0.0
+    if g.kind==22 && (g.phase & 33)==0 && (g.phase | g.momentum)!=0 {
+        // Later in a scroll that already has an owner, or none.
+        let .Some((k,owned))=fm_camera_claimed(window,p.reader) else { return false }
+        if g.momentum & 24 != 0 { fm_camera_claim(window,p.reader,0,0) }
+        if k>=p.reader_photos.len() || owned==FM_CAMERA_HOLD { return true }
+        index=k
+        mode=owned
+        if mode==FM_CAMERA_ZOOM {
+            // Coasting on after a zoom overshoots, so only the fingers count.
+            if g.momentum!=0 { return true }
+            let .Some(box)=fm_camera_box(p,k) else { return true }
+            let pt=Mac.local(p.reader,Mac.sel(c"convertRect:fromView:"),g.x,g.y,0.0,0.0,0)
+            let rect=inline_bounds(p.reader,p.reader_photos[k].at)
+            px=pt.x-rect.x-box.x
+            py=pt.y-rect.y-box.y
+        }
+    } else {
+        let hit=fm_camera_hit(p,g.x,g.y)
+        if hit is .Some(h) { index=h.index; px=h.px; py=h.py }
+        if g.kind==22 {
+            if hit.is_some() {
+                let now=fm_camera_now(inline_image(p.reader,p.reader_photos[index].at))
+                mode=if g.option { FM_CAMERA_ZOOM } else if fm_camera_rest(now) { 0 } else { FM_CAMERA_PAN }
+            }
+            if g.phase!=0 && (mode!=0 || fm_camera_claimed(window,p.reader).is_some()) { fm_camera_claim(window,p.reader,index,mode) }
+            if mode==0 { return false }
+        } else if hit.is_none() { return false }
+    }
+    let .Some(box)=fm_camera_box(p,index) else { return mode!=0 }
+    let .Some(ui)=p.reader_photos[index].ui else { return mode!=0 }
+    let .Some(at)=fm_camera_canvas(ui) else { return mode!=0 }
+    let view=fm_camera_view(ui,at)
+    if view.len()!=4 { return mode!=0 }
+    let c=fm_camera_now(inline_image(p.reader,p.reader_photos[index].at))
+    if g.kind==30 {
+        c=fm_camera_zoom(c,view,box.w,box.h,px,py,std.num.clamp(1.0+g.amount,0.2,5.0))
+        if ending { c=fm_camera_settle(c) }
+    } else if g.kind==22 {
+        if mode==FM_CAMERA_ZOOM {
+            let pull=std.num.clamp(g.dy*(if g.precise { 0.006 } else { 0.08 }),-0.7,0.7)
+            c=fm_camera_zoom(c,view,box.w,box.h,px,py,std.f64.exp(pull))
+            if ending { c=fm_camera_settle(c) }
+        } else {
+            let step=if g.precise { 1.0 } else { 16.0 }
+            c=fm_camera_pan(c,view,box.w,box.h,g.dx*step,g.dy*step)
+        }
+    } else {
+        if fm_camera_claimed(window,p.reader).is_some() { fm_camera_claim(window,p.reader,index,FM_CAMERA_HOLD) }
+        c=if fm_camera_rest(c) { fm_camera_zoom(c,view,box.w,box.h,px,py,2.0) } else { FmCamera {} }
+    }
+    fm_camera_move(p,index,c,wait)
+    true
+}
+
+/// Offer one native event to pane `i`. Reads only the properties AppKit
+/// allows for that event type; asking a mouse event for its phase raises.
+priv fn fm_camera_event(mut d:Desk,mut s:Session,i:u64,event:u64)->bool needs { Mac } {
+    let kind=get(event,c"type")
+    if kind!=22 && kind!=30 && kind!=32 && kind!=1 { return false }
+    if i>=d.panes.len() || i>=s.doc.blocks.len() || get(event,c"window")!=d.window { return false }
+    if d.palette.root!=0 || d.panel.root!=0 || d.picture.active || d.arranging.is_some() || d.folio_drag.is_some() { return false }
+    let p=d.panes[i]
+    if p.reader==0 || p.folded || p.reader_photos.is_empty() || flag(p.root,c"isHidden") { return false }
+    let option=(get(event,c"modifierFlags") & MOD_OPT)!=0
+    if kind==1 && (!option || get(event,c"clickCount")!=2) { return false }
+    let pt=Mac.measure(event,Mac.sel(c"locationInWindow"))
+    let g=FmGesture {kind,x:pt.w,y:pt.h,option}
+    if kind==30 {
+        g.amount=Mac.float_value(event,Mac.sel(c"magnification"))
+        g.phase=get(event,c"phase")
+    } else if kind==22 {
+        g.dx=Mac.float_value(event,Mac.sel(c"scrollingDeltaX"))
+        g.dy=Mac.float_value(event,Mac.sel(c"scrollingDeltaY"))
+        g.precise=flag(event,c"hasPreciseScrollingDeltas")
+        g.phase=get(event,c"phase")
+        g.momentum=get(event,c"momentumPhase")
+    }
+    if g.phase!=0 || g.momentum!=0 {
+        let clock=Mac.float_value(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),Mac.sel(c"systemUptime"))
+        g.late=clock-Mac.float_value(event,Mac.sel(c"timestamp"))>0.02
+    }
+    fm_camera_apply(p,d.window,g)
+}
+
+/// Offer one event to every visible reader. This is the event loop's hook.
+priv fn fm_camera_dispatch(mut d:Desk,mut s:Session,event:u64,kind:u64)->bool needs { Mac } {
+    if kind!=22 && kind!=30 && kind!=32 && kind!=1 { return false }
+    for i in d.live.clone() { if fm_camera_event(mut d,mut s,i,event) { return true } }
+    false
+}

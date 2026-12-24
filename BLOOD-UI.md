@@ -1,0 +1,59 @@
+# Scratch on Blood UI
+
+Open Scratch.app or run `./scratch`. Both start the same Blood UI window. Press **⌘ Return** for a new block, **⌘ L** to choose its language and **⌘ E** to switch between source and preview. **⇧ ⌘ P** lists commands.
+
+## Try a project
+
+Open a disposable copy of the Nightfall print studio. Your normal notes, settings and agent permissions stay separate.
+
+```sh
+demo=$(mktemp -d)
+ditto Demos/Projects "$demo"
+SCRATCH_FILE="$demo/Studio.json" ./scratch
+```
+
+- Press **⌘ P** to switch projects or notes. Open the project selector beside the window buttons to manage projects.
+- Press **⌘ B** to hide the sidebar. Drag its edge to resize it, or double-click to reset the width. Drag a tab to move it. Control-click it for the tab menu. **⇧ ⌘ T** reopens the last closed tab.
+- Use the block menu to split the workspace. Drag the space between tiles to resize them. Turn on Rex layout shortcuts under **⌘ , → Shortcuts** for **⌘ D** to split right, **⇧ ⌘ D** to split below and **⇧ ⌘ Return** to zoom the active tile.
+- Press **⌃ Return** to split the text at the selection. Press Backspace at the start of a text block to join it to the previous text block. **⌥ ↑ / ↓** moves lines, and adding Shift copies them.
+- With Rex shortcuts off, **⌘ D** selects a word and then its next occurrence. **⇧ ⌘ L** selects matching text in the block. Type to replace the selections together. Escape leaves one caret.
+- **⌘ F** searches the current note. **⇧ ⌘ F** searches across notes. A result opens the matching block in source mode and selects the text.
+- **⇧ ⌘ R** opens References. Keep a reference next to the editor in a window at least 900 points wide.
+- **⇧ ⌘ J** opens the data inspector. **⌘ K** opens tools and transformations. **⇧ ⌘ B** draws on an image block or starts a drawing. **⇧ ⌘ A** opens Agents.
+- **⌘ O** imports text or a Heynote document. **⇧ ⌘ I** inserts an image. **⇧ ⌥ ⌘ E** exports Heynote text.
+
+## Liquid Glass on Mac
+
+Offscreen previews of the Nightfall demo show the [light workspace](docs/blood-ui-light.png), [dark workspace](docs/blood-ui-dark.png) and [command palette](docs/blood-ui-palette.png). The native desktop backdrop and window buttons appear only in a live Mac window.
+
+Open **Settings → Appearance → Liquid Glass**. On supported Macs it starts on. Try **⇧ ⌘ P** over a colorful document, then press Escape or click outside the palette to dismiss it. **⌘ P**, **⌘ L**, Find, the project switcher, Quick Capture and the new and rename dialogs also float over the workspace.
+
+Blood UI hosts one native macOS glass backdrop behind the toolbar and sidebar. The active tab, menus and floating palettes use Blood UI's Metal glass rendering. Palettes and menus blur the content behind them. Blood UI still handles text, focus, keyboard input and hit testing.
+
+The editor starts opaque. Toolbar and sidebar transparency can be adjusted independently, including setting either to zero. macOS **Reduce Transparency** makes the surfaces solid. Other hosts without the macOS glass capability keep the standard Blood UI appearance.
+
+## Compatibility
+
+Both interfaces use the same library and its exclusive file lock. Quit one before opening the other. The classic interface is available with `./scratch --classic`. Use it for features still tied to the native editor, including rectangular and cross-block selections, per-language fonts, spelling, annotation of pictures embedded in text, and direct manipulation of diagram nodes. The HTTP request pad and local model panels also remain in classic. The two interfaces have different command menus. The keyboard reference in the main README covers classic.
+
+In Markdown preview, drag to select rendered text, double-click a word or triple-click a paragraph. Shift-click extends the selection. **⌘ A** selects the preview, **⌘ C** copies plain text and **Esc** clears the selection. Tables copy as tab-separated text.\n\nMarkdown shows local and embedded pictures in place while editing and reading. Click an image or move the caret into its line to edit the Markdown link. Pasting an image into Markdown inserts a local link at the selection. Remote pictures remain links and are never downloaded automatically. The default editor uses the reader’s heading and prose fonts outside fenced code. A custom editor font still takes precedence. Other source blocks show attachments below the text.
+
+The reference column shows a read-only excerpt and has a Copy action. Its rendering is simpler than a full block. Some Folio typography, rotation and shadow effects differ. Search shows up to 1,000 results with the total match count. Agent operations that depend on unavailable views return an error.
+
+## Implementation and verification
+
+The package pins `ui` and `ui.desktop` in package.lock. The app is written in Blood. Blood UI supplies the macOS window, Metal renderer, input routing, accessibility tree and shared document fields. Blood calls system frameworks for desktop integration, pasteboards, image decoding, drawing and other OS services.
+
+The root scene in bui_shell.blood declares views. bui_host.blood drains actions between events, synchronizes document changes, then presents a frame. A pending focus change settles before the next key in the same event batch. Failed writes and disk conflicts stay visible. Ordinary saves stay silent.
+
+During a macOS resize drag, bui_resize.blood uses Blood UI’s `poll_live` callback to rebuild and present the scene at each new size. This lets tiles, Folio and panel layouts respond inside the macOS tracking loop. The outer loop handles file operations and refreshes image assets once the drag settles. A wide sidebar temporarily narrows to leave room for the editor and returns to its preferred width when space permits.
+
+```sh
+blood check
+blood test
+blood build --release -o scratch
+./scratch --ui-stress
+SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/preview.png"
+```
+
+The snapshot command needs a fresh PNG filename. It renders offscreen without registering shortcuts or listening for agent connections. It cannot show the macOS title bar controls. Check those in a real window with the sidebar open and closed. The UI stress command posts resize events through the same live callback in a headless window with 5,003 note names. It measures initial layout and 30 warm resize samples for short notes, 200 blocks and an 8,000-line block. Times include event handling, scene work and submission, and exclude physical display latency.

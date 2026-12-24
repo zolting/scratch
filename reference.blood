@@ -1,0 +1,228 @@
+namespace scratch
+
+/// Keep formatted references bounded. Large buffers still have a complete,
+/// selectable source view and never allocate one native view per block.
+priv fn reference_small(doc: Document) -> bool {
+    if doc.blocks.len() > 128 { return false }
+    let bytes: u64 = 0
+    for b in doc.blocks {
+        bytes += b.text.len()
+        if bytes > 131072 { return false }
+    }
+    true
+}
+
+/// Larger sources stay read-only snapshots until Refresh Reference.
+const REFERENCE_LIVE_BYTES: u64 = 2097152
+
+priv fn reference_live(doc: Document) -> bool {
+    let bytes: u64 = 0
+    for b in doc.blocks { bytes += b.text.len(); if bytes > REFERENCE_LIVE_BYTES { return false } }
+    true
+}
+
+/// Block offsets and the source signature travel with the native text, so a
+/// caller that only borrows the Desk can still replace both.
+priv fn reference_remember(e: u64, doc: Document, starts: Vec<u64>) needs { Mac } {
+    let list: Vec<str> = Vec.with_capacity(starts.len())
+    for start in starts { list.push("$start") }
+    Mac.assoc_set(e,Mac.sel(c"scratchReferenceStarts"),ns(std.text.join(list,",")),1)
+    Mac.assoc_set(e,Mac.sel(c"scratchReferenceSource"),ns(if reference_live(doc) { revision_doc_signature(doc) } else { "" }),1)
+}
+
+priv fn reference_forget(e: u64) needs { Mac } {
+    Mac.assoc_set(e,Mac.sel(c"scratchReferenceLinks"),0,1)
+    Mac.assoc_set(e,Mac.sel(c"scratchReferencePhotos"),0,1)
+    Mac.assoc_set(e,Mac.sel(c"scratchReferenceStarts"),0,1)
+    Mac.assoc_set(e,Mac.sel(c"scratchReferenceSource"),0,1)
+}
+
+priv fn reference_shows(e: u64, doc: Document) -> bool needs { Mac } {
+    let known = Mac.assoc_get(e,Mac.sel(c"scratchReferenceSource"))
+    known != 0 && reference_live(doc) && read_string(known) == revision_doc_signature(doc)
+}
+
+priv fn reference_starts(e: u64) -> Vec<u64> needs { Mac } {
+    let out: Vec<u64> = []
+    let raw = Mac.assoc_get(e,Mac.sel(c"scratchReferenceStarts"))
+    if raw == 0 { return out }
+    for item in read_string(raw).split(",") { out.push(std.num.parse_u64(item) ?? continue) }
+    out
+}
+
+priv fn reference_block(starts: Vec<u64>, pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Block and character at the top of the reference.
+priv fn reference_place(e: u64, scroll: u64) -> (u64, u64) needs { Mac } {
+    if e == 0 { return (0,0) }
+    let starts = reference_starts(e)
+    let y = bounds(get(scroll,c"contentView")).y
+    if starts.is_empty() || y <= 8.0 { return (0,0) }
+    let pos = char_at_y(e,y)
+    let block = reference_block(starts,pos)
+    (block,if pos > starts[block] { pos - starts[block] } else { 0 })
+}
+
+priv fn reference_scroll(e: u64, scroll: u64, y: f64) needs { Mac } {
+    let clip = get(scroll,c"contentView")
+    let limit = std.num.max(0.0,bounds(e).h - bounds(clip).h)
+    Mac.size(clip,Mac.sel(c"scrollToPoint:"),0.0,std.num.clamp(y,0.0,limit))
+    set(scroll,c"reflectScrolledClipView:",clip)
+}
+
+priv fn reference_show(e: u64, scroll: u64, block: u64, at: u64) needs { Mac } {
+    if e == 0 { return }
+    let starts = reference_starts(e)
+    if block >= starts.len() { return }
+    let end = if block + 1 < starts.len() { starts[block + 1] } else { get(get(e,c"string"),c"length") }
+    let pos = std.num.min(starts[block] + at,if end > starts[block] { end - 1 } else { starts[block] })
+    reference_scroll(e,scroll,if pos == 0 { 0.0 } else { y_of_char(e,pos) })
+}
+
+priv fn render_reference(d: Desk, e: u64, doc: Document) needs { Mac } {
+    if e == 0 { return }
+    Mac.assoc_set(e,Mac.sel(c"scratchReferenceLinks"),0,1)
+    Mac.assoc_set(e,Mac.sel(c"scratchReferencePhotos"),0,1)
+    let starts: Vec<u64> = []
+    let mono = editor_font_object(d.settings,std.num.clamp(d.point_size - 1.0,11.0,26.0))
+    let muted = role(T_MUTED,ink(c"secondaryLabelColor"))
+    let code = role(T_CODE,ink(c"textColor"))
+    if !reference_small(doc) {
+        let text = ""
+        let at: u64 = 0
+        for b in doc.blocks {
+            if !text.is_empty() { text.push("\n\n"); at += 2 }
+            starts.push(at)
+            text.push(b.text)
+            at += utf16_width(b.text)
+        }
+        set(e,c"setString:",ns(text))
+        set(e,c"setFont:",mono)
+        set(e,c"setTextColor:",code)
+        reference_remember(e,doc,starts)
+        return
+    }
+    let out = pg_attrs_new()
+    let para = pg_para(0.0,0.0,3.0,0.0,0.0)
+    let head = pg_para(8.0,7.0,0.0,0.0,0.0)
+    let palette = syntax_palette()
+    let rates = exchange_effective_rates(d.settings)
+    let images: Vec<str> = []
+    let offsets: Vec<u64> = []
+    let photos:Vec<MdPhoto> = []
+    let links=make(c"NSMutableArray")
+    for i in 0..doc.blocks.len() {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = doc.blocks[i]
+        let title = if b.alias is .Some(name) { "${b.lang}   @$name" } else { b.lang.clone() }
+        if i != 0 { pg_attrs_add(out,"\n",mono,muted,0,para) }
+        starts.push(get(out,c"length"))
+        if doc.blocks.len()>1 || b.alias.is_some() || (b.lang!="Text" && b.lang!="Markdown") {
+            pg_attrs_add(out,"$title\n",font(12.0,0.18),muted,0,head)
+        }
+        let folio=b.lang=="Folio" && (b.preview ?? false)
+        if (b.lang=="Markdown" || folio) && !b.text.is_empty() && photos.len()<64 {
+            let figures:Vec<FolioFigure> = []
+            let source=if folio {
+                let page=folio_page(doc,i)
+                fm_panel_assets(doc,d.base,mut page.figures)
+                figures=move page.figures
+                folio_reading_text(page.text)
+            } else if linked_markdown_needs(b.text) { linked_markdown_render_with_rates(doc,i,rates) } else { b.text.clone() }
+            let parsed=md_image_parse(source)
+            if !parsed.truncated && !source.trim().is_empty() {
+                if !folio { figures=fm_markdown(mut parsed,source) }
+                let local:Vec<MdPhoto> = []
+                let hits:Vec<FolioHit> = []
+                let start=get(out,c"length")
+                let projection=Block {lang:"Markdown",text:move source,assets:b.assets.clone(),images:b.images.clone()}
+                set(out,c"appendAttributedString:",md_render_images(mut parsed,projection,d.base,0,d.night,mut local,[],mut hits,figures,0))
+                for hit in hits {
+                    if hit.action==WIKI_HIT { set(links,c"addObject:",Mac.pair(Mac.cls(c"NSValue"),Mac.sel(c"valueWithRange:"),start+hit.start,hit.length)) }
+                }
+                for item in mut local { item.at+=start; photos.push(item.clone()) }
+                continue
+            }
+        }
+        if b.lang == "Image" && images.len() < 10 && !attach_read_path(d.base,b.text).is_empty() {
+            offsets.push(get(out,c"length"))
+            images.push(b.text.clone())
+            pg_attrs_add(out,"\u{FFFC}",mono,code,0,para)
+            continue
+        }
+        let start = get(out,c"length")
+        let body=if b.lang=="Text" && !d.projects.book.items.is_empty() { font(std.num.clamp(d.point_size-1.0,12.5,26.0),0.0) } else { mono }
+        pg_attrs_add(out,b.text,body,code,0,para)
+        if b.images is .Some(files) {
+            let off = start
+            let j: u64 = 0
+            for ch in b.text.chars() {
+                if ch == 65532 && j < files.len() {
+                    if !files[j].is_empty() && images.len() < 10 {
+                        offsets.push(off)
+                        images.push(files[j].clone())
+                    }
+                    j += 1
+                }
+                off += if ch > 65535 { 2 } else { 1 }
+            }
+        }
+        if b.lang == "Math" {
+            let results = linked_math_lines(doc,i,rates)
+            if !results.is_empty() {
+                let end = results.len()
+                while end > 0 && results[end-1].is_empty() { end -= 1 }
+                if end > 0 { pg_attrs_add(out,"\n${results[end-1]}",mono,themed(T_POSITIVE,0x268467),0,para) }
+            }
+        } else if b.text.len() < 32768 {
+            let tokens = highlights(b.lang,b.text)
+            for t in tokens { pg_attrs_attr(out,"NSColor",token_color(t.kind,palette),start + t.start,t.length) }
+        }
+    }
+    pg_set_attributed(e,out)
+    if get(links,c"count")>0 { Mac.assoc_set(e,Mac.sel(c"scratchReferenceLinks"),links,1) }
+    if !photos.is_empty() {
+        Mac.assoc_set(e,Mac.sel(c"scratchReferencePhotos"),ns(std.json.encode(photos)),1)
+        md_fit_photos(e,photos,bounds(e).w)
+    }
+    for j in 0..images.len() { set_inline_at(e,offsets[j],d.base,images[j]) }
+    reference_remember(e,doc,starts)
+}
+
+/// Replace the text but keep the reader's place and selection.
+priv fn reference_update(d: Desk, doc: Document) needs { Mac } {
+    let e = d.workspace.side_text
+    let view = bounds(get(d.workspace.side_scroll,c"contentView"))
+    let r = selected(e)
+    render_reference(d,e,doc)
+    reference_keep(d,view,r)
+}
+
+priv fn reference_keep(d: Desk, view: Rect, r: Range) needs { Mac } {
+    let e = d.workspace.side_text
+    workspace_fit_text(e,view.w,view.h)
+    let total = get(get(e,c"string"),c"length")
+    if r.start <= total && r.length <= total - r.start {
+        Mac.two(e,Mac.sel(c"setSelectedRange:"),r.start,r.length)
+    }
+    reference_scroll(e,d.workspace.side_scroll,view.y)
+}
+
+/// Follow edits to the active buffer. Short sources redraw with the edit. A
+/// longer one is only marked here and redrawn by workspace_tick after a save.
+priv fn refresh_reference(d: Desk, doc: Document) needs { Mac } {
+    if d.workspace.mode == WS_NONE || d.workspace.secondary != d.name || d.workspace.side_text == 0 || d.workspace.side_missing { return }
+    if reference_small(doc) { reference_update(d,doc); return }
+    if !reference_live(doc) {
+        set(d.workspace.side_title,c"setStringValue:",ns("${d.name}  ·  Read-only  ·  Refresh to update"))
+    }
+}

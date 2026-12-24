@@ -1,0 +1,920 @@
+namespace scratch
+
+// Compiles `::ui` … `::end` into the flat tree in folio_ui. Pure: it reads the
+// document, never runs code and never touches the network. Local names (loop
+// rows and component arguments) are substituted into expressions, so they cannot
+// capture page names or depend on themselves.
+
+// The native renderer draws this many nodes.
+const FOLIO_UI_MAX_NODES:u64 = 512
+const FOLIO_UI_MAX_STEPS:u64 = 8192
+const FOLIO_UI_MAX_EVALS:u64 = 2048
+const FOLIO_UI_MAX_ROWS:u64 = 200
+const FOLIO_UI_MAX_DEPTH:u64 = 32
+const FOLIO_UI_MAX_BYTES:u64 = 131072
+const FOLIO_UI_MAX_NOTES:u64 = 50
+
+/// One body line. `level` is its indentation depth.
+priv struct FcLine {
+    line:u64
+    level:u64
+    kind:str
+    rest:str
+}
+
+priv struct FcParam {
+    name:str
+    // Raw default expression. Empty means the argument is required.
+    value:str = ""
+}
+
+priv struct FcPart {
+    name:str
+    params:Vec<FcParam> = []
+    body:Vec<FcLine> = []
+    line:u64
+    // Where its names resolve: the page, or a library from folio_library.
+    module:u64 = 0
+}
+
+priv struct FcAttr {
+    key:str
+    value:str
+}
+
+priv struct FcAttrs {
+    items:Vec<FcAttr> = []
+    label:str = ""
+    error:str = ""
+}
+
+priv struct FcLocal {
+    name:str
+    // A closed expression: only page names and block references.
+    expr:str
+    value:FolioValue
+}
+
+/// Names visible to a run of lines. MAX means none.
+priv struct FcEnv {
+    parent:u64 = std.u64.MAX
+    locals:Vec<FcLocal> = []
+    // The caller's nested lines, for `slot`.
+    slot_part:u64 = std.u64.MAX
+    slot_from:u64 = 0
+    slot_to:u64 = 0
+    slot_env:u64 = std.u64.MAX
+}
+
+priv struct FcState {
+    index:u64
+    scope:FolioScope
+    bindings:Vec<FolioBinding>
+    // Module 0 is the page. `module` owns the line being compiled and `site`
+    // is the page line that led to it.
+    modules:Vec<FlModule> = []
+    module:u64 = 0
+    site:u64 = 0
+    let_depth:u64 = 0
+    // Set when a library expression names something it cannot see.
+    unknown:str = ""
+    // Part 0 is the `::ui` body itself.
+    parts:Vec<FcPart> = []
+    styles:Vec<FcPart> = []
+    envs:Vec<FcEnv> = []
+    fe:FeState
+    cache:Map<str,FolioValue>
+    nodes:Vec<FolioNode> = []
+    notes:Vec<str> = []
+    steps:u64 = 0
+    evals:u64 = 0
+    bytes:u64 = 0
+    stopped:bool = false
+}
+
+priv fn fc_note(mut st:FcState,line:u64,message:str) {
+    let text=if st.module==0 { "Line $line: $message" } else { "Line ${st.site}: @${st.modules[st.module].name} line $line: $message" }
+    if st.notes.len()<FOLIO_UI_MAX_NOTES && !st.notes.contains(text) { st.notes.push(text) }
+}
+
+priv fn fc_stop(mut st:FcState,line:u64,message:str) {
+    if st.stopped { return }
+    st.stopped=true
+    fc_note(mut st,line,message)
+}
+
+// ---- Source ----
+
+/// Last line, one-based, of the `::ui` or `::component` region opened at `line`.
+/// A page that skips the region continues at this value as a zero-based index.
+priv fn folio_component_end(lines:Vec<str>,line:u64)->u64 {
+    for i in line..lines.len() {
+        if lines[i].starts_with("::") { return if fp_word(lines[i].trim())=="end" { i+1 } else { i } }
+    }
+    std.num.max(line,lines.len())
+}
+
+priv fn fc_body(mut st:FcState,lines:Vec<str>,line:u64)->Vec<FcLine> {
+    let out:Vec<FcLine>=[]
+    let end=folio_component_end(lines,line)
+    let closed=end>line && fp_word(lines[end-1].trim())=="end"
+    if !closed { fc_note(mut st,line,"This needs a closing ::end") }
+    let stop=if closed { end-1 } else { end }
+    let i=line
+    while i<stop {
+        let text=lines[i].clone()
+        i+=1
+        let word=text.trim().clone()
+        if word.is_empty() || word.starts_with("//") { continue }
+        let pad=0u64
+        while pad<text.len() && text.byte(pad)==' ' { pad+=1 }
+        if text.byte(pad)=='\t' || pad%2!=0 { fc_note(mut st,i,"Indent with two spaces for each level"); continue }
+        let level=pad/2
+        let deepest=if out.is_empty() { 0 } else { out[out.len()-1].level+1 }
+        if level>deepest { fc_note(mut st,i,"This is indented too far"); continue }
+        let e=fp_name(word,0)
+        if e==0 || e<word.len() && word.byte(e)!=' ' && word.byte(e)!='\t' && word.byte(e)!='|' {
+            fc_note(mut st,i,"Start with an element, such as text | Hello")
+            continue
+        }
+        out.push(FcLine { line:i,level:level,kind:word[0..e].clone(),rest:word[e..].trim().clone() })
+    }
+    out
+}
+
+/// End of an attribute value: spaces inside quotes, brackets and {{ }} belong to it.
+priv fn fc_value_end(s:str,from:u64)->u64 {
+    let depth=0u64
+    let i=from
+    while i<s.len() {
+        let b=s.byte(i)
+        if b=='"' {
+            let end=fp_string(s,i)
+            if end==i { return std.u64.MAX }
+            i=end
+            continue
+        }
+        if s[i..].starts_with("{{") {
+            let end=fp_close(s,i+2)
+            if end==std.u64.MAX { return end }
+            i=end+2
+            continue
+        }
+        if b=='(' || b=='[' { depth+=1 }
+        if (b==')' || b==']') && depth>0 { depth-=1 }
+        if depth==0 && (b==' ' || b=='\t' || b=='|') { return i }
+        i+=linked_utf8_step(s,i)
+    }
+    if depth>0 { std.u64.MAX } else { i }
+}
+
+/// Split `key=value key=value | Label`. `bare` also accepts names without a value.
+priv fn fc_attrs(s:str,bare:bool)->FcAttrs {
+    let out=FcAttrs {}
+    let i=fp_skip(s,0)
+    while i<s.len() {
+        if s.byte(i)=='|' { out.label=s[i+1..].trim().clone(); break }
+        let end=fp_name(s,i)
+        let named=end>i && end<s.len() && s.byte(end)=='='
+        if end==i || !named && !bare { out.error="Expected key=value, or | before text"; break }
+        let key=s[i..end].clone()
+        for a in out.items { if a.key==key { out.error="$key is set twice" } }
+        if !named { out.items.push(FcAttr { key:key,value:"" }); i=fp_skip(s,end); continue }
+        let stop=fc_value_end(s,end+1)
+        if stop==std.u64.MAX { out.error="The value of $key is unfinished"; break }
+        if stop==end+1 { out.error="$key needs a value"; break }
+        out.items.push(FcAttr { key:key,value:s[end+1..stop].clone() })
+        i=fp_skip(s,stop)
+    }
+    out
+}
+
+/// Read every `::component` and `::style` in the page and the libraries it uses.
+priv fn fc_collect(mut st:FcState,doc:Document) {
+    st.modules=[FlModule { name:"",block:st.index }]
+    let lines=st.scope.lines.clone()
+    fc_gather(mut st,doc,lines)
+    let k=1u64
+    // Reading a library can add the libraries it uses to the end.
+    while k<st.modules.len() {
+        st.module=k
+        st.site=st.modules[k].site
+        let source=std.text.lines(st.modules[k].text)
+        fc_gather(mut st,doc,source)
+        k+=1
+    }
+    st.module=0
+}
+
+priv fn fc_gather(mut st:FcState,doc:Document,lines:Vec<str>) {
+    let module=st.module
+    let fence=MdFence {}
+    let i=0u64
+    while i<lines.len() {
+        let row=i+1
+        let text=lines[i].clone()
+        i+=1
+        if md_fence_line(text,mut fence) || fence.ch!=0 { continue }
+        let word=fp_word(text)
+        if word=="ui" { i=folio_component_end(lines,row); continue }
+        if word=="use" { fl_use(mut st,doc,text,row); continue }
+        if (word=="let" || word=="pick") && module>0 { fl_let(mut st,text,row); continue }
+        if word!="component" && word!="style" { continue }
+        let from=fp_skip(text,2+word.len())
+        let end=fp_name(text,from)
+        let part=FcPart { name:text[from..end].clone(),line:row,module:module }
+        if end==from { fc_note(mut st,row,"A $word needs a name") }
+        let attrs=fc_attrs(text[end..],word=="component")
+        if !attrs.error.is_empty() { fc_note(mut st,row,attrs.error) }
+        for a in attrs.items { part.params.push(FcParam { name:a.key.clone(),value:a.value.clone() }) }
+        let known=false
+        if word=="style" {
+            for p in st.styles { if p.module==module && p.name==part.name { known=true } }
+        } else {
+            for p in st.parts { if p.module==module && p.name==part.name { known=true } }
+            part.body=fc_body(mut st,lines,row)
+            i=folio_component_end(lines,row)
+        }
+        if part.name.is_empty() { continue }
+        if known { fc_note(mut st,row,"${part.name} is defined more than once"); continue }
+        if st.parts.len()+st.styles.len()>FOLIO_USE_MAX_PARTS {
+            fc_note(mut st,row,"This page has more than $FOLIO_USE_MAX_PARTS components and styles")
+            return
+        }
+        if word=="style" { st.styles.push(move part) } else { st.parts.push(move part) }
+    }
+}
+
+// ---- Values ----
+
+priv fn fc_error(text:str)->FolioValue { FolioValue { kind:"error",text:text.clone() } }
+
+priv fn fc_local(st:FcState,env:u64,name:str)->Option<(u64,u64)> {
+    let e=env
+    while e!=std.u64.MAX {
+        for i in 0..st.envs[e].locals.len() { if st.envs[e].locals[i].name==name { return .Some((e,i)) } }
+        e=st.envs[e].parent
+    }
+    .None
+}
+
+/// Replace local names with their closed expressions. Column names, function
+/// names, block references and `name=` keep their own meaning.
+priv fn fc_resolve(mut st:FcState,env:u64,expr:str)->str {
+    let out=""
+    let i=0u64
+    while i<expr.len() && out.len()<=FE_MAX_EXPR_BYTES {
+        let b=expr.byte(i)
+        if b=='"' {
+            let end=fp_string(expr,i)
+            if end==i { out.push(expr[i..]); return out }
+            out.push(expr[i..end])
+            i=end
+            continue
+        }
+        if b=='@' || b=='#' || b=='.' && !(i>0 && expr.byte(i-1)=='.') {
+            let end=i+1
+            while end<expr.len() && (linked_is_ident_part(expr.byte(end)) || b=='#' && expr.byte(end)=='-') { end+=1 }
+            // A library's own #heading, unless it follows @block.
+            if b=='#' && st.module>0 && !(i>0 && linked_is_ident_part(expr.byte(i-1))) { out.push(fl_table(mut st,expr[i..end])) }
+            else { out.push(expr[i..end]) }
+            i=end
+            continue
+        }
+        if linked_is_ident_start(b) {
+            let end=i+1
+            while end<expr.len() && linked_is_ident_part(expr.byte(end)) { end+=1 }
+            let next=fp_skip(expr,end)
+            let call=next<expr.len() && expr.byte(next)=='('
+            let key=next<expr.len() && expr.byte(next)=='=' && !(next+1<expr.len() && expr.byte(next+1)=='=')
+            let hit=if call || key { Option<(u64,u64)>.None } else { fc_local(st,env,expr[i..end]) }
+            if hit is .Some((e,k)) { out.push(st.envs[e].locals[k].expr) }
+            else if call || key || st.module==0 { out.push(expr[i..end]) }
+            else { out.push(fl_name(mut st,expr,i,end)) }
+            i=end
+            continue
+        }
+        // Digits stay with the letters after them, so 2x is still an error.
+        if fp_digit(b) {
+            let end=i+1
+            while end<expr.len() && linked_is_ident_part(expr.byte(end)) { end+=1 }
+            out.push(expr[i..end])
+            i=end
+            continue
+        }
+        i=linked_copy_char(mut out,expr,i)
+    }
+    out
+}
+
+priv fn fc_eval(mut st:FcState,doc:Document,env:u64,expr:str)->FolioValue {
+    let name=expr.trim().clone()
+    if fc_local(st,env,name) is .Some((e,k)) {
+        if fp_scalar(st.envs[e].locals[k].value) { return st.envs[e].locals[k].value.clone() }
+    }
+    st.unknown=""
+    let closed=fc_resolve(mut st,env,name)
+    if !st.unknown.is_empty() { return fc_error(st.unknown) }
+    if st.cache.lookup(closed) is .Some(hit) { return hit }
+    if st.evals>=FOLIO_UI_MAX_EVALS { return fc_error("This interface has too many calculations") }
+    st.evals+=1
+    let v=fe_cached(mut st.fe,doc,st.index,st.bindings,closed)
+    // Whole tables are cheap to select again and costly to keep.
+    if fp_scalar(v) || v.kind=="error" || v.kind=="missing" { st.cache.insert(closed,v.clone()) }
+    v
+}
+
+priv fn fc_unwrap(raw:str)->str {
+    let s=raw.trim().clone()
+    if s.starts_with("{{") && fp_close(s,2)==s.len()-std.num.min(2u64,s.len()) { return s[2..s.len()-2].trim().clone() }
+    s
+}
+
+/// The source spelling of a scalar.
+priv fn fc_raw(v:FolioValue)->str { if v.kind=="string" { std.json.encode(v.text) } else { v.text.clone() } }
+
+/// Close a value over its environment so another component can use it.
+priv fn fc_bind(mut st:FcState,doc:Document,env:u64,name:str,expr:str,line:u64)->FcLocal {
+    let v=fc_eval(mut st,doc,env,expr)
+    if fp_scalar(v) { return FcLocal { name:name.clone(),expr:"(${fc_raw(v)})",value:move v } }
+    if v.kind=="error" {
+        fc_note(mut st,line,"$name: ${v.text}")
+        return FcLocal { name:name.clone(),expr:"?",value:FolioValue { kind:"missing" } }
+    }
+    // Only the reference travels. Its rows stay in the evaluator's table cache.
+    FcLocal { name:name.clone(),expr:"(${fc_resolve(mut st,env,expr)})",value:FolioValue { kind:v.kind.clone() } }
+}
+
+/// Expand {{ }} in one piece of text. The flag is false when a value is unusable.
+/// Results are plain data and are never expanded again.
+priv fn fc_text(mut st:FcState,doc:Document,env:u64,source:str,line:u64)->(str,bool) {
+    let out=""
+    let good=true
+    let i=0u64
+    while i<source.len() {
+        if st.bytes+out.len()>FOLIO_UI_MAX_BYTES { fc_stop(mut st,line,"This interface has too much text"); return ("",false) }
+        if source.byte(i)==92 && source[i+1..].starts_with("{{") { out.push("{{"); i+=3; continue }
+        if source[i..].starts_with("\\n") { out.push("\n"); i+=2; continue }
+        if !source[i..].starts_with("{{") { i=linked_copy_char(mut out,source,i); continue }
+        let end=fp_close(source,i+2)
+        if end==std.u64.MAX {
+            fc_note(mut st,line,"This value needs closing braces")
+            out.push(source[i..])
+            return (out,false)
+        }
+        let expr=source[i+2..end].trim().clone()
+        i=end+2
+        let v=fc_eval(mut st,doc,env,expr)
+        if fp_scalar(v) { out.push(fp_clean(v.text)); continue }
+        good=false
+        if v.kind=="missing" { out.push(if v.text.is_empty() { "Needs an answer" } else { v.text.clone() }); continue }
+        fc_note(mut st,line,if v.kind=="error" { "$expr: ${v.text}" } else { "$expr: Expected one value here, not a ${v.kind}" })
+        out.push("Unavailable")
+    }
+    (out,good)
+}
+
+// ---- Style ----
+
+priv fn fc_color(raw:str)->str {
+    match raw { "accent" | "muted" | "surface" | "text" | "positive" | "clear" => { return raw.clone() }, _ => {} }
+    if !raw.starts_with("#") || raw.len()!=4 && raw.len()!=7 { return "" }
+    let out="#"
+    for i in 1..raw.len() {
+        let b=raw.byte(i)
+        if !(fp_digit(b) || b>='a' && b<='f' || b>='A' && b<='F') { return "" }
+        out.push(raw[i..i+1])
+        if raw.len()==4 { out.push(raw[i..i+1]) }
+    }
+    out
+}
+
+/// A plain decimal clamped to a range, or "" when it is not a number.
+priv fn fc_number(raw:str,low:u64,high:u64)->str {
+    let lit=fp_literal(raw,0)
+    if lit.kind!=1 || lit.end!=raw.len() { return "" }
+    let n=std.num.parse_f64(raw) catch { std.Malformed { .. } => return "" }
+    if n<low.to_f64() { "$low" } else if n>high.to_f64() { "$high" } else { raw.clone() }
+}
+
+/// Check one style value. Returns the value to store and a problem.
+priv fn fc_style_value(key:str,raw:str)->(str,str) {
+    let color=fg_color(raw)
+    let (value,hint)=match key {
+        "bg" | "color" | "border" => (color,"a color such as accent, blue/40 or #3366cc"),
+        "align" => (if raw=="start" || raw=="center" || raw=="end" || raw=="stretch" { raw.clone() } else { "" },"start, center, end or stretch"),
+        "weight" => (match raw {
+            "regular" => "400", "medium" => "500", "semibold" => "600", "bold" => "700",
+            _ => fc_number(raw,100,900),
+        },"regular, medium, semibold, bold or 100 to 900"),
+        "gap" | "pad" | "radius" => (fc_number(raw,0,96),"a number"),
+        "size" => (fc_number(raw,8,96),"a number"),
+        "columns" => (if linked_all_digits(raw) { fc_number(raw,1,12) } else { "" },"a whole number"),
+        "width" if raw.ends_with("%") => (fg_percent(raw,1.0,100.0),"a number, or a percent such as 50%"),
+        "min" | "width" | "height" => (fc_number(raw,0,1600),"a number"),
+        "grow" => (fc_number(raw,0,100),"a number"),
+        "value" => (fc_number(raw,0,1),"a number from 0 to 1"),
+        _ => {
+            let (kept,need)=fg_style_value(key,raw)
+            if need.is_empty() { return ("","There’s no style named $key") }
+            (kept,need)
+        },
+    }
+    if value.is_empty() { return ("","$key needs $hint") }
+    (value.clone(),"")
+}
+
+priv fn fc_put(mut style:Vec<FcAttr>,key:str,value:str) {
+    for a in mut style { if a.key==key { a.value=value.clone(); return } }
+    style.push(FcAttr { key:key.clone(),value:value.clone() })
+}
+
+priv fn fc_style_text(style:Vec<FcAttr>)->str {
+    let out:Vec<str>=[]
+    for a in style { out.push("${a.key}=${a.value}") }
+    std.text.join(out," ")
+}
+
+/// The text of a style value. Data keys such as `xs` also take a whole column.
+priv fn fc_style_source(mut st:FcState,doc:Document,env:u64,a:FcAttr,line:u64)->(str,bool) {
+    let raw=fp_unquote(a.value).trim().clone()
+    let expr=fc_unwrap(raw)
+    if fg_lists(a.key) && expr!=raw {
+        let v=fc_eval(mut st,doc,env,expr)
+        if v.kind=="column" { return (fg_column(a.key,v.values),true) }
+    }
+    fc_text(mut st,doc,env,raw,line)
+}
+
+priv fn fc_style_one(mut st:FcState,doc:Document,env:u64,a:FcAttr,line:u64,mut style:Vec<FcAttr>) {
+    let (text,good)=fc_style_source(mut st,doc,env,a,line)
+    if !good { return }
+    let (value,bad)=fc_style_value(a.key,text.trim())
+    if bad.is_empty() { fc_put(mut style,a.key,value) } else { fc_note(mut st,line,bad) }
+}
+
+/// Named styles first, in order, so an element's own keys always win.
+priv fn fc_style(mut st:FcState,doc:Document,env:u64,items:Vec<FcAttr>,line:u64)->Vec<FcAttr> {
+    let out:Vec<FcAttr>=[]
+    for a in items {
+        if a.key!="style" { continue }
+        let (names,good)=fc_text(mut st,doc,env,fp_unquote(a.value),line)
+        if !good { continue }
+        for raw in names.split(",") {
+            let name=raw.trim().clone()
+            let .Some(at)=fl_find(st,name,true) else { fc_note(mut st,line,fl_missing(st,name,true)); continue }
+            let from=st.styles[at].line
+            // Its values belong to the note that defines it.
+            let caller=st.module
+            st.module=st.styles[at].module
+            for p in st.styles[at].params.clone() {
+                fc_style_one(mut st,doc,std.u64.MAX,FcAttr { key:p.name.clone(),value:p.value.clone() },from,mut out)
+            }
+            st.module=caller
+        }
+    }
+    for a in items { if a.key!="style" { fc_style_one(mut st,doc,env,a,line,mut out) } }
+    out
+}
+
+// ---- Controls ----
+
+/// Type of the value a definition holds now, or 0 for a calculation.
+priv fn fc_holds(def:FolioDef)->u8 {
+    if def.kind!=0 { return def.lit }
+    let lit=fp_literal(def.expr,0)
+    if lit.end==def.expr.len() { lit.kind } else { 0 }
+}
+
+/// Put a literal into a definition line, leaving its other bytes alone.
+priv fn fc_set(line:str,def:FolioDef,raw:str)->(str,str) {
+    if !def.error.is_empty() { return ("",def.error.clone()) }
+    let lit=fp_literal(raw,0)
+    if lit.kind==0 || lit.end!=raw.len() { return ("","A control can only set a number, text, true or false") }
+    let holds=fc_holds(def)
+    if def.kind==0 && holds==0 { return ("","${def.name} is a calculation, so a control can’t change it") }
+    if def.kind!=5 && holds!=lit.kind { return ("","${def.name} holds a different type of value") }
+    if def.kind==1 || def.kind==2 {
+        for o in def.options {
+            if fp_unquote(o.raw)!=fp_unquote(raw) { continue }
+            if fp_unquote(def.expr)==fp_unquote(raw) { return (line.clone(),"") }
+            return (if def.kind==1 { fp_repick(line,def,o) } else { fp_swap(line,def.start,def.end,o.raw) },"")
+        }
+        return ("","$raw is not one of the choices for ${def.name}")
+    }
+    if def.kind==4 {
+        let n=fp_whole(raw) ?? return ("","${def.name} needs a whole number")
+        if n<def.low || n>def.high { return ("","$raw is outside ${def.low} to ${def.high}") }
+    }
+    if def.kind>=3 && def.kind!=5 { return (fp_swap(line,def.start,def.end,raw),"") }
+    let end=line.len()
+    while end>0 && (line.byte(end-1)==' ' || line.byte(end-1)=='\t' || line.byte(end-1)=='\r') { end-=1 }
+    (fp_swap(line,end-def.expr.len(),end,raw),"")
+}
+
+priv fn fc_edit(a:FolioAction,raw:str)->Option<FolioAction> {
+    let (after,bad)=fc_set(a.before,fp_def(a.before,a.line),raw)
+    if !bad.is_empty() { return .None }
+    .Some(FolioAction { kind:"replace",after:after,..a.clone() })
+}
+
+/// Turn text typed into an `input` into the edit that saves it. None means the
+/// text does not fit the value, so the field should stay open.
+priv fn folio_component_answer(a:FolioAction,answer:str)->Option<FolioAction> {
+    let text=answer.trim().clone()
+    if text.len()>4096 { return .None }
+    let def=fp_def(a.before,a.line)
+    let lit=fp_literal(text,0)
+    let plain=lit.end==text.len() && (lit.kind==1 || lit.kind==3)
+    if def.kind==5 && text.is_empty() { return .None }
+    let quote=fc_holds(def)==2 || def.kind==5 && !plain
+    fc_edit(a,if quote { std.json.encode(text) } else { text })
+}
+
+/// Turn a slider position from 0 to 1 into the edit that saves it.
+priv fn folio_component_slide(a:FolioAction,position:f64)->Option<FolioAction> {
+    let def=fp_def(a.before,a.line)
+    if !def.error.is_empty() || def.kind!=4 { return .None }
+    let at=if !(position>0.0) { 0.0 } else if position>1.0 { 1.0 } else { position }
+    let n=def.low+(at*(def.high-def.low).to_f64()+0.5).to_i64()
+    fc_edit(a,"$n")
+}
+
+/// Position of a ranged value, written without an exponent.
+priv fn fc_position(def:FolioDef)->str {
+    let n=std.num.clamp(fp_whole(def.expr) ?? def.low,def.low,def.high)
+    if n==def.high && def.high>def.low { return "1" }
+    if n==def.low { return "0" }
+    let part=(n-def.low)*10000/(def.high-def.low)
+    let digits="${10000+part}"
+    "0.${digits[1..]}"
+}
+
+priv fn fc_control(mut st:FcState,doc:Document,env:u64,at:FcLine,attrs:FcAttrs,mut node:FolioNode,mut style:Vec<FcAttr>) {
+    let key=if at.kind=="button" { "set" } else { "bind" }
+    let target=""
+    let value=""
+    for a in attrs.items {
+        if a.key==key {
+            let (text,good)=fc_text(mut st,doc,env,fp_unquote(a.value),at.line)
+            if !good { return }
+            target=text
+        }
+        if a.key=="value" { value=fc_unwrap(a.value) }
+    }
+    if target.is_empty() { fc_note(mut st,at.line,"A ${at.kind} needs $key=name"); return }
+    let .Some(k)=st.scope.names.lookup(target) else { fc_note(mut st,at.line,"There’s no ::let named $target to change"); return }
+    let def=st.scope.defs[k].clone()
+    let line=st.scope.lines[def.line-1].clone()
+    let label=node.text.clone()
+    let action=FolioAction {
+        row:0,label:label.clone(),kind:"replace",block:st.index,line:def.line,before:line.clone(),
+        detail:if def.prompt.is_empty() { if label.is_empty() { def.name.clone() } else { label } } else { fp_prompt(def) },
+    }
+    let raw=""
+    if at.kind=="input" || at.kind=="slider" {
+        if at.kind=="slider" {
+            if def.kind!=4 { fc_note(mut st,at.line,"A slider needs a range, such as ::let $target = 5 from 1..10"); return }
+            fc_put(mut style,"value",fc_position(def))
+        } else {
+            if def.kind!=5 && fc_holds(def)==0 { fc_note(mut st,at.line,"$target is a calculation, so a control can’t change it"); return }
+            let current=if def.kind==5 { "" } else { fp_clean(fp_unquote(def.expr)) }
+            if !current.is_empty() { node.text=current }
+        }
+        action.kind="input"
+        node.action=.Some(move action)
+        return
+    }
+    if at.kind=="toggle" {
+        if def.expr!="true" && def.expr!="false" { fc_note(mut st,at.line,"A toggle needs a true or false value"); return }
+        fc_put(mut style,"value",if def.expr=="true" { "1" } else { "0" })
+        raw=if def.expr=="true" { "false" } else { "true" }
+    } else {
+        if value.is_empty() { fc_note(mut st,at.line,"A button needs value=, such as value=10"); return }
+        let v=fc_eval(mut st,doc,env,value)
+        if v.kind=="missing" { return }
+        if !fp_scalar(v) { fc_note(mut st,at.line,if v.kind=="error" { "$value: ${v.text}" } else { "A button can only set one value" }); return }
+        raw=fc_raw(v)
+        // A stepper at the end of its range is simply inactive.
+        if def.kind==4 && fp_whole(raw) is .Some(n) && (n<def.low || n>def.high) { return }
+    }
+    let (after,bad)=fc_set(line,def,raw)
+    if !bad.is_empty() { fc_note(mut st,at.line,bad); return }
+    if after==line { if at.kind=="button" { fc_put(mut style,"value","1") }; return }
+    action.after=after
+    node.action=.Some(move action)
+}
+
+// ---- Tree ----
+
+priv fn fc_holder(kind:str)->bool { kind=="stack" || kind=="row" || kind=="grid" || kind=="card" || fg_holder(kind) }
+
+priv fn fc_leaf(kind:str)->bool {
+    match kind {
+        "text" | "title" | "caption" | "metric" | "button" | "toggle" | "input" | "slider" | "progress" | "divider" | "spacer" | "badge" => true,
+        _ => fg_leaf(kind),
+    }
+}
+
+priv fn fc_add(mut st:FcState,move node:FolioNode,line:u64) {
+    if st.nodes.len()>=FOLIO_UI_MAX_NODES { fc_stop(mut st,line,"This interface has more than $FOLIO_UI_MAX_NODES elements"); return }
+    st.bytes+=node.text.len()+node.style.len()
+    if st.bytes>FOLIO_UI_MAX_BYTES { fc_stop(mut st,line,"This interface has too much text"); return }
+    if st.module==0 { node.source_line=line }
+    st.nodes.push(move node)
+}
+
+priv fn fc_element(mut st:FcState,doc:Document,part:u64,from:u64,to:u64,env:u64,parent:u64,depth:u64) {
+    let at=st.parts[part].body[from].clone()
+    let attrs=fc_attrs(at.rest,false)
+    if !attrs.error.is_empty() { fc_note(mut st,at.line,attrs.error) }
+    let control=at.kind=="button" || at.kind=="toggle" || at.kind=="input" || at.kind=="slider"
+    let scrub=""
+    let axis=""
+    let items:Vec<FcAttr>=[]
+    for a in attrs.items {
+        if at.kind=="dot" && (a.key=="dragx" || a.key=="dragy") {
+            if !axis.is_empty() { fc_note(mut st,at.line,"Bind one axis per dot"); continue }
+            axis=if a.key=="dragx" { "x" } else { "y" }
+            scrub=fc_unwrap(a.value)
+            if scrub.is_empty() { fc_note(mut st,at.line,"Name a ranged value after ${a.key}=") }
+            continue
+        }
+        if a.key=="scrub" && (at.kind=="canvas" || at.kind=="plot" || at.kind=="progress" || at.kind=="metric") {
+            scrub=fc_unwrap(a.value)
+            if scrub.is_empty() { fc_note(mut st,at.line,"Name a ranged value after scrub=") }
+            continue
+        }
+        let own=control && (a.key=="value" || a.key==(if at.kind=="button" { "set" } else { "bind" }))
+        if a.key=="value" && !control && at.kind!="progress" { fc_note(mut st,at.line,"Only controls and progress take a value"); continue }
+        if !own { items.push(a.clone()) }
+    }
+    let style=fc_style(mut st,doc,env,items,at.line)
+    let (text,_)=fc_text(mut st,doc,env,attrs.label,at.line)
+    let node=FolioNode { parent:parent,kind:at.kind.clone(),text:text }
+    if !axis.is_empty() {
+        if parent>=st.nodes.len() || (st.nodes[parent].kind!="plot" && st.nodes[parent].kind!="canvas") {
+            fc_note(mut st,at.line,"Put a draggable dot directly inside a plot or canvas")
+            scrub=""
+        }
+        for prop in style {
+            if prop.key==axis || prop.key=="along" {
+                fc_note(mut st,at.line,"drag$axis supplies the $axis coordinate. Remove ${prop.key}=")
+                scrub=""
+            }
+        }
+    }
+    if !scrub.is_empty() {
+        if st.scope.names.lookup(scrub) is .Some(k) && st.scope.defs[k].kind==4 && st.module==0 {
+            let def=st.scope.defs[k]
+            if !axis.is_empty() {
+                fc_put(mut style,axis,def.expr)
+                fc_put(mut style,"drag",axis)
+            }
+            node.action=.Some(FolioAction {row:0,kind:"input",line:def.line,block:st.index,label:scrub.clone(),before:st.scope.lines[def.line-1].clone(),detail:fp_prompt(def)})
+        } else { fc_note(mut st,at.line,"Bind a ranged value on this page, such as ::let time = 5 from 0..10") }
+    }
+    if control { fc_control(mut st,doc,env,at,attrs,mut node,mut style) }
+    node.style=fc_style_text(style)
+    if st.stopped { return }
+    if parent<st.nodes.len() {
+        let bad=fg_misplaced(at.kind,st.nodes[parent].kind)
+        if !bad.is_empty() { fc_note(mut st,at.line,bad) }
+    }
+    let id=st.nodes.len()
+    fc_add(mut st,move node,at.line)
+    if to<=from+1 { return }
+    if !fc_holder(at.kind) { fc_note(mut st,st.parts[part].body[from+1].line,"A ${at.kind} can’t contain other elements"); return }
+    fc_run(mut st,doc,part,from+1,to,env,id,depth+1)
+}
+
+priv fn fc_child_env(st:FcState,env:u64)->FcEnv {
+    if env==std.u64.MAX { return FcEnv {} }
+    let e=st.envs[env]
+    FcEnv { parent:env,slot_part:e.slot_part,slot_from:e.slot_from,slot_to:e.slot_to,slot_env:e.slot_env }
+}
+
+priv fn fc_use(mut st:FcState,doc:Document,part:u64,from:u64,to:u64,env:u64,parent:u64,depth:u64) {
+    let at=st.parts[part].body[from].clone()
+    let end=fl_name_end(at.rest)
+    let name=at.rest[0..end].clone()
+    if name.is_empty() { fc_note(mut st,at.line,"Name a component to use"); return }
+    let .Some(target)=fl_find(st,name,false) else { fc_note(mut st,at.line,fl_missing(st,name,false)); return }
+    let attrs=fc_attrs(at.rest[end..],false)
+    if !attrs.error.is_empty() { fc_note(mut st,at.line,attrs.error) }
+    let params=st.parts[target].params.clone()
+    let inner=FcEnv { slot_part:part,slot_from:from+1,slot_to:to,slot_env:env }
+    for a in attrs.items {
+        // Without a parameter list a component accepts any argument.
+        let known=params.is_empty()
+        for p in params { if p.name==a.key { known=true } }
+        if !known { fc_note(mut st,at.line,"$name has no ${a.key}"); continue }
+        inner.locals.push(fc_bind(mut st,doc,env,a.key,fc_unwrap(a.value),at.line))
+    }
+    for p in params {
+        let given=false
+        for a in attrs.items { if a.key==p.name { given=true } }
+        if given { continue }
+        if p.value.is_empty() {
+            fc_note(mut st,at.line,"$name needs ${p.name}")
+            inner.locals.push(FcLocal { name:p.name.clone(),expr:"?",value:FolioValue { kind:"missing" } })
+        } else {
+            let line=st.parts[target].line
+            let caller=st.module
+            st.module=st.parts[target].module
+            inner.locals.push(fc_bind(mut st,doc,std.u64.MAX,p.name,fc_unwrap(p.value),line))
+            st.module=caller
+        }
+    }
+    let id=st.envs.len()
+    st.envs.push(move inner)
+    let count=st.parts[target].body.len()
+    fc_run(mut st,doc,target,0,count,id,parent,depth+1)
+    st.envs.truncate(id)
+}
+
+/// Offset of the `..` in a counting range, outside quotes and brackets.
+priv fn fc_dots(expr:str)->Option<u64> {
+    let depth=0u64
+    let i=0u64
+    while i<expr.len() {
+        let b=expr.byte(i)
+        if b=='"' {
+            let end=fp_string(expr,i)
+            if end==i { return .None }
+            i=end
+            continue
+        }
+        if b=='(' || b=='[' { depth+=1 }
+        if (b==')' || b==']') && depth>0 { depth-=1 }
+        if depth==0 && expr[i..].starts_with("..") { return .Some(i) }
+        i+=linked_utf8_step(expr,i)
+    }
+    .None
+}
+
+/// Values a loop visits, named and closed.
+priv fn fc_items(mut st:FcState,doc:Document,env:u64,name:str,expr:str,line:u64)->Option<Vec<FcLocal>> {
+    let out:Vec<FcLocal>=[]
+    let count=0u64
+    if fc_dots(expr) is .Some(dots) {
+        let a=fc_eval(mut st,doc,env,expr[0..dots])
+        let b=fc_eval(mut st,doc,env,expr[dots+2..])
+        if a.kind=="missing" || b.kind=="missing" { return .None }
+        let low=if a.kind=="number" { fp_whole(a.text) } else { Option<i64>.None }
+        let high=if b.kind=="number" { fp_whole(b.text) } else { Option<i64>.None }
+        let .Some(lo)=low else { fc_note(mut st,line,"A range needs whole numbers, such as 1..5"); return .None }
+        let .Some(hi)=high else { fc_note(mut st,line,"A range needs whole numbers, such as 1..5"); return .None }
+        if hi>=lo { count=(hi-lo+1).to_u64() }
+        for i in 0..std.num.min(count,FOLIO_UI_MAX_ROWS) {
+            let n=lo+i.to_i64()
+            out.push(FcLocal { name:name.clone(),expr:"($n)",value:FolioValue { kind:"number",text:"$n" } })
+        }
+    } else {
+        let v=fc_eval(mut st,doc,env,expr)
+        if v.kind=="missing" { return .None }
+        if v.kind!="rows" && v.kind!="column" {
+            fc_note(mut st,line,if v.kind=="error" { "$expr: ${v.text}" } else { "A loop needs rows, a column or a range such as 1..5" })
+            return .None
+        }
+        count=v.keys.len()
+        let closed=fc_resolve(mut st,env,expr)
+        // A column holds one type, so its first value names it for the rest.
+        let kind=if v.kind=="column" && count>0 { fc_eval(mut st,doc,env,"first($expr)").kind.clone() } else { "row" }
+        for i in 0..std.num.min(count,FOLIO_UI_MAX_ROWS) {
+            if v.kind=="rows" {
+                out.push(FcLocal { name:name.clone(),expr:"row($closed, ${v.keys[i]})",value:FolioValue { kind:"row" } })
+            } else {
+                let cell=FolioValue { kind:kind.clone(),text:v.values[i].clone() }
+                out.push(FcLocal { name:name.clone(),expr:"(${fc_raw(cell)})",value:move cell })
+            }
+        }
+    }
+    if count>FOLIO_UI_MAX_ROWS { fc_note(mut st,line,"Only the first $FOLIO_UI_MAX_ROWS of $count items are shown") }
+    .Some(move out)
+}
+
+/// Repeat the nested lines. Returns true when `else` should not run.
+priv fn fc_for(mut st:FcState,doc:Document,part:u64,from:u64,to:u64,env:u64,parent:u64,depth:u64)->bool {
+    let at=st.parts[part].body[from].clone()
+    let rest=at.rest.clone()
+    let end=fp_name(rest,0)
+    let name=rest[0..end].clone()
+    let i=fp_skip(rest,end)
+    let place=""
+    if i<rest.len() && rest.byte(i)==',' {
+        let start=fp_skip(rest,i+1)
+        end=fp_name(rest,start)
+        place=rest[start..end].clone()
+        i=fp_skip(rest,end)
+        if place.is_empty() { name="" }
+    }
+    let stop=fp_name(rest,i)
+    if name.is_empty() || name==place || stop==i || rest[i..stop]!="in" || fp_skip(rest,stop)>=rest.len() {
+        fc_note(mut st,at.line,"Write a loop as for item in @block")
+        return true
+    }
+    let items=fc_items(mut st,doc,env,name,rest[stop..].trim(),at.line) ?? return true
+    let count=items.len()
+    let n=0u64
+    for item in move items {
+        if st.stopped { break }
+        n+=1
+        let inner=fc_child_env(st,env)
+        inner.locals.push(move item)
+        if !place.is_empty() { inner.locals.push(FcLocal { name:place.clone(),expr:"($n)",value:FolioValue { kind:"number",text:"$n" } }) }
+        let id=st.envs.len()
+        st.envs.push(move inner)
+        fc_run(mut st,doc,part,from+1,to,id,parent,depth+1)
+        st.envs.truncate(id)
+    }
+    count>0
+}
+
+/// Compile sibling lines `from..to` of one part under `parent`.
+priv fn fc_run(mut st:FcState,doc:Document,part:u64,from:u64,to:u64,env:u64,parent:u64,depth:u64) {
+    if from>=to || st.stopped { return }
+    st.module=st.parts[part].module
+    if depth>FOLIO_UI_MAX_DEPTH {
+        fc_note(mut st,st.parts[part].body[from].line,"This is nested too deeply. Check for a component that uses itself")
+        return
+    }
+    let level=st.parts[part].body[from].level
+    // Set after `when` and `for`: whether an `else` beside them should run.
+    let otherwise=Option<bool>.None
+    let i=from
+    while i<to && !st.stopped {
+        // Slots move between the page and its libraries.
+        st.module=st.parts[part].module
+        if st.module==0 { st.site=st.parts[part].body[i].line }
+        st.steps+=1
+        if st.steps>FOLIO_UI_MAX_STEPS { fc_stop(mut st,st.parts[part].body[i].line,"This interface repeats too many lines"); return }
+        let end=i+1
+        while end<to && st.parts[part].body[end].level>level { end+=1 }
+        let at=st.parts[part].body[i].clone()
+        let before=otherwise
+        otherwise=.None
+        match at.kind {
+            "when" => {
+                let v=fc_eval(mut st,doc,env,fc_unwrap(at.rest))
+                if v.kind=="bool" {
+                    otherwise=.Some(v.text!="true")
+                    if v.text=="true" { fc_run(mut st,doc,part,i+1,end,env,parent,depth+1) }
+                } else {
+                    otherwise=.Some(false)
+                    if v.kind!="missing" { fc_note(mut st,at.line,if v.kind=="error" { "${at.rest}: ${v.text}" } else { "when needs a true or false test" }) }
+                }
+            },
+            "for" => { otherwise=.Some(!fc_for(mut st,doc,part,i,end,env,parent,depth)) },
+            "else" => {
+                if before is .Some(go) { if go { fc_run(mut st,doc,part,i+1,end,env,parent,depth+1) } }
+                else { fc_note(mut st,at.line,"Put else straight after when or for") }
+            },
+            "use" => fc_use(mut st,doc,part,i,end,env,parent,depth),
+            "slot" => {
+                if env!=std.u64.MAX && st.envs[env].slot_part!=std.u64.MAX {
+                    let e=fc_child_env(st,env)
+                    if e.slot_from<e.slot_to {
+                        let site=st.site
+                        fc_run(mut st,doc,e.slot_part,e.slot_from,e.slot_to,e.slot_env,parent,depth+1)
+                        st.site=site
+                    }
+                    // Nested lines are the fallback for an empty slot.
+                    else { fc_run(mut st,doc,part,i+1,end,env,parent,depth+1) }
+                } else { fc_note(mut st,at.line,"slot only works inside a component") }
+            },
+            _ => {
+                if fc_holder(at.kind) || fc_leaf(at.kind) { fc_element(mut st,doc,part,i,end,env,parent,depth) }
+                else { fc_note(mut st,at.line,"There’s no element named ${at.kind}") }
+            },
+        }
+        i=end
+    }
+}
+
+/// Compile the `::ui` region opened at one-based `line`. `bindings` are the
+/// page's names. Rows are left at zero for the page to place.
+priv fn folio_component(doc:Document,index:u64,bindings:Vec<FolioBinding>,line:u64)->FolioComponent {
+    if index>=doc.blocks.len() { return FolioComponent { diagnostics:["This block no longer exists"] } }
+    if doc.blocks[index].text.len()>FOLIO_MAX_SOURCE { return FolioComponent { diagnostics:["The source is larger than 512 KiB."] } }
+    fc_compile(doc,fp_scope(doc,index),bindings,line)
+}
+
+priv fn fc_compile(doc:Document,scope:FolioScope,bindings:Vec<FolioBinding>,line:u64)->FolioComponent {
+    let index=scope.index
+    let st=FcState { index:index,scope:scope.clone(),bindings:bindings.clone(),fe:FeState { index:index },cache:Map.new<str,FolioValue>() }
+    if line==0 || line>st.scope.lines.len() || fp_word(st.scope.lines[line-1])!="ui" {
+        return FolioComponent { diagnostics:["Line $line: Expected ::ui"] }
+    }
+    let lines=st.scope.lines.clone()
+    let body=fc_body(mut st,lines,line)
+    st.parts.push(FcPart { name:"",body:move body,line:line })
+    fc_collect(mut st,doc)
+    let attrs=fc_attrs(lines[line-1][4..].trim(),false)
+    if !attrs.error.is_empty() { fc_note(mut st,line,attrs.error) }
+    let style=fc_style(mut st,doc,std.u64.MAX,attrs.items,line)
+    fc_add(mut st,FolioNode { kind:"stack",style:fc_style_text(style) },line)
+    let count=st.parts[0].body.len()
+    fc_run(mut st,doc,0,0,count,std.u64.MAX,0,1)
+    FolioComponent { nodes:move st.nodes,diagnostics:move st.notes }
+}

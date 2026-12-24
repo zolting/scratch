@@ -1,0 +1,466 @@
+namespace scratch
+
+// Mermaid gantt, timeline and journey as native scenes. Every authored string
+// ends up in a label's text; styles only ever hold numbers and fixed words.
+const FMC_MAX_ROWS:u64 = 240
+const FMC_INK:f64 = 13.0
+const FMC_LINE:f64 = 17.0
+
+priv struct FmcRow { n:u64 = 0, text:str = "" }
+/// One front matter value with its dotted path, such as config.gantt.topAxis.
+priv struct FmcSetting { path:str = "", value:str = "" }
+priv struct FmcEvent { lines:Vec<str> = [] }
+priv struct FmcPeriod { name:str = "", section:str = "", events:Vec<str> = [] }
+priv struct FmcStep { name:str = "", section:str = "", score:u64 = 0, who:str = "" }
+
+priv fn fm_timechart(source:str)->FmResult {
+    let rows=fmc_rows(fmc_blank(source))
+    let settings=fmc_settings(source)
+    if rows.is_empty() { return fm_fail("Expected gantt, timeline or journey") }
+    if rows.len()>FMC_MAX_ROWS*2 { return fm_fail("Diagram too complex. Split it into smaller diagrams.") }
+    let head=rows[0].text.clone()
+    let cut=0u64
+    while cut<head.len() && head.byte(cut)>32 { cut+=1 }
+    let kind=std.text.lower(head[0..cut])
+    let rest=head[cut..head.len()].trim()
+    let result=match kind {
+        "gantt" => if rest.is_empty() { fmc_gantt(rows,settings) } else { fmc_bad(rows[0],"put each statement on its own line") },
+        "journey" => if rest.is_empty() { fmc_journey(rows) } else { fmc_bad(rows[0],"put each statement on its own line") },
+        "timeline" => {
+            let way=std.text.lower(rest)
+            if way.is_empty() || way=="lr" || way=="td" || way=="tb" { fmc_timeline(rows,way=="td" || way=="tb") }
+            else { fmc_bad(rows[0],"timeline direction must be LR or TD") }
+        }
+        _ => fm_fail("Expected gantt, timeline or journey"),
+    }
+    if result.error.is_empty() && !result.ui.diagnostics.is_empty() { return fm_fail(result.ui.diagnostics[0]) }
+    if result.error.is_empty() && result.title.is_empty() { result.title=fmc_text(fmc_setting(settings,"title")) }
+    result
+}
+
+// ---- Reading ----
+
+/// Front matter as paths and plain values. This reads the block mappings that
+/// Mermaid settings use; what it can't read is skipped, since none of it is
+/// needed to draw. Long quoted text is passed over up to its closing quote.
+priv fn fmc_settings(source:str)->Vec<FmcSetting> {
+    let out:Vec<FmcSetting>=[]
+    fmc_front(source,mut out)
+    // A directive says the same as config and is the last word.
+    let at=0u64
+    while true {
+        let from=source.find_from("%%{",at) ?? break
+        let end=source.find_from("}%%",from) ?? break
+        let text=source[from+3..end].clone().replace("\r"," ").replace("\n"," ").trim().clone()
+        let colon=text.find(":") ?? 0
+        let word=text[0..colon].trim().clone()
+        if word=="init" || word=="initialize" {
+            let body=text[std.num.min(colon+1,text.len())..text.len()].clone()
+            if cv_yaml_parse_inline(body,0) is .Some(v) { fmc_flatten(v,"config",mut out) }
+        }
+        at=end+3
+    }
+    out
+}
+/// The source without its directives, with every line where it was.
+priv fn fmc_blank(source:str)->str {
+    let out=""
+    let at=0u64
+    while true {
+        let from=source.find_from("%%{",at) ?? break
+        let end=source.find_from("}%%",from) ?? break
+        out.push(source[at..from])
+        for _ in 1..source[from..end].clone().split("\n").len() { out.push("\n") }
+        at=end+3
+    }
+    out.push(source[at..source.len()])
+    out
+}
+priv fn fmc_front(source:str,mut out:Vec<FmcSetting>) {
+    let path:Vec<(u64,str)>=[]
+    let open=false
+    let quote=0u8
+    for raw in source.replace("\r","").split("\n") {
+        let line=raw.replace("\t","  ")
+        let bare=line.trim()
+        if !open { if bare.is_empty() { continue }; if bare!="---" { break }; open=true; continue }
+        if bare=="---" || out.len()>=400 { break }
+        if quote!=0 { if !bare.is_empty() && bare.byte(bare.len()-1)==quote { quote=0 }; continue }
+        if bare.is_empty() || bare.starts_with("#") { continue }
+        let indent=0u64
+        while line.byte(indent)==32 { indent+=1 }
+        while !path.is_empty() && path[path.len()-1].0>=indent { path.truncate(path.len()-1) }
+        let colon=bare.find(":") ?? continue
+        if colon+1<bare.len() && bare.byte(colon+1)!=32 { continue }
+        let key=fmc_unquote(bare[0..colon])
+        if !path.is_empty() { key="${path[path.len()-1].1}.$key" }
+        let value=bare[colon+1..bare.len()].trim()
+        if value.is_empty() || value.starts_with("#") { path.push((indent,key)); continue }
+        let first=value.byte(0)
+        if first==34 || first==39 {
+            let end=1u64
+            while end<value.len() && value.byte(end)!=first { end+=1 }
+            if end==value.len() { quote=first; continue }
+            value=value[0..end+1].clone()
+        } else { value=value[0..value.find(" #") ?? value.len()].trim() }
+        if first=='{' {
+            if cv_yaml_parse_inline(value,0) is .Some(v) { fmc_flatten(v,key,mut out) }
+            continue
+        }
+        out.push(FmcSetting {path:key,value:fmc_unquote(value)})
+    }
+}
+priv fn fmc_flatten(v:CvJson,path:str,mut out:Vec<FmcSetting>) {
+    match v {
+        .Obj(members) => { for m in members { fmc_flatten(m.value,"$path.${m.key}",mut out) } }
+        .Str(text) => { out.push(FmcSetting {path:path.clone(),value:text.clone()}) }
+        .Bool(on) => { out.push(FmcSetting {path:path.clone(),value:if on { "true" } else { "false" }}) }
+        _ => {}
+    }
+}
+priv fn fmc_unquote(raw:str)->str {
+    let t=raw.trim()
+    if t.len()>=2 && (t.byte(0)==34 || t.byte(0)==39) && t.byte(t.len()-1)==t.byte(0) { t[1..t.len()-1].clone() } else { t }
+}
+priv fn fmc_setting(settings:Vec<FmcSetting>,path:str)->str {
+    let out=""
+    for s in settings { if s.path==path { out=s.value.clone() } }
+    out
+}
+
+/// Meaningful lines with their numbers. Front matter, comments and
+/// accessibility text go.
+priv fn fmc_rows(source:str)->Vec<FmcRow> {
+    let out:Vec<FmcRow>=[]
+    let n=0u64
+    let block=false
+    let front=false
+    let first=true
+    for raw in source.split("\n") {
+        n+=1
+        let line=raw.replace("\t"," ").replace("\r","").trim()
+        if front { if line=="---" { front=false }; continue }
+        if first && !line.is_empty() { first=false; if line=="---" { front=true; continue } }
+        if block { if line.contains("}") { block=false }; continue }
+        if line.is_empty() || line.starts_with("%%") || line=="\u{feff}" { continue }
+        let lower=std.text.lower(line)
+        if lower.starts_with("acctitle:") || lower.starts_with("accdescr:") || lower.starts_with("acctitle :") || lower.starts_with("accdescr :") { continue }
+        if lower.starts_with("accdescr {") || lower.starts_with("accdescr{") { block=!line.contains("}"); continue }
+        out.push(FmcRow {n,text:line})
+    }
+    out
+}
+
+priv fn fmc_bad(row:FmcRow,why:str)->FmResult { fm_fail("Line ${row.n}: $why") }
+
+/// The words after a leading keyword, or nothing when the line has another one.
+priv fn fmc_after(line:str,word:str)->Option<str> {
+    let n=word.len()
+    if line.len()<n || !line.is_char_boundary(n) || std.text.lower(line[0..n])!=word { return .None }
+    if line.len()==n { return .Some("") }
+    if line.byte(n)!=32 { return .None }
+    .Some(line[n..line.len()].trim())
+}
+
+/// Readable text: Mermaid entity codes decoded, controls dropped.
+priv fn fmc_text(raw:str)->str {
+    let s=raw.trim()
+    if !s.contains("#") { return s }
+    let out=""
+    let at=0u64
+    while at<s.len() {
+        let hash=s.find_from("#",at) ?? s.len()
+        out="$out${s[at..hash]}"
+        if hash==s.len() { break }
+        let end=s.find_from(";",hash) ?? s.len()
+        let code:u32=0
+        if end<s.len() && end-hash<=8 {
+            let name=s[hash+1..end].clone()
+            code=match name {
+                "quot" => 34, "amp" => 38, "lt" => 60, "gt" => 62, "apos" => 39, "nbsp" => 32, "colon" => 58, "comma" => 44,
+                _ => fmc_scalar(name),
+            }
+        }
+        if code>=32 { std.text.push_scalar(mut out,code); at=end+1 } else { out="$out#"; at=hash+1 }
+    }
+    out
+}
+priv fn fmc_scalar(name:str)->u32 {
+    let n=std.num.parse_u64(name) ?? 0
+    if n<32 || n>=127 && n<160 || n>=0xD800 && n<0xE000 || n>0x10FFFF { 0 } else { n.to_u32() }
+}
+
+/// Mermaid's event separator is a colon and a space, so times and links survive.
+priv fn fmc_split_events(line:str)->Vec<str> {
+    let out:Vec<str>=[]
+    let from=0u64
+    for i in 0..line.len() {
+        if line.byte(i)==58 && (i+1==line.len() || line.byte(i+1)==32) { out.push(line[from..i].trim()); from=i+1 }
+    }
+    out.push(line[from..line.len()].trim())
+    out
+}
+
+// ---- Measuring ----
+
+/// Capitals run wider than the shared estimate, which would let titles collide.
+priv fn fmc_char(c:u32,size:f64)->f64 {
+    if c==77 || c==87 || c==64 { size*0.95 } else if c>=65 && c<=90 { size*0.7 } else { canvas_scalar_width(c,size) }
+}
+priv fn fmc_width(text:str,size:f64)->f64 {
+    let w=canvas_text_width(text,size)
+    for c in text.chars() { if c>=64 && c<=90 { w+=fmc_char(c,size)-canvas_scalar_width(c,size) } }
+    w
+}
+
+/// Wrap at spaces, or inside a word that is wider than the column.
+priv fn fmc_wrap(raw:str,size:f64,room:f64)->Vec<str> {
+    let out:Vec<str>=[]
+    let plain=raw.replace("<br/>","\n").replace("<br />","\n").replace("<br>","\n").replace("<BR/>","\n").replace("<BR>","\n").replace("\\n","\n")
+    for part in plain.split("\n") {
+        let line=""
+        let used=0.0
+        for word in fmc_text(part).split(" ") {
+            if word.is_empty() { continue }
+            let w=fmc_width(word,size)
+            let space=if line.is_empty() { 0.0 } else { size*0.34 }
+            if used+space+w<=room { line=if line.is_empty() { word.clone() } else { "$line $word" }; used+=space+w; continue }
+            if !line.is_empty() { out.push(std.mem.take(mut line)); used=0.0 }
+            for c in word.chars() {
+                let cw=fmc_char(c,size)
+                if used+cw>room && !line.is_empty() { out.push(std.mem.take(mut line)); used=0.0 }
+                std.text.push_scalar(mut line,c)
+                used+=cw
+            }
+        }
+        if !line.is_empty() { out.push(line) }
+    }
+    out
+}
+priv fn fmc_widest(lines:Vec<str>,size:f64)->f64 {
+    let w=0.0
+    for l in lines { w=std.num.max(w,fmc_width(l,size)) }
+    w
+}
+priv fn fmc_r(v:f64)->f64 { (v*10.0+0.5).floor()/10.0 }
+
+/// Lines of text around a middle height.
+priv fn fmc_lines(mut ui:FolioComponent,x:f64,mid:f64,lines:Vec<str>,style:str) {
+    let y=mid-(lines.len().to_f64()-1.0)*FMC_LINE*0.5
+    for l in lines { fm_label(mut ui,fmc_r(x),fmc_r(y),l,style); y+=FMC_LINE }
+}
+/// A section heading over a hairline. Returns the height it used.
+priv fn fmc_heading(mut ui:FolioComponent,y:f64,w:f64,text:str)->f64 {
+    let lines=fmc_wrap(text,FMC_INK,w-24.0)
+    if lines.is_empty() { return 0.0 }
+    let h=lines.len().to_f64()*FMC_LINE
+    fmc_lines(mut ui,12.0,y+14.0+h*0.5,lines,"anchor=left size=13 weight=semibold color=text")
+    fm_line(mut ui,12.0,fmc_r(y+h+19.0),w-12.0,fmc_r(y+h+19.0),"stroke=muted/30 thick=1")
+    h+26.0
+}
+
+// ---- Timeline ----
+
+priv fn fmc_timeline(rows:Vec<FmcRow>,down:bool)->FmResult {
+    let title=""
+    let section=""
+    let list:Vec<FmcPeriod>=[]
+    for i in 1..rows.len() {
+        let line=rows[i].text.clone()
+        if fmc_after(line,"title") is .Some(v) { title=fmc_text(v); continue }
+        if fmc_after(line,"section") is .Some(v) {
+            if v.is_empty() { return fmc_bad(rows[i],"section needs a name") }
+            section=v
+            continue
+        }
+        let parts=fmc_split_events(line)
+        if parts[0].is_empty() {
+            if list.is_empty() { return fmc_bad(rows[i],"an event needs a time period before it") }
+        } else { list.push(FmcPeriod {name:parts[0].clone(),section:section.clone()}) }
+        let last=list.len()-1
+        for k in 1..parts.len() {
+            if parts[k].is_empty() { return fmc_bad(rows[i],"an event is empty") }
+            list[last].events.push(parts[k].clone())
+        }
+    }
+    if list.is_empty() { return fm_fail("Add a time period, for example 2024 : First release") }
+    // Past five columns the words get too narrow to read, so time runs down.
+    let ui=if down || list.len()>5 { fmc_timeline_down(list) } else { fmc_timeline_across(list) }
+    FmResult {ui,title}
+}
+
+priv fn fmc_event(mut ui:FolioComponent,x:f64,y:f64,w:f64,text:str)->f64 {
+    let lines=fmc_wrap(text,FMC_INK,w-24.0)
+    let h=std.num.max(1.0,lines.len().to_f64())*FMC_LINE+16.0
+    fm_rect(mut ui,fmc_r(x),fmc_r(y),fmc_r(w),h,"radius=7 fill=surface stroke=muted/25 thick=1")
+    fmc_lines(mut ui,x+12.0,y+h*0.5,lines,"anchor=left size=13 weight=regular color=text")
+    h
+}
+
+priv fn fmc_timeline_across(list:Vec<FmcPeriod>)->FolioComponent {
+    let n=list.len().to_f64()
+    let w=std.num.max(520.0,n*152.0)
+    let col=w/n
+    let ui=fm_canvas(w,100.0)
+    let top=0.0
+    // Section names span the periods they hold.
+    let spans:Vec<(u64,u64,Vec<str>)>=[]
+    let from=0u64
+    for i in 1..list.len()+1 {
+        if i<list.len() && list[i].section==list[from].section { continue }
+        let lines=fmc_wrap(list[from].section,FMC_INK,(i-from).to_f64()*col-24.0)
+        top=std.num.max(top,lines.len().to_f64()*FMC_LINE)
+        spans.push((from,i,lines))
+        from=i
+    }
+    if top>0.0 {
+        for s in spans {
+            if s.2.is_empty() { continue }
+            let x=s.0.to_f64()*col+8.0
+            let sw=(s.1-s.0).to_f64()*col-16.0
+            fm_rect(mut ui,fmc_r(x),8.0,fmc_r(sw),top+12.0,"radius=7 fill=accent/12")
+            fmc_lines(mut ui,x+sw*0.5,14.0+top*0.5,s.2,"size=13 weight=semibold color=text")
+        }
+        top+=24.0
+    }
+    let names:Vec<Vec<str>>=[]
+    let tall=0.0
+    for p in list {
+        let lines=fmc_wrap(p.name,14.0,col-24.0)
+        tall=std.num.max(tall,lines.len().to_f64()*FMC_LINE)
+        names.push(lines)
+    }
+    let rail=top+tall+26.0
+    fm_line(mut ui,12.0,rail,w-12.0,rail,"stroke=muted/50 thick=2 cap=round")
+    let bottom=rail+20.0
+    for i in 0..list.len() {
+        let mid=(i.to_f64()+0.5)*col
+        fmc_lines(mut ui,mid,rail-14.0-tall*0.5,names[i],"size=14 weight=semibold color=text")
+        fm_draw(mut ui,"circle","x=${fmc_r(mid)} y=$rail r=6 fill=accent stroke=paper thick=2","")
+        let y=rail+22.0
+        for e in list[i].events { y+=fmc_event(mut ui,mid-col*0.5+8.0,y,col-16.0,e)+8.0 }
+        bottom=std.num.max(bottom,y)
+    }
+    fmc_fit(mut ui,w,bottom+4.0)
+    ui
+}
+
+priv fn fmc_timeline_down(list:Vec<FmcPeriod>)->FolioComponent {
+    let w=620.0
+    let left=60.0
+    for p in list { left=std.num.max(left,fmc_widest(fmc_wrap(p.name,14.0,150.0),14.0)) }
+    let rail=left+34.0
+    let ui=fm_canvas(w,100.0)
+    let y:f64=4.0
+    let section=""
+    let first:f64= -1.0
+    let last:f64=0.0
+    let held=0u64
+    for p in list {
+        if p.section!=section {
+            // The rail stops at a heading instead of striking through it.
+            if first>=0.0 && last>first { fmc_rail(mut ui,held,rail,first,last) }
+            first= -1.0
+            section=p.section.clone()
+            y+=fmc_heading(mut ui,y,w,section)
+        }
+        let names=fmc_wrap(p.name,14.0,150.0)
+        let dot=y+20.0
+        if first<0.0 { first=dot; held=ui.nodes.len(); fm_line(mut ui,rail,dot,rail,dot,"stroke=none") }
+        last=dot
+        let name_y=dot+(names.len().to_f64()-1.0)*FMC_LINE*0.5
+        fmc_lines(mut ui,left+14.0,name_y,names,"anchor=right size=14 weight=semibold color=text")
+        fm_draw(mut ui,"circle","x=${fmc_r(rail)} y=${fmc_r(dot)} r=6 fill=accent stroke=paper thick=2","")
+        let at=y+3.0
+        for e in p.events { at+=fmc_event(mut ui,rail+22.0,at,w-rail-34.0,e)+7.0 }
+        y=std.num.max(at,y+names.len().to_f64()*FMC_LINE+14.0)+7.0
+    }
+    if first>=0.0 && last>first { fmc_rail(mut ui,held,rail,first,last) }
+    fmc_fit(mut ui,w,y+2.0)
+    ui
+}
+/// One line per section, held at its first dot so that dots paint over it.
+priv fn fmc_rail(mut ui:FolioComponent,at:u64,x:f64,a:f64,b:f64) {
+    if at<ui.nodes.len() { ui.nodes[at].style="x1=${fmc_r(x)} y1=${fmc_r(a)} x2=${fmc_r(x)} y2=${fmc_r(b)} stroke=muted/50 thick=2" }
+}
+/// The height is only known once everything is placed.
+priv fn fmc_fit(mut ui:FolioComponent,w:f64,h:f64) {
+    let sized=fm_canvas(w,h.ceil())
+    ui.nodes[1].style=sized.nodes[1].style.clone()
+}
+
+// ---- Journey ----
+
+priv fn fmc_journey(rows:Vec<FmcRow>)->FmResult {
+    let title=""
+    let section=""
+    let list:Vec<FmcStep>=[]
+    for i in 1..rows.len() {
+        let line=rows[i].text.clone()
+        if fmc_after(line,"title") is .Some(v) { title=fmc_text(v); continue }
+        if fmc_after(line,"section") is .Some(v) {
+            if v.is_empty() { return fmc_bad(rows[i],"section needs a name") }
+            section=v
+            continue
+        }
+        let parts=line.split(":")
+        if parts.len()<2 || parts.len()>3 || parts[0].trim().is_empty() { return fmc_bad(rows[i],"write a task as Name: score: person, person") }
+        let score=std.num.parse_u64(parts[1].trim()) ?? 0
+        if score<1 || score>5 { return fmc_bad(rows[i],"a score is a whole number from 1 to 5") }
+        let who:Vec<str>=[]
+        if parts.len()==3 { for p in parts[2].split(",") { let name=p.trim(); if !name.is_empty() && !who.contains(name) { who.push(name) } } }
+        list.push(FmcStep {name:parts[0].trim(),section:section.clone(),score,who:std.text.join(who,", ")})
+    }
+    if list.is_empty() { return fm_fail("Add a task, for example Make tea: 5: Me") }
+    FmResult {ui:fmc_journey_draw(list),title}
+}
+
+/// Tasks run down and feeling runs across, so long names never shrink the chart.
+priv fn fmc_journey_draw(list:Vec<FmcStep>)->FolioComponent {
+    let people=false
+    for t in list { if !t.who.is_empty() { people=true } }
+    let w=if people { 700.0 } else { 540.0 }
+    let x0=276.0
+    let step=54.0
+    let ui=fm_canvas(w,100.0)
+    fm_label(mut ui,x0,14.0,"Low","size=12 weight=medium color=muted")
+    fm_label(mut ui,x0+4.0*step,14.0,"High","size=12 weight=medium color=muted")
+    let y:f64=26.0
+    let section=""
+    let tops:Vec<(f64,f64)>=[]
+    let dots:Vec<(f64,f64,u64)>=[]
+    let start:f64=y
+    for t in list {
+        if t.section!=section {
+            if y>start { tops.push((start,y)) }
+            section=t.section.clone()
+            y+=fmc_heading(mut ui,y,w,section)
+            start=y
+        }
+        let name=fmc_wrap(t.name,FMC_INK,218.0)
+        let who=fmc_wrap(t.who,12.0,w-(x0+4.0*step)-46.0)
+        let h=std.num.max(std.num.max(name.len(),who.len()).to_f64()*FMC_LINE+16.0,38.0)
+        let mid=y+h*0.5
+        fmc_lines(mut ui,12.0,mid,name,"anchor=left size=13 weight=medium color=text")
+        fmc_lines(mut ui,x0+4.0*step+34.0,mid,who,"anchor=left size=12 weight=regular color=muted")
+        dots.push((x0+(t.score.to_f64()-1.0)*step,mid,t.score))
+        y+=h
+    }
+    tops.push((start,y))
+    for span in tops {
+        for k in 0..5 { let x=x0+k.to_f64()*step; fm_line(mut ui,x,span.0+4.0,x,span.1-4.0,"stroke=muted/20 thick=1") }
+        // The path joins the tasks of one section and leaves headings clear.
+        let pts:Vec<str>=[]
+        for p in dots { if p.1>span.0 && p.1<span.1 { pts.push("${fmc_r(p.0)},${fmc_r(p.1)}") } }
+        if pts.len()>1 { fm_draw(mut ui,"path","points=${std.text.join(pts,",")} stroke=muted/70 thick=2 cap=round","") }
+    }
+    for p in dots {
+        let ink=if p.2>=4 { "positive" } else if p.2==3 { "muted" } else { "accent" }
+        // An opaque ring of paper under the tint keeps the path out of the number.
+        fm_draw(mut ui,"circle","x=${fmc_r(p.0)} y=${fmc_r(p.1)} r=12 fill=paper","")
+        fm_draw(mut ui,"circle","x=${fmc_r(p.0)} y=${fmc_r(p.1)} r=12 fill=$ink/18 stroke=$ink thick=2","")
+        fm_label(mut ui,fmc_r(p.0),fmc_r(p.1),"${p.2}","size=13 weight=semibold color=text")
+    }
+    fmc_fit(mut ui,w,y+6.0)
+    ui
+}

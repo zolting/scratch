@@ -1,0 +1,997 @@
+namespace scratch
+
+// Persistence for the Blood UI. Notes, versions, settings, projects and tabs
+// keep the files and formats the native window uses, so either can open the
+// library after the other. The parent holds the library lock.
+//
+// Three rules hold throughout:
+//   - A note is only left once its edits are on disk.
+//   - The next note is read before anything on screen changes.
+//   - A file that is damaged, or changed under us, is never written over.
+//
+// Files shared with other parts of the app (.position, .tree, .workspace) are
+// read again before each write, so fields this file doesn't know stay.
+
+const BUI_STORE_CLOSED:u64 = 10
+const BUI_STORE_COPIES:u64 = 100
+
+/// Where the user was in a note that isn't on screen. `pending` means it came
+/// from a saved layout, and the file hasn't been checked against `uid` yet.
+priv struct BPlace {
+    name:str
+    uid:str = ""
+    view:WorkspaceView = WorkspaceView {}
+    pending:bool = false
+    disk:Option<std.sys.Stat> = .None
+    history:History = History {}
+}
+
+priv struct BStore {
+    /// The library opened. Until then nothing is ever written.
+    ready:bool = false
+    /// UTF-16 offset in the active block. The editor sets it as the caret
+    /// moves and reads it after `generation` changes.
+    cursor:u64 = 0
+    /// The open note has edits, and its file changed on disk. Resolve it with
+    /// the "save" op and text "copy" or "merge".
+    conflict:bool = false
+    /// The last note problem shown, so an autosave doesn't repeat it.
+    trouble:str = ""
+    places:Vec<BPlace> = []
+    /// The project list exists but can't be read. It is left alone.
+    book_broken:bool = false
+    book_conflict:bool = false
+    book_stamp:str = ""
+    book_saved:str = ""
+    /// The project move that could not be finished, by the note it made.
+    unfinished:str = ""
+}
+
+/// `<library>.position`, with a default for every field so that a sparse file
+/// still gives back whatever it holds.
+@derive(std.Json)
+priv struct BPosition {
+    find:FindOptions = FindOptions {}
+    previews:Option<bool> = .None
+    library:Option<bool> = .None
+    open:Option<Vec<str>> = .None
+    collapsed:Option<bool> = .None
+    size:Option<f64> = .None
+    name:str = "Scratchpad"
+    index:u64 = 0
+    cursor:u64 = 0
+}
+
+// ---- Messages --------------------------------------------------------------
+
+priv fn bui_store_fail(mut b:Bui,why:str)->bool {
+    b.error=why.clone()
+    false
+}
+
+/// The note problem is over. Clear its message unless another replaced it.
+priv fn bui_store_calm(mut b:Bui) {
+    if !b.store.trouble.is_empty() && b.error==b.store.trouble { b.error="" }
+    b.store.trouble=""
+    b.store.conflict=false
+}
+
+/// Report a problem with the open note. Unless `loud`, only the first time.
+priv fn bui_store_trouble(mut b:Bui,why:str,loud:bool)->bool {
+    if loud || b.store.trouble!=why { b.error=why.clone() }
+    b.store.trouble=why.clone()
+    false
+}
+
+priv fn bui_store_close_panel(mut b:Bui) {
+    b.panel=""
+    b.query=""
+    b.selected=0
+}
+
+// ---- Notes -----------------------------------------------------------------
+
+/// Read a note without touching the one that is open. A named note has to be a
+/// regular file inside the library. Only the Scratchpad may not exist yet.
+priv fn bui_store_read(base:str,name:str,mut why:str)->Option<Session> needs { std.sys.Fs } {
+    if name!="Scratchpad" && library_buffer_file_path(base,name).is_none() {
+        why=if safe_name(name) { "“$name” is missing." } else { "That note name isn’t valid." }
+        return .None
+    }
+    let next=Session {path:buffer_path(base,name),doc:blank()}
+    let reply=load(mut next)
+    if !reply.ok { why="“$name” could not be opened. ${reply.error}"; return .None }
+    if name!="Scratchpad" && next.disk.is_none() { why="“$name” is missing."; return .None }
+    .Some(move next)
+}
+
+/// Save the open note, its automatic versions and its undo history. For
+/// autosave and shutdown. False means its edits are only in memory.
+priv fn bui_store_save(mut b:Bui)->bool needs { std.sys.Fs } {
+    // A window that refuses to close has to say why, even a second time.
+    let loud=b.closing
+    bui_store_write(mut b,loud)
+}
+
+priv fn bui_store_write(mut b:Bui,loud:bool)->bool needs { std.sys.Fs } {
+    // A session that never loaded has no stamp to protect the file with.
+    if !b.s.loaded { return bui_store_trouble(mut b,"“${b.name}” didn’t load, so it was not saved.",loud) }
+    if !b.s.dirty { b.store.conflict=false; return true }
+    if b.s.path.is_empty() || b.s.path!=buffer_path(b.base,b.name) {
+        return bui_store_trouble(mut b,"“${b.name}” was not saved because its file path changed.",loud)
+    }
+    let reply=save(mut b.s)
+    b.s.save_blocked=!reply.ok
+    if reply.ok { bui_store_calm(mut b); return true }
+    b.store.conflict=disk_changed(b.s)
+    let why=if b.store.conflict { "“${b.name}” changed on disk. Your edits are still open here. Save a copy to keep both versions." } else { reply.error.clone() }
+    bui_store_trouble(mut b,why,loud)
+}
+
+/// The open note's position. IDs that may not be in the file yet are left out.
+/// The name and index still lead back to it.
+priv fn bui_store_here(b:Bui)->WorkspaceView {
+    let block=if b.s.dirty { "" }
+        else if !b.s.disk_uid.is_empty() { workspace_uid(b.s.doc,b.active) }
+        else if b.s.ancestor is .Some(saved) { workspace_uid(saved,b.active) }
+        else { "" }
+    WorkspaceView {block:block.clone(),index:b.active,start:b.store.cursor,anchor:move block,anchor_index:b.active,tiles:b.s.doc.tiles.clone() ?? []}
+}
+
+priv fn bui_store_place(b:Bui,name:str)->Option<u64> {
+    for i in 0..b.store.places.len() { if b.store.places[i].name==name { return .Some(i) } }
+    .None
+}
+
+/// Put the open note's place and undo history aside before another replaces it.
+priv fn bui_store_stash(mut b:Bui) {
+    if !b.s.loaded { return }
+    let view=bui_store_here(b)
+    if bui_store_place(b,b.name) is .Some(i) { let _=b.store.places.try_remove(i) }
+    let history=std.mem.replace(mut b.s.history,History {})
+    b.store.places.push(BPlace {name:b.name.clone(),uid:b.s.disk_uid.clone(),view:move view,disk:b.s.disk,history:move history})
+}
+
+/// Closed notes keep their undo history within the budget for a single note.
+priv fn bui_store_trim(mut b:Bui) {
+    let kept=0u64
+    let bytes=0u64
+    let i=b.store.places.len()
+    while i>0 {
+        i-=1
+        if b.tabs.contains(b.store.places[i].name) { continue }
+        kept+=1
+        bytes+=b.store.places[i].history.bytes
+        if kept<=BUI_STORE_CLOSED && bytes<=HISTORY_MAX_BYTES { continue }
+        bytes-=b.store.places[i].history.bytes
+        let _=b.store.places.try_remove(i)
+    }
+}
+
+priv fn bui_store_focus(mut b:Bui,view:WorkspaceView) {
+    let i=workspace_row(b.s.doc,view.block,view.index)
+    let known=view.block.is_empty() || workspace_uid(b.s.doc,i)==view.block
+    b.active=i
+    b.store.cursor=if known && b.s.doc.blocks[i].lang!="Image" { safe_cursor(b.s.doc.blocks[i].text,view.start) } else { 0 }
+}
+
+/// Put a loaded note on screen. The previous one was already stashed.
+priv fn bui_store_show(mut b:Bui,move next:Session,name:str,block:str) {
+    bui_store_calm(mut b)
+    b.s=move next
+    b.name=name.clone()
+    b.active=0
+    b.store.cursor=0
+    if bui_store_place(b,name) is .Some(i) && b.store.places.try_remove(i) is .Some(place) {
+        // ID-less notes have no durable identity until the first edit.
+        // In the current session we can still check the file we last saw.
+        let same=if !place.pending && place.uid.is_empty() {
+            (b.s.disk_uid.is_empty() && place.disk==b.s.disk) || ag_index(b.s.doc,place.view.block).is_some()
+        } else { workspace_same(b.s.doc,place.uid,place.view) }
+        if same {
+            // Undo steps only fit the exact file they were made in.
+            if !place.pending && place.disk==b.s.disk && place.history.bytes>0 { b.s.history=place.history }
+            bui_store_focus(mut b,place.view)
+        } else { b.notice="“$name” is now a different note." }
+    }
+    if !block.is_empty() {
+        if ag_index(b.s.doc,block) is .Some(i) { b.active=i; b.store.cursor=0 }
+        else { b.notice="That block is no longer in “$name”." }
+    }
+    if !b.tabs.contains(name) { b.tabs.push(name.clone()) }
+    b.generation+=1
+    bui_store_trim(mut b)
+}
+
+// ---- Project list ----------------------------------------------------------
+
+priv fn bui_store_project(book:ProjectBook,id:str)->Option<u64> {
+    if !id.is_empty() { for i in 0..book.items.len() { if book.items[i].id==id { return .Some(i) } } }
+    .None
+}
+
+/// The project whose folder holds this note, or "" for a loose one.
+priv fn bui_store_owner(book:ProjectBook,name:str)->str {
+    for p in book.items { if proj_contains(p.folder,name) { return p.id.clone() } }
+    ""
+}
+
+priv fn bui_store_book_load(mut b:Bui) needs { std.sys.Fs } {
+    b.book=ProjectBook {}
+    b.store.book_broken=false
+    b.store.book_conflict=false
+    b.store.book_stamp=""
+    b.store.book_saved=""
+    let path="${b.base}.projects"
+    if library_file_status(path)==0 && !(std.sys.Fs.exists(path) ?? true) { return }
+    b.store.book_broken=true
+    let .Some(file)=proj_read(path) else { return }
+    let .Some(book)=proj_decode(file.raw) else { return }
+    b.book=move book
+    b.store.book_stamp=file.stamp.clone()
+    b.store.book_saved=file.raw.clone()
+    b.store.book_broken=false
+}
+
+/// Write `b.book` if it differs from the file. A file that is damaged, or that
+/// something else changed, stays as it is and this returns false.
+priv fn bui_store_book(mut b:Bui)->bool needs { std.sys.Fs } {
+    if b.store.book_broken || !library_base_ok(b.base) || !proj_valid(b.book) { return false }
+    let path="${b.base}.projects"
+    let known=!b.store.book_stamp.is_empty()
+    if !known && b.book.items.is_empty() { return true }
+    let there=library_file_status(path)!=0 || (std.sys.Fs.exists(path) ?? true)
+    let same=there==known
+    if there && known {
+        let st=std.sys.Fs.lstat(path) ?? return bui_store_book_clash(mut b)
+        if search_stamp_key(st)!=b.store.book_stamp {
+            // Sync tools rewrite files without changing what is in them.
+            same=false
+            if proj_read(path) is .Some(file) && file.raw==b.store.book_saved {
+                b.store.book_stamp=file.stamp.clone()
+                same=true
+            }
+        }
+    }
+    if !same { return bui_store_book_clash(mut b) }
+    b.store.book_conflict=false
+    let raw=std.json.encode(b.book)
+    if known && raw==b.store.book_saved { return true }
+    if raw.len()>16777216 { return false }
+    std.sys.Fs.write_atomic(path,raw) ?? return bui_store_fail(mut b,"The project list could not be saved. Your notes are not affected.")
+    let st=std.sys.Fs.lstat(path) ?? return false
+    b.store.book_stamp=search_stamp_key(st)
+    b.store.book_saved=move raw
+    true
+}
+
+/// Save a change just made to `b.book`. On false nothing was written, `b.error`
+/// says why, and the caller should put its old items back.
+priv fn bui_store_commit(mut b:Bui)->bool needs { std.sys.Fs } {
+    let before=b.error.clone()
+    b.error=""
+    if bui_store_book(mut b) { b.error=move before; return true }
+    if b.store.book_broken { b.error="The project list can’t be read, so it was left alone. Your notes are still in the library." }
+    else if b.store.book_conflict { b.error="The project list changed outside Scratch. Refresh to load it, then try again." }
+    else if b.error.is_empty() { b.error="The project list could not be saved." }
+    false
+}
+
+priv fn bui_store_book_clash(mut b:Bui)->bool {
+    if !b.store.book_conflict { b.error="The project list changed outside Scratch. Refresh to load it. Your notes are not affected." }
+    b.store.book_conflict=true
+    false
+}
+
+/// Keep a complete copy of this session's project list beside the library.
+priv fn bui_store_book_aside(base:str,raw:str)->bool needs { std.sys.Fs } {
+    for n in 1..BUI_STORE_COPIES {
+        let path="$base.projects.copy-$n"
+        if std.sys.Fs.exists(path) ?? return false { continue }
+        let file=std.sys.Fs.open(path,std.sys.OpenHow.CreateNew) ?? return false
+        let ok=try { std.sys.Fs.write_all(file,raw)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move file) ?? return false
+        return ok && (std.sys.Fs.read_text(path) ?? "")==raw
+    }
+    false
+}
+
+/// Take a project list that changed outside this session. Changes that never
+/// reached the disk are copied beside it first.
+priv fn bui_store_book_refresh(mut b:Bui) needs { std.sys.Fs } {
+    let path="${b.base}.projects"
+    if b.store.book_broken {
+        if proj_read(path) is .Some(file) && proj_decode(file.raw).is_some() { bui_store_book_load(mut b) }
+        return
+    }
+    let missing=library_file_status(path)==0 && !(std.sys.Fs.exists(path) ?? true)
+    if missing && b.store.book_stamp.is_empty() { return }
+    let .Some(file)=proj_read(path) else { let _=bui_store_book_clash(mut b); return }
+    if file.stamp==b.store.book_stamp { return }
+    if file.raw==b.store.book_saved { b.store.book_stamp=file.stamp.clone(); return }
+    let .Some(book)=proj_decode(file.raw) else { let _=bui_store_book_clash(mut b); return }
+    let mine=std.json.encode(b.book)
+    let local=if b.store.book_stamp.is_empty() { !b.book.items.is_empty() } else { mine!=b.store.book_saved }
+    if local && !bui_store_book_aside(b.base,mine) {
+        let _=bui_store_fail(mut b,"The project list changed outside Scratch, and this session’s version could not be copied. Nothing was replaced.")
+        return
+    }
+    // Access revoked in either version stays revoked.
+    proj_epochs(mut book,b.book)
+    let id=b.book.active.clone()
+    let stays=id.is_empty()
+    if bui_store_project(b.book,id) is .Some(was) && bui_store_project(book,id) is .Some(now) {
+        stays=!book.items[now].archived && book.items[now].folder==b.book.items[was].folder
+    }
+    book.active=if stays { move id } else { "" }
+    b.book=move book
+    b.store.book_stamp=file.stamp.clone()
+    b.store.book_saved=file.raw.clone()
+    b.store.book_conflict=false
+    b.notice="Reloaded the project list from disk."
+    if !stays || bui_store_owner(b.book,b.name)!=b.book.active {
+        let want=if bui_store_owner(b.book,b.name)==b.book.active { b.name.clone() } else { "" }
+        let home=b.book.active.clone()
+        let _=bui_store_view(mut b,home,want,"",false)
+    }
+}
+
+// ---- Remembered layouts ----------------------------------------------------
+
+/// The open tabs that belong to project `id`, in the format the native window
+/// restores. What this UI can't show, such as a pinned reference or a note
+/// that is missing for now, is carried over from `prior`.
+priv fn bui_store_layout(b:Bui,id:str,prior:NamedLayout)->NamedLayout {
+    let out=prior.clone()
+    out.name=id.clone()
+    out.version=WS_VERSION
+    out.buffers=[]
+    for name in b.tabs {
+        if bui_store_owner(b.book,name)!=id { continue }
+        let item=WorkspaceBuffer {name:name.clone()}
+        if name==b.name {
+            if !b.s.dirty { item.id=b.s.disk_uid.clone() }
+            item.view=bui_store_here(b)
+        } else if bui_store_place(b,name) is .Some(i) {
+            item.id=b.store.places[i].uid.clone()
+            item.view=b.store.places[i].view.clone()
+        } else { for old in prior.buffers { if old.name==name { item=old.clone(); item.absent=false } } }
+        out.buffers.push(move item)
+    }
+    for i in 0..prior.buffers.len() {
+        let old=prior.buffers[i]
+        if !old.absent || resume_listed(out.buffers,old) { continue }
+        out.buffers.insert(std.num.min(i,out.buffers.len()),old.clone()) ?? ()
+    }
+    if bui_store_owner(b.book,b.name)==id { out.active=b.name.clone() }
+    out
+}
+
+/// Record the current tabs in the project list, in memory only.
+priv fn bui_store_keep(mut b:Bui) {
+    if b.store.book_broken || b.book.items.is_empty() { return }
+    let id=b.book.active.clone()
+    if id.is_empty() {
+        let next=bui_store_layout(b,id,b.book.home)
+        b.book.home=move next
+    } else if bui_store_project(b.book,id) is .Some(i) {
+        let next=bui_store_layout(b,id,b.book.items[i].layout)
+        b.book.items[i].layout=move next
+    }
+}
+
+priv fn bui_store_position(base:str)->BPosition needs { std.sys.Fs } {
+    let raw=std.sys.Fs.read_text("$base.position") ?? return BPosition {}
+    std.json.decode(raw) ?? BPosition {}
+}
+
+priv fn bui_store_put(path:str,raw:str)->bool needs { std.sys.Fs } {
+    if (std.sys.Fs.read_text(path) ?? "")==raw { return true }
+    try { std.sys.Fs.write_atomic(path,raw)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Sidebar bookmarks. A file that can't be read is left for the user.
+priv fn bui_store_tree(base:str)->Option<TreeState> needs { std.sys.Fs } {
+    let path="$base.tree"
+    if library_file_status(path)==0 && !(std.sys.Fs.exists(path) ?? true) { return .Some(TreeState {}) }
+    let raw=std.sys.Fs.read_text(path) ?? return .None
+    let tree:TreeState=std.json.decode(raw) ?? return .None
+    .Some(move tree)
+}
+
+/// Remember tabs, place and projects for the next launch.
+priv fn bui_store_remember(mut b:Bui) needs { std.sys.Fs } {
+    if !b.store.ready { return }
+    bui_store_keep(mut b)
+    let _=bui_store_book(mut b)
+    let mark=bui_store_position(b.base)
+    mark.name=b.name.clone()
+    mark.index=b.active
+    mark.cursor=b.store.cursor
+    mark.open=.Some(b.tabs.clone())
+    mark.collapsed=.Some(!b.sidebar)
+    let _=bui_store_put("${b.base}.position",std.json.encode(mark))
+    if bui_store_tree(b.base) is .Some(tree) {
+        let recent:Vec<str> = [b.name.clone()]
+        for name in tree.recent { recent.push(name.clone()) }
+        tree.recent=valid_bookmarks(recent,12)
+        let _=bui_store_put("${b.base}.tree",std.json.encode(tree))
+    }
+}
+
+// ---- Switching -------------------------------------------------------------
+
+/// A note that can stand in when nothing remembered opens. A name the project
+/// knows by ID only counts while it still holds that note.
+priv fn bui_store_stand_in(names:Vec<str>,base:str,p:Project,mut found:str)->Option<Session> needs { std.sys.Fs } {
+    let order:Vec<str> = []
+    let brief="${p.folder}/Brief"
+    if names.contains(brief) { order.push(brief.clone()) }
+    for name in names { if proj_contains(p.folder,name) && name!=brief { order.push(name.clone()) } }
+    for name in order {
+        let why=""
+        let .Some(next)=bui_store_read(base,name,mut why) else { continue }
+        let ids:Vec<str> = []
+        if name==brief { ids.push(p.brief.clone()) }
+        if name=="${p.folder}/Inbox" { ids.push(p.inbox.clone()) }
+        for item in p.layout.buffers { if item.name==name { ids.push(item.id.clone()) } }
+        for item in p.refs { if item.note==name { ids.push(item.uid.clone()) } }
+        let known=false
+        let held=false
+        for id in ids {
+            if id.is_empty() { continue }
+            known=true
+            if workspace_same(next.doc,id,WorkspaceView {}) { held=true }
+        }
+        if known && !held { continue }
+        found=name.clone()
+        return .Some(move next)
+    }
+    .None
+}
+
+/// Tabs among `tabs` that are pinned in the native window and still open.
+priv fn bui_store_pinned(base:str,tabs:Vec<str>)->Vec<str> needs { std.sys.Fs } {
+    let path="$base.workspace"
+    if library_file_status(path)!=1 { return [] }
+    let raw=std.sys.Fs.read_text(path) ?? return []
+    let state:WorkspaceState=std.json.decode(raw) ?? return []
+    let out:Vec<str> = []
+    for name in tabs {
+        if !state.pinned.contains(name) || out.contains(name) { continue }
+        if name=="Scratchpad" || library_buffer_file_path(base,name).is_some() { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Show project `id`, or home for "", with the tabs it was left with. `want`
+/// picks the note, and is empty to resume the last one. `keep` records the
+/// tabs being left. On failure nothing on screen has changed.
+priv fn bui_store_view(mut b:Bui,id:str,want:str,block:str,keep:bool)->bool needs { std.sys.Fs } {
+    let project=Project {layout:b.book.home.clone()}
+    if !id.is_empty() {
+        if b.store.book_broken { return bui_store_fail(mut b,"The project list can’t be read. Your notes are still in the library.") }
+        let .Some(i)=bui_store_project(b.book,id) else { return bui_store_fail(mut b,"That project is no longer in the list.") }
+        project=b.book.items[i].clone()
+        if project.archived { return bui_store_fail(mut b,"“${leaf_name(project.folder)}” is archived. Restore it to open its notes.") }
+        // Never make a renamed or unavailable folder again.
+        if !proj_directory(b.base,project.folder) || !proj_exact_folder(b.base,project.folder) {
+            return bui_store_fail(mut b,"“${leaf_name(project.folder)}” can’t open because its folder is missing.")
+        }
+    }
+    if !bui_store_write(mut b,true) { return false }
+    b.names=buffer_names(b.base)
+
+    let layout=project.layout.clone()
+    let target=want.clone()
+    let next:Option<Session> = .None
+    let why=""
+    if !want.is_empty() {
+        next=bui_store_read(b.base,want,mut why)
+        if next.is_none() { return bui_store_fail(mut b,why) }
+    } else {
+        for pass in 0..2 {
+            for item in layout.buffers {
+                if next.is_some() || (item.name==layout.active)!=(pass==0) { continue }
+                if bui_store_owner(b.book,item.name)!=id { continue }
+                let .Some(read)=bui_store_read(b.base,item.name,mut why) else { continue }
+                if !workspace_same(read.doc,item.id,item.view) { why="“${item.name}” is now a different note."; continue }
+                target=item.name.clone()
+                next=.Some(move read)
+            }
+        }
+    }
+    if next.is_none() && id.is_empty() {
+        target="Scratchpad"
+        next=bui_store_read(b.base,target,mut why)
+    }
+    if next.is_none() && !id.is_empty() {
+        next=bui_store_stand_in(b.names,b.base,project,mut target)
+        // Only a project that never held a note gets one made.
+        let fresh=layout.buffers.is_empty() && project.brief.is_empty() && project.inbox.is_empty() && project.refs.is_empty()
+        for name in b.names { if proj_contains(project.folder,name) { fresh=false } }
+        if next.is_none() && fresh {
+            target="${project.folder}/Notes"
+            why=create_buffer(b.base,target,blank())
+            if why.is_empty() { next=bui_store_read(b.base,target,mut why); b.names=buffer_names(b.base) }
+        }
+    }
+    let .Some(session)=next else {
+        return bui_store_fail(mut b,if why.is_empty() { "None of the notes in this project could be opened." } else { why })
+    }
+
+    // Everything that can fail has happened.
+    if keep { bui_store_keep(mut b) }
+    bui_store_stash(mut b)
+    let open:Vec<str> = []
+    if id.is_empty() && layout.buffers.is_empty() {
+        for name in b.tabs { if bui_store_owner(b.book,name).is_empty() { open.push(name.clone()) } }
+    }
+    let pins=bui_store_pinned(b.base,b.tabs)
+    let lost=0u64
+    for item in mut layout.buffers {
+        let here=item.name=="Scratchpad" || library_buffer_file_path(b.base,item.name).is_some()
+        if item.name==target && !workspace_same(session.doc,item.id,item.view) { here=false }
+        if bui_store_owner(b.book,item.name)!=id { here=false }
+        if !here && !item.absent { lost+=1 }
+        item.absent=!here
+        if !here || open.contains(item.name) { continue }
+        open.push(item.name.clone())
+        if bui_store_place(b,item.name) is .Some(i) {
+            if !b.store.places[i].pending { continue }
+            let _=b.store.places.try_remove(i)
+        }
+        b.store.places.push(BPlace {name:item.name.clone(),uid:item.id.clone(),view:item.view.clone(),pending:true})
+    }
+    // Missing notes stay listed until they return.
+    if bui_store_project(b.book,id) is .Some(i) { b.book.items[i].layout=move layout } else { b.book.home=move layout }
+    b.book.active=id.clone()
+    // Pinned tabs stay when the project changes, after the ones that belong.
+    if !open.contains(target) { open.push(target.clone()) }
+    for name in pins { if !open.contains(name) { open.push(name.clone()) } }
+    b.tabs=move open
+    bui_store_show(mut b,move session,target,block)
+    if lost>0 { b.notice=if lost==1 { "1 note here is unavailable." } else { "$lost notes here are unavailable." } }
+    bui_store_remember(mut b)
+    true
+}
+
+/// Open a note, and its project if that isn't the current one. `block` is a
+/// block ID to go to, or empty to return to the last position.
+priv fn bui_store_open(mut b:Bui,name:str,block:str)->bool needs { std.sys.Fs } {
+    if name==b.name && b.s.loaded {
+        if block.is_empty() { return true }
+        let .Some(i)=ag_index(b.s.doc,block) else { return bui_store_fail(mut b,"That block is no longer in “$name”.") }
+        b.active=i
+        b.store.cursor=0
+        b.generation+=1
+        return true
+    }
+    let owner=bui_store_owner(b.book,name)
+    if owner!=b.book.active { return bui_store_view(mut b,owner,name,block,true) }
+    if !bui_store_write(mut b,true) { return false }
+    let why=""
+    let .Some(next)=bui_store_read(b.base,name,mut why) else { return bui_store_fail(mut b,why) }
+    if !b.names.contains(name) { b.names=buffer_names(b.base) }
+    bui_store_stash(mut b)
+    bui_store_show(mut b,move next,name,block)
+    bui_store_remember(mut b)
+    true
+}
+
+priv fn bui_store_tab(b:Bui,name:str)->Option<u64> {
+    for i in 0..b.tabs.len() { if b.tabs[i]==name { return .Some(i) } }
+    .None
+}
+
+/// Close a tab. The note next to it opens first, so a note that can't be saved
+/// keeps its tab. The Scratchpad stays when it is the only one.
+priv fn bui_store_close(mut b:Bui,name:str)->bool needs { std.sys.Fs } {
+    let .Some(at)=bui_store_tab(b,name) else { return true }
+    if name==b.name {
+        let order:Vec<str> = []
+        let away:Vec<str> = []
+        let near:Vec<str> = b.tabs.slice(at+1,b.tabs.len())
+        let i=at
+        while i>0 { i-=1; near.push(b.tabs[i].clone()) }
+        // A pinned tab from elsewhere would switch projects, so it comes last.
+        for next in near { if bui_store_owner(b.book,next)==b.book.active { order.push(next.clone()) } else { away.push(next.clone()) } }
+        for next in away { order.push(next.clone()) }
+        if order.is_empty() && name=="Scratchpad" { return true }
+        if !order.contains("Scratchpad") { order.push("Scratchpad") }
+        let moved=false
+        for next in order {
+            // An unreadable neighbor isn't worth a message if another opens.
+            b.error=""
+            if bui_store_open(mut b,next,"") { moved=true; break }
+            if b.s.dirty { break }
+        }
+        if !moved { return false }
+    }
+    if bui_store_tab(b,name) is .Some(i) { let _=b.tabs.try_remove(i) }
+    bui_store_trim(mut b)
+    bui_store_remember(mut b)
+    true
+}
+
+// ---- Creating and renaming -------------------------------------------------
+
+/// Create an empty note and open it. A plain name goes in the open project,
+/// Folder/Name goes where it says.
+priv fn bui_store_new(mut b:Bui,text:str)->bool needs { Mac,std.sys.Fs } {
+    let name=text.trim().clone()
+    if name.is_empty() { return bui_store_fail(mut b,"Enter a name for the note.") }
+    if !name.contains("/") && bui_store_project(b.book,b.book.active) is .Some(i) { name="${b.book.items[i].folder}/$name" }
+    let owner=bui_store_owner(b.book,name)
+    if bui_store_project(b.book,owner) is .Some(i) && b.book.items[i].archived {
+        return bui_store_fail(mut b,"“${leaf_name(b.book.items[i].folder)}” is archived. Restore it to add notes.")
+    }
+    if !bui_store_write(mut b,true) { return false }
+    let problem=library_destination_problem(b.base,name)
+    if problem.is_empty() {
+        // Create the file with the same IDs the editor and saved tabs use,
+        // even if the user leaves this note empty.
+        let doc=blank()
+        ag_ensure(mut doc)
+        problem=create_buffer(b.base,name,doc)
+    }
+    if !problem.is_empty() { return bui_store_fail(mut b,bui_store_words(problem)) }
+    b.names=buffer_names(b.base)
+    // A place left by an earlier note of this name belongs to that one.
+    if bui_store_place(b,name) is .Some(i) { let _=b.store.places.try_remove(i) }
+    bui_store_open(mut b,name,"")
+}
+
+/// The library reports in its older vocabulary.
+priv fn bui_store_words(problem:str)->str { problem.replace("Buffer","Note").replace("buffers","notes").replace("buffer","note") }
+
+/// Only the case of the last part changes, and one file answers to the name.
+priv fn bui_store_recase(base:str,from:str,to:str)->bool needs { std.sys.Fs } {
+    if !std.text.eq_ignore_ascii_case(from,to) || tree_parent(from)!=tree_parent(to) { return false }
+    let dir=buffers_dir(base)
+    if from.contains("/") { dir="$dir/${tree_parent(from)}" }
+    let count=0u64
+    for entry in std.sys.Fs.list(dir) ?? return false {
+        if std.text.eq_ignore_ascii_case(entry.name,"${leaf_name(from)}.json") { count+=1 }
+    }
+    count==1
+}
+
+/// Move a note's file without ever replacing another. The destination is
+/// claimed with an exclusive create, then the rename replaces that claim.
+priv fn bui_store_move(base:str,from:str,to:str)->str needs { std.sys.Fs } {
+    let .Some(source)=library_buffer_file_path(base,from) else { return "The note is missing from the library." }
+    let dest=buffer_path(base,to)
+    if bui_store_recase(base,from,to) {
+        std.sys.Fs.rename(source,dest) ?? return "The note could not be renamed. Check that its folder is writable."
+        return ""
+    }
+    let problem=library_destination_problem(base,to)
+    if !problem.is_empty() { return bui_store_words(problem) }
+    let created:Vec<str> = []
+    if !library_ensure_buffer_parent(base,to,493,mut created) {
+        library_remove_empty_dirs(created)
+        return "The destination folder could not be created."
+    }
+    let claim=std.sys.Fs.open(dest,std.sys.OpenHow.CreateNew) catch {
+        std.sys.IoError { .. } => { library_remove_empty_dirs(created); return "A note with that name already exists, or its folder isn’t writable." }
+    }
+    let ok=try { std.sys.Fs.close(move claim)?; std.sys.Fs.rename(source,dest)?; true } catch { std.sys.IoError { .. } => false }
+    if ok { return "" }
+    // Take the empty claim back, never a file someone has since filled.
+    let empty=try { std.sys.Fs.lstat(dest)?.len==0 } catch { std.sys.IoError { .. } => false }
+    if empty { std.sys.Fs.remove(dest) ?? () }
+    library_remove_empty_dirs(created)
+    "The note could not be renamed. Check that its folder is writable."
+}
+
+/// Versions and saved undo live in a folder named after the note.
+priv fn bui_store_move_versions(base:str,from:str,to:str)->bool needs { std.sys.Fs } {
+    let old=revision_load_meta(base,from)
+    if !old.present && old.ok { return true }
+    let src=revision_buffer_dir(base,from)
+    let dst=revision_buffer_dir(base,to)
+    if !old.ok || revision_kind(dst)!=0 { return false }
+    std.sys.Fs.rename(src,dst) ?? return false
+    old.meta.name=to.clone()
+    if revision_write_meta(base,to,old.meta) { return true }
+    std.sys.Fs.rename(dst,src) ?? ()
+    false
+}
+
+/// Named workspaces and sidebar bookmarks follow a note, or a whole folder.
+priv fn bui_store_move_marks(base:str,doc:Document,from:str,to:str,folder:bool) needs { std.sys.Fs } {
+    let path="$base.workspace"
+    if library_file_status(path)==1 {
+        let raw=std.sys.Fs.read_text(path) ?? ""
+        let state:Option<WorkspaceState> = try { .Some(std.json.decode(raw)?) } catch { std.json.Bad { .. } => .None }
+        if state is .Some(ws) {
+            for name in mut ws.pinned { name=proj_repath(name,from,to,folder) }
+            if folder || workspace_same(doc,ws.secondary_id,WorkspaceView {}) { ws.secondary=proj_repath(ws.secondary,from,to,folder) }
+            for layout in mut ws.layouts {
+                if folder { proj_remap_layout(mut layout,from,to,true) } else { let _=workspace_rename_entry(mut layout,doc,from,to) }
+            }
+            if bui_store_mentions(raw,from) { let _=bui_store_put(path,std.json.encode(ws)) }
+        }
+    }
+    let .Some(tree)=bui_store_tree(base) else { return }
+    if !folder {
+        if !tree.favorites.contains(from) && !tree.recent.contains(from) { return }
+        replace_bookmark(mut tree.favorites,from,to)
+        replace_bookmark(mut tree.recent,from,to)
+    } else {
+        if !bui_store_mentions(std.json.encode(tree),from) { return }
+        for name in mut tree.favorites { name=proj_repath(name,from,to,true) }
+        for name in mut tree.recent { name=proj_repath(name,from,to,true) }
+        let open=tree.open.clone() ?? []
+        for name in mut open { name=if name==from { to.clone() } else { proj_repath(name,from,to,true) } }
+        tree.open=.Some(move open)
+        if tree.selected==.Some("f:$from") { tree.selected=.Some("f:$to") }
+        else if tree.selected is .Some(row) && row.starts_with("b:") { tree.selected=.Some("b:${proj_repath(row[2..].clone(),from,to,true)}") }
+    }
+    let _=bui_store_put("$base.tree",std.json.encode(tree))
+}
+
+/// Cheap test for whether a file needs writing at all.
+priv fn bui_store_mentions(raw:str,name:str)->bool {
+    let quoted=std.json.encode(name)
+    raw.contains(quoted[1..quoted.len()-1])
+}
+
+/// Everything this session keeps under a note's name, once its file has moved.
+/// Returns what could not follow, or nothing.
+priv fn bui_store_follow(mut b:Bui,from:str,to:str)->str needs { std.sys.Fs } {
+    let kept=bui_store_move_versions(b.base,from,to)
+    if bui_store_tab(b,to) is .Some(i) { let _=b.tabs.try_remove(i) }
+    if bui_store_place(b,to) is .Some(i) { let _=b.store.places.try_remove(i) }
+    for tab in mut b.tabs { if tab==from { tab=to.clone() } }
+    for place in mut b.store.places { if place.name==from { place.name=to.clone() } }
+    if b.name==from {
+        b.name=to.clone()
+        b.s.path=buffer_path(b.base,to)
+        b.s.revision_name=to.clone()
+        if !kept { b.s.revision_enabled=false }
+    }
+    // Agent access and waiting suggestions name the note too.
+    bui_agent_moved(mut b,from,to)
+    if kept { "" } else { "Earlier versions are still kept under “$from”." }
+}
+
+/// A folder moved on disk, and the caller already changed `b.book` to match.
+/// Its notes keep their tabs, places, undo history and versions.
+priv fn bui_store_folder_moved(mut b:Bui,from:str,to:str) needs { std.sys.Fs } {
+    if from==to { return }
+    // Closed tabs and places can outlive their file, so follow those too.
+    let old:Vec<str> = []
+    b.names=buffer_names(b.base)
+    for name in b.names { if proj_contains(to,name) { old.push(proj_repath(name,to,from,true)) } }
+    for name in b.tabs { if proj_contains(from,name) && !old.contains(name) { old.push(name.clone()) } }
+    for place in b.store.places { if proj_contains(from,place.name) && !old.contains(place.name) { old.push(place.name.clone()) } }
+    if proj_contains(from,b.name) && !old.contains(b.name) { old.push(b.name.clone()) }
+    let problem=""
+    for name in old {
+        let why=bui_store_follow(mut b,name,proj_repath(name,from,to,true))
+        if problem.is_empty() { problem=move why }
+    }
+    if !problem.is_empty() { b.notice=move problem }
+    bui_store_move_marks(b.base,b.s.doc,from,to,true)
+    bui_store_remember(mut b)
+}
+
+/// Rename or move the open note. `text` is its full new name, as in b.names.
+priv fn bui_store_rename(mut b:Bui,text:str)->bool needs { std.sys.Fs } {
+    let from=b.name.clone()
+    let to=text.trim().clone()
+    if to==from { return true }
+    if from=="Scratchpad" { return bui_store_fail(mut b,"The Scratchpad can’t be renamed.") }
+    if !safe_name(to) { return bui_store_fail(mut b,if to.is_empty() { "Enter a name for the note." } else { "That name can’t be used for a note." }) }
+    let owner=bui_store_owner(b.book,to)
+    if bui_store_project(b.book,owner) is .Some(i) && b.book.items[i].archived {
+        return bui_store_fail(mut b,"“${leaf_name(b.book.items[i].folder)}” is archived. Restore it to add notes.")
+    }
+    if !bui_store_write(mut b,true) { return false }
+    if disk_changed(b.s) { return bui_store_fail(mut b,"“$from” changed on disk. Refresh it before renaming.") }
+    let error=bui_store_move(b.base,from,to)
+    if !error.is_empty() { return bui_store_fail(mut b,error) }
+
+    let problem=bui_store_follow(mut b,from,to)
+    // Moving changes the stamp. If the contents changed too, keep the old one
+    // so the next save or refresh notices.
+    if b.s.disk is .Some(old) {
+        let now=std.sys.Fs.lstat(b.s.path) ?? old
+        if now.len==old.len && now.modified==old.modified { b.s.disk=.Some(now) }
+    }
+    b.names=buffer_names(b.base)
+    bui_store_move_marks(b.base,b.s.doc,from,to,false)
+    if !b.store.book_broken && !b.book.items.is_empty() {
+        let _=workspace_rename_entry(mut b.book.home,b.s.doc,from,to)
+        for p in mut b.book.items { let _=workspace_rename_entry(mut p.layout,b.s.doc,from,to) }
+        proj_remap(mut b.book,from,to,false)
+    }
+    if !problem.is_empty() { b.notice="Renamed. $problem" }
+    if owner!=b.book.active { return bui_store_view(mut b,owner,to,"",true) }
+    bui_store_remember(mut b)
+    true
+}
+
+// ---- Conflicts and outside changes -----------------------------------------
+
+/// Put the open edits in a new note next to the original and continue there.
+/// The file that changed stays exactly as it is.
+priv fn bui_store_copy(mut b:Bui)->bool needs { std.sys.Fs } {
+    if !b.s.loaded { return bui_store_fail(mut b,"“${b.name}” didn’t load, so there is nothing to copy.") }
+    let from=b.name.clone()
+    let doc=b.s.doc.clone()
+    // Two notes must not share an ID.
+    doc.uid=.None
+    let stem="$from recovered"
+    let away=from.contains("/") && !proj_directory(b.base,tree_parent(from))
+    if away || !safe_name("$stem 99") { stem="Recovered" }
+    let name=""
+    let problem="Buffer already exists."
+    for n in 1..BUI_STORE_COPIES {
+        name=if n==1 { stem.clone() } else { "$stem $n" }
+        problem=library_destination_problem(b.base,name)
+        if problem.is_empty() { problem=create_buffer(b.base,name,doc) }
+        if problem!="Buffer already exists." { break }
+    }
+    if !problem.is_empty() { return bui_store_fail(mut b,"A copy could not be saved. ${bui_store_words(problem)} Your edits are still open here.") }
+    let why=""
+    let .Some(next)=bui_store_read(b.base,name,mut why) else { return bui_store_fail(mut b,why) }
+    next.history=std.mem.replace(mut b.s.history,History {})
+    b.s=move next
+    b.name=name.clone()
+    b.names=buffer_names(b.base)
+    if bui_store_tab(b,from) is .Some(i) { b.tabs.insert(i+1,name.clone()) ?? () } else { b.tabs.push(name.clone()) }
+    bui_store_calm(mut b)
+    b.generation+=1
+    b.notice="Your edits are now in “$name”. “$from” has the version from disk."
+    if bui_store_owner(b.book,name)!=b.book.active { return bui_store_view(mut b,bui_store_owner(b.book,name),name,"",true) }
+    bui_store_remember(mut b)
+    true
+}
+
+/// Combine edits here with edits on disk when they touch different blocks. The
+/// blocks taken from disk are one undo step.
+priv fn bui_store_merge(mut b:Bui)->bool needs { std.sys.Fs } {
+    if !b.s.dirty || !disk_changed(b.s) { return bui_store_write(mut b,true) }
+    let why=""
+    let .Some(other)=bui_store_read(b.base,b.name,mut why) else { return bui_store_fail(mut b,why) }
+    let same=other.disk.is_some() && workspace_same(other.doc,b.s.doc.uid ?? "",bui_store_here(b))
+    let merged:Option<Document> = if same { merge_disjoint(b.s,other.doc) } else { .None }
+    let .Some(doc)=merged else { return bui_store_fail(mut b,"These changes overlap, so they can’t be merged. Save a copy to keep both versions.") }
+    if disk_changed(other) { return bui_store_fail(mut b,"“${b.name}” changed again. Try once more.") }
+    let _=revision_apply_document(mut b.s,doc)
+    b.s.disk=other.disk
+    b.s.disk_uid=move other.disk_uid
+    b.s.ancestor=other.ancestor.clone()
+    b.generation+=1
+    if !bui_store_write(mut b,true) { return false }
+    b.notice="Merged the changes from disk."
+    true
+}
+
+/// Follow changes made outside this session. Edits here are never replaced,
+/// and a reload can be undone. Safe to call as often as needed.
+priv fn bui_store_refresh(mut b:Bui)->bool needs { std.sys.Fs } {
+    b.names=buffer_names(b.base)
+    bui_store_book_refresh(mut b)
+    if !b.s.loaded || !disk_changed(b.s) {
+        if !b.s.save_blocked { bui_store_calm(mut b) }
+        return true
+    }
+    if b.s.dirty { return bui_store_write(mut b,false) }
+    let why=""
+    let read=bui_store_read(b.base,b.name,mut why)
+    let .Some(next)=read else { return bui_store_trouble(mut b,"$why The last version is still open here.",false) }
+    if next.disk.is_none() { return bui_store_trouble(mut b,"“${b.name}” is no longer on disk. The last version is still open here.",false) }
+    let view=bui_store_here(b)
+    let name=b.name.clone()
+    if workspace_same(next.doc,b.s.doc.uid ?? "",view) {
+        next.history=std.mem.replace(mut b.s.history,History {})
+        let _=record_document(mut next.history,b.s.doc,next.doc)
+        b.notice="Reloaded “$name” from disk."
+    } else {
+        view=WorkspaceView {}
+        b.notice="“$name” is now a different note."
+    }
+    b.s=move next
+    bui_store_focus(mut b,view)
+    bui_store_calm(mut b)
+    b.generation+=1
+    true
+}
+
+// ---- Entry points ----------------------------------------------------------
+
+/// Open the library at `b.base`: settings, note names, projects, and the tabs
+/// and note from last time. Writes nothing, unless a project move was cut short.
+/// That is finished first, so no note is shown half moved. False means the
+/// Scratchpad itself can't be read. `b.error` says why and later calls won't
+/// write either.
+priv fn bui_store_start(mut b:Bui)->bool needs { std.sys.Fs,Mac } {
+    b.store=BStore {}
+    b.error=""
+    b.s=Session {path:b.base.clone(),doc:blank()}
+    b.name="Scratchpad"
+    b.tabs=[]
+    b.active=0
+    if !library_base_ok(b.base) { return bui_store_fail(mut b,"The library path is missing.") }
+    b.prefs=load_settings("${b.base}.settings")
+    let reply=load(mut b.s)
+    if !reply.ok { return bui_store_fail(mut b,"The Scratchpad could not be opened. ${reply.error}\n${b.base}") }
+    b.names=buffer_names(b.base)
+    bui_store_book_load(mut b)
+    let said=""
+    let stuck=if bui_store_recover(mut b,mut said) { "" } else { b.error.clone() }
+    b.error=""
+    b.active=0
+    let mark=bui_store_position(b.base)
+    b.sidebar=!(mark.collapsed ?? false)
+    let id=b.book.active.clone()
+    let resume=!b.book.items.is_empty() && (!id.is_empty() || !b.book.home.buffers.is_empty())
+    // Tabs from before there were projects.
+    let old=mark.open.clone() ?? []
+    let pins=bui_store_pinned(b.base,old)
+    for name in old {
+        if b.names.contains(name) && !b.tabs.contains(name) && (bui_store_owner(b.book,name).is_empty() || pins.contains(name)) { b.tabs.push(name.clone()) }
+    }
+    let shown=false
+    if resume {
+        shown=bui_store_view(mut b,id,"","",false)
+        if !shown && !id.is_empty() {
+            // The project keeps its layout for when its folder is back.
+            let why=b.error.clone()
+            b.book.active=""
+            shown=bui_store_view(mut b,"","","",false)
+            b.error=move why
+        }
+    } else if mark.name!="Scratchpad" && b.names.contains(mark.name) && bui_store_owner(b.book,mark.name).is_empty() {
+        let why=""
+        if bui_store_read(b.base,mark.name,mut why) is .Some(next) {
+            bui_store_show(mut b,move next,mark.name,"")
+            shown=true
+        } else { b.error=move why }
+    }
+    if !shown {
+        if !b.tabs.contains("Scratchpad") { b.tabs.push("Scratchpad") }
+        b.generation+=1
+    }
+    if !resume && b.name==mark.name { bui_store_focus(mut b,WorkspaceView {index:mark.index,start:mark.cursor}) }
+    if b.store.book_broken { b.error="The project list can’t be read, so it was left alone. Your notes are still in the library." }
+    if !stuck.is_empty() { b.error=if b.error.is_empty() { move stuck } else { "$stuck\n${b.error}" } }
+    if !said.is_empty() { b.notice=if b.notice.is_empty() { move said } else { "$said ${b.notice}" } }
+    b.store.ready=true
+    true
+}
+
+/// Remember the tabs and place for the next launch. Edits that could not be
+/// saved to their own file are kept in a recovered copy.
+priv fn bui_store_stop(mut b:Bui) needs { std.sys.Fs } {
+    if !b.store.ready { return }
+    if !bui_store_save(mut b) && b.s.dirty { let _=bui_store_copy(mut b) }
+    bui_store_remember(mut b)
+}
+
+/// "open", "close-tab", "new-note", "rename-note", "project", "refresh",
+/// "prefs", and "save" with text "", "copy" or "merge".
+priv fn bui_store_on(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs } {
+    if !b.store.ready { let _=bui_store_fail(mut b,"The library isn’t open."); return }
+    // Refresh can run on a timer. It must not clear what the user is reading.
+    if m.op=="refresh" { let _=bui_store_refresh(mut b); return }
+    b.error=""
+    b.notice=""
+    match m.op {
+        "open" => { if bui_store_open(mut b,m.text,m.value) { bui_store_close_panel(mut b) } }
+        "close-tab" => { let _=bui_store_close(mut b,m.text) }
+        "new-note" => { if bui_store_new(mut b,m.text) { bui_store_close_panel(mut b) } }
+        "rename-note" => { if bui_store_rename(mut b,m.text) { bui_store_close_panel(mut b) } }
+        "project" => { if m.text==b.book.active || bui_store_view(mut b,m.text,"","",true) { bui_store_close_panel(mut b) } }
+        "save" => { let _=if m.text=="copy" { bui_store_copy(mut b) } else if m.text=="merge" { bui_store_merge(mut b) } else { bui_store_write(mut b,true) } }
+        "prefs" => {
+            b.prefs=normalize_settings(b.prefs)
+            if !save_settings("${b.base}.settings",b.prefs) { let _=bui_store_fail(mut b,"Your settings could not be saved. Check that the library folder is writable.") }
+        }
+        _ => ()
+    }
+}

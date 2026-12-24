@@ -1,0 +1,729 @@
+namespace scratch
+
+// What changed between two finished drawings, whatever their diagram type.
+// Every Mermaid family compiles to one flat canvas, so labels are matched
+// first and shapes follow the label they carry. Pure: no AppKit.
+
+/// Room around a drawing for the signs on its edge.
+const FMSC_PAD:f64 = 10.0
+const FMSC_SIGN:f64 = 8.5
+/// Shapes on both sides together that leave room for signs and the list.
+const FMSC_APART:u64 = 380
+
+priv struct FmSceneItem {
+    kind:str
+    text:str = ""
+    // Style without geometry, then the geometry that survives a move.
+    paint:str = ""
+    size:str = ""
+    geo:Vec<(str,str)> = []
+    box:Rect = Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    // Closed enough to hold a label.
+    area:bool = false
+    // Only there to keep a label readable or neighbours apart.
+    plate:bool = false
+    // The label a shape carries, or the shape a label sits in.
+    owner:u64 = FMDIFF_NONE
+    // For a shape without a label: the labeled shape it is a part of.
+    host:u64 = FMDIFF_NONE
+}
+
+priv struct FmScene {
+    // False when the drawing is not one flat canvas.
+    ok:bool = false
+    root:str = ""
+    w:f64 = 0.0
+    h:f64 = 0.0
+    items:Vec<FmSceneItem> = []
+}
+
+priv struct FmScenePlan {
+    // After index of every before item, and the other way around.
+    to:Vec<u64> = []
+    from:Vec<u64> = []
+    before:Vec<FmDiffMark> = []
+    after:Vec<FmDiffMark> = []
+    note:str = ""
+}
+
+priv fn fmsc_geometry(key:str)->bool {
+    match key { "x" | "y" | "x1" | "y1" | "x2" | "y2" | "w" | "h" | "r" | "rx" | "ry" | "inner" | "from" | "to" | "points" | "d" | "xs" | "ys" | "rotate" => true, _ => false }
+}
+priv fn fmsc_n(v:f64)->str { "${(v*100.0).round()/100.0}" }
+
+/// Path data with every command and number between commas.
+priv fn fmsc_commas(d:str)->str {
+    let out=""
+    let split=true
+    for k in 0..d.len() {
+        let b=d.byte(k)
+        if b>=65 && b<=90 || b>=97 && b<=122 {
+            if !split { out.push(",") }
+            out.push(d[k..k+1])
+            out.push(",")
+            split=true
+        } else if b==44 { if !split { out.push(",") }; split=true }
+        else { out.push(d[k..k+1]); split=false }
+    }
+    if out.ends_with(",") { out[0..out.len()-1].clone() } else { out }
+}
+/// What the `k`th number after a command measures: 0 across, 1 down, 2 neither.
+priv fn fmsc_axis(command:str,k:u64)->u64 {
+    match command {
+        "M" | "L" | "C" | "Q" | "S" | "T" => k%2,
+        "H" => 0, "V" => 1,
+        "A" => if k%7==5 { 0 } else if k%7==6 { 1 } else { 2 },
+        _ => 2,
+    }
+}
+
+/// Path data and point lists relative to where they begin.
+priv fn fmsc_relative(raw:str)->str {
+    let out=""
+    let start:Vec<f64>=[0.0,0.0]
+    let seen:Vec<bool>=[false,false]
+    let command="L"
+    let k=0u64
+    for part in raw.split(",") {
+        let .Some(n)=fg_float(part) else { out.push(part); command=part.clone(); k=0; continue }
+        let axis=fmsc_axis(command,k)
+        k+=1
+        if axis<2 && !seen[axis] { seen[axis]=true; start[axis]=n }
+        out.push("${(if axis<2 { n-start[axis] } else { n }).round()},")
+    }
+    out
+}
+
+/// Headers, bars and connections of one color often share a path. Taken apart
+/// each can be matched and moved on its own, as long as both sides still fit.
+priv fn fmsc_scenes(one:FolioComponent,two:FolioComponent,from:str,to:str)->(FmScene,FmScene) {
+    let a=fmsc_scene(one,from,true)
+    let b=fmsc_scene(two,to,true)
+    if a.items.len()+b.items.len()<=FMSC_APART && a.items.len()+b.items.len()>0 { return (a,b) }
+    (fmsc_scene(one,from,false),fmsc_scene(two,to,false))
+}
+
+/// The pieces of a path, or the whole when they only make sense together.
+priv fn fmsc_pieces(kind:str,style:str)->Vec<str> {
+    let at=style.find("d=M") ?? return [style.clone()]
+    if kind!="path" || at>0 && style.byte(at-1)!=32 { return [style.clone()] }
+    let end=style.find_from(" ",at) ?? style.len()
+    let value=fmsc_commas(style[at+2..end])
+    let out:Vec<str>=[]
+    let boxes:Vec<Rect>=[]
+    let filled=style.contains("fill=") && !style.contains("fill=clear")
+    let i=0u64
+    while i<value.len() {
+        let next=value.find_from(",M,",i+1) ?? value.len()
+        let piece="${style[0..at]}d=${value[(if i==0 { 0 } else { i+1 })..next]}${style[end..]}"
+        if filled {
+            // One surface inside another is a hole, not a second shape.
+            let b=fg_bounds(fg_shape(fg_spec("path",piece),FgMat {},false).line)
+            for o in boxes { if b.x<o.x+o.w-0.5 && o.x<b.x+b.w-0.5 && b.y<o.y+o.h-0.5 && o.y<b.y+b.h-0.5 { return [style.clone()] } }
+            boxes.push(b)
+        }
+        out.push(piece)
+        if out.len()>64 { return [style.clone()] }
+        i=next
+    }
+    out
+}
+
+priv fn fmsc_scene(ui:FolioComponent,kind:str,split:bool)->FmScene {
+    let s=FmScene {}
+    if ui.nodes.len()<3 || ui.nodes[1].kind!="canvas" || !ui.diagnostics.is_empty() { return s }
+    let view=fg_spec("canvas",ui.nodes[1].style).view
+    if view.len()!=4 || view[0]!=0.0 || view[1]!=0.0 { return s }
+    s.root=ui.nodes[0].style.clone()
+    // The words on a plot or a flow only happen to lie over what is behind.
+    let loose=fmsc_plots(kind) || kind.starts_with("sankey") || kind.starts_with("radar")
+    s.w=view[2]
+    s.h=view[3]
+    for i in 2..ui.nodes.len() {
+        let n=ui.nodes[i]
+        if n.parent!=1 { return s }
+        let pieces:Vec<str>=if split { fmsc_pieces(n.kind,n.style) } else { [n.style.clone()] }
+        for style in pieces {
+            let item=FmSceneItem {kind:n.kind.clone(),text:n.text.clone()}
+            let paint:Vec<str>=[]
+            for part in style.split(" ") {
+                let at=part.find("=") ?? 0
+                if at==0 { continue }
+                let key=part[0..at].clone()
+                if fmsc_geometry(key) { let value=part[at+1..part.len()].clone(); item.geo.push((key.clone(),if key=="d" { fmsc_commas(value) } else { value })) }
+                else if !key.starts_with("fm") { paint.push(part.clone()) }
+            }
+            item.paint=std.text.join(paint," ")
+            let spec=fg_spec(n.kind,style)
+            if n.kind=="label" {
+                let type=fud_style(style)
+                let size=if type.size>0.0 { type.size } else { 13.0 }
+                let w=canvas_text_width(n.text,size)
+                let (u,v)=fg_spot_at(if type.anchor is .Unset { .Center } else { type.anchor })
+                item.box=Rect {x:spec.x-w*u,y:spec.y-size*1.2*v,w,h:size*1.2}
+            } else {
+                let filled=!(spec.fill is .Unset | .Clear)
+                let shape=fg_shape(spec,FgMat {},spec.stroke is .Unset && filled)
+                if !shape.line.is_empty() { item.box=fg_bounds(shape.line) }
+                item.plate=spec.fill is .Paper && spec.stroke is .Unset || spec.fill is .Unset && spec.stroke is .Paper
+                item.area=!loose && !item.plate && (n.kind=="rect" || n.kind=="circle" || n.kind=="path" && (filled || spec.closed || shape.closed)) && item.box.w*item.box.h<s.w*s.h*0.3
+                let size=""
+                for (key,value) in item.geo {
+                    if key=="points" || key=="d" { size.push(fmsc_relative(value)) }
+                    else if key=="w" || key=="h" || key=="r" || key=="rx" || key=="ry" || key=="inner" || key=="from" || key=="to" { size.push("$key${(fg_float(value) ?? 0.0).round()} ") }
+                }
+                // Turning a slice is not a change to it.
+                if n.kind=="arc" { size="${spec.r.round()},${(spec.to-spec.from).round()}" }
+                if n.kind=="line" { size="${(spec.x2-spec.x1).round()},${(spec.y2-spec.y1).round()}" }
+                item.size=size
+            }
+            s.items.push(move item)
+        }
+    }
+    // A label belongs to the smallest shape around it. The first label in a
+    // shape names that shape.
+    for i in 0..s.items.len() {
+        if s.items[i].kind!="label" || s.items[i].text.is_empty() { continue }
+        let b=s.items[i].box
+        let x=b.x+b.w*0.5
+        let y=b.y+b.h*0.5
+        let hit=FMDIFF_NONE
+        let least=s.w*s.h
+        for k in 0..s.items.len() {
+            if !s.items[k].area { continue }
+            let o=s.items[k].box
+            // Later of two equals: an outline lies on top of its fill.
+            if x>=o.x && x<=o.x+o.w && y>=o.y && y<=o.y+o.h && o.w*o.h<=least { least=o.w*o.h; hit=k }
+        }
+        if hit==FMDIFF_NONE { continue }
+        s.items[i].owner=hit
+        if s.items[hit].owner==FMDIFF_NONE { s.items[hit].owner=i }
+    }
+    // Headers, icons and doubled outlines go where their box goes.
+    for i in 0..s.items.len() {
+        if s.items[i].kind=="label" || s.items[i].owner!=FMDIFF_NONE { continue }
+        let b=s.items[i].box
+        let least=s.w*s.h
+        for k in 0..s.items.len() {
+            if k==i || !s.items[k].area || s.items[k].owner==FMDIFF_NONE { continue }
+            let o=s.items[k].box
+            if b.x>=o.x-1.0 && b.y>=o.y-1.0 && b.x+b.w<=o.x+o.w+1.0 && b.y+b.h<=o.y+o.h+1.0 && o.w*o.h<least { least=o.w*o.h; s.items[i].host=k }
+        }
+    }
+    s.ok=true
+    s
+}
+/// The label that stands for a shape, its own or that of the box around it.
+priv fn fmsc_name(s:FmScene,i:u64)->u64 {
+    let it=s.items[i]
+    if it.kind=="label" { FMDIFF_NONE } else if it.owner!=FMDIFF_NONE { it.owner } else if it.host!=FMDIFF_NONE { s.items[it.host].owner } else { FMDIFF_NONE }
+}
+
+/// Pair the longest common run of keys among items that are still free.
+priv fn fmsc_common(a:Vec<str>,b:Vec<str>,mut to:Vec<u64>,mut from:Vec<u64>) {
+    let left:Vec<u64>=[]
+    let right:Vec<u64>=[]
+    for i in 0..a.len() { if to[i]==FMDIFF_NONE && !a[i].is_empty() { left.push(i) } }
+    for i in 0..b.len() { if from[i]==FMDIFF_NONE && !b[i].is_empty() { right.push(i) } }
+    let n=left.len()
+    let m=right.len()
+    if n==0 || m==0 { return }
+    let wide=m+1
+    let best:Vec<u32>=Vec.filled((n+1)*wide,0u32)
+    let i=n
+    while i>0 {
+        i-=1
+        let j=m
+        while j>0 {
+            j-=1
+            best[i*wide+j]=if a[left[i]]==b[right[j]] { best[(i+1)*wide+j+1]+1 } else { std.num.max(best[(i+1)*wide+j],best[i*wide+j+1]) }
+        }
+    }
+    let j=0u64
+    while i<n && j<m {
+        if a[left[i]]==b[right[j]] { to[left[i]]=right[j]; from[right[j]]=left[i]; i+=1; j+=1 }
+        else if best[(i+1)*wide+j]>=best[i*wide+j+1] { i+=1 } else { j+=1 }
+    }
+}
+
+/// Geometry is the message in these, not only where things ended up.
+priv fn fmsc_measures(kind:str)->bool {
+    match kind {
+        "pie" | "xychart" | "xychart-beta" | "sankey" | "sankey-beta" | "gantt" | "radar" | "radar-beta" | "treemap" | "treemap-beta" | "packet" | "packet-beta" | "quadrantchart" | "wardley" | "wardley-beta" => true,
+        _ => false,
+    }
+}
+priv fn fmsc_plots(kind:str)->bool { kind=="quadrantchart" || kind=="wardley" || kind=="wardley-beta" }
+
+/// Order is chosen by the author in these, so a new place is an edit.
+priv fn fmsc_ordered(kind:str)->bool { match kind { "kanban" | "sequencediagram" | "timeline" | "journey" | "gantt" => true, _ => false } }
+/// Axis words and grid lines of a chart follow from its data.
+priv fn fmsc_scale(i:FmSceneItem,measured:bool)->bool { measured && i.paint.contains("muted") }
+/// "12", "4.5%" or "$30", where any other number is the same thing edited.
+priv fn fmsc_number(text:str)->bool {
+    let digits=false
+    for c in text.chars() { if c>=48 && c<=57 { digits=true } else if c>=65 && c!=8364 { return false } }
+    digits
+}
+
+/// `edits` are the source lines that turned into one another.
+priv fn fmsc_plan(a:FmScene,b:FmScene,kind:str,edits:Vec<(str,str)>)->FmScenePlan {
+    let p=fmsc_unmatched(a,b)
+    let measured=fmsc_measures(kind)
+    // Labels, by their words: in order, then moved, then edited in place.
+    let one:Vec<str>=[]
+    let two:Vec<str>=[]
+    for i in a.items { one.push(if i.kind=="label" { i.text.clone() } else { "" }) }
+    for i in b.items { two.push(if i.kind=="label" { i.text.clone() } else { "" }) }
+    fmsc_common(one,two,mut p.to,mut p.from)
+    for j in 0..two.len() {
+        if two[j].is_empty() || p.from[j]!=FMDIFF_NONE { continue }
+        for i in 0..one.len() { if p.to[i]==FMDIFF_NONE && one[i]==two[j] {
+                p.to[i]=j
+                p.from[j]=i
+                if fmsc_ordered(kind) && !fmsc_scale(b.items[j],measured) && two[j].len()>1 && !fmsc_number(two[j]) { p.before[i]=.Changed; p.after[j]=.Changed }
+                break
+            }
+        }
+    }
+    let churn=false
+    let j=0u64
+    let low=0u64
+    while j<two.len() {
+        if two[j].is_empty() || p.from[j]!=FMDIFF_NONE { if !two[j].is_empty() { low=p.from[j]+1 }; j+=1; continue }
+        // Everything free between the matched neighbours on either side.
+        let come:Vec<u64>=[]
+        while j<two.len() && (two[j].is_empty() || p.from[j]==FMDIFF_NONE) { if !two[j].is_empty() { come.push(j) }; j+=1 }
+        let gone:Vec<u64>=[]
+        let i=low
+        while i<one.len() && (one[i].is_empty() || p.to[i]==FMDIFF_NONE) { if !one[i].is_empty() { gone.push(i) }; i+=1 }
+        let next=0u64
+        for g in gone {
+            for k in next..come.len() {
+                let c=come[k]
+                if a.items[g].paint!=b.items[c].paint { continue }
+                if !fmsc_edited(one[g],two[c],edits) { continue }
+                p.to[g]=c
+                p.from[c]=g
+                if !fmsc_scale(b.items[c],measured) { p.before[g]=.Changed; p.after[c]=.Changed }
+                next=k+1
+                break
+            }
+        }
+    }
+    for i in 0..one.len() { if !one[i].is_empty() && p.to[i]==FMDIFF_NONE && !fmsc_scale(a.items[i],measured) { p.before[i]=.Removed; churn=true } }
+    for i in 0..two.len() { if !two[i].is_empty() && p.from[i]==FMDIFF_NONE && !fmsc_scale(b.items[i],measured) { p.after[i]=.Added; churn=true } }
+
+    // Shapes: with the label they carry, then by size, then by paint alone.
+    for pass in 0..4u64 {
+        let left:Vec<str>=[]
+        let right:Vec<str>=[]
+        for i in 0..a.items.len() {
+            let it=a.items[i]
+            let free=it.kind!="label"
+            let name=fmsc_name(a,i)
+            let tag=if name==FMDIFF_NONE { "" } else if p.to[name]==FMDIFF_NONE { "-" } else { "${p.to[name]}${if it.owner==FMDIFF_NONE { "+" } else { "" }}" }
+            left.push(if free { fmsc_key(it,tag,pass) } else { "" })
+        }
+        for i in 0..b.items.len() {
+            let it=b.items[i]
+            let free=it.kind!="label"
+            let name=fmsc_name(b,i)
+            let tag=if name==FMDIFF_NONE { "" } else if p.from[name]==FMDIFF_NONE { "-" } else { "$name${if it.owner==FMDIFF_NONE { "+" } else { "" }}" }
+            right.push(if free { fmsc_key(it,tag,pass) } else { "" })
+        }
+        fmsc_common(left,right,mut p.to,mut p.from)
+    }
+    let resized:Vec<u64>=[]
+    let steady=0u64
+    for j in 0..b.items.len() {
+        let y=b.items[j]
+        if y.kind=="label" || y.plate || fmsc_scale(y,measured) { continue }
+        let i=p.from[j]
+        if i==FMDIFF_NONE { p.after[j]=.Added; continue }
+        let x=a.items[i]
+        // Colors cycle when something joins or leaves, so only then are they noise.
+        if x.paint!=y.paint && !churn { p.before[i]=.Changed; p.after[j]=.Changed; continue }
+        if !measured || y.paint.contains("fill=paper") { continue }
+        let moved=fmsc_plots(kind) && a.w==b.w && a.h==b.h && (y.kind=="dot" || y.kind=="circle") && std.f64.hypot(x.box.x-y.box.x,x.box.y-y.box.y)>1.5
+        if x.size!=y.size || moved { resized.push(j) } else { steady+=1 }
+    }
+    for i in 0..a.items.len() { if a.items[i].kind!="label" && !a.items[i].plate && !fmsc_scale(a.items[i],measured) && p.to[i]==FMDIFF_NONE { p.before[i]=.Removed } }
+    // One new value rescales a whole chart. Marking all of it says nothing.
+    if resized.len()>6 && resized.len()>steady*2 { p.note="Other shapes were rescaled to fit" }
+    else {
+        for j in resized {
+            let i=p.from[j]
+            p.before[i]=.Changed
+            p.after[j]=.Changed
+        }
+    }
+    p
+}
+
+/// Both are numbers, both come from the same edited line, or most is shared.
+priv fn fmsc_edited(a:str,b:str,edits:Vec<(str,str)>)->bool {
+    if fmsc_number(a) && fmsc_number(b) { return true }
+    for (old,new) in edits { if old.contains(a) && new.contains(b) { return true } }
+    let start=pg_common_prefix_bytes(a,b)
+    (start+pg_common_suffix_bytes(a,b,start))*2>=std.num.max(a.len(),b.len())
+}
+
+/// Nothing in common: every item is on its own, and none is marked.
+priv fn fmsc_unmatched(a:FmScene,b:FmScene)->FmScenePlan {
+    FmScenePlan {to:Vec.filled(a.items.len(),FMDIFF_NONE),from:Vec.filled(b.items.len(),FMDIFF_NONE),before:Vec.filled(a.items.len(),FmDiffMark.Same),after:Vec.filled(b.items.len(),FmDiffMark.Same)}
+}
+
+/// `tag` is the matched label a shape carries, "-" when that label has no match.
+priv fn fmsc_key(i:FmSceneItem,tag:str,pass:u64)->str {
+    if tag=="-" { return "" }
+    match pass {
+        0 => if tag.is_empty() { "" } else { "${i.kind}|$tag|${i.paint}" },
+        1 => if tag.is_empty() { "" } else { "${i.kind}|$tag" },
+        2 => if tag.is_empty() { "${i.kind}|${i.paint}|${i.size}" } else { "" },
+        _ => if tag.is_empty() { "${i.kind}|${i.paint}" } else { "" },
+    }
+}
+
+// ---- Marks ----
+
+priv fn fmsc_geo_text(i:FmSceneItem)->str {
+    let out:Vec<str>=[]
+    for (key,value) in i.geo { out.push("$key=$value") }
+    std.text.join(out," ")
+}
+priv fn fmsc_canvas(root:str,ox:f64,oy:f64,w:f64,h:f64)->FolioComponent {
+    let most=std.num.clamp(std.num.min(w*1.16,w*1100.0/std.num.max(1.0,h)),60.0,1500.0)
+    FolioComponent {nodes:[FolioNode {kind:"stack",style:root.clone()},FolioNode {parent:0,kind:"canvas",style:"view=${fmsc_n(ox)},${fmsc_n(oy)},${fmsc_n(w)},${fmsc_n(h)} diagram=1 max=${fmsc_n(most)} align=center"}]}
+}
+
+/// Outlines and signs for one side. They lie over the drawing, so nothing
+/// that was there is hidden or restyled.
+priv fn fmsc_marks(s:FmScene,marks:Vec<FmDiffMark>)->Vec<FolioNode> {
+    let ui=FolioComponent {nodes:[]}
+    let spots:Vec<(f64,f64,FmDiffMark)>=[]
+    let lines:Vec<(Rect,f64,f64,FmDiffMark)>=[]
+    // An edited label also outlines the shape it names.
+    let shown=marks.clone()
+    for i in 0..s.items.len() {
+        let it=s.items[i]
+        if it.kind!="label" && marks[i] is .Same && it.owner!=FMDIFF_NONE && !(marks[it.owner] is .Same) { shown[i]=.Changed }
+    }
+    for i in 0..s.items.len() {
+        let it=s.items[i]
+        let mark=shown[i]
+        if mark is .Same { continue }
+        // A part says nothing that its whole box does not.
+        if it.host!=FMDIFF_NONE && shown[it.host]==mark { continue }
+        let hue=fmdiff_hue(mark)
+        let b=it.box
+        if it.kind=="label" {
+            // Its shape already says that it came, went or was renamed.
+            let told=it.owner!=FMDIFF_NONE && shown[it.owner]==mark
+            if told && (s.items[it.owner].owner==i || !(mark is .Changed)) { continue }
+            fm_rect(mut ui,fmr_n(b.x-4.0),fmr_n(b.y-1.0),fmr_n(b.w+8.0),fmr_n(b.h+2.0),"radius=4 fill=$hue/14")
+            if !told { spots.push((b.x-FMSC_SIGN-6.0,b.y+b.h*0.5,mark)) }
+            continue
+        }
+        let geo=fmsc_geo_text(it)
+        let keep=""
+        for part in it.paint.split(" ") { if part.starts_with("radius=") || part.starts_with("closed=") || part.starts_with("smooth=") || part.starts_with("arrow=") { keep.push(" $part") } }
+        let dash=if mark is .Removed { " dash=6,4" } else { "" }
+        let fill=if it.area || it.kind=="dot" { " fill=$hue/12" } else { "" }
+        fm_draw(mut ui,it.kind,"$geo$keep stroke=$hue thick=${if it.kind=="arc" { 3.5f64 } else { 2.2 }}$dash$fill","")
+        if it.kind=="arc" {
+            // Inside the slice, halfway around it. Zero degrees points up.
+            let arc=fg_spec("arc",geo)
+            let turn=fg_rad((arc.from+arc.to)*0.5)
+            spots.push((arc.x+arc.r*0.66*std.f64.sin(turn),arc.y-arc.r*0.66*std.f64.cos(turn),mark))
+        } else if it.kind=="dot" { spots.push((b.x-5.0,b.y-5.0,mark)) }
+        else if it.kind=="rect" || it.kind=="circle" { spots.push((b.x+b.w-3.0,b.y+3.0,mark)) }
+        else {
+            // On the outline itself: a corner of a surface, the middle of a line.
+            let spec=fg_spec(it.kind,"$geo$keep")
+            let line=fg_shape(spec,FgMat {},false).line
+            if it.area || !it.paint.contains("fill=clear") && it.paint.contains("fill=") {
+                let x=b.x
+                let y=b.y+b.h
+                for run in line {
+                    for k in 0..run.pts.len()/2 { if run.pts[k*2]-run.pts[k*2+1]>x-y { x=run.pts[k*2]; y=run.pts[k*2+1] } }
+                }
+                spots.push((x,y,mark))
+            } else if fg_along(line,0.5) is .Some(at) { lines.push((b,at.0,at.1,mark)) }
+        }
+    }
+    // A sign for each cluster of changes: color never says it alone.
+    let set:Vec<(f64,f64,FmDiffMark)>=[]
+    for (x,y,mark) in spots {
+        let near=false
+        for (ox,oy,other) in set {
+            let gap=std.f64.hypot(x-ox,y-oy)
+            if gap<16.0 || other==mark && gap<44.0 { near=true; break }
+        }
+        if !near { set.push((x,y,mark)) }
+    }
+    // A connection needs its own only when nothing beside it has one.
+    for (b,mx,my,mark) in lines {
+        let near=false
+        for (ox,oy,other) in set {
+            let dx=std.num.max(0.0f64,std.num.max(b.x-ox,ox-b.x-b.w))
+            let dy=std.num.max(0.0f64,std.num.max(b.y-oy,oy-b.y-b.h))
+            if other==mark && std.f64.hypot(dx,dy)<50.0 { near=true; break }
+        }
+        if !near { set.push((mx,my,mark)) }
+    }
+    for (x,y,mark) in set {
+        fmdiff_badge(mut ui,fmr_n(std.num.clamp(x,FMSC_SIGN-FMSC_PAD,std.num.max(FMSC_SIGN,s.w+FMSC_PAD-FMSC_SIGN))),fmr_n(std.num.clamp(y,FMSC_SIGN-FMSC_PAD,std.num.max(FMSC_SIGN,s.h+FMSC_PAD-FMSC_SIGN))),mark)
+    }
+    ui.nodes
+}
+
+/// One side of a comparison in a frame both sides share, so equal things are
+/// drawn at equal size.
+priv fn fmsc_side(s:FmScene,marks:Vec<FmDiffMark>,w:f64,h:f64)->FolioComponent {
+    let ui=fmsc_canvas(s.root,(s.w-w)*0.5-FMSC_PAD,-FMSC_PAD,w+FMSC_PAD*2.0,h+FMSC_PAD*2.0)
+    for i in 0..s.items.len() { ui.nodes.push(fmsc_node(s.items[i],1.0)) }
+    for n in fmsc_marks(s,marks) { ui.nodes.push(n.clone()) }
+    ui
+}
+priv fn fmsc_node(i:FmSceneItem,opacity:f64)->FolioNode {
+    let style="${fmsc_geo_text(i)} ${i.paint}"
+    FolioNode {parent:1,kind:i.kind.clone(),text:i.text.clone(),style:if opacity<1.0 { fmsc_faded(style,opacity) } else { style }}
+}
+priv fn fmsc_faded(style:str,opacity:f64)->str {
+    let own=1.0
+    let out:Vec<str>=[]
+    for part in style.split(" ") { if part.starts_with("opacity=") { own=fg_float(part[8..]) ?? 1.0 } else { out.push(part.clone()) } }
+    "${std.text.join(out," ")} opacity=${fmsc_n(own*std.num.clamp(opacity,0.0,1.0))}"
+}
+
+// ---- Comparison ----
+
+/// Hang a finished drawing below `parent` of a larger component.
+priv fn fmsc_attach(mut ui:FolioComponent,parent:u64,side:FolioComponent) {
+    let base=ui.nodes.len()
+    for i in 0..side.nodes.len() {
+        let n=side.nodes[i].clone()
+        n.parent=if i==0 { parent } else { n.parent+base }
+        ui.nodes.push(move n)
+    }
+}
+priv fn fmsc_panel(mut ui:FolioComponent,parent:u64,name:str,side:FolioComponent) {
+    let at=ui.nodes.len()
+    fmdiff_push(mut ui,parent,"stack","gap=6","")
+    fmdiff_push(mut ui,at,"text","size=12 weight=semibold color=muted align=center",name)
+    fmsc_attach(mut ui,at,side)
+}
+
+/// Whether half a page still leaves both drawings readable.
+priv fn fmsc_beside(w:f64,h:f64)->bool { w<=520.0 || w<=760.0 && h>w*1.1 }
+
+/// Both drawings with their changes marked, over the exact list of edits.
+/// Too many shapes for one figure leave the newer drawing, then the list.
+priv fn fmsc_compare(list:FmResult,brief:FmResult,before:FmResult,after:FmResult,from:str,to:str,edits:Vec<(str,str)>)->FmResult {
+    let (a,b)=fmsc_scenes(before.ui,after.ui,from,to)
+    if !before.error.is_empty() || !after.error.is_empty() || !a.ok || !b.ok || list.ui.nodes.is_empty() { return list.clone() }
+    let same=from==to
+    let plan=if same { fmsc_plan(a,b,to,edits) } else { fmsc_unmatched(a,b) }
+    let w=std.num.max(a.w,b.w)
+    let h=std.num.max(a.h,b.h)
+    // A shared scale would shrink the smaller one out of sight.
+    let apart=!same || w>std.num.min(a.w,b.w)*2.5 || h>std.num.min(a.h,b.h)*2.5
+    let left=fmsc_side(a,plan.before,if apart { a.w } else { w },if apart { a.h } else { h })
+    let right=fmsc_side(b,plan.after,if apart { b.w } else { w },if apart { b.h } else { h })
+    let rest=list.ui.nodes.len()+(if plan.note.is_empty() { 0u64 } else { 1 })
+    let ui=FolioComponent {nodes:[FolioNode {kind:"stack",style:"gap=16"}]}
+    let list_ui=list.ui.clone()
+    if list.title.ends_with("no changes") {
+        if right.nodes.len()+rest+1>FUD_MAX_NODES { return list.clone() }
+        fmsc_attach(mut ui,0,right)
+    } else if left.nodes.len()+right.nodes.len()+brief.ui.nodes.len()+8<=FUD_MAX_NODES {
+        list_ui=brief.ui.clone()
+        fmdiff_push(mut ui,0,if fmsc_beside(w,h) { "grid" } else { "stack" },if fmsc_beside(w,h) { "columns=2 gap=20 collapse=600" } else { "gap=18" },"")
+        fmsc_panel(mut ui,1,"Before",left)
+        fmsc_panel(mut ui,1,"After",right)
+    } else if right.nodes.len()+rest+4<=FUD_MAX_NODES {
+        fmsc_panel(mut ui,0,"After",right)
+        fmdiff_push(mut ui,0,"caption","","Too many shapes to show both sides. What was removed is listed below.")
+    } else {
+        let out=list.clone()
+        fmdiff_push(mut out.ui,0,"caption","","Too many shapes to compare as drawings.")
+        return out
+    }
+    if !plan.note.is_empty() { fmdiff_push(mut ui,0,"caption","",plan.note) }
+    fmsc_attach(mut ui,0,list_ui)
+    FmResult {ui:move ui,title:list.title.clone()}
+}
+
+// ---- Transition ----
+
+/// Two drawings and everything needed to draw any moment between them.
+priv struct FmMorph {
+    ok:bool = false
+    a:FmScene = FmScene {}
+    b:FmScene = FmScene {}
+    plan:FmScenePlan = FmScenePlan {}
+    // Signs and outlines, shown while a side stands still.
+    start:Vec<FolioNode> = []
+    finish:Vec<FolioNode> = []
+    w:f64 = 1.0
+    h:f64 = 1.0
+    // Moments in which this pair has nothing to show are left out: where to
+    // start, how much of the whole remains, and whether the middle is cut.
+    first:f64 = 0.0
+    span:f64 = 1.0
+    still:bool = false
+    // When nothing survives the edit, overlap the drawings to avoid a blank frame.
+    dissolve:bool = true
+    // Too many shapes in flight for one frame. Fade between the ends instead.
+    heavy:bool = false
+}
+
+priv fn fmsc_morph(before:str,after:str)->FmMorph {
+    let one=fm_compile(before)
+    let two=fm_compile(after)
+    if !one.error.is_empty() || !two.error.is_empty() { return FmMorph {} }
+    let old=fmdiff_open(before)
+    let new=fmdiff_open(after)
+    let (a,b)=fmsc_scenes(one.ui,two.ui,old.kind,new.kind)
+    let m=FmMorph {a,b}
+    if !m.a.ok || !m.b.ok { return FmMorph {} }
+    // Unrelated types share no shapes.
+    m.plan=if old.kind==new.kind { fmsc_plan(m.a,m.b,new.kind,fmdiff_rows(old,new).edits) } else { fmsc_unmatched(m.a,m.b) }
+    m.start=fmsc_marks(m.a,m.plan.before)
+    m.finish=fmsc_marks(m.b,m.plan.after)
+    m.w=std.num.max(m.a.w,m.b.w)
+    m.h=std.num.max(m.a.h,m.b.h)
+    let most=2+m.b.items.len()
+    m.still=m.a.w==m.b.w
+    let leaves=!m.start.is_empty()
+    for i in 0..m.a.items.len() {
+        let j=m.plan.to[i]
+        if j==FMDIFF_NONE { most+=1; leaves=true; continue }
+        m.dissolve=false
+        if !fmsc_bends(m.a.items[i],m.b.items[j]) { most+=1; m.still=false }
+        else if fmsc_geo_text(m.a.items[i])!=fmsc_geo_text(m.b.items[j]) { m.still=false }
+    }
+    if m.dissolve { m.still=false }
+    if m.still { m.first=if leaves { 0.0 } else { 0.64 }; m.span=if leaves { 0.7 } else { 0.36 } }
+    m.heavy=most>FUD_MAX_NODES
+    m.ok=true
+    m
+}
+
+/// Whether one item can turn into the other without a cross-fade.
+priv fn fmsc_bends(a:FmSceneItem,b:FmSceneItem)->bool {
+    if a.text!=b.text || a.kind!=b.kind || a.geo.len()!=b.geo.len() { return false }
+    for k in 0..a.geo.len() {
+        if a.geo[k].0!=b.geo[k].0 { return false }
+        let x=a.geo[k].1
+        let y=b.geo[k].1
+        if x==y { continue }
+        let u=x.split(",")
+        let v=y.split(",")
+        if u.len()!=v.len() { return false }
+        let arc=FMDIFF_NONE
+        for n in 0..u.len() {
+            if u[n]=="A" { arc=n }
+            if u[n]==v[n] { continue }
+            if fg_float(u[n]).is_none() || fg_float(v[n]).is_none() { return false }
+            // An arc's flags cannot be halfway.
+            if arc!=FMDIFF_NONE && ((n-arc-1)%7==3 || (n-arc-1)%7==4) { return false }
+        }
+    }
+    true
+}
+priv fn fmsc_lerp(a:f64,b:f64,t:f64)->f64 { a+(b-a)*t }
+priv fn fmsc_between(a:FmSceneItem,b:FmSceneItem,t:f64)->FmSceneItem {
+    let out=if t<0.5 { a.clone() } else { b.clone() }
+    for k in 0..out.geo.len() {
+        let x=a.geo[k].1
+        let y=b.geo[k].1
+        if x==y { continue }
+        let u=x.split(",")
+        let v=y.split(",")
+        let list:Vec<str>=[]
+        for n in 0..u.len() {
+            if fg_float(u[n]) is .Some(p) { list.push(fmsc_n(fmsc_lerp(p,fg_float(v[n]) ?? p,t))) } else { list.push(u[n].clone()) }
+        }
+        out.geo[k].1=std.text.join(list,",")
+    }
+    out
+}
+
+/// Slow at both ends.
+priv fn fmsc_ease(x:f64)->f64 {
+    let t=std.num.clamp(x,0.0,1.0)
+    if t<0.5 { 4.0*t*t*t } else { let u=2.0-2.0*t; 1.0-u*u*u*0.5 }
+}
+/// How far `t` is from `low` to `high`, 0 to 1.
+priv fn fmsc_phase(t:f64,low:f64,high:f64)->f64 { std.num.clamp((t-low)/(high-low),0.0,1.0) }
+
+/// The drawing at `t`, from 0 before to 1 after. What was removed leaves, what
+/// stays moves over, and what is new comes in last.
+priv fn fmsc_frame(m:FmMorph,at:f64)->FolioComponent {
+    let t=m.first+m.span*std.num.clamp(at,0.0,1.0)
+    if m.still && m.first==0.0 && t>0.34 { t+=0.3 }
+    let move_t=fmsc_ease(fmsc_phase(t,0.18,0.8))
+    let leave=if m.dissolve { 1.0-move_t } else { 1.0-fmsc_phase(t,0.08,0.34) }
+    let enter=if m.dissolve { move_t } else { fmsc_phase(t,0.66,0.94) }
+    let ox=fmsc_lerp((m.a.w-m.w)*0.5,(m.b.w-m.w)*0.5,move_t)-FMSC_PAD
+    let ui=fmsc_canvas(if t<0.5 { m.a.root } else { m.b.root },ox,-FMSC_PAD,m.w+FMSC_PAD*2.0,m.h+FMSC_PAD*2.0)
+    // What leaves keeps its depth: over everything it used to lie on.
+    let gone=0u64
+    for j in 0..m.b.items.len() {
+        let i=m.plan.from[j]
+        if i!=FMDIFF_NONE { while gone<i { if leave>0.0 && m.plan.to[gone]==FMDIFF_NONE { ui.nodes.push(fmsc_node(m.a.items[gone],leave)) }; gone+=1 } }
+        if i==FMDIFF_NONE { if enter>0.0 { ui.nodes.push(fmsc_node(m.b.items[j],enter)) }; continue }
+        if fmsc_bends(m.a.items[i],m.b.items[j]) { ui.nodes.push(fmsc_node(fmsc_between(m.a.items[i],m.b.items[j],move_t),1.0)); continue }
+        // Two sets of words on top of each other read as neither.
+        let words=m.a.items[i].kind=="label"
+        let out=if words { 1.0-move_t*2.0 } else { 1.0-move_t }
+        let into=if words { move_t*2.0-1.0 } else { move_t }
+        if out>0.0 { ui.nodes.push(fmsc_node(fmsc_shifted(m.a.items[i],m.b.items[j],move_t),out)) }
+        if into>0.0 { ui.nodes.push(fmsc_node(fmsc_shifted(m.b.items[j],m.a.items[i],1.0-move_t),into)) }
+    }
+    while gone<m.a.items.len() { if leave>0.0 && m.plan.to[gone]==FMDIFF_NONE { ui.nodes.push(fmsc_node(m.a.items[gone],leave)) }; gone+=1 }
+    let early=1.0-fmsc_phase(t,0.0,0.2)
+    let late=fmsc_phase(t,0.8,1.0)
+    let marks=if early>0.0 { m.start.clone() } else if late>0.0 { m.finish.clone() } else { [] }
+    let fade=if early>0.0 { early } else { late }
+    for n in marks {
+        if ui.nodes.len()>=FUD_MAX_NODES { break }
+        let node=n.clone()
+        if fade<1.0 { node.style=fmsc_faded(node.style,fade) }
+        ui.nodes.push(move node)
+    }
+    ui
+}
+
+/// `i` on its way to where `goal` is: a position travels, and a plain path
+/// stretches from its own box toward the other one.
+priv fn fmsc_shifted(i:FmSceneItem,goal:FmSceneItem,t:f64)->FmSceneItem {
+    let out=i.clone()
+    let a=i.box
+    let b=goal.box
+    for k in 0..out.geo.len() {
+        let key=out.geo[k].0.clone()
+        let raw=out.geo[k].1.clone()
+        if key=="d" || key=="points" {
+            let list:Vec<str>=[]
+            let command="L"
+            let at=0u64
+            for part in raw.split(",") {
+                let .Some(n)=fg_float(part) else { list.push(part.clone()); command=part.clone(); at=0; continue }
+                let axis=fmsc_axis(command,at)
+                at+=1
+                if axis==2 { list.push(part.clone()); continue }
+                let (from,size,near,reach)=if axis==1 { (a.y,a.h,b.y,b.h) } else { (a.x,a.w,b.x,b.w) }
+                let part_way=if size>0.5 { (n-from)/size } else { 0.5 }
+                list.push(fmsc_n(fmsc_lerp(n,near+reach*part_way,t)))
+            }
+            out.geo[k].1=std.text.join(list,",")
+            continue
+        }
+        if key!="x" && key!="y" { continue }
+        for (other,value) in goal.geo { if other==key { out.geo[k].1=fmsc_n(fmsc_lerp(fg_float(raw) ?? 0.0,fg_float(value) ?? 0.0,t)) } }
+    }
+    out
+}

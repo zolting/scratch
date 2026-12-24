@@ -1,0 +1,1175 @@
+namespace scratch
+
+// Agent proposal review. Computes a block-aware change plan (including moves,
+// language changes, metadata changes and added/removed blocks) and presents it
+// in a native window, one page at a time. Every changed line is on some page
+// and the complete totals stay in the header. Accepting is always explicit;
+// closing the window, Escape or Return keeps the proposal for later.
+
+const AG_REVIEW_NONE: u64 = std.u64.MAX
+const AG_REVIEW_MAX_ALIGN: u64 = 160
+const AG_REVIEW_META_LIMIT: u64 = 4000
+const AGR_PAGE_LINES: u64 = 240
+const AGR_PAGE_CARDS: u64 = 40
+const AGR_WIDE: u64 = 2000
+
+// 1450-1459 belong to controls inside the review window.
+const AGR_COPY: u64 = 1450
+const AGR_REJECT: u64 = 1451
+const AGR_LATER: u64 = 1452
+const AGR_ACCEPT: u64 = 1453
+const AGR_BACK: u64 = 1454
+const AGR_NEXT: u64 = 1455
+
+// kind: 0 changed/matched block, 1 added block, 2 removed block.
+priv struct AgrChange {
+    kind: u8 = 0
+    old_index: u64 = 0
+    new_index: u64 = 0
+    moved: bool = false
+}
+
+priv struct AgrPlan {
+    changes: Vec<AgrChange> = []
+    unchanged: u64 = 0
+    added: u64 = 0
+    removed: u64 = 0
+    text_edited: u64 = 0
+    lang_changed: u64 = 0
+    meta_changed: u64 = 0
+    moved: u64 = 0
+    metadata_changed: bool = false
+    source_changed: bool = false
+    doc_changed: bool = false
+    before_count: u64 = 0
+    after_count: u64 = 0
+}
+
+// kind: 0 same, 1 removed, 2 added, 3 position, 4 note, 5 section title
+priv struct AgrLine {
+    kind: u8
+    old_no: u64 = 0
+    new_no: u64 = 0
+    text: str
+    hi_start: u64 = 0
+    hi_end: u64 = 0
+}
+
+// tone: 0 changed, 1 added, 2 removed, 3 conflict
+priv struct AgrCard {
+    title: str
+    tone: u8 = 0
+    details: Vec<str> = []
+    lines: Vec<AgrLine> = []
+}
+
+@derive(Copy)
+priv struct AgrPart {
+    card: u64
+    from: u64 = 0
+    to: u64 = AG_REVIEW_NONE
+    part: u64 = 1
+    parts: u64 = 1
+}
+
+/// Everything the window shows. A current proposal compares the live buffer
+/// with the merged result. A stale one shows the proposal itself, conflicts first.
+priv struct AgrDeck {
+    stale: bool = false
+    newer: bool = false
+    before: Document
+    after: Document
+    plan: AgrPlan = AgrPlan {}
+    delta: AgDelta = AgDelta {}
+    conflicts: Vec<AgConflict> = []
+    folio: FolioReview = FolioReview {}
+    // AG_REVIEW_NONE is the document card. Keys past the plan's changes are
+    // Folio page results.
+    order: Vec<u64> = []
+    pages: Vec<Vec<AgrPart>> = []
+}
+
+priv struct AgrReviewUi {
+    window: u64
+    root: u64
+    heading: u64
+    subtitle: u64
+    notice: u64
+    card: u64
+    scroll: u64
+    view: u64
+    copy: u64
+    back: u64
+    place: u64
+    next: u64
+    reject: u64
+    later: u64
+    accept: u64
+    page: u64 = 0
+    night: bool = false
+}
+
+@overflow(wrap)
+priv fn agr_hash_bytes(seed: u64, text: str) -> u64 {
+    let h = seed
+    let i: u64 = 0
+    while i < text.len() {
+        h ^= text.byte(i).to_u64()
+        h *= 1099511628211
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn agr_hash_tag(seed: u64, tag: u64) -> u64 {
+    let h = seed
+    h ^= tag
+    h *= 1099511628211
+    h
+}
+
+@overflow(wrap)
+priv fn agr_hash_opt(seed: u64, value: Option<str>) -> u64 {
+    let h = seed
+    if value is .Some(text) {
+        h = agr_hash_tag(h, 1)
+        h = agr_hash_bytes(h, text)
+    } else {
+        h = agr_hash_tag(h, 0)
+    }
+    h
+}
+
+// Hash only identity-relevant fields. Fold state is presentation metadata, so
+// a fold-only change still matches the block and is reported as a change.
+@overflow(wrap)
+priv fn agr_block_hash(block: Block) -> u64 {
+    let h: u64 = 14695981039346656037
+    h = agr_hash_bytes(h, block.lang)
+    h = agr_hash_tag(h, 65535)
+    h = agr_hash_bytes(h, block.text)
+    h = agr_hash_tag(h, 65535)
+    h = agr_hash_opt(h, block.origin)
+    h = agr_hash_opt(h, block.alias)
+    if block.assets is .Some(assets) {
+        for asset in assets { h=agr_hash_bytes(agr_hash_bytes(h,asset.path),asset.leaf) }
+    }
+    if block.images is .Some(files) {
+        h = agr_hash_tag(h, 1)
+        h = agr_hash_tag(h, files.len())
+        for file in files {
+            h = agr_hash_bytes(h, file)
+            h = agr_hash_tag(h, 65535)
+        }
+    } else {
+        h = agr_hash_tag(h, 0)
+    }
+    if block.width is .Some(width) {
+        h = agr_hash_tag(h, 1)
+        h = agr_hash_tag(h, width)
+    } else {
+        h = agr_hash_tag(h, 0)
+    }
+    h = agr_hash_opt(h, block.created)
+    if block.automatic is .Some(flag) {
+        h = agr_hash_tag(h, if flag { 1 } else { 2 })
+    } else {
+        h = agr_hash_tag(h, 0)
+    }
+    h
+}
+
+priv fn agr_same_identity(a: Block, b: Block) -> bool {
+    a.lang == b.lang && a.text == b.text && a.assets == b.assets && a.images == b.images && a.width == b.width &&
+        a.created == b.created && a.automatic == b.automatic && a.alias == b.alias &&
+        a.origin == b.origin
+}
+
+priv fn agr_meta_changed(a: Block, b: Block) -> bool {
+    a.alias != b.alias || a.origin != b.origin || a.assets != b.assets || a.images != b.images ||
+        a.width != b.width || a.created != b.created || a.automatic != b.automatic ||
+        a.folded != b.folded
+}
+
+// Greedy matching for a field that carries block identity across edits.
+// Only values that occur exactly once among still-unmatched blocks are used,
+// so duplicate aliases or timestamps never guess.
+priv fn agr_unique_match(mut a_to_b: Vec<u64>, mut b_to_a: Vec<u64>, b_vals: Vec<Option<str>>, a_vals: Vec<Option<str>>) {
+    let nb = b_vals.len()
+    let na = a_vals.len()
+    let b_owner: Map<str, u64> = Map.new()
+    for i in 0..nb {
+        if b_to_a[i] != AG_REVIEW_NONE { continue }
+        if b_vals[i] is .Some(key) {
+            if b_owner.lookup(key) is .None {
+                b_owner.insert(key.clone(), i)
+            } else {
+                b_owner.insert(key.clone(), AG_REVIEW_NONE)
+            }
+        }
+    }
+    let a_count: Map<str, u64> = Map.new()
+    for j in 0..na {
+        if a_to_b[j] != AG_REVIEW_NONE { continue }
+        if a_vals[j] is .Some(key) {
+            let seen = a_count.lookup(key) ?? 0
+            a_count.insert(key.clone(), seen + 1)
+        }
+    }
+    for j in 0..na {
+        if a_to_b[j] != AG_REVIEW_NONE { continue }
+        if a_vals[j] is .Some(key) {
+            let count = a_count.lookup(key) ?? 0
+            if count != 1 { continue }
+            if b_owner.lookup(key) is .Some(i) {
+                if i != AG_REVIEW_NONE && b_to_a[i] == AG_REVIEW_NONE {
+                    a_to_b[j] = i
+                    b_to_a[i] = j
+                }
+            }
+        }
+    }
+}
+
+priv fn agr_uid_values(doc: Document) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(doc.blocks.len())
+    for block in doc.blocks { out.push(block.uid.clone()) }
+    out
+}
+
+priv fn agr_created_values(doc: Document) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(doc.blocks.len())
+    for block in doc.blocks { out.push(block.created.clone()) }
+    out
+}
+
+priv fn agr_alias_values(doc: Document) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(doc.blocks.len())
+    for block in doc.blocks { out.push(block.alias.clone()) }
+    out
+}
+
+priv fn agr_origin_values(doc: Document) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(doc.blocks.len())
+    for block in doc.blocks { out.push(block.origin.clone()) }
+    out
+}
+
+// Bounded similarity, never scans more than 64 bytes on either side.
+priv fn agr_pair_cost(a: Block, b: Block) -> f64 {
+    let cost: f64 = 2.5
+    if a.lang == b.lang { cost -= 0.9 }
+    let limit = std.num.min(64u64, std.num.min(a.text.len(), b.text.len()))
+    let pre: u64 = 0
+    while pre < limit && a.text.byte(pre) == b.text.byte(pre) { pre += 1 }
+    let suf: u64 = 0
+    while suf < limit && a.text.byte(a.text.len() - 1 - suf) == b.text.byte(b.text.len() - 1 - suf) { suf += 1 }
+    let max_len = std.num.max(a.text.len(), b.text.len())
+    let denom_len = std.num.min(128u64, max_len)
+    let denom: f64 = if denom_len == 0 { 1.0 } else { denom_len.to_f64() }
+    let sim: f64 = (pre + suf).to_f64() / denom
+    let bounded: f64 = if sim > 1.0 { 1.0 } else { sim }
+    cost -= bounded * 1.0
+    if a.created.is_some() && a.created == b.created { cost -= 0.4 }
+    if a.alias.is_some() && a.alias == b.alias { cost -= 0.35 }
+    if a.origin.is_some() && a.origin == b.origin { cost -= 0.2 }
+    if a.images == b.images { cost -= 0.05 }
+    if cost < 0.05 { 0.05 } else { cost }
+}
+
+// Sequence alignment for blocks whose identity fields are unavailable or
+// ambiguous. Bounded to AG_REVIEW_MAX_ALIGN per side; larger unknown regions
+// stay explicit removals/additions rather than guessing a misleading edit.
+priv fn agr_align_remaining(mut b_to_a: Vec<u64>, mut a_to_b: Vec<u64>, before: Document, after: Document) {
+    let rem_b: Vec<u64> = []
+    let rem_a: Vec<u64> = []
+    for i in 0..before.blocks.len() {
+        if b_to_a[i] == AG_REVIEW_NONE { rem_b.push(i) }
+    }
+    for j in 0..after.blocks.len() {
+        if a_to_b[j] == AG_REVIEW_NONE { rem_a.push(j) }
+    }
+    let m = rem_b.len()
+    let n = rem_a.len()
+    if m == 0 || n == 0 { return }
+    if m > AG_REVIEW_MAX_ALIGN || n > AG_REVIEW_MAX_ALIGN { return }
+    let stride = n + 1
+    let costs: Vec<f64> = Vec.filled((m + 1) * stride, 0.0)
+    let choice: Vec<u8> = Vec.filled((m + 1) * stride, 0u8)
+    for i in 1..=m {
+        costs[i * stride] = i.to_f64()
+        choice[i * stride] = 1
+    }
+    for j in 1..=n {
+        costs[j] = j.to_f64()
+        choice[j] = 2
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let pair = agr_pair_cost(before.blocks[rem_b[i - 1]], after.blocks[rem_a[j - 1]])
+            let diag = costs[(i - 1) * stride + j - 1] + pair
+            let up = costs[(i - 1) * stride + j] + 1.0
+            let left = costs[i * stride + j - 1] + 1.0
+            let best = diag
+            let pick: u8 = 0
+            if up < best - 1e-9 { best = up; pick = 1 }
+            if left < best - 1e-9 { best = left; pick = 2 }
+            costs[i * stride + j] = best
+            choice[i * stride + j] = pick
+        }
+    }
+    let i = m
+    let j = n
+    while i > 0 || j > 0 {
+        let pick = choice[i * stride + j]
+        if i > 0 && j > 0 && pick == 0 {
+            let bi = rem_b[i - 1]
+            let aj = rem_a[j - 1]
+            b_to_a[bi] = aj
+            a_to_b[aj] = bi
+            i -= 1
+            j -= 1
+        } else if i > 0 && (j == 0 || pick == 1) {
+            i -= 1
+        } else {
+            j -= 1
+        }
+    }
+}
+
+// Mark the smallest set of matched blocks whose positions were reordered:
+// matched blocks forming the longest increasing subsequence of old indices
+// stay "in place"; everything else moved.
+priv fn agr_moved_after(a_to_b: Vec<u64>) -> Vec<bool> {
+    let na = a_to_b.len()
+    let after_positions: Vec<u64> = []
+    let before_values: Vec<u64> = []
+    for j in 0..na {
+        if a_to_b[j] != AG_REVIEW_NONE {
+            after_positions.push(j)
+            before_values.push(a_to_b[j])
+        }
+    }
+    let k = after_positions.len()
+    let moved_after: Vec<bool> = Vec.filled(na, false)
+    if k <= 1 { return moved_after }
+    let tail: Vec<u64> = []
+    let prev: Vec<u64> = Vec.filled(k, AG_REVIEW_NONE)
+    for p in 0..k {
+        let value = before_values[p]
+        let lo = 0
+        let hi = tail.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if before_values[tail[mid]] < value { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { prev[p] = tail[lo - 1] }
+        if lo == tail.len() { tail.push(p) } else { tail[lo] = p }
+    }
+    let in_order: Vec<bool> = Vec.filled(k, false)
+    if tail.len() > 0 {
+        let cur = tail[tail.len() - 1]
+        while cur != AG_REVIEW_NONE {
+            in_order[cur] = true
+            cur = prev[cur]
+        }
+    }
+    for p in 0..k {
+        if !in_order[p] { moved_after[after_positions[p]] = true }
+    }
+    moved_after
+}
+
+/// Pair the blocks of two documents. Both maps start filled with AG_REVIEW_NONE.
+priv fn agr_match(before: Document, after: Document, mut a_to_b: Vec<u64>, mut b_to_a: Vec<u64>) {
+    let nb = before.blocks.len()
+    let na = after.blocks.len()
+
+    // 0. Stable block UIDs, when the model provides them, identify a block
+    // across any edit, language change or move. Only unique UIDs are used.
+    agr_unique_match(mut a_to_b, mut b_to_a, agr_uid_values(before), agr_uid_values(after))
+
+    // 1. Exact identity matches (ignoring fold state) via a verified hash
+    // bucket chain. Blocks stay in original order among duplicates.
+    let heads: Map<u64, u64> = Map.new()
+    let next_same = Vec.filled(nb, AG_REVIEW_NONE)
+    let idx = nb
+    while idx > 0 {
+        idx -= 1
+        let key = agr_block_hash(before.blocks[idx])
+        let old_head = heads.lookup(key) ?? AG_REVIEW_NONE
+        next_same[idx] = old_head
+        heads.insert(key, idx)
+    }
+    for j in 0..na {
+        let key = agr_block_hash(after.blocks[j])
+        if heads.lookup(key) is .Some(head) {
+            let cur = head
+            while cur != AG_REVIEW_NONE {
+                if b_to_a[cur] == AG_REVIEW_NONE && agr_same_identity(before.blocks[cur], after.blocks[j]) {
+                    a_to_b[j] = cur
+                    b_to_a[cur] = j
+                    break
+                }
+                cur = next_same[cur]
+            }
+        }
+    }
+
+    // 2. Stable identity fields across edits: created, alias, origin.
+    agr_unique_match(mut a_to_b, mut b_to_a, agr_created_values(before), agr_created_values(after))
+    agr_unique_match(mut a_to_b, mut b_to_a, agr_alias_values(before), agr_alias_values(after))
+    agr_unique_match(mut a_to_b, mut b_to_a, agr_origin_values(before), agr_origin_values(after))
+
+    // 3. Sequence alignment for remaining edited blocks.
+    agr_align_remaining(mut b_to_a, mut a_to_b, before, after)
+}
+
+priv fn agr_plan(before: Document, after: Document) -> AgrPlan {
+    let nb = before.blocks.len()
+    let na = after.blocks.len()
+    let b_to_a = Vec.filled(nb, AG_REVIEW_NONE)
+    let a_to_b = Vec.filled(na, AG_REVIEW_NONE)
+    agr_match(before, after, mut a_to_b, mut b_to_a)
+
+    let moved_after = agr_moved_after(a_to_b)
+
+    let plan = AgrPlan {
+        before_count: nb,
+        after_count: na,
+        metadata_changed: before.metadata != after.metadata,
+        source_changed: before.source_name != after.source_name,
+    }
+    plan.doc_changed = plan.metadata_changed || plan.source_changed
+
+    // Removed blocks are shown near the surviving block that followed them.
+    // buckets[anchor] holds removed before-indices emitted just before after
+    // index `anchor` (anchor == na means at the end).
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(na + 1)
+    for _ in 0..(na + 1) { buckets.push(Vec.new()) }
+    for i in 0..nb {
+        if b_to_a[i] != AG_REVIEW_NONE { continue }
+        let anchor = na
+        let scan: u64 = 0
+        while scan < na {
+            if a_to_b[scan] != AG_REVIEW_NONE && a_to_b[scan] > i {
+                anchor = scan
+                break
+            }
+            scan += 1
+        }
+        buckets[anchor].push(i)
+    }
+
+    for j in 0..na {
+        for i in buckets[j] {
+            plan.changes.push(AgrChange { kind: 2, old_index: i, new_index: AG_REVIEW_NONE, moved: false })
+            plan.removed += 1
+        }
+        if a_to_b[j] != AG_REVIEW_NONE {
+            let i = a_to_b[j]
+            let moved = moved_after[j]
+            let text_changed = before.blocks[i].text != after.blocks[j].text
+            let lang_changed = before.blocks[i].lang != after.blocks[j].lang
+            let meta_changed = agr_meta_changed(before.blocks[i], after.blocks[j])
+            if moved || text_changed || lang_changed || meta_changed {
+                plan.changes.push(AgrChange { kind: 0, old_index: i, new_index: j, moved })
+                if moved { plan.moved += 1 }
+                if text_changed { plan.text_edited += 1 }
+                if lang_changed { plan.lang_changed += 1 }
+                if meta_changed { plan.meta_changed += 1 }
+            } else {
+                plan.unchanged += 1
+            }
+        } else {
+            plan.changes.push(AgrChange { kind: 1, old_index: AG_REVIEW_NONE, new_index: j, moved: false })
+            plan.added += 1
+        }
+    }
+    for i in buckets[na] {
+        plan.changes.push(AgrChange { kind: 2, old_index: i, new_index: AG_REVIEW_NONE, moved: false })
+        plan.removed += 1
+    }
+    plan
+}
+
+priv fn agr_plan_has_changes(plan: AgrPlan) -> bool {
+    plan.changes.len() > 0 || plan.doc_changed
+}
+
+priv fn agr_plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { one.clone() } else { many.clone() }
+}
+
+priv fn agr_summary(plan: AgrPlan) -> str {
+    if !agr_plan_has_changes(plan) { return "No changes" }
+    let parts: Vec<str> = []
+    if plan.added > 0 { parts.push("${plan.added} ${agr_plural(plan.added, "block added", "blocks added")}") }
+    if plan.removed > 0 { parts.push("${plan.removed} ${agr_plural(plan.removed, "block removed", "blocks removed")}") }
+    if plan.text_edited > 0 { parts.push("${plan.text_edited} ${agr_plural(plan.text_edited, "block edited", "blocks edited")}") }
+    if plan.lang_changed > 0 { parts.push("${plan.lang_changed} ${agr_plural(plan.lang_changed, "language change", "language changes")}") }
+    if plan.meta_changed > 0 { parts.push("${plan.meta_changed} ${agr_plural(plan.meta_changed, "block detail changed", "block details changed")}") }
+    if plan.moved > 0 { parts.push("${plan.moved} ${agr_plural(plan.moved, "block moved", "blocks moved")}") }
+    if plan.metadata_changed { parts.push("document metadata changed") }
+    if plan.source_changed { parts.push("source name changed") }
+    if plan.unchanged > 0 { parts.push("${plan.unchanged} unchanged") }
+    std.text.join(parts, " · ")
+}
+
+priv fn agr_opt_str(value: Option<str>) -> str {
+    if value is .Some(text) {
+        if text.is_empty() { "(empty)" } else { "\"${text}\"" }
+    } else {
+        "none"
+    }
+}
+
+priv fn agr_opt_bool(value: Option<bool>) -> str {
+    if value is .Some(flag) {
+        if flag { "on" } else { "off" }
+    } else {
+        "none"
+    }
+}
+
+priv fn agr_opt_width(value: Option<u64>) -> str {
+    if value is .Some(width) {
+        if width == 0 { "auto" } else { "${width} px" }
+    } else {
+        "none"
+    }
+}
+
+priv fn agr_opt_images(value: Option<Vec<str>>) -> str {
+    if value is .Some(files) {
+        if files.len() == 0 { return "0 embedded images" }
+        let names = std.text.join(files, ", ")
+        "${files.len()} embedded ${agr_plural(files.len(), "image", "images")}: $names"
+    } else {
+        "none"
+    }
+}
+
+priv fn agr_meta_lines(before: Block, after: Block) -> Vec<str> {
+    let out: Vec<str> = []
+    if before.alias != after.alias { out.push("Alias: ${agr_opt_str(before.alias)} → ${agr_opt_str(after.alias)}") }
+    if before.origin != after.origin { out.push("Origin: ${agr_opt_str(before.origin)} → ${agr_opt_str(after.origin)}") }
+    if before.width != after.width { out.push("Width: ${agr_opt_width(before.width)} → ${agr_opt_width(after.width)}") }
+    if before.created != after.created { out.push("Created: ${agr_opt_str(before.created)} → ${agr_opt_str(after.created)}") }
+    if before.automatic != after.automatic { out.push("Automatic language: ${agr_opt_bool(before.automatic)} → ${agr_opt_bool(after.automatic)}") }
+    if before.folded != after.folded { out.push("Folded: ${agr_opt_bool(before.folded)} → ${agr_opt_bool(after.folded)}") }
+    if before.images != after.images { out.push("Images: ${agr_opt_images(before.images)} → ${agr_opt_images(after.images)}") }
+    out
+}
+
+priv fn agr_clip_text(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let cut = text.floor_char_boundary(limit)
+    let omitted = text.len() - cut
+    let kept = text[0..cut].clone()
+    "${kept}\n… ${omitted} more bytes not shown (preview limit)."
+}
+
+priv fn agr_meta_value(value: Option<str>) -> str {
+    if value is .Some(text) {
+        if text.is_empty() { "(empty)" } else { agr_clip_text(text, AG_REVIEW_META_LIMIT) }
+    } else {
+        "none"
+    }
+}
+
+// Describe line-ending / trailing-newline differences that a line diff is
+// allowed to ignore, instead of claiming two different texts are identical.
+priv fn agr_eol_notes(old_text: str, new_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let old_trail = old_text.ends_with("\n")
+    let new_trail = new_text.ends_with("\n")
+    if old_trail != new_trail {
+        out.push("Trailing newline: ${agr_opt_bool(.Some(old_trail))} → ${agr_opt_bool(.Some(new_trail))}")
+    }
+    let old_cr = old_text.ends_with("\r")
+    let new_cr = new_text.ends_with("\r")
+    if old_cr != new_cr {
+        out.push("Trailing carriage return: ${agr_opt_bool(.Some(old_cr))} → ${agr_opt_bool(.Some(new_cr))}")
+    }
+    let old_crlf = old_text.contains("\r\n")
+    let new_crlf = new_text.contains("\r\n")
+    if old_crlf != new_crlf {
+        let a = if old_crlf { "CRLF" } else { "LF" }
+        let b = if new_crlf { "CRLF" } else { "LF" }
+        out.push("Line endings: ${a} → ${b}")
+    }
+    out
+}
+
+// ---- Native review window -------------------------------------------------
+
+priv fn agr_add_bg(night: bool) -> u64 needs { Mac } {
+    rgb(if night { 0x253B2C } else { 0xD9F2E0 })
+}
+
+priv fn agr_del_bg(night: bool) -> u64 needs { Mac } {
+    rgb(if night { 0x472628 } else { 0xFBE1DE })
+}
+
+priv fn agr_add_strong(night: bool) -> u64 needs { Mac } {
+    rgb(if night { 0x346246 } else { 0xB4E2C1 })
+}
+
+priv fn agr_del_strong(night: bool) -> u64 needs { Mac } {
+    rgb(if night { 0x6C3033 } else { 0xF3BCB7 })
+}
+
+/// Appended text takes on the attributes before it, so a line without a
+/// background has to clear the one above.
+priv fn agr_add(out: u64, text: str, face: u64, color: u64, bg: u64, para: u64) needs { Mac } {
+    let start = get(out, c"length")
+    pg_attrs_add(out, text, face, color, bg, para)
+    let count = get(out, c"length") - start
+    if bg == 0 && count > 0 { Mac.color(out, Mac.sel(c"removeAttribute:range:"), ns("NSBackgroundColor"), start, count) }
+}
+
+priv fn agr_attrs_notice(out: u64, text: str, color: u64, size: f64) needs { Mac } {
+    let para = pg_para(0.0, 3.0, 2.0, 0.0, 0.0)
+    agr_add(out, "${text}\n", font(size, 0.05), color, 0, para)
+}
+
+priv fn agr_attrs_detail(out: u64, text: str, color: u64, bold: bool) needs { Mac } {
+    let para = pg_para(0.0, 1.0, 2.0, 0.0, 0.0)
+    agr_add(out, "${text}\n", font(12.0, if bold { 0.22 } else { 0.0 }), color, 0, para)
+}
+
+priv fn agr_attrs_heading(out: u64, text: str, color: u64, before: f64) needs { Mac } {
+    let para = pg_para(before, 3.0, 2.0, 0.0, 0.0)
+    agr_add(out, "${text}\n", font(13.5, 0.35), color, 0, para)
+}
+
+/// Flatten a comparison to display lines. Text beyond the comparison limits is
+/// narrowed to the changed span first, then listed in full.
+priv fn agr_lines(old_text: str, new_text: str) -> Vec<AgrLine> {
+    let out: Vec<AgrLine> = []
+    if old_text == new_text { return out }
+    let diff = pg_diff_compute(old_text, new_text)
+    let shift: u64 = 0
+    if !diff.ok {
+        let a = pg_split_lines(old_text)
+        let b = pg_split_lines(new_text)
+        let limit = std.num.min(a.len(), b.len())
+        let head: u64 = 0
+        while head < limit && a[head] == b[head] { head += 1 }
+        let tail: u64 = 0
+        while tail < limit - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+        let from = if head > PG_DIFF_CONTEXT { head - PG_DIFF_CONTEXT } else { 0 }
+        let rest = if tail > PG_DIFF_CONTEXT { tail - PG_DIFF_CONTEXT } else { 0 }
+        let left = a.slice(from, a.len() - rest)
+        let right = b.slice(from, b.len() - rest)
+        diff = pg_diff_compute(std.text.join(left, "\n"), std.text.join(right, "\n"))
+        shift = from
+        if !diff.ok {
+            out.push(AgrLine { kind: 4, text: "Large change: shown as whole lines removed and added." })
+            out.push(AgrLine { kind: 3, text: "@@ -${from + 1},${left.len()} +${from + 1},${right.len()} @@" })
+            for k in from..head { agr_push_line(mut out, 0, k + 1, k + 1, a[k], 0, 0) }
+            for k in head..a.len() - tail { agr_push_line(mut out, 1, k + 1, 0, a[k], 0, a[k].len()) }
+            for k in head..b.len() - tail { agr_push_line(mut out, 2, 0, k + 1, b[k], 0, b[k].len()) }
+            for k in 0..tail - rest {
+                let i = a.len() - tail + k
+                agr_push_line(mut out, 0, i + 1, b.len() - tail + k + 1, a[i], 0, 0)
+            }
+            return out
+        }
+    }
+    if diff.identical {
+        // Different strings can still normalize to the same line sequence
+        // (trailing newline, CRLF, final carriage return). Report them plainly.
+        let notes = agr_eol_notes(old_text, new_text)
+        if notes.is_empty() {
+            out.push(AgrLine { kind: 4, text: "Text changed in characters not shown by line comparison. Accepting applies the new exact text." })
+        }
+        for note in notes { out.push(AgrLine { kind: 4, text: note.clone() }) }
+        return out
+    }
+    if diff.fallback { out.push(AgrLine { kind: 4, text: "Large change: shown as whole lines removed and added." }) }
+    for r in diff.ranges {
+        let old_at = r.old_start + if r.old_start == 0 && shift == 0 { 0 } else { shift }
+        let new_at = r.new_start + if r.new_start == 0 && shift == 0 { 0 } else { shift }
+        out.push(AgrLine { kind: 3, text: "@@ -${old_at},${r.old_len} +${new_at},${r.new_len} @@" })
+        for j in r.start..r.end {
+            let op = diff.ops[j]
+            agr_push_line(mut out, op.kind, if op.old_no == 0 { 0 } else { op.old_no + shift }, if op.new_no == 0 { 0 } else { op.new_no + shift }, op.text, op.hi_start, op.hi_end)
+        }
+    }
+    for note in agr_eol_notes(old_text, new_text) { out.push(AgrLine { kind: 4, text: note.clone() }) }
+    out
+}
+
+/// A long line keeps every changed byte, split into readable pieces. Only
+/// unchanged text around it is left out, and the line says how much.
+priv fn agr_push_line(mut out: Vec<AgrLine>, kind: u8, old_no: u64, new_no: u64, text: str, hi_start: u64, hi_end: u64) {
+    if text.len() <= AGR_WIDE {
+        out.push(AgrLine { kind, old_no, new_no, text: text.clone(), hi_start, hi_end })
+        return
+    }
+    if kind == 0 {
+        let cut = text.floor_char_boundary(200)
+        out.push(AgrLine { kind, old_no, new_no, text: "${text[0..cut]}… ${text.len() - cut} more unchanged bytes" })
+        return
+    }
+    let from = text.floor_char_boundary(if hi_start > 120 { hi_start - 120 } else { 0 })
+    let stop = text.floor_char_boundary(std.num.min(text.len(), std.num.max(hi_start, hi_end) + 120))
+    if from > 0 { out.push(AgrLine { kind: 4, text: "Long line: ${from} unchanged bytes before this" }) }
+    let at = from
+    while at < stop {
+        let end = text.floor_char_boundary(std.num.min(stop, at + AGR_WIDE))
+        if end <= at { break }
+        let a = std.num.clamp(hi_start, at, end) - at
+        let b = std.num.clamp(hi_end, at, end) - at
+        out.push(AgrLine { kind, old_no: if at == from { old_no } else { 0 }, new_no: if at == from { new_no } else { 0 },
+            text: text[at..end].clone(), hi_start: a, hi_end: std.num.max(a, b) })
+        at = end
+    }
+    if stop < text.len() { out.push(AgrLine { kind: 4, text: "Long line: ${text.len() - stop} unchanged bytes after this" }) }
+}
+
+priv fn agr_draw_lines(out: u64, lines: Vec<AgrLine>, from: u64, to: u64, night: bool) needs { Mac } {
+    let muted = role(T_MUTED, ink(c"secondaryLabelColor"))
+    let warn_color = themed(T_WARNING, if night { 0xF4BF84 } else { 0x8B541B })
+    let add_color = themed(T_POSITIVE, if night { 0x87DCC0 } else { 0x176E58 })
+    let del_color = themed(T_NEGATIVE, if night { 0xFFB4AB } else { 0xB42318 })
+    let code_color = role(T_CODE, ink(c"labelColor"))
+    let face = pg_mono_face(12.0, 0.0)
+    let strong = pg_mono_face(12.0, 0.35)
+    let widest: u64 = 0
+    for line in lines { widest = std.num.max(widest, std.num.max(line.old_no, line.new_no)) }
+    let num_w = pg_digits(widest)
+    let header_para = pg_para(5.0, 1.0, 2.0, 0.0, 0.0)
+    let line_para = pg_para(0.0, 0.0, 2.0, 0.0, 0.0)
+    let header_bg = rgb(if night { 0x202128 } else { 0xEEEFF3 })
+    for k in from..std.num.min(to, lines.len()) {
+        let line = lines[k]
+        if line.kind == 5 { agr_attrs_section(out, line.text, role(T_TEXT, ink(c"labelColor"))); continue }
+        if line.kind == 4 { agr_attrs_notice(out, line.text, warn_color, 12.0); continue }
+        if line.kind == 3 { agr_add(out, "${line.text}\n", face, muted, header_bg, header_para); continue }
+        let sign = if line.kind == 1 { "−" } else if line.kind == 2 { "+" } else { " " }
+        let sign_color = if line.kind == 1 { del_color } else if line.kind == 2 { add_color } else { muted }
+        let bg = if line.kind == 1 { agr_del_bg(night) } else if line.kind == 2 { agr_add_bg(night) } else { 0 }
+        let strong_bg = if line.kind == 1 { agr_del_strong(night) } else { agr_add_strong(night) }
+        let old_col = pg_pad_left(if line.old_no > 0 { "${line.old_no}" } else { "" }, num_w)
+        let new_col = pg_pad_left(if line.new_no > 0 { "${line.new_no}" } else { "" }, num_w)
+        agr_add(out, "${old_col} ${new_col} ${sign} ", face, sign_color, bg, line_para)
+        if line.kind == 0 {
+            agr_add(out, "${line.text}\n", face, code_color, 0, line_para)
+            continue
+        }
+        let a = std.num.min(line.hi_start, line.text.len())
+        let b = std.num.clamp(line.hi_end, a, line.text.len())
+        agr_add(out, pg_slice_bytes(line.text, 0, a), face, code_color, bg, line_para)
+        agr_add(out, pg_slice_bytes(line.text, a, b), strong, code_color, strong_bg, line_para)
+        agr_add(out, pg_slice_bytes(line.text, b, line.text.len()), face, code_color, bg, line_para)
+        agr_add(out, "\n", face, muted, bg, line_para)
+    }
+}
+
+priv fn agr_attrs_section(out: u64, text: str, color: u64) needs { Mac } {
+    agr_add(out, "${text}\n", font(12.0, 0.23), color, 0, pg_para(9.0, 3.0, 2.0, 0.0, 0.0))
+}
+
+priv fn agr_block_notes(block: Block) -> Vec<str> {
+    let out: Vec<str> = []
+    if block.alias is .Some(_) { out.push("Alias: ${agr_opt_str(block.alias)}") }
+    if block.origin is .Some(_) { out.push("Origin: ${agr_opt_str(block.origin)}") }
+    if block.width is .Some(_) { out.push("Width: ${agr_opt_width(block.width)}") }
+    if block.created is .Some(_) { out.push("Created: ${agr_opt_str(block.created)}") }
+    if block.automatic is .Some(_) { out.push("Automatic language: ${agr_opt_bool(block.automatic)}") }
+    if block.folded is .Some(_) { out.push("Folded: ${agr_opt_bool(block.folded)}") }
+    if block.images is .Some(_) { out.push("Images: ${agr_opt_images(block.images)}") }
+    out
+}
+
+/// Show what the proposal would do, whether or not it still applies.
+priv fn agr_deck(delta: AgDelta, revision: str, live: Document) -> AgrDeck {
+    let merged = ag_merge(delta, live)
+    if merged.ok { return agr_compare(live, merged.doc, revision != ag_revision(live)) }
+    let deck = AgrDeck { stale: true, newer: true, before: live.clone(), after: Document { blocks: [] }, delta: delta.clone(), conflicts: move merged.conflicts }
+    let first: Set<u64> = Set.new()
+    for c in deck.conflicts {
+        if c.edit < delta.edits.len() && first.insert(c.edit) { deck.order.push(c.edit) }
+    }
+    for k in 0..delta.edits.len() { if !first.contains(k) { deck.order.push(k) } }
+    deck.pages = agr_pages(deck)
+    deck
+}
+
+priv fn agr_compare(before: Document, after: Document, newer: bool) -> AgrDeck {
+    let deck = AgrDeck { newer, before: before.clone(), after: after.clone(), plan: agr_plan(before, after) }
+    // What the pages will say comes first; the source edits behind it follow.
+    if agr_plan_has_changes(deck.plan) { deck.folio = folio_review(before, after, true) }
+    for k in 0..deck.folio.cards.len() { deck.order.push(deck.plan.changes.len() + k) }
+    if deck.plan.doc_changed { deck.order.push(AG_REVIEW_NONE) }
+    for k in 0..deck.plan.changes.len() { deck.order.push(k) }
+    deck.pages = agr_pages(deck)
+    deck
+}
+
+priv fn agr_lines_bound(text: str) -> u64 { pg_count_lines(text) + 3 * (text.len() / AGR_WIDE) + 1 }
+
+/// Estimate small cards and measure only the ones that may need splitting.
+priv fn agr_pages(deck: AgrDeck) -> Vec<Vec<AgrPart>> {
+    let pages: Vec<Vec<AgrPart>> = []
+    let page: Vec<AgrPart> = []
+    let used: u64 = 0
+    for k in 0..deck.order.len() {
+        let size: u64 = 6
+        let key = deck.order[k]
+        if key == AG_REVIEW_NONE { size += 12 }
+        else if deck.stale {
+            let e = deck.delta.edits[key]
+            if e.before is .Some(b) { size += 2 * agr_lines_bound(b.text) }
+            if e.after is .Some(b) { size += agr_lines_bound(b.text) }
+            if ag_index(deck.before, e.id) is .Some(i) { size += agr_lines_bound(deck.before.blocks[i].text) }
+        } else if key >= deck.plan.changes.len() {
+            size += deck.folio.cards[key - deck.plan.changes.len()].lines.len()
+        } else {
+            let c = deck.plan.changes[key]
+            if c.old_index != AG_REVIEW_NONE { size += agr_lines_bound(deck.before.blocks[c.old_index].text) }
+            if c.new_index != AG_REVIEW_NONE { size += agr_lines_bound(deck.after.blocks[c.new_index].text) }
+        }
+        let count: u64 = 0
+        if size > AGR_PAGE_LINES / 2 {
+            count = agr_card(deck, k).lines.len()
+            size = 6 + count
+        }
+        if !page.is_empty() && (used + size > AGR_PAGE_LINES || page.len() >= AGR_PAGE_CARDS) {
+            pages.push(std.mem.replace(mut page, []))
+            used = 0
+        }
+        if count <= AGR_PAGE_LINES { page.push(AgrPart { card: k }); used += size; continue }
+        let parts = (count + AGR_PAGE_LINES - 1) / AGR_PAGE_LINES
+        for p in 0..parts {
+            page.push(AgrPart { card: k, from: p * AGR_PAGE_LINES, to: std.num.min(count, (p + 1) * AGR_PAGE_LINES), part: p + 1, parts })
+            if p + 1 < parts { pages.push(std.mem.replace(mut page, [])) }
+        }
+        used = count - (parts - 1) * AGR_PAGE_LINES
+    }
+    if !page.is_empty() || pages.is_empty() { pages.push(move page) }
+    pages
+}
+
+priv fn agr_card(deck: AgrDeck, position: u64) -> AgrCard {
+    let key = deck.order[position]
+    if deck.stale { return agr_stale_card(deck, key) }
+    let before = deck.before
+    let after = deck.after
+    if key == AG_REVIEW_NONE {
+        let card = AgrCard { title: "Document" }
+        if deck.plan.source_changed { card.details.push("Source name: ${agr_opt_str(before.source_name)} → ${agr_opt_str(after.source_name)}") }
+        if deck.plan.metadata_changed {
+            card.details.push("Metadata before: ${agr_meta_value(before.metadata)}")
+            card.details.push("Metadata after: ${agr_meta_value(after.metadata)}")
+        }
+        return card
+    }
+    if key >= deck.plan.changes.len() { return deck.folio.cards[key - deck.plan.changes.len()].clone() }
+    let change = deck.plan.changes[key]
+    if change.kind != 0 {
+        let added = change.kind == 1
+        let at = if added { change.new_index } else { change.old_index }
+        let block = if added { after.blocks[at] } else { before.blocks[at] }
+        let card = AgrCard { title: "Block ${at + 1} · ${if added { "added" } else { "removed" }} · ${block.lang}", tone: change.kind, details: agr_block_notes(block) }
+        if block.text.is_empty() { card.details.push("Empty block.") }
+        card.lines = if added { agr_lines("", block.text) } else { agr_lines(block.text, "") }
+        return card
+    }
+    let old = before.blocks[change.old_index]
+    let new = after.blocks[change.new_index]
+    let meta = agr_meta_lines(old, new)
+    let tags: Vec<str> = []
+    if change.moved { tags.push("moved") }
+    if old.text != new.text { tags.push("text") }
+    if old.lang != new.lang { tags.push("language") }
+    if !meta.is_empty() { tags.push("details") }
+    let card = AgrCard { title: "Block ${change.new_index + 1} · ${std.text.join(tags, " + ")} · ${new.lang}" }
+    if change.moved { card.details.push("Moved from block ${change.old_index + 1} to block ${change.new_index + 1}.") }
+    if old.lang != new.lang { card.details.push("Language: ${old.lang} → ${new.lang}") }
+    for line in meta { card.details.push(line.clone()) }
+    if old.text == new.text { card.details.push("Text unchanged.") }
+    card.lines = agr_lines(old.text, new.text)
+    card
+}
+
+/// Put the newer edit first, then the proposed one, both against the text the
+/// agent read.
+priv fn agr_stale_card(deck: AgrDeck, key: u64) -> AgrCard {
+    let e = deck.delta.edits[key]
+    let hit: Option<u64> = .None
+    for k in 0..deck.conflicts.len() { if deck.conflicts[k].edit == key { hit = .Some(k); break } }
+    let live = ag_index(deck.before, e.id)
+    let lang = if e.after is .Some(b) { b.lang.clone() } else if e.before is .Some(b) { b.lang.clone() }
+        else if live is .Some(i) { deck.before.blocks[i].lang.clone() } else { "Block" }
+    let verb = if e.before.is_none() && e.after.is_some() { "add" } else if e.after.is_none() && !e.moved { "remove" }
+        else if e.after.is_none() { "move" } else if e.moved { "move and edit" } else { "edit" }
+    let at = live ?? e.index
+    let card = AgrCard { title: "Block ${at + 1} · ${if hit.is_some() { "conflict" } else { "suggested $verb" }} · $lang", tone: if hit.is_some() { 3 } else { 0 } }
+    if hit is .Some(k) {
+        card.details.push(ag_conflict_text(deck.conflicts[k].reason))
+        card.details.push("The proposal would $verb it.")
+    }
+    if hit.is_some() && live is .Some(i) && e.before is .Some(old) && !same_block(old, deck.before.blocks[i]) {
+        let now = deck.before.blocks[i]
+        card.lines.push(AgrLine { kind: 5, text: "Changed in the buffer since then" })
+        if old.lang != now.lang { card.lines.push(AgrLine { kind: 4, text: "Language: ${old.lang} → ${now.lang}" }) }
+        for line in agr_meta_lines(old, now) { card.lines.push(AgrLine { kind: 4, text: line.clone() }) }
+        for line in move agr_lines(old.text, now.text) { card.lines.push(move line) }
+    }
+    if e.before is .None && e.after is .None { return card }
+    if hit.is_some() { card.lines.push(AgrLine { kind: 5, text: "Suggested by the agent" }) }
+    let from = if e.before is .Some(b) { b.text.clone() } else { "" }
+    let to = if e.after is .Some(b) { b.text.clone() } else { "" }
+    if e.before is .Some(old) && e.after is .Some(new) {
+        if old.lang != new.lang { card.lines.push(AgrLine { kind: 4, text: "Language: ${old.lang} → ${new.lang}" }) }
+        for line in agr_meta_lines(old, new) { card.lines.push(AgrLine { kind: 4, text: line.clone() }) }
+    }
+    for line in move agr_lines(from, to) { card.lines.push(move line) }
+    card
+}
+
+priv fn agr_build_page(deck: AgrDeck, page: u64, night: bool) -> u64 needs { Mac } {
+    let out = pg_attrs_new()
+    let text_color = role(T_TEXT, ink(c"labelColor"))
+    let muted = role(T_MUTED, ink(c"secondaryLabelColor"))
+    let warn = themed(T_WARNING, if night { 0xF4BF84 } else { 0x8B541B })
+    if deck.order.is_empty() {
+        agr_attrs_heading(out, if deck.stale { "Can’t match this proposal" } else { "No changes" }, muted, 4.0)
+        agr_attrs_detail(out, if deck.stale { ag_conflict_text("identity") } else { "This proposal leaves the note exactly as it is." }, muted, false)
+        return out
+    }
+    let first = true
+    for part in deck.pages[page] {
+        let card = agr_card(deck, part.card)
+        let color = if card.tone == 1 { themed(T_POSITIVE, if night { 0x87DCC0 } else { 0x176E58 }) }
+            else if card.tone == 2 { themed(T_NEGATIVE, if night { 0xFFB4AB } else { 0xB42318 }) }
+            else if card.tone == 3 { warn } else { accent(night) }
+        let title = if part.parts == 1 { card.title.clone() } else { "${card.title} · part ${part.part} of ${part.parts}" }
+        agr_attrs_heading(out, title, color, if first { 0.0 } else { 16.0 })
+        first = false
+        if part.part == 1 {
+            for line in card.details { agr_attrs_detail(out, line, if card.tone == 3 { warn } else { text_color }, false) }
+        }
+        agr_draw_lines(out, card.lines, part.from, part.to, night)
+        if part.part < part.parts {
+            let left = card.lines.len() - part.to
+            agr_attrs_notice(out, "This block continues on the next page, with $left more ${agr_plural(left, "line", "lines")}.", muted, 12.0)
+        }
+    }
+    if !deck.stale && page + 1 == deck.pages.len() && deck.plan.unchanged > 0 {
+        let note = "${deck.plan.unchanged} unchanged ${agr_plural(deck.plan.unchanged, "block is", "blocks are")} not shown."
+        agr_attrs_notice(out, note, muted, 12.0)
+    }
+    out
+}
+
+priv fn agr_place(deck: AgrDeck, page: u64) -> str {
+    let total = deck.order.len()
+    if total == 0 { return "" }
+    let parts = deck.pages[page]
+    let a = parts[0].card + 1
+    let b = parts[parts.len() - 1].card + 1
+    let range = if a == b { "Change $a of $total" } else { "Changes $a–$b of $total" }
+    if deck.pages.len() == 1 { range } else { "$range  ·  Page ${page + 1} of ${deck.pages.len()}" }
+}
+priv fn agr_deck_summary(deck: AgrDeck) -> str {
+    if !deck.stale {
+        let folio = fr_summary(deck.folio)
+        return if folio.is_empty() { agr_summary(deck.plan) } else { "$folio · ${agr_summary(deck.plan)}" }
+    }
+    let n = deck.delta.edits.len()
+    "$n suggested ${agr_plural(n, "change", "changes")} · ${ag_counts_text(ag_counts(deck.delta), false)}"
+}
+priv fn agr_deck_notice(deck: AgrDeck) -> str {
+    if deck.stale {
+        if deck.conflicts[0].edit == AG_REVIEW_NONE { return "${ag_conflict_text("identity")} Ask the agent for a new proposal." }
+        let n = deck.conflicts.len()
+        return "${n} ${agr_plural(n, "conflict", "conflicts")} with newer edits, so none of it can be applied. Ask the agent for a new proposal."
+    }
+    if deck.order.is_empty() { return "This buffer already has these changes." }
+    if deck.newer { return "This buffer has newer edits. They are kept, and all changes are applied together as one undo step." }
+    "Nothing changes until you choose Accept. All changes are applied together as one undo step."
+}
+
+priv fn agr_layout(ui: AgrReviewUi, width: f64, height: f64) needs { Mac } {
+    let inner_w = std.num.max(120.0, width - 48.0)
+    frame(ui.heading, 24.0, height - 42.0, inner_w, 24.0)
+    frame(ui.subtitle, 24.0, height - 65.0, inner_w, 18.0)
+    frame(ui.notice, 24.0, height - 87.0, inner_w, 18.0)
+    frame(ui.card, 22.0, 61.0, std.num.max(160.0, width - 44.0), std.num.max(120.0, height - 155.0))
+    let c = bounds(ui.card)
+    frame(ui.scroll, 8.0, 8.0, std.num.max(80.0, c.w - 16.0), std.num.max(80.0, c.h - 16.0))
+    let clip = bounds(ui.scroll)
+    pg_fit_preview(ui.view, ui.scroll, std.num.max(80.0, clip.w), std.num.max(80.0, clip.h))
+    frame(ui.copy, 22.0, 16.0, 96.0, 30.0)
+    frame(ui.back, 126.0, 16.0, 34.0, 30.0)
+    frame(ui.next, 162.0, 16.0, 34.0, 30.0)
+    let accept_x = width - 22.0 - 104.0
+    frame(ui.place, 206.0, 22.0, std.num.max(60.0, accept_x - 184.0 - 218.0), 18.0)
+    frame(ui.accept, accept_x, 16.0, 104.0, 30.0)
+    frame(ui.later, accept_x - 92.0, 16.0, 84.0, 30.0)
+    frame(ui.reject, accept_x - 184.0, 16.0, 84.0, 30.0)
+}
+
+priv fn agr_control(view: u64, tag: u64) needs { Mac } {
+    bind_control(view)
+    set(view, c"setTag:", tag)
+}
+
+priv fn agr_show_page(mut ui: AgrReviewUi, deck: AgrDeck, page: u64) needs { Mac } {
+    ui.page = std.num.min(page, deck.pages.len() - 1)
+    pg_set_attributed(ui.view, agr_build_page(deck, ui.page, ui.night))
+    let place = agr_place(deck, ui.page)
+    set(ui.place, c"setStringValue:", ns(place))
+    set(ui.place, c"setToolTip:", ns(place))
+    set(ui.back, c"setEnabled:", if ui.page > 0 { 1 } else { 0 })
+    set(ui.next, c"setEnabled:", if ui.page + 1 < deck.pages.len() { 1 } else { 0 })
+    let area = bounds(ui.scroll)
+    pg_fit_preview(ui.view, ui.scroll, std.num.max(80.0, area.w), std.num.max(80.0, area.h))
+    Mac.two(ui.view, Mac.sel(c"scrollRangeToVisible:"), 0, 0)
+}
+
+priv fn agr_window(p: AgProposal, deck: AgrDeck, night: bool) -> AgrReviewUi needs { Mac } {
+    let muted = role(T_MUTED, ink(c"secondaryLabelColor"))
+    let window = pg_window("Review Proposal", 1080.0, 740.0, night)
+    Mac.size(window, Mac.sel(c"setContentMinSize:"), 860.0, 560.0)
+    let root = get(window, c"contentView")
+    let heading = pg_text(root, p.title, 18.0, 0.32, role(T_TEXT, ink(c"labelColor")))
+    set(heading, c"setToolTip:", ns(p.title))
+    let sub = "${p.agent} in ${p.buffer} · ${agr_deck_summary(deck)}"
+    let subtitle = pg_text(root, sub, 12.0, 0.03, muted)
+    set(subtitle, c"setToolTip:", ns(sub))
+    let text = agr_deck_notice(deck)
+    let warn = themed(T_WARNING, if night { 0xF4BF84 } else { 0x8B541B })
+    let notice = pg_text(root, text, 12.0, if deck.stale { 0.2 } else { 0.03 }, if deck.stale { warn } else { muted })
+    set(notice, c"setToolTip:", ns(text))
+    let copy = pg_text_button(root, "Copy Page", "Copy this page of the review", false)
+    let back = pg_text_button(root, "‹", "Previous page (←)", false)
+    let next = pg_text_button(root, "›", "Next page (→)", false)
+    let place = pg_text(root, "", 12.0, 0.03, muted)
+    let reject = pg_text_button(root, "Reject", "Discard this proposal. The buffer stays as it is.", false)
+    let later = pg_text_button(root, "Later", "Close and decide later", false)
+    let accept = pg_text_button(root, "Accept", "Apply every change to the buffer", true)
+    studio_destructive(reject,night)
+    studio_secondary(later,night)
+    studio_secondary(copy,night)
+    let ready = !deck.stale && !deck.order.is_empty()
+    if ready {
+        studio_primary(accept,night)
+    } else {
+        set(accept, c"setEnabled:", 0)
+        set(accept, c"setToolTip:", ns(if deck.stale { "Newer edits conflict with this proposal" } else { "No changes to accept" }))
+    }
+    agr_control(copy, AGR_COPY)
+    agr_control(back, AGR_BACK)
+    agr_control(next, AGR_NEXT)
+    agr_control(reject, AGR_REJECT)
+    agr_control(later, AGR_LATER)
+    agr_control(accept, AGR_ACCEPT)
+    let card = pg_card(root, night)
+    let (scroll, view) = pg_text_area(card, false, false, 12.5, night)
+    set(view, c"setAccessibilityLabel:", ns("Proposed changes"))
+    let ui = AgrReviewUi { window, root, heading, subtitle, notice, card, scroll, view, copy, back, place, next, reject, later, accept, night }
+    let area = bounds(root)
+    agr_layout(ui, area.w, area.h)
+    agr_show_page(mut ui, deck, 0)
+    ui
+}
+
+/// Returns the decision, or an empty string to stay open.
+priv fn agr_press(mut ui: AgrReviewUi, deck: AgrDeck, tag: u64) -> str needs { Mac } {
+    if tag == AGR_ACCEPT { return if deck.stale || deck.order.is_empty() { "" } else { "accept" } }
+    if tag == AGR_REJECT { return "reject" }
+    if tag == AGR_LATER { return "later" }
+    if tag == AGR_BACK && ui.page > 0 { let page = ui.page - 1; agr_show_page(mut ui, deck, page) }
+    if tag == AGR_NEXT && ui.page + 1 < deck.pages.len() { let page = ui.page + 1; agr_show_page(mut ui, deck, page) }
+    if tag == AGR_COPY {
+        let copied = pg_clipboard_copy(read_string(get(ui.view, c"string")))
+        set(ui.notice, c"setStringValue:", ns(if copied { "Copied this page." } else { "Could not write to the clipboard." }))
+    }
+    ""
+}
+
+/// The next event for a tool window. Controls report through the app's action
+/// event, so keyboard and VoiceOver presses work like clicks.
+priv fn ag_window_event(app: u64) -> u64 needs { Mac } {
+    Mac.event(app, Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), std.u64.MAX,
+        Mac.number(Mac.cls(c"NSDate"), Mac.sel(c"dateWithTimeIntervalSinceNow:"), 0.2), ns("kCFRunLoopDefaultMode"), true)
+}
+priv fn ag_window_owns(ev: u64, window: u64) -> bool needs { Mac } {
+    let kind = get(ev, c"type")
+    let w = get(ev, c"window")
+    if w == 0 || w == window || kind < 1 || kind > 10 { return true }
+    if kind == 1 { Mac.one(window, Mac.sel(c"makeKeyAndOrderFront:"), 0) }
+    false
+}
+/// Keep events that belong to the app while a tool window is open. Returns 0
+/// for the window's own events, 1 for one to hand back when it closes, and 2
+/// for Quit or a global shortcut, which close it now.
+priv fn ag_window_claim(mut held: Vec<u64>, ev: u64) -> u8 needs { Mac } {
+    if get(ev, c"type") != 15 { return 0 }
+    let kind = get(ev, c"subtype") & 65535
+    let leave = kind == QUIT_WAKE_SUBTYPE.to_u64() || is_hotkey_event(ev)
+    if !leave && kind != EXCHANGE_EVENT_SUBTYPE.to_u64() && kind != LOCALMODEL_EVENT_SUBTYPE.to_u64() { return 0 }
+    held.push(get(ev, c"retain"))
+    if leave { 2 } else { 1 }
+}
+priv fn ag_window_hand_back(app: u64, held: Vec<u64>) needs { Mac } {
+    for ev in held {
+        Mac.two(app, Mac.sel(c"postEvent:atStart:"), ev, 0)
+        call(ev, c"release")
+    }
+}
+priv fn ag_window_done(window: u64, previous: u64) needs { Mac } {
+    set(window, c"orderOut:", 0)
+    call(window, c"close")
+    call(window, c"release")
+    if previous != 0 && previous != window && flag(previous, c"isVisible") {
+        let _ = Mac.one(previous, Mac.sel(c"makeKeyAndOrderFront:"), 0)
+    }
+}
+
+priv fn ag_review(p: AgProposal, live: Document, night: bool) -> str needs { Mac } {
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let previous = get(app, c"keyWindow")
+    let deck = agr_deck(p.delta, p.revision, live)
+    let ui = agr_window(p, deck, night)
+    let size = bounds(ui.root)
+    let result = ""
+    let held: Vec<u64> = []
+    Mac.one(ui.window, Mac.sel(c"makeKeyAndOrderFront:"), 0)
+    while result.is_empty() {
+        let ev_pool = Mac.pool()
+        defer Mac.drain(ev_pool)
+        let area = bounds(ui.root)
+        if area.w != size.w || area.h != size.h {
+            size = area
+            agr_layout(ui, area.w, area.h)
+        }
+        let ev = ag_window_event(app)
+        let claim = if ev == 0 { 0u8 } else { ag_window_claim(mut held, ev) }
+        if claim == 2 { result = "later" }
+        if ev != 0 && claim == 0 && ag_window_owns(ev, ui.window) {
+            let kind = get(ev, c"type")
+            let code = if kind == 10 { get(ev, c"keyCode") & 65535 } else { 0 }
+            // Return and keypad Enter are deliberately safe: keep for later
+            // instead of accepting without an explicit press of Accept.
+            if kind == 10 && (pg_wants_close(ev) || code == 36 || code == 76) { result = "later" }
+            else if kind == 10 && (code == 123 || code == 124) && (get(ev, c"modifierFlags") & (MOD_CMD | MOD_OPT | MOD_CTRL | MOD_SHIFT)) == 0 {
+                let _ = agr_press(mut ui, deck, if code == 123 { AGR_BACK } else { AGR_NEXT })
+            } else if kind == 15 && (get(ev, c"subtype") & 65535) == 317 { result = agr_press(mut ui, deck, get(ev, c"data2")) }
+            else { auxiliary_send(ui.window, app, ev) { w, h => agr_layout(ui, w, h) } }
+        }
+        if result.is_empty() && !flag(ui.window, c"isVisible") && !flag(ui.window, c"isMiniaturized") { result = "later" }
+    }
+    ag_window_done(ui.window, previous)
+    ag_window_hand_back(app, held)
+    result
+}

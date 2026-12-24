@@ -1,0 +1,1071 @@
+namespace scratch
+
+/// User-initiated native HTTP request editor and response inspector.
+/// Nothing is sent until the user reviews and confirms a request showing the
+/// full URL, method, headers and body. Only HTTPS URLs, or HTTP to localhost,
+/// are allowed. Cookies, ambient credentials, redirects and caches are
+/// disabled, and both request and response data and time are bounded.
+const REQUESTPAD_TAG_REQUEST: u64 = 1088
+
+priv const REQUESTPAD_MAX_URL: u64 = 8192
+priv const REQUESTPAD_MAX_HEADERS: u64 = 64
+priv const REQUESTPAD_MAX_HEADER_LINE: u64 = 4096
+priv const REQUESTPAD_MAX_HEADERS_BYTES: u64 = 32768
+priv const REQUESTPAD_MAX_BODY: u64 = 262144
+priv const REQUESTPAD_MAX_RESPONSE: u64 = 1048576
+priv const REQUESTPAD_MAX_RESPONSE_PREVIEW: u64 = 1024
+priv const REQUESTPAD_TIMEOUT_SECONDS: f64 = 20.0
+priv const REQUESTPAD_DEADLINE_SECONDS: f64 = 30.0
+
+priv struct RequestpadError {
+    message: str
+}
+
+priv struct RequestpadHeader {
+    name: str
+    value: str
+}
+
+priv struct RequestpadPrepared {
+    method: str
+    url: str
+    headers: Vec<RequestpadHeader>
+    body: str
+}
+
+// ---- Pure validation and formatting ----------------------------------------
+
+priv fn requestpad_header_token_byte(b: u8) -> bool {
+    if b >= 48 && b <= 57 { return true }
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 ||
+        b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+priv fn requestpad_header_name_eq(name: str, lower: str) -> bool {
+    if name.len() != lower.len() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let lowered = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lowered != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn requestpad_header_forbidden(name: str) -> str {
+    if requestpad_header_name_eq(name, "cookie") || requestpad_header_name_eq(name, "cookie2") ||
+        requestpad_header_name_eq(name, "set-cookie") {
+        return "Cookies are not supported; remove the Cookie header."
+    }
+    for lower in ["host", "content-length", "transfer-encoding", "connection", "trailer", "te",
+        "upgrade", "proxy-connection", "keep-alive", "proxy-authorization", "expect"] {
+        if requestpad_header_name_eq(name, lower) {
+            return "Header \"$name\" is managed by the request."
+        }
+    }
+    ""
+}
+
+priv fn requestpad_header_value_valid(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 9 || (b >= 32 && b <= 126) { continue }
+        return false
+    }
+    true
+}
+
+priv fn requestpad_parse_headers(raw: str) -> Vec<RequestpadHeader> fails { RequestpadError } {
+    let headers: Vec<RequestpadHeader> = []
+    let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let total: u64 = 0
+    for line in normalized.split("\n") {
+        if line.trim().is_empty() { continue }
+        if line.len() > REQUESTPAD_MAX_HEADER_LINE {
+            fail RequestpadError { message: "Header line exceeds 4 KiB." }
+        }
+        let colon = line.find(":") ?? line.len()
+        if colon >= line.len() {
+            fail RequestpadError { message: "Each header line must be \"Name: value\"." }
+        }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1..line.len()].trim()
+        if name.is_empty() || name.len() > 128 {
+            fail RequestpadError { message: "Invalid header name." }
+        }
+        for i in 0..name.len() {
+            if !requestpad_header_token_byte(name.byte(i)) {
+                fail RequestpadError { message: "Invalid header name: $name" }
+            }
+        }
+        let blocked = requestpad_header_forbidden(name)
+        if !blocked.is_empty() { fail RequestpadError { message: blocked } }
+        if !requestpad_header_value_valid(value) {
+            fail RequestpadError { message: "Header \"$name\" contains unsupported characters." }
+        }
+        if headers.len() >= REQUESTPAD_MAX_HEADERS {
+            fail RequestpadError { message: "Too many headers (maximum 64)." }
+        }
+        total += name.len() + value.len() + 4
+        if total > REQUESTPAD_MAX_HEADERS_BYTES {
+            fail RequestpadError { message: "Headers exceed 32 KiB." }
+        }
+        headers.push(RequestpadHeader { name, value })
+    }
+    headers
+}
+
+priv fn requestpad_normalize_method(raw: str) -> str fails { RequestpadError } {
+    let method = std.text.ascii_upper_str(raw.trim())
+    if method == "GET" || method == "HEAD" || method == "POST" || method == "PUT" ||
+        method == "PATCH" || method == "DELETE" || method == "OPTIONS" {
+        return method
+    }
+    fail RequestpadError { message: "Unsupported method. Use GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS." }
+}
+
+priv fn requestpad_url_tail_byte(b: u8) -> bool {
+    if b >= 48 && b <= 57 { return true }
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    b == 45 || b == 46 || b == 95 || b == 126 || b == 33 || b == 36 || b == 38 || b == 39 ||
+        b == 40 || b == 41 || b == 42 || b == 43 || b == 44 || b == 59 || b == 61 || b == 58 ||
+        b == 64 || b == 47 || b == 63 || b == 37
+}
+
+priv fn requestpad_host_valid(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") { return false }
+    for part in host.split(".") {
+        if part.is_empty() || part.len() > 63 { return false }
+        if part.byte(0) == 45 || part.byte(part.len() - 1) == 45 { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            let digit = b >= 48 && b <= 57
+            if !alpha && !digit && b != 45 { return false }
+        }
+    }
+    true
+}
+
+priv fn requestpad_ipv6_literal(text: str) -> bool {
+    if text.is_empty() { return false }
+    let colons: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 58 { colons += 1; continue }
+        if b == 46 { continue }
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) { continue }
+        return false
+    }
+    colons > 0
+}
+
+priv fn requestpad_validate_url(raw: str) -> str fails { RequestpadError } {
+    let url = raw.trim().clone()
+    if url.is_empty() || url.len() > REQUESTPAD_MAX_URL {
+        fail RequestpadError { message: "URL must be between 1 and 8192 characters." }
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b >= 127 {
+            fail RequestpadError { message: "URL must contain only printable ASCII characters." }
+        }
+        if b == 34 || b == 35 || b == 60 || b == 62 || b == 92 || b == 94 || b == 96 ||
+            b == 123 || b == 124 || b == 125 {
+            fail RequestpadError { message: "URL contains unsupported characters; percent-encode them." }
+        }
+    }
+    let lower = std.text.ascii_lower_str(url)
+    let https = lower.starts_with("https://")
+    let http = lower.starts_with("http://")
+    if !https && !http {
+        fail RequestpadError { message: "Use an https:// URL, or http:// to localhost only." }
+    }
+    let auth_start = if https { 8u64 } else { 7u64 }
+    let auth_end = auth_start
+    while auth_end < url.len() {
+        let b = url.byte(auth_end)
+        if b == 47 || b == 63 { break }
+        auth_end += 1
+    }
+    if auth_end == auth_start {
+        fail RequestpadError { message: "URL is missing a host." }
+    }
+    let authority = url[auth_start..auth_end].clone()
+    let at = authority.find("@") ?? authority.len()
+    if at < authority.len() {
+        fail RequestpadError { message: "Credentials in URLs are not supported; use an Authorization header." }
+    }
+    let host = ""
+    let port_present = false
+    let port_text = ""
+    if authority.byte(0) == 91 {
+        let close = authority.find_from("]", 1) ?? authority.len()
+        if close < 2 || close >= authority.len() {
+            fail RequestpadError { message: "Invalid IPv6 host." }
+        }
+        let inner = authority[1..close].clone()
+        if !requestpad_ipv6_literal(inner) {
+            fail RequestpadError { message: "Invalid IPv6 host." }
+        }
+        host = std.text.ascii_lower_str(inner)
+        let after = close + 1
+        if after < authority.len() {
+            if authority.byte(after) != 58 {
+                fail RequestpadError { message: "Invalid IPv6 host." }
+            }
+            port_present = true
+            if after + 1 >= authority.len() {
+                fail RequestpadError { message: "Port is missing." }
+            }
+            port_text = authority[after + 1..authority.len()].clone()
+        }
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        let host_part = authority[0..colon].clone()
+        if colon < authority.len() {
+            port_present = true
+            if colon + 1 >= authority.len() {
+                fail RequestpadError { message: "Port is missing." }
+            }
+            port_text = authority[colon + 1..authority.len()].clone()
+        }
+        if host_part.is_empty() || host_part.len() > 253 {
+            fail RequestpadError { message: "Invalid host." }
+        }
+        let lowered = std.text.ascii_lower_str(host_part)
+        if !requestpad_host_valid(lowered) {
+            fail RequestpadError { message: "Invalid host name." }
+        }
+        host = move lowered
+    }
+    if port_present {
+        if port_text.is_empty() || port_text.len() > 5 {
+            fail RequestpadError { message: "Port must be between 1 and 65535." }
+        }
+        let port: u64 = 0
+        for i in 0..port_text.len() {
+            let b = port_text.byte(i)
+            if b < 48 || b > 57 {
+                fail RequestpadError { message: "Port must be between 1 and 65535." }
+            }
+            port = port * 10 + (b - 48).to_u64()
+            if port > 65535 {
+                fail RequestpadError { message: "Port must be between 1 and 65535." }
+            }
+        }
+        if port == 0 {
+            fail RequestpadError { message: "Port must be between 1 and 65535." }
+        }
+    }
+    if http {
+        let local = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        if !local {
+            fail RequestpadError { message: "Only https:// URLs, or http:// to localhost, are allowed." }
+        }
+    }
+    for i in auth_end..url.len() {
+        let b = url.byte(i)
+        if b == 37 {
+            if i + 2 >= url.len() || !std.text.is_ascii_hexdigit(url.byte(i + 1)) ||
+                !std.text.is_ascii_hexdigit(url.byte(i + 2)) {
+                fail RequestpadError { message: "URL contains an invalid percent escape." }
+            }
+            continue
+        }
+        if !requestpad_url_tail_byte(b) {
+            fail RequestpadError { message: "URL path or query contains unsupported characters." }
+        }
+    }
+    url
+}
+
+priv fn requestpad_prepare(method_raw: str, url_raw: str, headers_raw: str, body: str) -> RequestpadPrepared fails { RequestpadError } {
+    let method = requestpad_normalize_method(method_raw)?
+    let url = requestpad_validate_url(url_raw)?
+    if body.len() > REQUESTPAD_MAX_BODY {
+        fail RequestpadError { message: "Request body exceeds 256 KiB." }
+    }
+    if body.contains("\u{0}") {
+        fail RequestpadError { message: "Request body cannot contain NUL bytes." }
+    }
+    if !body.is_empty() && (method == "GET" || method == "HEAD") {
+        fail RequestpadError { message: "$method requests cannot include a body." }
+    }
+    let headers = requestpad_parse_headers(headers_raw)?
+    RequestpadPrepared { method, url, headers, body: body.clone() }
+}
+
+/// Complete text shown in the confirmation dialog before any bytes are sent.
+priv fn requestpad_confirmation_text(p: RequestpadPrepared) -> str {
+    let out = "Method: ${p.method}\nURL: ${p.url}\n\nHeaders (${p.headers.len()}):\n"
+    if p.headers.is_empty() {
+        out.push("(none)\n")
+    } else {
+        for h in p.headers {
+            out.push("${h.name}: ${h.value}\n")
+        }
+    }
+    out.push("\nBody (${p.body.len()} bytes):\n")
+    if p.body.is_empty() {
+        out.push("(empty)")
+    } else {
+        out.push(p.body)
+    }
+    out
+}
+
+// ---- Native Objective-C and Foundation bindings ---------------------------
+
+
+priv fn requestpad_now() -> f64 needs { Mac } {
+    let date = get(Mac.cls(c"NSDate"), c"date")
+    if date == 0 { return 0.0 }
+    Mac.float_value(date, Mac.sel(c"timeIntervalSinceReferenceDate"))
+}
+
+priv fn requestpad_obj(state: u64, key: str) -> u64 needs { Mac } {
+    if state == 0 { return 0 }
+    Mac.one(state, Mac.sel(c"objectForKey:"), ns(key))
+}
+
+priv fn requestpad_set_obj(state: u64, key: str, value: u64) needs { Mac } {
+    if state == 0 || value == 0 { return }
+    Mac.two(state, Mac.sel(c"setObject:forKey:"), value, ns(key))
+}
+
+priv fn requestpad_remove(state: u64, key: str) needs { Mac } {
+    if state == 0 { return }
+    Mac.set(state, Mac.sel(c"removeObjectForKey:"), ns(key))
+}
+
+priv fn requestpad_flag(state: u64, key: str) -> bool needs { Mac } {
+    requestpad_obj(state, key) != 0
+}
+
+priv fn requestpad_set_flag(state: u64, key: str) needs { Mac } {
+    requestpad_set_obj(state, key, ns("1"))
+}
+
+priv fn requestpad_set_u64(state: u64, key: str, value: u64) needs { Mac } {
+    let number = Mac.one(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithUnsignedLongLong:"), value)
+    if number != 0 { requestpad_set_obj(state, key, number) }
+}
+
+priv fn requestpad_get_u64(state: u64, key: str) -> u64 needs { Mac } {
+    let object = requestpad_obj(state, key)
+    if object == 0 { return 0 }
+    Mac.get(object, Mac.sel(c"unsignedLongLongValue"))
+}
+
+priv fn requestpad_set_f64(state: u64, key: str, value: f64) needs { Mac } {
+    let number = Mac.number(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithDouble:"), value)
+    if number != 0 { requestpad_set_obj(state, key, number) }
+}
+
+priv fn requestpad_get_f64(state: u64, key: str) -> f64 needs { Mac } {
+    let object = requestpad_obj(state, key)
+    if object == 0 { return 0.0 }
+    Mac.float_value(object, Mac.sel(c"doubleValue"))
+}
+
+priv fn requestpad_set_error(state: u64, text: str) needs { Mac } {
+    requestpad_set_obj(state, "error", ns(text))
+}
+
+priv fn requestpad_error_text(state: u64) -> str needs { Mac } {
+    let object = requestpad_obj(state, "error")
+    if object == 0 { return "" }
+    read_string(object)
+}
+
+priv fn requestpad_set_status(state: u64, text: str) needs { Mac } {
+    let label = requestpad_obj(state, "ui_status")
+    if label == 0 { return }
+    set(label, c"setStringValue:", ns(text))
+    set(label, c"setToolTip:", ns(text))
+}
+
+priv fn requestpad_status_line(code: u64) -> str needs { Mac } {
+    let reason_obj = Mac.one(Mac.cls(c"NSHTTPURLResponse"), Mac.sel(c"localizedStringForStatusCode:"), code)
+    let reason = if reason_obj != 0 { read_string(reason_obj).trim().clone() } else { "" }
+    if reason.is_empty() { return "HTTP $code" }
+    "HTTP $code $reason"
+}
+
+priv fn requestpad_snapshot_headers(response: u64) -> str needs { Mac } {
+    if response == 0 { return "" }
+    let fields = Mac.get(response, Mac.sel(c"allHeaderFields"))
+    if fields == 0 { return "" }
+    let keys = Mac.get(fields, Mac.sel(c"allKeys"))
+    if keys == 0 { return "" }
+    let count = Mac.get(keys, Mac.sel(c"count"))
+    if count == 0 { return "" }
+    let limit = std.num.min(count, 64u64)
+    let lines: Vec<str> = []
+    for i in 0..limit {
+        let key_obj = Mac.one(keys, Mac.sel(c"objectAtIndex:"), i)
+        if key_obj == 0 { continue }
+        let value_obj = Mac.one(fields, Mac.sel(c"objectForKey:"), key_obj)
+        let name = read_string(Mac.get(key_obj, Mac.sel(c"description")))
+        let value = if value_obj != 0 { read_string(Mac.get(value_obj, Mac.sel(c"description"))) } else { "" }
+        if name.contains("\n") || name.contains("\r") || value.contains("\n") || value.contains("\r") { continue }
+        lines.push("$name: $value")
+    }
+    lines.sort()
+    let out = ""
+    for line in lines {
+        if out.len() + line.len() + 1 > REQUESTPAD_MAX_HEADERS_BYTES {
+            if !out.is_empty() { out.push("\n") }
+            out.push("... response headers truncated")
+            break
+        }
+        if !out.is_empty() { out.push("\n") }
+        out.push(line)
+    }
+    if count > limit && out.len() + 32 <= REQUESTPAD_MAX_HEADERS_BYTES {
+        if !out.is_empty() { out.push("\n") }
+        out.push("... more response headers")
+    }
+    out
+}
+
+priv fn requestpad_hex_preview(data: u64, total: u64) -> str needs { Mac } {
+    let shown = std.num.min(total, REQUESTPAD_MAX_RESPONSE_PREVIEW)
+    let part = Mac.pair(data, Mac.sel(c"subdataWithRange:"), 0u64, shown)
+    let encoded = if part != 0 {
+        let obj = Mac.one(part, Mac.sel(c"base64EncodedStringWithOptions:"), 0u64)
+        if obj != 0 { read_string(obj) } else { "" }
+    } else { "" }
+    let out = "Binary response ($total bytes; showing first $shown bytes as base64)\n"
+    out.push(encoded)
+    if total > shown {
+        out.push("\n... ${total - shown} more bytes not shown")
+    }
+    out
+}
+
+priv fn requestpad_body_display(data: u64) -> str needs { Mac } {
+    if data == 0 { return "(no body)" }
+    let total = Mac.get(data, Mac.sel(c"length"))
+    if total == 0 { return "(empty body)" }
+    let alloc = get(Mac.cls(c"NSString"), c"alloc")
+    if alloc != 0 {
+        let text_obj = Mac.pair(alloc, Mac.sel(c"initWithData:encoding:"), data, 4)
+        if text_obj != 0 {
+            let text = read_string(text_obj)
+            call(text_obj, c"release")
+            return text
+        }
+    }
+    requestpad_hex_preview(data, total)
+}
+
+priv fn requestpad_set_busy_ui(state: u64, busy: bool) needs { Mac } {
+    let send = requestpad_obj(state, "ui_send")
+    if send != 0 { set(send, c"setEnabled:", if busy { 0 } else { 1 }) }
+    let method = requestpad_obj(state, "ui_method")
+    if method != 0 { set(method, c"setEnabled:", if busy { 0 } else { 1 }) }
+    let url = requestpad_obj(state, "ui_url")
+    if url != 0 { set(url, c"setEnabled:", if busy { 0 } else { 1 }) }
+    for key in ["ui_headers", "ui_body"] {
+        let view = requestpad_obj(state, key)
+        if view != 0 { set(view, c"setEditable:", if busy { 0 } else { 1 }) }
+    }
+}
+
+priv fn requestpad_render_response(state: u64, failure: str, warning: str) needs { Mac } {
+    let code = requestpad_get_u64(state, "resp_status")
+    let status_label = requestpad_obj(state, "ui_resp_status")
+    let headers_view = requestpad_obj(state, "ui_resp_headers")
+    let body_view = requestpad_obj(state, "ui_resp_body")
+    let headers_obj = requestpad_obj(state, "resp_headers")
+    let headers_text = if headers_obj != 0 { read_string(headers_obj) } else { "" }
+    let headers_display = if headers_text.is_empty() { "(no headers)" } else { headers_text.clone() }
+    let data = requestpad_obj(state, "resp_data")
+    let body_display = requestpad_body_display(data)
+    let suffix = if !warning.is_empty() { " · $warning" } else if code != 0 && !failure.is_empty() { " · incomplete" } else { "" }
+    if status_label != 0 {
+        let title = if code != 0 { requestpad_status_line(code) } else { "No response" }
+        let line = "$title$suffix"
+        set(status_label, c"setStringValue:", ns(line))
+        set(status_label, c"setToolTip:", ns(line))
+    }
+    if headers_view != 0 { set(headers_view, c"setString:", ns(headers_display)) }
+    if body_view != 0 { set(body_view, c"setString:", ns(body_display)) }
+}
+
+priv fn requestpad_show_result(state: u64, failure: str, warning: str) needs { Mac } {
+    requestpad_set_flag(state, "done")
+    requestpad_remove(state, "busy")
+    requestpad_set_busy_ui(state, false)
+    let status = if !failure.is_empty() {
+        "Request failed: $failure"
+    } else if !warning.is_empty() {
+        "Response received · $warning"
+    } else {
+        "Response received"
+    }
+    requestpad_set_status(state, status)
+    requestpad_render_response(state, failure, warning)
+}
+
+// ---- Controller class and callbacks ----------------------------------------
+
+priv fn requestpad_register_controller_impl() -> u64 needs { Mac } {
+    let existing = Mac.cls(c"ScratchRequestpadController")
+    if existing != 0 { return existing }
+    let cls = Mac.allocate(Mac.cls(c"NSObject"), c"ScratchRequestpadController", 0)
+    if cls == 0 { return 0 }
+    if !Mac.action_method(cls, Mac.sel(c"requestpad_send:"), Mac.http_send_imp(), c"v@:@") { return 0 }
+    if !Mac.action_method(cls, Mac.sel(c"requestpad_close:"), Mac.http_close_imp(), c"v@:@") { return 0 }
+    if !Mac.action_method(cls, Mac.sel(c"requestpad_tick:"), Mac.http_tick_imp(), c"v@:@") { return 0 }
+    if !Mac.http_add_obj5(cls, Mac.sel(c"connection:willSendRequest:redirectResponse:"), Mac.http_will_send_imp(), c"@@:@@@") { return 0 }
+    if !Mac.http_add_void4(cls, Mac.sel(c"connection:didReceiveResponse:"), Mac.http_response_imp(), c"v@:@@") { return 0 }
+    if !Mac.http_add_void4(cls, Mac.sel(c"connection:didReceiveData:"), Mac.http_data_imp(), c"v@:@@") { return 0 }
+    if !Mac.action_method(cls, Mac.sel(c"connectionDidFinishLoading:"), Mac.http_finish_imp(), c"v@:@") { return 0 }
+    if !Mac.http_add_void4(cls, Mac.sel(c"connection:didFailWithError:"), Mac.http_fail_imp(), c"v@:@@") { return 0 }
+    if !Mac.http_add_obj4(cls, Mac.sel(c"connection:willCacheResponse:"), Mac.http_cache_imp(), c"@@:@@") { return 0 }
+    if !Mac.http_add_obj4(cls, Mac.sel(c"connection:canAuthenticateAgainstProtectionSpace:"), Mac.http_can_auth_imp(), c"c@:@@") { return 0 }
+    if !Mac.http_add_void4(cls, Mac.sel(c"connection:didReceiveAuthenticationChallenge:"), Mac.http_auth_imp(), c"v@:@@") { return 0 }
+    Mac.register(cls)
+    cls
+}
+
+priv fn requestpad_make_timer_impl(target: u64) -> u64 needs { Mac } {
+    Mac.http_timer(Mac.cls(c"NSTimer"),
+        Mac.sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:"),
+        0.25, target, Mac.sel(c"requestpad_tick:"), 0, true)
+}
+
+
+priv fn requestpad_new_controller() -> u64 needs { Mac } {
+    let cls = requestpad_register_controller_impl()
+    if cls == 0 { return 0 }
+    let controller = get(cls, c"new")
+    if controller == 0 { return 0 }
+    let state = make(c"NSMutableDictionary")
+    if state == 0 {
+        call(controller, c"release")
+        return 0
+    }
+    Mac.assoc_set(controller, Mac.sel(c"scratchRequestpadState"), state, 1)
+    controller
+}
+
+priv fn requestpad_handle_send(controller: u64) needs { Mac } {
+    let state = Mac.assoc_get(controller, Mac.sel(c"scratchRequestpadState"))
+    if state == 0 { return }
+    if requestpad_flag(state, "busy") { return }
+    let method_view = requestpad_obj(state, "ui_method")
+    let url_view = requestpad_obj(state, "ui_url")
+    let headers_view = requestpad_obj(state, "ui_headers")
+    let body_view = requestpad_obj(state, "ui_body")
+    if method_view == 0 || url_view == 0 || headers_view == 0 || body_view == 0 { return }
+    let method = read_string(get(method_view, c"titleOfSelectedItem"))
+    let url = read_string(get(url_view, c"stringValue"))
+    let headers = read_string(get(headers_view, c"string"))
+    let body = read_string(get(body_view, c"string"))
+    let prepared = requestpad_prepare(method, url, headers, body) catch {
+        RequestpadError { message } => {
+            requestpad_set_status(state, "Not sent: $message")
+            return
+        }
+    }
+    if !requestpad_confirm(requestpad_confirmation_text(prepared)) {
+        requestpad_set_status(state, "Request cancelled")
+        return
+    }
+    requestpad_start(controller, state, prepared)
+}
+
+priv fn requestpad_start(controller: u64, state: u64, prepared: RequestpadPrepared) needs { Mac } {
+    let old = requestpad_obj(state, "connection")
+    if old != 0 {
+        call(old, c"cancel")
+        requestpad_remove(state, "connection")
+    }
+    for key in ["done", "error", "busy", "truncated", "resp_status", "resp_headers", "resp_data"] {
+        requestpad_remove(state, key)
+    }
+    let url_obj = Mac.one(Mac.cls(c"NSURL"), Mac.sel(c"URLWithString:"), ns(prepared.url))
+    if url_obj == 0 {
+        requestpad_show_result(state, "Invalid URL", "")
+        return
+    }
+    let request = Mac.one(Mac.cls(c"NSMutableURLRequest"), Mac.sel(c"requestWithURL:"), url_obj)
+    if request == 0 {
+        requestpad_show_result(state, "Cannot create request", "")
+        return
+    }
+    call(request, c"retain")
+    set(request, c"setCachePolicy:", 1)
+    set(request, c"setHTTPShouldHandleCookies:", 0)
+    Mac.scalar(request, Mac.sel(c"setTimeoutInterval:"), REQUESTPAD_TIMEOUT_SECONDS)
+    set(request, c"setHTTPMethod:", ns(prepared.method))
+    for h in prepared.headers {
+        Mac.two(request, Mac.sel(c"addValue:forHTTPHeaderField:"), ns(h.value), ns(h.name))
+    }
+    if !prepared.body.is_empty() {
+        let data = Mac.one(ns(prepared.body), Mac.sel(c"dataUsingEncoding:"), 4)
+        if data == 0 {
+            call(request, c"release")
+            requestpad_show_result(state, "Cannot encode request body as UTF-8", "")
+            return
+        }
+        set(request, c"setHTTPBody:", data)
+    }
+    let alloc = get(Mac.cls(c"NSURLConnection"), c"alloc")
+    let connection = if alloc != 0 {
+        Mac.three(alloc, Mac.sel(c"initWithRequest:delegate:startImmediately:"), request, controller, 0)
+    } else { 0 }
+    call(request, c"release")
+    if connection == 0 {
+        requestpad_show_result(state, "Cannot create network connection", "")
+        return
+    }
+    let runloop = get(Mac.cls(c"NSRunLoop"), c"currentRunLoop")
+    if runloop == 0 {
+        call(connection, c"release")
+        requestpad_show_result(state, "Network unavailable", "")
+        return
+    }
+    Mac.two(connection, Mac.sel(c"scheduleInRunLoop:forMode:"), runloop, ns("NSModalPanelRunLoopMode"))
+    requestpad_set_obj(state, "connection", connection)
+    requestpad_set_flag(state, "busy")
+    requestpad_set_f64(state, "deadline", requestpad_now() + REQUESTPAD_DEADLINE_SECONDS)
+    requestpad_set_busy_ui(state, true)
+    requestpad_set_status(state, "Sending request…")
+    let resp_label = requestpad_obj(state, "ui_resp_status")
+    if resp_label != 0 {
+        set(resp_label, c"setStringValue:", ns("Waiting for response…"))
+        set(resp_label, c"setToolTip:", ns("Waiting for response..."))
+    }
+    for key in ["ui_resp_headers", "ui_resp_body"] {
+        let view = requestpad_obj(state, key)
+        if view != 0 { set(view, c"setString:", ns("")) }
+    }
+    call(connection, c"start")
+    call(connection, c"release")
+}
+
+priv fn requestpad_confirm(text: str) -> bool needs { Mac } {
+    let dialog = make(c"NSAlert")
+    set(dialog, c"setMessageText:", ns("Send HTTP request?"))
+    set(dialog, c"setInformativeText:", ns(
+        "Review the complete request below before sending. Redirects, cookies, ambient credentials and caches are disabled."))
+    let panel = make(c"NSView")
+    frame(panel, 0.0, 0.0, 520.0, 300.0)
+    let scroll = make(c"NSScrollView")
+    frame(scroll, 0.0, 0.0, 520.0, 300.0)
+    set(scroll, c"setHasVerticalScroller:", 1)
+    set(scroll, c"setBorderType:", 2)
+    attach(panel, scroll)
+    let text_view = make(c"NSTextView")
+    frame(text_view, 0.0, 0.0, 500.0, 292.0)
+    set(text_view, c"setEditable:", 0)
+    set(text_view, c"setSelectable:", 1)
+    set(text_view, c"setRichText:", 0)
+    set(text_view, c"setFont:", Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"monospacedSystemFontOfSize:weight:"), 12.0, 0.0))
+    Mac.size(text_view, Mac.sel(c"setTextContainerInset:"), 6.0, 7.0)
+    set(text_view, c"setHorizontallyResizable:", 0)
+    set(text_view, c"setVerticallyResizable:", 1)
+    let container = get(text_view, c"textContainer")
+    if container != 0 { set(container, c"setWidthTracksTextView:", 1) }
+    set(text_view, c"setString:", ns(text))
+    set(scroll, c"setDocumentView:", text_view)
+    set(dialog, c"setAccessoryView:", panel)
+    let _ = Mac.one(dialog, Mac.sel(c"addButtonWithTitle:"), ns("Send Request"))
+    let _ = Mac.one(dialog, Mac.sel(c"addButtonWithTitle:"), ns("Cancel"))
+    get(dialog, c"runModal") == 1000
+}
+
+priv fn requestpad_cleanup(state: u64) needs { Mac } {
+    if state == 0 { return }
+    let timer = requestpad_obj(state, "timer")
+    if timer != 0 { call(timer, c"invalidate") }
+    let connection = requestpad_obj(state, "connection")
+    if connection != 0 { call(connection, c"cancel") }
+    requestpad_remove(state, "timer")
+    requestpad_remove(state, "connection")
+}
+
+// ---- Entry point and native UI ---------------------------------------------
+
+priv fn requestpad_seed_url(d: Desk, s: Session) -> str needs { Mac } {
+    if d.active >= d.panes.len() { return "" }
+    let e = d.panes[d.active].editor
+    if e == 0 || !flag(e, c"isEditable") { return "" }
+    if get(get(e, c"selectedRanges"), c"count") != 1 { return "" }
+    let range = selected(e)
+    if range.length == 0 || range.length > REQUESTPAD_MAX_URL { return "" }
+    let raw = text_slice(get(e, c"string"), range.start, range.length)
+    let candidate = raw.trim()
+    if candidate.is_empty() || candidate.len() > REQUESTPAD_MAX_URL { return "" }
+    let lower = std.text.ascii_lower_str(candidate)
+    if !lower.starts_with("https://") && !lower.starts_with("http://") { return "" }
+    if candidate.contains("\n") || candidate.contains("\r") || candidate.contains(" ") || candidate.contains("\t") {
+        return ""
+    }
+    candidate.clone()
+}
+
+priv fn requestpad_caption(parent: u64, text: str, x: f64, y: f64, w: f64) needs { Mac } {
+    let view = label(parent, text)
+    set(view, c"setFont:", font(11.0, 0.0))
+    set(view, c"setTextColor:", ink(c"secondaryLabelColor"))
+    frame(view, x, y, w, 16.0)
+}
+
+priv fn requestpad_heading(parent: u64, text: str, x: f64, y: f64, w: f64) needs { Mac } {
+    let view = label(parent, text)
+    set(view, c"setFont:", font(13.0, 0.2))
+    set(view, c"setTextColor:", ink(c"labelColor"))
+    frame(view, x, y, w, 18.0)
+}
+
+priv fn requestpad_text_view(parent: u64, x: f64, y: f64, w: f64, h: f64, editable: bool) -> (u64, u64) needs { Mac } {
+    let scroll = make(c"NSScrollView")
+    set(scroll, c"setHasVerticalScroller:", 1)
+    set(scroll, c"setAutohidesScrollers:", 1)
+    set(scroll, c"setBorderType:", 2)
+    frame(scroll, x, y, w, h)
+    attach(parent, scroll)
+    let view = make(c"NSTextView")
+    frame(view, 0.0, 0.0, w - 16.0, h)
+    set(view, c"setRichText:", 0)
+    set(view, c"setAllowsUndo:", 1)
+    set(view, c"setAutomaticQuoteSubstitutionEnabled:", 0)
+    set(view, c"setAutomaticDashSubstitutionEnabled:", 0)
+    set(view, c"setAutomaticTextReplacementEnabled:", 0)
+    set(view, c"setAutomaticSpellingCorrectionEnabled:", 0)
+    set(view, c"setFont:", Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"monospacedSystemFontOfSize:weight:"), 12.0, 0.0))
+    Mac.size(view, Mac.sel(c"setTextContainerInset:"), 6.0, 7.0)
+    set(view, c"setEditable:", if editable { 1 } else { 0 })
+    set(view, c"setSelectable:", 1)
+    set(view, c"setVerticallyResizable:", 1)
+    set(view, c"setHorizontallyResizable:", 0)
+    set(view, c"setAutoresizingMask:", 2)
+    let container = get(view, c"textContainer")
+    if container != 0 { set(container, c"setWidthTracksTextView:", 1) }
+    set(scroll, c"setDocumentView:", view)
+    (scroll, view)
+}
+
+priv fn requestpad_run(seed: str) -> bool needs { Mac } {
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    if app == 0 { return false }
+    let controller = requestpad_new_controller()
+    if controller == 0 { return false }
+    let state = Mac.assoc_get(controller, Mac.sel(c"scratchRequestpadState"))
+    let window = Mac.init_window(get(Mac.cls(c"NSWindow"), c"alloc"),
+        Mac.sel(c"initWithContentRect:styleMask:backing:defer:"), 0.0, 0.0, 760.0, 760.0, 3, 2, false)
+    if window == 0 {
+        call(controller, c"release")
+        return false
+    }
+    set(window, c"setReleasedWhenClosed:", 0)
+    set(window, c"setTitle:", ns("HTTP Request"))
+    call(window, c"center")
+    let root = get(window, c"contentView")
+    if root == 0 {
+        call(window, c"release")
+        call(controller, c"release")
+        return false
+    }
+
+    requestpad_heading(root, "Method", 20.0, 718.0, 64.0)
+    let method = make(c"NSPopUpButton")
+    attach(root, method)
+    frame(method, 96.0, 712.0, 132.0, 28.0)
+    for name in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        set(method, c"addItemWithTitle:", ns(name))
+    }
+    set(method, c"selectItemWithTitle:", ns("GET"))
+    set(method, c"setFont:", font(13.0, 0.0))
+    set(method, c"setToolTip:", ns("HTTP method"))
+    set(method, c"setAccessibilityLabel:", ns("HTTP method"))
+
+    requestpad_heading(root, "URL", 248.0, 718.0, 40.0)
+    let url = make(c"NSTextField")
+    attach(root, url)
+    frame(url, 292.0, 712.0, 448.0, 28.0)
+    set(url, c"setStringValue:", ns(seed))
+    set(url, c"setPlaceholderString:", ns("https://example.com/api"))
+    set(url, c"setFont:", font(13.0, 0.0))
+    set(url, c"setEditable:", 1)
+    set(url, c"setSelectable:", 1)
+    set(url, c"setToolTip:", ns("HTTPS URL, or HTTP to localhost"))
+    set(url, c"setAccessibilityLabel:", ns("URL"))
+
+    requestpad_heading(root, "Headers", 20.0, 682.0, 80.0)
+    requestpad_caption(root, "One Name: value per line. Cookies and framing or length headers are not allowed.",
+        104.0, 684.0, 636.0)
+    let headers_pair = requestpad_text_view(root, 20.0, 548.0, 720.0, 128.0, true)
+    let headers = headers_pair.1
+    set(headers, c"setAccessibilityLabel:", ns("Request headers"))
+
+    requestpad_heading(root, "Body", 20.0, 518.0, 80.0)
+    requestpad_caption(root, "UTF-8 text. GET and HEAD requests cannot include a body.", 104.0, 520.0, 636.0)
+    let body_pair = requestpad_text_view(root, 20.0, 384.0, 720.0, 128.0, true)
+    let body = body_pair.1
+    set(body, c"setAccessibilityLabel:", ns("Request body"))
+
+    let status = label(root, "Enter a request. HTTPS, or HTTP to localhost only.")
+    frame(status, 20.0, 342.0, 486.0, 20.0)
+    set(status, c"setFont:", font(12.0, 0.0))
+    set(status, c"setLineBreakMode:", 4)
+    set(status, c"setMaximumNumberOfLines:", 1)
+    set(status, c"setToolTip:", ns("Enter a request. HTTPS, or HTTP to localhost only."))
+
+    let send = button(root, "Send Request", "Review and send this HTTP request")
+    set(send, c"setFont:", font(13.0, 0.1))
+    frame(send, 520.0, 338.0, 116.0, 32.0)
+    set(send, c"setTarget:", controller)
+    set(send, c"setAction:", Mac.sel(c"requestpad_send:"))
+    let close = button(root, "Close", "Cancel the request and close")
+    set(close, c"setFont:", font(13.0, 0.0))
+    frame(close, 646.0, 338.0, 94.0, 32.0)
+    set(close, c"setTarget:", controller)
+    set(close, c"setAction:", Mac.sel(c"requestpad_close:"))
+    set(close, c"setKeyEquivalent:", ns("\u{1b}"))
+
+    frame(rule(root), 20.0, 328.0, 720.0, 1.0)
+
+    requestpad_heading(root, "Response", 20.0, 296.0, 90.0)
+    let resp_status = label(root, "No response yet")
+    frame(resp_status, 112.0, 296.0, 628.0, 20.0)
+    set(resp_status, c"setFont:", font(12.0, 0.1))
+    set(resp_status, c"setLineBreakMode:", 4)
+    set(resp_status, c"setMaximumNumberOfLines:", 1)
+    set(resp_status, c"setToolTip:", ns("No response yet"))
+
+    requestpad_heading(root, "Response Headers", 20.0, 268.0, 180.0)
+    let resp_headers_pair = requestpad_text_view(root, 20.0, 196.0, 720.0, 66.0, false)
+    let resp_headers = resp_headers_pair.1
+    set(resp_headers, c"setString:", ns("(no headers)"))
+    set(resp_headers, c"setAccessibilityLabel:", ns("Response headers"))
+
+    requestpad_heading(root, "Response Body", 20.0, 170.0, 180.0)
+    let resp_body_pair = requestpad_text_view(root, 20.0, 20.0, 720.0, 144.0, false)
+    let resp_body = resp_body_pair.1
+    set(resp_body, c"setString:", ns("(no body)"))
+    set(resp_body, c"setAccessibilityLabel:", ns("Response body"))
+
+    requestpad_set_obj(state, "ui_method", method)
+    requestpad_set_obj(state, "ui_url", url)
+    requestpad_set_obj(state, "ui_headers", headers)
+    requestpad_set_obj(state, "ui_body", body)
+    requestpad_set_obj(state, "ui_status", status)
+    requestpad_set_obj(state, "ui_send", send)
+    requestpad_set_obj(state, "ui_close", close)
+    requestpad_set_obj(state, "ui_resp_status", resp_status)
+    requestpad_set_obj(state, "ui_resp_headers", resp_headers)
+    requestpad_set_obj(state, "ui_resp_body", resp_body)
+
+    let close_button = Mac.one(window, Mac.sel(c"standardWindowButton:"), 0u64)
+    if close_button != 0 {
+        set(close_button, c"setTarget:", controller)
+        set(close_button, c"setAction:", Mac.sel(c"requestpad_close:"))
+    }
+    set(window, c"setInitialFirstResponder:", url)
+
+    let timer = requestpad_make_timer_impl(controller)
+    if timer != 0 {
+        let runloop = get(Mac.cls(c"NSRunLoop"), c"mainRunLoop")
+        if runloop != 0 {
+            Mac.two(runloop, Mac.sel(c"addTimer:forMode:"), timer, ns("NSModalPanelRunLoopMode"))
+            requestpad_set_obj(state, "timer", timer)
+        }
+    }
+
+    let _ = Mac.one(app, Mac.sel(c"runModalForWindow:"), window)
+    set(window, c"orderOut:", 0)
+    requestpad_cleanup(state)
+    call(window, c"release")
+    call(controller, c"release")
+    true
+}
+
+/// Menu action entry point. Other tags are ignored.
+priv fn requestpad_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    if tag != REQUESTPAD_TAG_REQUEST { return }
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    sync_edit(mut d, mut s)
+    let seed = requestpad_seed_url(d, s)
+    if !requestpad_run(seed) {
+        status(d, "HTTP Request unavailable")
+    }
+}
+
+// ---- Exported Objective-C control and NSURLConnection callbacks ------------
+
+@c_fn("scratch_requestpad_send")
+pub fn requestpad_send_cb(self_: u64, _cmd: u64, _sender: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        requestpad_handle_send(self_)
+    }
+}
+
+@c_fn("scratch_requestpad_close")
+pub fn requestpad_close_cb(self_: u64, _cmd: u64, _sender: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchRequestpadState"))
+        if state != 0 {
+            requestpad_set_flag(state, "done")
+            requestpad_remove(state, "busy")
+            let connection = requestpad_obj(state, "connection")
+            if connection != 0 {
+                call(connection, c"cancel")
+                requestpad_remove(state, "connection")
+            }
+        }
+        let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        if app != 0 { set(app, c"stopModalWithCode:", 1001) }
+    }
+}
+
+@c_fn("scratch_requestpad_tick")
+pub fn requestpad_tick_cb(self_: u64, _cmd: u64, _timer: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchRequestpadState"))
+        if state == 0 || requestpad_flag(state, "done") || !requestpad_flag(state, "busy") { return }
+        let deadline = requestpad_get_f64(state, "deadline")
+        if deadline > 0.0 && requestpad_now() >= deadline {
+            let message = "Request timed out after 30 seconds."
+            requestpad_set_error(state, message)
+            let connection = requestpad_obj(state, "connection")
+            if connection != 0 { call(connection, c"cancel") }
+            requestpad_show_result(state, message, "")
+        }
+    }
+}
+
+@c_fn("scratch_requestpad_will_send")
+pub fn requestpad_will_send_cb(self_: u64, _cmd: u64, connection: u64, request: u64, redirect: u64) -> u64 {
+    if redirect == 0 { return request }
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchRequestpadState"))
+        if state != 0 { requestpad_set_error(state, "Redirects are disabled.") }
+    }
+    0
+}
+
+@c_fn("scratch_requestpad_response")
+pub fn requestpad_response_cb(self_: u64, _cmd: u64, _connection: u64, response: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchRequestpadState"))
+        if state == 0 || requestpad_flag(state, "done") || response == 0 { return }
+        if (Mac.one(response, Mac.sel(c"respondsToSelector:"), Mac.sel(c"statusCode")) & 1) == 0 { return }
+        let code = Mac.get(response, Mac.sel(c"statusCode"))
+        requestpad_set_u64(state, "resp_status", code)
+        let headers = requestpad_snapshot_headers(response)
+        requestpad_set_obj(state, "resp_headers", ns(headers))
+        let buffer = make(c"NSMutableData")
+        if buffer != 0 { requestpad_set_obj(state, "resp_data", buffer) }
+    }
+}
+
+@c_fn("scratch_requestpad_data")
+pub fn requestpad_data_cb(self_: u64, _cmd: u64, _connection: u64, data: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchRequestpadState"))
+        if state == 0 || requestpad_flag(state, "done") || data == 0 { return }
+        let added = Mac.get(data, Mac.sel(c"length"))
+        if added == 0 { return }
+        let buffer = requestpad_obj(state, "resp_data")
+        if buffer == 0 {
+            buffer = make(c"NSMutableData")
+            if buffer == 0 { return }
+            requestpad_set_obj(state, "resp_data", buffer)
+        }
+        let current = Mac.get(buffer, Mac.sel(c"length"))
+        if current > REQUESTPAD_MAX_RESPONSE || added > REQUESTPAD_MAX_RESPONSE - current {
+            let remaining = if current < REQUESTPAD_MAX_RESPONSE { REQUESTPAD_MAX_RESPONSE - current } else { 0 }
+            if remaining > 0 {
+                let part = Mac.pair(data, Mac.sel(c"subdataWithRange:"), 0u64, remaining)
+                if part != 0 { set(buffer, c"appendData:", part) }
+            }
+            requestpad_set_flag(state, "truncated")
+            let connection = requestpad_obj(state, "connection")
+            if connection != 0 { call(connection, c"cancel") }
+            requestpad_show_result(state, "", "Response truncated at 1 MiB")
+            return
+        }
+        set(buffer, c"appendData:", data)
+    }
+}
+
+@c_fn("scratch_requestpad_finish")
+pub fn requestpad_finish_cb(self_: u64, _cmd: u64, _connection: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchRequestpadState"))
+        if state == 0 || requestpad_flag(state, "done") { return }
+        let failure = requestpad_error_text(state)
+        if failure.is_empty() { requestpad_show_result(state, "", "") }
+        else { requestpad_show_result(state, failure, "") }
+    }
+}
+
+@c_fn("scratch_requestpad_fail")
+pub fn requestpad_fail_cb(self_: u64, _cmd: u64, _connection: u64, error: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let state = Mac.assoc_get(self_, Mac.sel(c"scratchRequestpadState"))
+        if state == 0 || requestpad_flag(state, "done") { return }
+        let stored = requestpad_error_text(state)
+        let message = if !stored.is_empty() {
+            stored
+        } else if error != 0 {
+            let description = read_string(Mac.get(error, Mac.sel(c"localizedDescription")))
+            if description.is_empty() { "Network error" } else { description }
+        } else {
+            "Network error"
+        }
+        requestpad_show_result(state, message, "")
+    }
+}
+
+@c_fn("scratch_requestpad_cache")
+pub fn requestpad_cache_cb(self_: u64, _cmd: u64, _connection: u64, _value: u64) -> u64 {
+    0
+}
+
+@c_fn("scratch_requestpad_can_auth")
+pub fn requestpad_can_auth_cb(self_: u64, _cmd: u64, _connection: u64, _value: u64) -> u64 {
+    0
+}
+
+@c_fn("scratch_requestpad_auth")
+pub fn requestpad_auth_cb(self_: u64, _cmd: u64, _connection: u64, challenge: u64) {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        if challenge == 0 { return }
+        let sender = Mac.get(challenge, Mac.sel(c"sender"))
+        if sender != 0 {
+            set(sender, c"cancelAuthenticationChallenge:", challenge)
+        }
+    }
+}

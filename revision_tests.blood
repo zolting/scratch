@@ -1,0 +1,572 @@
+namespace scratch
+
+priv fn rv_doc(text: str) -> Document {
+    Document { blocks: [Block { lang: "Text", text: text.clone() }] }
+}
+
+priv fn rv_edit_request(text: str) -> Request {
+    Request { op: "edit", index: 0, text: text.clone(), lang: "", tail: "" }
+}
+
+priv fn rv_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0 }
+    entries.len()
+}
+
+test "revision hooks perform no disk writes while automatic versions are disabled" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", encode_document(rv_doc("hello")).to_str()?)?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        assert !s.revision_enabled
+        assert !std.sys.Fs.exists("pad.json.revisions")?
+        assert handle(mut s, rv_edit_request("changed")).ok
+        assert s.dirty
+        assert save(mut s).ok
+        assert !std.sys.Fs.exists("pad.json.revisions")?
+        assert std.sys.Fs.read_text("pad.json")? == encode_document(rv_doc("changed")).to_str()?
+        // Named buffers stay similarly untouched until explicitly opted in.
+        std.sys.Fs.make_dir_all("pad.json.buffers")?
+        std.sys.write_text("pad.json.buffers/Work.json", encode_document(rv_doc("work")).to_str()?)?
+        let named = Session { path: "pad.json.buffers/Work.json", doc: blank() }
+        assert load(mut named).ok
+        assert !named.revision_enabled
+        assert handle(mut named, rv_edit_request("work2")).ok
+        assert save(mut named).ok
+        assert !std.sys.Fs.exists("pad.json.revisions")?
+    }
+}
+
+test "revision actions opt in, snapshot on save, persist across reload and stop when disabled" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        d.name = "Scratchpad"
+        std.sys.write_text("pad.json", encode_document(rv_doc("one")).to_str()?)?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        revision_action(mut d, mut s, 1021)
+        assert s.revision_enabled
+        let meta1 = revision_load_meta("pad.json", "Scratchpad")
+        assert meta1.ok && meta1.present && meta1.meta.enabled
+        assert meta1.meta.entries.len() == 1
+        assert meta1.meta.entries[0].automatic
+        assert meta1.meta.entries[0].blocks == 1
+
+        assert handle(mut s, rv_edit_request("two")).ok
+        assert save(mut s).ok
+        let meta2 = revision_load_meta("pad.json", "Scratchpad")
+        assert meta2.ok && meta2.meta.entries.len() == 2
+        assert meta2.meta.entries[1].automatic
+        // A clean save must not duplicate the latest snapshot.
+        assert save(mut s).ok
+        assert revision_load_meta("pad.json", "Scratchpad").meta.entries.len() == 2
+
+        // Reload picks up the persisted opt-in before automatic saves resume.
+        let reloaded = Session { path: "pad.json", doc: blank() }
+        assert load(mut reloaded).ok
+        assert reloaded.revision_enabled
+        assert handle(mut reloaded, rv_edit_request("three")).ok
+        assert save(mut reloaded).ok
+        assert revision_load_meta("pad.json", "Scratchpad").meta.entries.len() == 3
+
+        // Explicit opt-out writes only the flag; later saves leave revisions untouched.
+        s.revision_enabled = true
+        d.name = "Scratchpad"
+        revision_action(mut d, mut s, 1021)
+        assert !s.revision_enabled
+        let off = revision_load_meta("pad.json", "Scratchpad")
+        assert off.ok && off.present && !off.meta.enabled
+        assert off.meta.entries.len() == 3
+        let files_before = rv_files(revision_buffer_dir("pad.json", "Scratchpad"))
+        let off_session = Session { path: "pad.json", doc: blank() }
+        assert load(mut off_session).ok
+        assert !off_session.revision_enabled
+        assert handle(mut off_session, rv_edit_request("four")).ok
+        assert save(mut off_session).ok
+        let after = revision_load_meta("pad.json", "Scratchpad")
+        assert after.ok && !after.meta.enabled && after.meta.entries.len() == 3
+        assert rv_files(revision_buffer_dir("pad.json", "Scratchpad")) == files_before
+        let disabled = Session { path: "pad.json", doc: blank() }
+        assert load(mut disabled).ok
+        assert !disabled.revision_enabled
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "revision manual snapshots work without automatic opt-in and never enable it" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        d.name = "Scratchpad"
+        std.sys.write_text("pad.json", encode_document(rv_doc("manual")).to_str()?)?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        revision_action(mut d, mut s, 1022)
+        assert !s.revision_enabled
+        let meta = revision_load_meta("pad.json", "Scratchpad")
+        assert meta.ok && meta.present && !meta.meta.enabled
+        assert meta.meta.entries.len() == 1
+        assert !meta.meta.entries[0].automatic
+        // A subsequent normal save stays quiet because automatic opt-in is still off.
+        assert handle(mut s, rv_edit_request("manual2")).ok
+        assert save(mut s).ok
+        assert revision_load_meta("pad.json", "Scratchpad").meta.entries.len() == 1
+        // Browsing with no saved versions is a harmless status message.
+        std.sys.Fs.remove_tree("pad.json.revisions")?
+        revision_action(mut d, mut s, 1020)
+        assert read_string(get(d.status, c"stringValue")).contains("No versions")
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "revision external conflict failures leave snapshots and the external file untouched" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        d.name = "Scratchpad"
+        std.sys.write_text("pad.json", encode_document(rv_doc("base")).to_str()?)?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        revision_action(mut d, mut s, 1021)
+        assert s.revision_enabled
+        let before = revision_load_meta("pad.json", "Scratchpad")
+        assert before.meta.entries.len() == 1
+        std.sys.Fs.write_atomic("pad.json", std.bytes.of_str(encode_document(rv_doc("external")).to_str()?))?
+        assert handle(mut s, rv_edit_request("local")).ok
+        assert !save(mut s).ok
+        assert s.dirty
+        assert std.sys.Fs.read_text("pad.json")? == encode_document(rv_doc("external")).to_str()?
+        let after = revision_load_meta("pad.json", "Scratchpad")
+        assert after.meta.entries.len() == 1
+        let reopened = Session { path: "pad.json", doc: blank() }
+        assert load(mut reopened).ok
+        assert reopened.doc.blocks[0].text == "external"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "revision bounded snapshots prune oldest entries and files" {
+    provide { std.sys.MemFs } {
+        let meta = RevisionMeta { name: "Scratchpad" }
+        for i in 0..60 {
+            let doc = Document { blocks: [Block { lang: "Text", text: "version ${i}" }] }
+            let result = revision_capture(mut meta, "pad.json", "Scratchpad", doc, true, i.to_i64())
+            assert result.ok
+        }
+        let loaded = revision_load_meta("pad.json", "Scratchpad")
+        assert loaded.ok && loaded.present
+        assert loaded.meta.entries.len() == REVISION_MAX_SNAPSHOTS
+        assert loaded.meta.entries[0].id == 11
+        assert loaded.meta.entries[loaded.meta.entries.len() - 1].id == 60
+        assert revision_kind(revision_snapshot_path("pad.json", "Scratchpad", 1)) == 0
+        assert revision_kind(revision_snapshot_path("pad.json", "Scratchpad", 10)) == 0
+        assert revision_kind(revision_snapshot_path("pad.json", "Scratchpad", 11)) == 2
+        assert revision_kind(revision_snapshot_path("pad.json", "Scratchpad", 60)) == 2
+    }
+}
+
+test "revision byte budget prunes older large snapshots" {
+    provide { std.sys.MemFs } {
+        let meta = RevisionMeta { name: "Scratchpad" }
+        let body = std.text.repeat("x", 3000000)
+        for i in 0..7 {
+            let doc = Document { blocks: [Block { lang: "Text", text: "${i}:${body}" }] }
+            let result = revision_capture(mut meta, "pad.json", "Scratchpad", doc, true, i.to_i64())
+            assert result.ok
+        }
+        let loaded = revision_load_meta("pad.json", "Scratchpad")
+        assert loaded.ok && loaded.present
+        assert loaded.meta.entries.len() <= 5
+        assert loaded.meta.total_bytes <= REVISION_MAX_TOTAL_BYTES
+        let newest = loaded.meta.entries[loaded.meta.entries.len() - 1].id
+        assert newest == 7
+        assert loaded.meta.total_bytes >= 3000000
+    }
+}
+
+test "revision guards symlink roots, wrong file types and corrupt metadata" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.write_text("outside/keep.txt", "safe")?
+        std.sys.Fs.symlink("outside", "pad.json.revisions")?
+        let loaded = revision_load_meta("pad.json", "Scratchpad")
+        assert !loaded.ok
+        assert !revision_write_meta("pad.json", "Scratchpad", RevisionMeta { name: "Scratchpad", enabled: true })
+        let blocked = revision_capture(mut RevisionMeta { name: "Scratchpad" }, "pad.json", "Scratchpad", rv_doc("x"), true, 0)
+        assert !blocked.ok
+        assert std.sys.Fs.read_text("outside/keep.txt")? == "safe"
+        assert std.sys.Fs.list("outside")?.len() == 1
+
+        // Root is a regular file rather than a directory.
+        std.sys.Fs.remove("pad.json.revisions")?
+        std.sys.write_text("pad.json.revisions", "not a dir")?
+        assert !revision_load_meta("pad.json", "Scratchpad").ok
+        assert !revision_write_meta("pad.json", "Scratchpad", RevisionMeta { name: "Scratchpad", enabled: true })
+        std.sys.Fs.remove("pad.json.revisions")?
+
+        // Corrupt metadata is rejected, never overwritten by automatic hooks.
+        std.sys.Fs.make_dir_all(revision_buffer_dir("pad.json", "Scratchpad"))?
+        std.sys.write_text(revision_meta_path("pad.json", "Scratchpad"), "{broken")?
+        let bad = revision_load_meta("pad.json", "Scratchpad")
+        assert !bad.ok
+        let s = Session { path: "pad.json", doc: rv_doc("one"), loaded: true, dirty: true }
+        s.revision_enabled = true
+        s.revision_base = "pad.json"
+        s.revision_name = "Scratchpad"
+        assert save(mut s).ok
+        assert std.sys.Fs.read_text(revision_meta_path("pad.json", "Scratchpad"))? == "{broken"
+
+        // A directory where meta.json belongs is not overwritten either.
+        std.sys.Fs.remove(revision_meta_path("pad.json", "Scratchpad"))?
+        std.sys.Fs.make_dir_all(revision_meta_path("pad.json", "Scratchpad"))?
+        assert !revision_load_meta("pad.json", "Scratchpad").ok
+        assert !revision_write_meta("pad.json", "Scratchpad", RevisionMeta { name: "Scratchpad", enabled: true })
+        assert revision_kind(revision_meta_path("pad.json", "Scratchpad")) == 1
+    }
+}
+
+test "revision corrupt or missing snapshots are ignored without crashing restore" {
+    provide { std.sys.MemFs } {
+        let meta = RevisionMeta { name: "Scratchpad" }
+        let result = revision_capture(mut meta, "pad.json", "Scratchpad", rv_doc("saved"), true, 1)
+        assert result.ok
+        let loaded = revision_load_meta("pad.json", "Scratchpad")
+        assert loaded.ok && loaded.present
+        let entry = loaded.meta.entries[0].clone()
+        assert revision_read_snapshot("pad.json", "Scratchpad", entry) is .Some(_)
+        let path = revision_snapshot_path("pad.json", "Scratchpad", entry.id)
+        std.sys.write_text(path, "{\"blocks\":[]}")?
+        assert revision_read_snapshot("pad.json", "Scratchpad", entry) is .None
+        std.sys.Fs.remove(path)?
+        assert revision_read_snapshot("pad.json", "Scratchpad", entry) is .None
+    }
+}
+
+test "revision restore replaces a whole buffer undoably" {
+    let first = Document { blocks: [
+        Block { lang: "Text", text: "one" },
+        Block { lang: "Markdown", text: "# two" },
+        Block { lang: "Image", text: "picture.png" },
+    ] }
+    let second = Document { blocks: [
+        Block { lang: "Text", text: "changed" },
+        Block { lang: "Math", text: "1 + 1" },
+    ] }
+    let s = Session { path: "pad.json", doc: first, loaded: true }
+    assert revision_apply_document(mut s, second.clone())
+    assert s.dirty
+    assert s.doc.blocks.len() == 2
+    assert s.doc.blocks[1].lang == "Math"
+    assert s.history.undo.len() == 1
+    assert !revision_apply_document(mut s, second.clone())
+    assert s.history.undo.len() == 1
+    assert undo_change(mut s.history, mut s.doc, false) is .Some(0)
+    assert s.doc.blocks.len() == 3
+    assert s.doc.blocks[1].text == "# two"
+    assert s.doc.blocks[2].lang == "Image"
+    assert undo_change(mut s.history, mut s.doc, true) is .Some(0)
+    assert s.doc.blocks.len() == 2
+    assert s.doc.blocks[0].text == "changed"
+    // Invalid restores change nothing and do not add history.
+    let freezed = s.history.undo.len()
+    assert !revision_apply_document(mut s, Document { blocks: [] })
+    assert s.doc.blocks.len() == 2
+    assert s.history.undo.len() == freezed
+}
+
+test "revision restores deleted blocks and replaces blocks undoably" {
+    let s = Session { path: "pad.json", doc: Document { blocks: [
+        Block { lang: "Text", text: "changed" },
+        Block { lang: "Math", text: "1 + 1" },
+    ] }, loaded: true }
+    // A block deleted from an older version can be resurrected at its old slot.
+    assert revision_insert_block(mut s, Block { lang: "Markdown", text: "# two" }, 1)
+    assert s.doc.blocks.len() == 3
+    assert s.doc.blocks[0].text == "changed"
+    assert s.doc.blocks[1].lang == "Markdown"
+    assert s.doc.blocks[2].lang == "Math"
+    assert undo_change(mut s.history, mut s.doc, false) is .Some(1)
+    assert s.doc.blocks.len() == 2
+    assert s.doc.blocks[1].lang == "Math"
+    assert undo_change(mut s.history, mut s.doc, true) is .Some(1)
+    assert s.doc.blocks.len() == 3
+    assert s.doc.blocks[1].text == "# two"
+
+    let replaced = Document { blocks: [
+        Block { lang: "Text", text: "old" },
+        Block { lang: "Math", text: "keep" },
+    ] }
+    let r = Session { path: "pad.json", doc: replaced, loaded: true }
+    assert revision_replace_block(mut r, Block { lang: "Markdown", text: "# new" }, 0)
+    assert r.doc.blocks[0].lang == "Markdown"
+    assert r.doc.blocks[0].text == "# new"
+    assert r.doc.blocks[1].text == "keep"
+    assert undo_change(mut r.history, mut r.doc, false) is .Some(0)
+    assert r.doc.blocks[0].lang == "Text"
+    assert r.doc.blocks[0].text == "old"
+    assert undo_change(mut r.history, mut r.doc, true) is .Some(0)
+    assert r.doc.blocks[0].text == "# new"
+
+    // Unsafe image leaves, invalid inline slots and unknown languages are refused.
+    let before = r.doc.blocks.len()
+    let history_before = r.history.undo.len()
+    assert !revision_insert_block(mut r, Block { lang: "Image", text: "../evil.png" }, 0)
+    assert !revision_replace_block(mut r, Block { lang: "UnknownLanguage", text: "x" }, 0)
+    assert !revision_replace_block(mut r, Block { images: .Some([]), lang: "Text", text: "\u{FFFC}" }, 0)
+    assert !revision_replace_block(mut r, Block { lang: "Text", text: "x" }, 99)
+    assert !revision_insert_block(mut r, Block { lang: "Image", text: "noext" }, 0)
+    assert r.doc.blocks.len() == before
+    assert r.history.undo.len() == history_before
+    // A valid image block is still restorable.
+    assert revision_insert_block(mut r, Block { lang: "Image", text: "pic.png" }, 0)
+    assert r.doc.blocks[0].lang == "Image"
+}
+
+test "revision persistent undo survives restart when the saved document matches" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", encode_document(rv_doc("one")).to_str()?)?
+        let meta = RevisionMeta { name: "Scratchpad", enabled: true }
+        assert revision_write_meta("pad.json", "Scratchpad", meta)
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        assert s.revision_enabled
+        assert handle(mut s, rv_edit_request("two")).ok
+        assert save(mut s).ok
+        assert s.history.undo.len() == 1
+        assert revision_kind(revision_undo_path("pad.json", "Scratchpad")) == 2
+        let reopened = Session { path: "pad.json", doc: blank() }
+        assert load(mut reopened).ok
+        assert reopened.doc.blocks[0].text == "two"
+        assert reopened.history.undo.len() == 1
+        assert undo_change(mut reopened.history, mut reopened.doc, false) is .Some(0)
+        assert reopened.doc.blocks[0].text == "one"
+        assert undo_change(mut reopened.history, mut reopened.doc, true) is .Some(0)
+        assert reopened.doc.blocks[0].text == "two"
+
+        // An external rewrite invalidates the stale undo sidecar.
+        std.sys.Fs.write_atomic("pad.json", std.bytes.of_str(encode_document(rv_doc("external")).to_str()?))?
+        let stale = Session { path: "pad.json", doc: blank() }
+        assert load(mut stale).ok
+        assert stale.doc.blocks[0].text == "external"
+        assert stale.history.undo.is_empty()
+    }
+}
+
+test "revision binds named buffers and keeps each timeline separate" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", encode_document(rv_doc("home")).to_str()?)?
+        std.sys.Fs.make_dir_all("pad.json.buffers/Folder")?
+        std.sys.write_text("pad.json.buffers/Folder/Note.json", encode_document(rv_doc("note")).to_str()?)?
+        assert revision_write_meta("pad.json", "Folder/Note", RevisionMeta { name: "Folder/Note", enabled: true })
+        assert revision_write_meta("pad.json", "Scratchpad", RevisionMeta { name: "Scratchpad", enabled: true })
+        let note = Session { path: "pad.json.buffers/Folder/Note.json", doc: blank() }
+        assert load(mut note).ok
+        assert note.revision_enabled
+        assert note.revision_base == "pad.json"
+        assert note.revision_name == "Folder/Note"
+        assert handle(mut note, rv_edit_request("note2")).ok
+        assert save(mut note).ok
+        let named_meta = revision_load_meta("pad.json", "Folder/Note")
+        assert named_meta.ok && named_meta.meta.entries.len() == 1
+        let home_meta = revision_load_meta("pad.json", "Scratchpad")
+        assert home_meta.ok && home_meta.meta.entries.len() == 0
+        // A nested buffer name hashes into its own directory below the sidecar root.
+        let dir = revision_buffer_dir("pad.json", "Folder/Note")
+        assert dir.starts_with("pad.json.revisions/")
+        assert !dir.contains("Folder")
+    }
+}
+
+test "revision restore undoes and redoes metadata and source name" {
+    let first = Document {
+        metadata: .Some("{\"formatVersion\":\"2.0.0\"}"),
+        source_name: .Some("one.heynote"),
+        blocks: [Block { lang: "Text", text: "one" }],
+    }
+    let second = Document {
+        metadata: .Some("{\"formatVersion\":\"2.0.0\",\"k\":1}"),
+        source_name: .Some("two.heynote"),
+        blocks: [Block { lang: "Markdown", text: "# two" }],
+    }
+    let s = Session { path: "pad.json", doc: first.clone(), loaded: true }
+    assert revision_apply_document(mut s, second.clone())
+    assert s.doc.metadata == second.metadata
+    assert s.doc.source_name == second.source_name
+    assert s.doc.blocks[0].lang == "Markdown"
+    assert undo_change(mut s.history, mut s.doc, false) is .Some(0)
+    assert s.doc.metadata == first.metadata
+    assert s.doc.source_name == first.source_name
+    assert s.doc.blocks[0].lang == "Text"
+    assert undo_change(mut s.history, mut s.doc, true) is .Some(0)
+    assert s.doc.metadata == second.metadata
+    assert s.doc.source_name == second.source_name
+    assert s.doc.blocks[0].lang == "Markdown"
+
+    // Metadata/source-only changes are recorded even when blocks are identical.
+    let third = Document {
+        metadata: .None,
+        source_name: .None,
+        blocks: second.blocks.clone(),
+    }
+    assert revision_apply_document(mut s, third)
+    assert s.doc.metadata.is_none()
+    assert s.doc.source_name.is_none()
+    assert undo_change(mut s.history, mut s.doc, false) is .Some(0)
+    assert s.doc.metadata == second.metadata
+    assert s.doc.source_name == second.source_name
+    assert undo_change(mut s.history, mut s.doc, true) is .Some(0)
+    assert s.doc.metadata.is_none()
+    assert s.doc.source_name.is_none()
+}
+
+test "revision persistent undo preserves metadata and source changes across restart" {
+    provide { std.sys.MemFs } {
+        let first = Document {
+            metadata: .Some("{\"v\":1}"),
+            source_name: .Some("a.heynote"),
+            blocks: [Block { lang: "Text", text: "old" }],
+        }
+        let second = Document {
+            metadata: .Some("{\"v\":2}"),
+            source_name: .Some("b.heynote"),
+            blocks: [Block { lang: "Text", text: "new" }],
+        }
+        std.sys.write_text("pad.json", encode_document(first).to_str()?)?
+        assert revision_write_meta("pad.json", "Scratchpad", RevisionMeta { name: "Scratchpad", enabled: true })
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        assert revision_apply_document(mut s, second.clone())
+        assert save(mut s).ok
+        assert revision_kind(revision_undo_path("pad.json", "Scratchpad")) == 2
+        let reopened = Session { path: "pad.json", doc: blank() }
+        assert load(mut reopened).ok
+        assert reopened.doc.metadata == second.metadata
+        assert reopened.doc.source_name == second.source_name
+        assert reopened.history.undo.len() == 1
+        assert undo_change(mut reopened.history, mut reopened.doc, false) is .Some(0)
+        assert reopened.doc.metadata == first.metadata
+        assert reopened.doc.source_name == first.source_name
+        assert reopened.doc.blocks[0].text == "old"
+        assert undo_change(mut reopened.history, mut reopened.doc, true) is .Some(0)
+        assert reopened.doc.metadata == second.metadata
+        assert reopened.doc.source_name == second.source_name
+        assert reopened.doc.blocks[0].text == "new"
+    }
+}
+
+test "revision rejects malformed untrusted saved history without crashing" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pad.json", encode_document(rv_doc("doc")).to_str()?)?
+        assert revision_write_meta("pad.json", "Scratchpad", RevisionMeta { name: "Scratchpad", enabled: true })
+        let sig = revision_doc_signature(rv_doc("doc"))
+        let path = revision_undo_path("pad.json", "Scratchpad")
+        let nested = ""
+        nested.push("[")
+        for _ in 0..100 { nested.push("[") }
+        for _ in 0..101 { nested.push("]") }
+        let cases = [
+            "{broken",
+            "[]",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":\"bad\"}",
+            "{\"version\":9,\"doc_sig\":\"$sig\"}",
+            "{\"version\":1,\"doc_sig\":\"not-a-signature\"}",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":[{\"kind\":9,\"bytes\":64}]}",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":[{\"kind\":0,\"index\":0,\"prefix\":18446744073709551615,\"suffix\":0,\"removed\":\"a\",\"inserted\":\"b\",\"bytes\":66}],\"bytes\":66}",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":[{\"kind\":0,\"index\":0,\"removed\":\"a\",\"inserted\":\"b\",\"bytes\":1}],\"bytes\":1}",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":[{\"kind\":1,\"index\":0,\"before\":[{\"lang\":\"Image\",\"text\":\"../evil.png\"}],\"after\":[{\"lang\":\"Text\",\"text\":\"ok\"}],\"bytes\":300}],\"bytes\":300}",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":[{\"kind\":1,\"index\":0,\"before\":[{\"lang\":\"Text\",\"text\":\"a\"}],\"after\":[{\"lang\":\"Text\",\"text\":\"b\"}],\"metadata_changed\":true,\"bytes\":210}],\"bytes\":210}",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":[{\"kind\":2,\"index\":0,\"replacements\":[{\"index\":1,\"old\":{\"lang\":\"Text\",\"text\":\"a\"},\"new\":{\"lang\":\"Text\",\"text\":\"b\"}},{\"index\":0,\"old\":{\"lang\":\"Text\",\"text\":\"c\"},\"new\":{\"lang\":\"Text\",\"text\":\"d\"}}],\"bytes\":500}],\"bytes\":500}",
+            "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":[{\"kind\":3,\"index\":0,\"destination\":0,\"bytes\":64}],\"bytes\":64}",
+            nested,
+        ]
+        for raw in cases {
+            std.sys.write_text(path, raw)?
+            let s = Session { path: "pad.json", doc: blank() }
+            assert load(mut s).ok
+            assert s.history.undo.is_empty()
+            assert s.history.redo.is_empty()
+        }
+        // An oversized change list is likewise rejected before constructing history.
+        let many = "{\"version\":1,\"doc_sig\":\"$sig\",\"undo\":["
+        for i in 0..201 {
+            if i > 0 { many.push(",") }
+            many.push("{\"kind\":0,\"removed\":\"a\",\"inserted\":\"b\",\"bytes\":66}")
+        }
+        many.push("],\"bytes\":13266}")
+        std.sys.write_text(path, many)?
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        assert s.history.undo.is_empty()
+        assert s.history.redo.is_empty()
+    }
+}
+
+test "revision recovery returns newest readable snapshot without modifying the primary" {
+    provide { std.sys.MemFs } {
+        let meta = RevisionMeta { name: "Scratchpad" }
+        let first = Document { source_name: .Some("first"), blocks: [Block { lang: "Text", text: "one" }] }
+        let second = Document { source_name: .Some("second"), blocks: [Block { lang: "Text", text: "two" }] }
+        assert revision_capture(mut meta, "pad.json", "Scratchpad", first, true, 1).ok
+        assert revision_capture(mut meta, "pad.json", "Scratchpad", second, true, 2).ok
+        std.sys.write_text("pad.json", "corrupt primary document")?
+        assert revision_recovery("pad.json").is_some()
+        let recovered = revision_recovery("pad.json") ?? blank()
+        assert recovered.blocks[0].text == "two"
+        assert recovered.source_name == .Some("second")
+        assert std.sys.Fs.read_text("pad.json")? == "corrupt primary document"
+        let loaded = revision_load_meta("pad.json", "Scratchpad")
+        assert loaded.ok && loaded.present && loaded.meta.entries.len() == 2
+        let newest_id = loaded.meta.entries[1].id
+        std.sys.write_text(revision_snapshot_path("pad.json", "Scratchpad", newest_id), "broken snapshot")?
+        let older = revision_recovery("pad.json") ?? blank()
+        assert older.blocks[0].text == "one"
+        assert older.source_name == .Some("first")
+        let oldest_id = loaded.meta.entries[0].id
+        std.sys.write_text(revision_snapshot_path("pad.json", "Scratchpad", oldest_id), "broken snapshot")?
+        assert revision_recovery("pad.json").is_none()
+        assert revision_recovery("missing.json").is_none()
+        // Named buffers recover through their own sidecar path.
+        let named = Document { blocks: [Block { lang: "Text", text: "named value" }] }
+        let named_meta = RevisionMeta { name: "Folder/Note" }
+        assert revision_capture(mut named_meta, "lib.json", "Folder/Note", named, false, 3).ok
+        assert revision_recovery("lib.json.buffers/Folder/Note.json").is_some()
+        let named_recovered = revision_recovery("lib.json.buffers/Folder/Note.json") ?? blank()
+        assert named_recovered.blocks[0].text == "named value"
+    }
+}
+
+test "revision diff and previews report changes deterministically" {
+    let before = Document { blocks: [
+        Block { lang: "Text", text: "alpha\nbeta\ngamma" },
+        Block { lang: "Math", text: "1 + 1" },
+    ] }
+    let after = Document { blocks: [
+        Block { lang: "Text", text: "alpha\nBETA\ngamma" },
+        Block { lang: "Math", text: "1 + 1" },
+    ] }
+    let a = revision_preview_text(before)
+    let b = revision_preview_text(after)
+    assert a.contains("∞∞∞Text")
+    assert a.contains("gamma")
+    assert revision_diff(a, a) == ""
+    let diff = revision_diff(a, b)
+    assert diff.contains("- beta")
+    assert diff.contains("+ BETA")
+    assert diff.contains("  alpha")
+    assert revision_block_title(Block { lang: "Text", text: "\nfirst line\nsecond" }).contains("first line")
+    assert revision_block_title(Block { lang: "Image", text: "pic.png" }).contains("pic.png")
+}

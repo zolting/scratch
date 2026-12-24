@@ -1,0 +1,501 @@
+namespace scratch
+
+// Pure Folio expression evaluator. Columns keep the table and source rows they
+// came from, so equal lengths alone never align two columns.
+
+const FE_MAX_STEPS: u64 = 20000
+const FE_MAX_EVAL_DEPTH: u64 = 1024
+
+@derive(Copy, Eq)
+priv enum FeShape { Scalar, Column, Rows, Row }
+
+priv struct FeVal {
+    shape: FeShape = .Scalar
+    cells: Vec<FeCell> = []
+    table: u64 = 0
+    keys: Vec<u64> = []
+}
+
+priv struct FeState {
+    index: u64
+    steps: u64 = 0
+    depth: u64 = 0
+    tables: Vec<FeTable> = []
+    path: Vec<str> = []
+    changed: Vec<str> = []
+    changes: Vec<FeVal> = []
+    known: Vec<str> = []
+    values: Vec<FeVal> = []
+}
+
+priv fn fe_scalar(move c: FeCell) -> FeVal { FeVal { cells: [move c] } }
+
+/// Evaluate one expression against literal blocks and raw named definitions.
+/// `row(rows, n)` selects the zero-based source row n, as reported in `keys`,
+/// which lets a repeated section bind its row name.
+priv fn folio_eval(doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str) -> FolioValue {
+    let st = FeState { index }
+    fe_cached(mut st,doc,index,bindings,expr)
+}
+
+// Within a page, definitions and row origins are immutable. Keep the
+// decoded tables and named results for the next expression. A failed or
+// interrupted evaluation must never leave a temporary override in scope.
+priv fn fe_cached(mut st:FeState,doc:Document,index:u64,bindings:Vec<FolioBinding>,expr:str)->FolioValue {
+    if st.index!=index || st.tables.len()>8 || st.known.len()>128 { st=FeState {index} }
+    st.steps=0
+    try {
+        let node = fe_parse(expr)?
+        let v = fe_eval(mut st, doc, bindings, node)?
+        fe_output(st, v)?
+    } catch {
+        FeFail { kind, text, .. } => {
+            st.path.clear()
+            st.depth=0
+            if !st.changed.is_empty() {
+                st.changed.clear()
+                st.changes.clear()
+                st.known.clear()
+                st.values.clear()
+            }
+            FolioValue {
+            kind: kind.clone(),
+            text: if text.is_empty() { "Needs an answer" } else { text.clone() },
+            }
+        }
+    }
+}
+
+priv fn fe_output(st: FeState, v: FeVal) -> FolioValue fails { FeFail } {
+    let out = FolioValue {}
+    for k in v.keys { out.keys.push("$k") }
+    for c in v.cells {
+        if c is .Bad { message } { fail fe_error(message) }
+        out.values.push(fe_cell_text(c))
+    }
+    match v.shape {
+        .Scalar => {
+            out.kind = match v.cells[0] { .Num { .. } => "number", .Flag { .. } => "bool", _ => "string" }
+            out.text = out.values[0].clone()
+            out.values = []
+        },
+        .Column => { out.kind = "column" },
+        .Rows | .Row => {
+            out.kind = if v.shape == .Row { "row" } else { "rows" }
+            out.fields = st.tables[v.table].fields.clone()
+            for k in v.keys { out.rows.push(st.tables[v.table].raw[k].clone()) }
+        },
+    }
+    out
+}
+
+priv fn fe_eval(mut st: FeState, doc: Document, bindings: Vec<FolioBinding>, n: FeNode) -> FeVal fails { FeFail } {
+    st.depth += 1
+    if st.depth > FE_MAX_EVAL_DEPTH { fail fe_error("This calculation is nested too deeply. Split it into fewer steps.") }
+    let out = fe_eval_node(mut st, doc, bindings, n)?
+    st.depth -= 1
+    out
+}
+
+priv fn fe_eval_node(mut st: FeState, doc: Document, bindings: Vec<FolioBinding>, n: FeNode) -> FeVal fails { FeFail } {
+    st.steps += 1
+    if st.steps > FE_MAX_STEPS { fail fe_error("This calculation has too many steps.") }
+    match n.kind {
+        .Number => fe_scalar(FeCell.Num { value: n.num.clone() }),
+        .Text => fe_scalar(FeCell.Text { value: n.text.clone() }),
+        .Flag => fe_scalar(FeCell.Flag { value: n.text == "true" }),
+        .Unknown => fail FeFail { kind: "missing" },
+        .Name => fe_name(mut st, doc, bindings, n.text)?,
+        .Source => fe_source(mut st, doc, n.text, n.slug)?,
+        .Field => {
+            let base = fe_eval(mut st, doc, bindings, n.kids[0])?
+            fe_field(st, base, n.text)?
+        },
+        .Filter => {
+            let base = fe_eval(mut st, doc, bindings, n.kids[0])?
+            let low = fe_eval(mut st, doc, bindings, n.kids[1])?
+            if n.kids.len() == 2 { return fe_filter(st, base, n.text, low)? }
+            let high = fe_eval(mut st, doc, bindings, n.kids[2])?
+            fe_range(st, base, n.text, low, high)?
+        },
+        .Negate => {
+            let v = fe_eval(mut st, doc, bindings, n.kids[0])?
+            fe_zip(st, "-", fe_scalar(FeCell.Num { value: FeDec {} }), v)?
+        },
+        .Math | .Compare => {
+            let a = fe_eval(mut st, doc, bindings, n.kids[0])?
+            let b = fe_eval(mut st, doc, bindings, n.kids[1])?
+            fe_zip(st, n.text, a, b)?
+        },
+        .Usd => {
+            let v = fe_eval(mut st, doc, bindings, n.kids[0])?
+            fe_map(st, v, "usd")?
+        },
+        .With => {
+            // Every override is resolved by the caller before any takes effect.
+            let fresh: Vec<FeVal> = []
+            for i in 0..n.names.len() {
+                let name = n.names[i].clone()
+                if !fe_defined(st, bindings, name) { fail fe_error("There’s no value named ‘$name’ to change.") }
+                fresh.push(fe_eval(mut st, doc, bindings, n.kids[i + 1])?)
+            }
+            let depth = st.changed.len()
+            for name in n.names { st.changed.push(name.clone()) }
+            for v in move fresh { st.changes.push(move v) }
+            let known = std.mem.take(mut st.known)
+            let values = std.mem.take(mut st.values)
+            let out = fe_eval(mut st, doc, bindings, n.kids[0])?
+            st.known = move known
+            st.values = move values
+            st.changed.truncate(depth)
+            st.changes.truncate(depth)
+            out
+        },
+        .Call => fe_call(mut st, doc, bindings, n)?,
+    }
+}
+
+priv fn fe_defined(st: FeState, bindings: Vec<FolioBinding>, name: str) -> bool {
+    for b in bindings { if b.name == name { return true } }
+    st.changed.contains(name)
+}
+
+priv fn fe_name(mut st: FeState, doc: Document, bindings: Vec<FolioBinding>, name: str) -> FeVal fails { FeFail } {
+    let i = st.changed.len()
+    while i > 0 {
+        i -= 1
+        if st.changed[i] == name { return st.changes[i].clone() }
+    }
+    for k in 0..st.known.len() { if st.known[k] == name { return st.values[k].clone() } }
+    let at = bindings.len()
+    while at > 0 && bindings[at - 1].name != name { at -= 1 }
+    if at == 0 { fail fe_error("There’s no value named ‘$name’.") }
+    for k in 0..st.path.len() {
+        if st.path[k] != name { continue }
+        let route = ""
+        for j in k..st.path.len() { route.push(st.path[j]); route.push(" → ") }
+        fail FeFail { text: "These values depend on each other: $route$name.", placed: true }
+    }
+    if st.path.len() >= LINKED_MAX_REF_DEPTH {
+        fail FeFail { text: "‘$name’ is more than $LINKED_MAX_REF_DEPTH definitions deep.", placed: true }
+    }
+    st.path.push(name.clone())
+    let v = try {
+        let node = fe_parse(bindings[at - 1].expr)?
+        fe_eval(mut st, doc, bindings, node)?
+    } catch {
+        FeFail { kind, text, placed } => {
+            if placed { fail FeFail { kind: kind.clone(), text: text.clone(), placed: true } }
+            if kind == "missing" { fail FeFail { kind: "missing", text: "Needs $name", placed: true } }
+            fail FeFail { text: "In ‘$name’: $text", placed: true }
+        }
+    }
+    st.path.truncate(st.path.len() - 1)
+    st.known.push(name.clone())
+    st.values.push(v.clone())
+    v
+}
+
+priv fn fe_source(mut st: FeState, doc: Document, alias: str, slug: str) -> FeVal fails { FeFail } {
+    let label = if alias.is_empty() { "" } else { "@$alias" }
+    if !slug.is_empty() { label.push("#"); label.push(slug) }
+    let at = st.tables.len()
+    for i in 0..st.tables.len() { if st.tables[i].label == label { at = i } }
+    if at == st.tables.len() { st.tables.push(fe_load_table(doc, st.index, alias, slug)?) }
+    let keys: Vec<u64> = []
+    for i in 0..st.tables[at].raw.len() { keys.push(i) }
+    FeVal { shape: .Rows, table: at, keys: move keys }
+}
+
+priv fn fe_column_index(t: FeTable, name: str) -> u64 fails { FeFail } {
+    for i in 0..t.fields.len() { if t.fields[i] == name { return i } }
+    if t.fields.is_empty() { fail fe_error("${t.label} has no ‘$name’ column because it has no rows.") }
+    fail fe_error("${t.label} has no ‘$name’ column. It has ${std.text.join(t.fields, ", ")}.")
+}
+
+/// Cells of one field for selected rows, refusing mixed types.
+priv fn fe_pick(t: FeTable, keys: Vec<u64>, name: str) -> Vec<FeCell> fails { FeFail } {
+    let c = fe_column_index(t, name)?
+    let out: Vec<FeCell> = []
+    let seen = ""
+    let first: u64 = 0
+    for k in keys {
+        let cell = t.columns[c][k].clone()
+        let kind = fe_cell_type(cell)
+        if !kind.is_empty() {
+            if seen.is_empty() { seen = kind.clone(); first = k }
+            else if seen != kind {
+                fail fe_error("${t.label}.$name mixes types: row ${first + 1} is $seen and row ${k + 1} is $kind.")
+            }
+        }
+        out.push(move cell)
+    }
+    out
+}
+
+priv fn fe_field(st: FeState, v: FeVal, name: str) -> FeVal fails { FeFail } {
+    match v.shape {
+        .Rows => FeVal { shape: .Column, cells: fe_pick(st.tables[v.table], v.keys, name)?, table: v.table, keys: v.keys.clone() },
+        .Row => fe_solid(FeVal { cells: fe_pick(st.tables[v.table], v.keys, name)? })?,
+        .Column => fail fe_error("Can’t read ‘$name’ from a column. Read it from the rows instead."),
+        .Scalar => fail fe_error("Can’t read ‘$name’ from a single value."),
+    }
+}
+
+/// A scalar is always used, so its diagnostic applies now.
+priv fn fe_solid(move v: FeVal) -> FeVal fails { FeFail } {
+    if v.shape == .Scalar && v.cells[0] is .Bad { message } { fail fe_error(message) }
+    v
+}
+
+priv fn fe_keep(st: FeState, v: FeVal, name: str, keep: (FeCell) -> bool) -> FeVal fails { FeFail } {
+    let cells = fe_pick(st.tables[v.table], v.keys, name)?
+    let keys: Vec<u64> = []
+    for i in 0..cells.len() {
+        if cells[i] is .Bad { message } { fail fe_error(message) }
+        if keep(cells[i]) { keys.push(v.keys[i]) }
+    }
+    FeVal { shape: .Rows, table: v.table, keys: move keys }
+}
+
+priv fn fe_filterable(st: FeState, v: FeVal, name: str, wanted: FeVal) fails { FeFail } {
+    if v.shape != .Rows { fail fe_error("Only rows can be filtered. Put the filter before the column, as in @block[$name=…].column.") }
+    if wanted.shape != .Scalar { fail fe_error("The filter on ‘$name’ needs a single value.") }
+    let kind = fe_cell_type(wanted.cells[0])
+    for cell in fe_pick(st.tables[v.table], v.keys, name)? {
+        let held = fe_cell_type(cell)
+        if !held.is_empty() && held != kind {
+            fail fe_error("‘$name’ holds ${fe_plural(held)}, so it can’t match $kind.")
+        }
+    }
+}
+
+priv fn fe_plural(kind: str) -> str { if kind == "a number" { "numbers" } else { kind.clone() } }
+
+priv fn fe_filter(st: FeState, v: FeVal, name: str, wanted: FeVal) -> FeVal fails { FeFail } {
+    fe_filterable(st, v, name, wanted)?
+    fe_keep(st, v, name) { c => fe_order(c, wanted.cells[0]) == 0 }?
+}
+
+priv fn fe_range(st: FeState, v: FeVal, name: str, low: FeVal, high: FeVal) -> FeVal fails { FeFail } {
+    fe_filterable(st, v, name, low)?
+    fe_filterable(st, v, name, high)?
+    let whole = low.cells[0] is .Num { value: a } && high.cells[0] is .Num { value: b } && fe_dec_integer(a) && fe_dec_integer(b)
+    if !whole { fail fe_error("A range on ‘$name’ needs whole numbers, such as 26..28.") }
+    if fe_order(low.cells[0], high.cells[0]) > 0 { fail fe_error("The range on ‘$name’ runs backward. Put the smaller number first.") }
+    fe_keep(st, v, name) { c => fe_order(c, low.cells[0]) >= 0 && fe_order(c, high.cells[0]) <= 0 }?
+}
+
+/// Order cells already known to share a type.
+priv fn fe_order(a: FeCell, b: FeCell) -> i64 {
+    if a is .Num { value: x } && b is .Num { value: y } { return fe_dec_compare(x, y) }
+    if a is .Flag { value: x } && b is .Flag { value: y } { return if x == y { 0 } else { 1 } }
+    if a is .Text { value: x } && b is .Text { value: y } { return if x == y { 0 } else if x < y { -1 } else { 1 } }
+    1
+}
+
+priv fn fe_number_problem(c: FeCell) -> str {
+    match c {
+        .Num { .. } => "",
+        .Bad { message } => message.clone(),
+        .Flag { value } => "expected a number but found $value.",
+        .Text { value } => {
+            if value.trim().is_empty() { "expected a number but found a blank." }
+            else if fe_dec_parse(value).is_some() { "\"$value\" is text, not a number. A column is text when any of its values is text or starts with extra zeros." }
+            else { "expected a number but found \"$value\"." }
+        },
+    }
+}
+
+priv fn fe_cell_op(op: str, a: FeCell, b: FeCell) -> FeCell {
+    if a is .Bad { message } { return FeCell.Bad { message: message.clone() } }
+    if b is .Bad { message } { return FeCell.Bad { message: message.clone() } }
+    if op == "+" || op == "-" || op == "*" || op == "/" {
+        if a is .Num { value: x } && b is .Num { value: y } {
+            return try {
+                FeCell.Num { value: if op == "+" { fe_dec_add(x, y)? }
+                    else if op == "-" { fe_dec_add(x, fe_dec_neg(y))? }
+                    else if op == "*" { fe_dec_multiply(x, y)? }
+                    else { fe_dec_divide(x, y)? } }
+            } catch { FeFail { text, .. } => FeCell.Bad { message: text.clone() } }
+        }
+        let problem = fe_number_problem(a)
+        if problem.is_empty() { problem = fe_number_problem(b) }
+        return FeCell.Bad { message: "‘$op’ $problem" }
+    }
+    if fe_cell_type(a) != fe_cell_type(b) {
+        return FeCell.Bad { message: "Can’t compare ${fe_cell_type(a)} with ${fe_cell_type(b)}." }
+    }
+    if a is .Flag { .. } && op != "==" && op != "!=" {
+        return FeCell.Bad { message: "True and false can only be compared with == or !=." }
+    }
+    let order = fe_order(a, b)
+    FeCell.Flag { value: if op == "==" { order == 0 } else if op == "!=" { order != 0 }
+        else if op == "<" { order < 0 } else if op == "<=" { order <= 0 }
+        else if op == ">" { order > 0 } else { order >= 0 } }
+}
+
+priv fn fe_need_values(st: FeState, v: FeVal) fails { FeFail } {
+    if v.shape == .Scalar || v.shape == .Column { return }
+    let t = st.tables[v.table]
+    let what = if v.shape == .Row { "one row" } else { "rows" }
+    if t.fields.is_empty() { fail fe_error("${t.label} has no rows.") }
+    fail fe_error("This is $what of ${t.label}, not a value. Choose a column, such as .${t.fields[0]}.")
+}
+
+priv fn fe_align(st: FeState, a: FeVal, b: FeVal) fails { FeFail } {
+    if a.shape != .Column || b.shape != .Column { return }
+    if st.tables[a.table].id != st.tables[b.table].id {
+        fail fe_error("These columns come from different tables: ${st.tables[a.table].label} and ${st.tables[b.table].label}.")
+    }
+    if a.keys != b.keys { fail fe_error("These columns use different rows of ${st.tables[a.table].label}. Apply the same filter to both.") }
+}
+
+/// Name the source row unless the diagnostic already does.
+priv fn fe_at_row(key: u64, move c: FeCell) -> FeCell {
+    if c is .Bad { message } && !message.starts_with("Row ") {
+        return FeCell.Bad { message: "Row ${key + 1}: $message" }
+    }
+    c
+}
+
+priv fn fe_spend(mut st: FeState, count: u64) fails { FeFail } {
+    st.steps += count / 16
+    if st.steps > FE_MAX_STEPS { fail fe_error("This calculation has too many steps.") }
+}
+
+priv fn fe_zip(st: FeState, op: str, a: FeVal, b: FeVal) -> FeVal fails { FeFail } {
+    fe_need_values(st, a)?
+    fe_need_values(st, b)?
+    fe_align(st, a, b)?
+    if a.shape == .Scalar && b.shape == .Scalar { return fe_solid(fe_scalar(fe_cell_op(op, a.cells[0], b.cells[0])))? }
+    let base = if a.shape == .Column { a } else { b }
+    let cells: Vec<FeCell> = []
+    for i in 0..base.keys.len() {
+        let x = if a.shape == .Column { i } else { 0 }
+        let y = if b.shape == .Column { i } else { 0 }
+        cells.push(fe_at_row(base.keys[i], fe_cell_op(op, a.cells[x], b.cells[y])))
+    }
+    FeVal { shape: .Column, cells: move cells, table: base.table, keys: base.keys.clone() }
+}
+
+priv fn fe_map_cell(c: FeCell, fun: str) -> FeCell {
+    let .Num { value } = c else {
+        if c is .Bad { message } { return FeCell.Bad { message: message.clone() } }
+        return FeCell.Bad { message: "$fun ${fe_number_problem(c)}" }
+    }
+    try {
+        if fun == "usd" { return FeCell.Text { value: fe_dec_usd(value)? } }
+        if fun == "abs" { return FeCell.Num { value: if value.neg { fe_dec_neg(value) } else { value.clone() } } }
+        let mode: FeRound = if fun == "ceil" { .Ceil } else if fun == "floor" { .Floor } else { .Even }
+        FeCell.Num { value: fe_dec_quantize(value, 0, mode)? }
+    } catch { FeFail { text, .. } => FeCell.Bad { message: text.clone() } }
+}
+
+priv fn fe_map(st: FeState, v: FeVal, fun: str) -> FeVal fails { FeFail } {
+    fe_need_values(st, v)?
+    let cells: Vec<FeCell> = []
+    for i in 0..v.cells.len() {
+        let c = fe_map_cell(v.cells[i], fun)
+        cells.push(if v.shape == .Column { fe_at_row(v.keys[i], move c) } else { move c })
+    }
+    fe_solid(FeVal { shape: v.shape, cells: move cells, table: v.table, keys: v.keys.clone() })?
+}
+
+priv fn fe_call(mut st: FeState, doc: Document, bindings: Vec<FolioBinding>, n: FeNode) -> FeVal fails { FeFail } {
+    let fun = n.text.clone()
+    let count: u64 = match fun {
+        "if" | "interpolate" => 3,
+        "row" => 2,
+        "ceil" | "floor" | "round" | "abs" | "min" | "max" | "sum" | "count" | "first" | "last" | "argmin" | "argmax" => 1,
+        _ => fail fe_error("There’s no function named ‘$fun’. Try sum, min, max, count, first, last, argmin, argmax, round, ceil, floor, abs or if."),
+    }
+    if n.kids.len() != count {
+        let need = if count == 1 { "one value" } else if count == 2 { "two values" } else if fun=="interpolate" { "two columns and a position" } else { "a test and two choices" }
+        fail fe_error("$fun needs $need in parentheses, but it has ${n.kids.len()}.")
+    }
+    if fun == "if" { return fe_if(mut st, doc, bindings, n)? }
+    let v = fe_eval(mut st, doc, bindings, n.kids[0])?
+    fe_spend(mut st, v.keys.len())?
+    if fun == "ceil" || fun == "floor" || fun == "round" || fun == "abs" { return fe_map(st, v, fun)? }
+    if fun == "interpolate" {
+        let y=fe_eval(mut st,doc,bindings,n.kids[1])?
+        let at=fe_eval(mut st,doc,bindings,n.kids[2])?
+        return fe_interpolate(st,v,y,at)?
+    }
+    if fun == "row" {
+        let at = fe_eval(mut st, doc, bindings, n.kids[1])?
+        if v.shape == .Rows && at.shape == .Scalar && at.cells[0] is .Num { value } {
+            for k in v.keys {
+                if fe_dec_compare(fe_dec_u64(k), value) == 0 { return FeVal { shape: .Row, table: v.table, keys: [k] } }
+            }
+            fail fe_error("Row ${fe_dec_text(value)} isn’t in these rows.")
+        }
+        fail fe_error("row needs rows and a row number.")
+    }
+    if fun == "count" || fun == "first" || fun == "last" {
+        if v.shape != .Column && v.shape != .Rows { fail fe_error("$fun needs rows or a column.") }
+        if fun == "count" { return fe_scalar(FeCell.Num { value: fe_dec_u64(v.keys.len()) }) }
+        if v.keys.is_empty() { fail fe_error("$fun has nothing to choose from because no rows match.") }
+        let i = if fun == "first" { 0 } else { v.keys.len() - 1 }
+        if v.shape == .Rows { return FeVal { shape: .Row, table: v.table, keys: [v.keys[i]] } }
+        return fe_solid(fe_scalar(v.cells[i].clone()))?
+    }
+    if v.shape != .Column {
+        fe_need_values(st, v)?
+        fail fe_error("$fun needs a column, but this is a single value.")
+    }
+    if v.cells.is_empty() { fail fe_error("$fun has no values because no rows match.") }
+    let best: u64 = 0
+    let tie: Option<u64> = .None
+    let total = FeDec {}
+    for i in 0..v.cells.len() {
+        let .Num { value } = v.cells[i] else {
+            if v.cells[i] is .Bad { message } { fail fe_error(message) }
+            fail fe_error("Row ${v.keys[i] + 1}: $fun ${fe_number_problem(v.cells[i])}")
+        }
+        if fun == "sum" { total = fe_dec_add(total, value)?; continue }
+        if i == 0 { continue }
+        let order = fe_order(v.cells[i], v.cells[best])
+        if fun == "max" || fun == "argmax" { order = 0 - order }
+        if order < 0 { best = i; tie = .None } else if order == 0 && tie.is_none() { tie = .Some(i) }
+    }
+    if fun == "sum" { return fe_scalar(FeCell.Num { value: move total }) }
+    if fun == "min" || fun == "max" { return fe_scalar(v.cells[best].clone()) }
+    if tie is .Some(other) {
+        fail fe_error("$fun can’t choose one row: rows ${v.keys[best] + 1} and ${v.keys[other] + 1} are both ${fe_cell_text(v.cells[best])}.")
+    }
+    FeVal { shape: .Row, table: v.table, keys: [v.keys[best]] }
+}
+
+priv fn fe_if(mut st: FeState, doc: Document, bindings: Vec<FolioBinding>, n: FeNode) -> FeVal fails { FeFail } {
+    let gate = fe_eval(mut st, doc, bindings, n.kids[0])?
+    fe_need_values(st, gate)?
+    let yes = false
+    let no = false
+    for c in gate.cells {
+        match c {
+            .Flag { value } => { if value { yes = true } else { no = true } },
+            .Bad { message } => fail fe_error(message),
+            _ => fail fe_error("The test in if must be true or false, not ${fe_cell_type(c)}."),
+        }
+    }
+    if gate.shape == .Scalar { return fe_eval(mut st, doc, bindings, n.kids[if yes { 1u64 } else { 2u64 }])? }
+    fe_spend(mut st, gate.keys.len())?
+    let a = FeVal {}
+    let b = FeVal {}
+    if yes { a = fe_eval(mut st, doc, bindings, n.kids[1])?; fe_need_values(st, a)?; fe_align(st, gate, a)? }
+    if no { b = fe_eval(mut st, doc, bindings, n.kids[2])?; fe_need_values(st, b)?; fe_align(st, gate, b)? }
+    let cells: Vec<FeCell> = []
+    let seen = ""
+    for i in 0..gate.cells.len() {
+        let chosen = gate.cells[i] is .Flag { value: true }
+        let from = if chosen { a } else { b }
+        let c = from.cells[if from.shape == .Column { i } else { 0 }].clone()
+        let kind = fe_cell_type(c)
+        if seen.is_empty() { seen = kind.clone() }
+        if !kind.is_empty() && kind != seen { fail fe_error("Both choices in if must be the same type, not $seen and $kind.") }
+        cells.push(move c)
+    }
+    FeVal { shape: .Column, cells: move cells, table: gate.table, keys: gate.keys.clone() }
+}

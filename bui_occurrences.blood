@@ -1,0 +1,138 @@
+namespace scratch
+
+/// Extra selections share a length, are sorted, and belong to this exact
+/// document revision. Undo and switching notes drop them automatically.
+priv struct BOccurrences {
+    serial:u64 = 0
+    generation:u64 = 0
+    length:u64 = 0
+    points:Vec<u64> = []
+}
+
+priv fn bui_many(b:Bui,i:u64)->bool {
+    let m=b.editor.many
+    if m.points.len()<2 || i!=b.active || m.generation!=b.generation || i>=b.editor.rows.len() { return false }
+    if m.serial!=b.editor.rows[i].serial { return false }
+    let sel=bed_sel(b.editor.rows[i])
+    bed_low(sel)==m.points[m.points.len()-1] && bed_high(sel)==sel.anchor+m.length
+}
+
+/// Linear, exact, non-overlapping matches, including non-ASCII text.
+priv fn bui_occurrences(text:str,from:u64,word:str,all:bool,mut points:Vec<u64>) {
+    if word.is_empty() || word.len()>text.len() || from>=text.len() { return }
+    let jumps=std.buf.filled<u64>(word.len(),0)
+    let q=0u64
+    for j in 1..word.len() {
+        while q>0 && word.byte(q)!=word.byte(j) { q=jumps[q-1] }
+        if word.byte(q)==word.byte(j) { q+=1 }
+        jumps[j]=q
+    }
+    q=0
+    for j in from..text.len() {
+        while q>0 && word.byte(q)!=text.byte(j) { q=jumps[q-1] }
+        if word.byte(q)==text.byte(j) { q+=1 }
+        if q==word.len() {
+            let start=j+1-q
+            if ui.doc.boundary(text,start,.Before)==start && ui.doc.boundary(text,j+1,.After)==j+1 {
+                points.push(start)
+                if !all || points.len()>=10001 { return }
+                q=0
+            } else { q=jumps[q-1] }
+        }
+    }
+}
+
+priv fn bui_pick_many(mut b:Bui,i:u64,all:bool) {
+    let sel=bed_sel(b.editor.rows[i])
+    let a=bed_low(sel)
+    let z=bed_high(sel)
+    if a==z {
+        let (start,end)=bed_around(b.editor.rows[i],a,2)
+        a=start
+        z=end
+        let _=bed_place(mut b,i,a,z,false)
+        if !all { return }
+    }
+    if a==z { return }
+    let word=b.editor.rows[i].book.doc.text[a..z].clone()
+    if word.len()>131072 || word.contains("\u{FFFC}") { b.notice="Choose a shorter text selection without images."; return }
+    let points:Vec<u64>=[]
+    if !all {
+        if bui_many(b,i) { points=b.editor.many.points.clone() }
+        else { points.push(a) }
+    }
+    bui_occurrences(b.editor.rows[i].book.doc.text,if all {0} else {z},word,all,mut points)
+    if points.len()>10000 { b.notice="More than 10,000 matches. Use Find and Replace instead."; return }
+    if points.len()<2 { return }
+    let last=points[points.len()-1]
+    let _=bed_place(mut b,i,last,last+word.len(),false)
+    b.editor.many=BOccurrences {serial:b.editor.rows[i].serial,generation:b.generation,length:word.len(),points:move points}
+}
+
+priv fn bui_many_paint(b:Bui,mut v:ui.View<BMsg>,i:u64,from:u64,to:u64) {
+    let row=b.editor.rows[i]
+    let m=b.editor.many
+    if from>=to { return }
+    let l=from
+    for j in 0..m.points.len()-1 {
+        let a=m.points[j]
+        let z=a+m.length
+        if z<row.lines[from].at { continue }
+        if a>row.lines[to-1].end { break }
+        if a==z {
+            let r=bed_caret(row,a)
+            let _=v.paint_rect(ui.PaintRect {at:ui.Rect {x:r.x,y:r.y+2.0,w:2.0,h:r.h-4.0},fill:b.t.accent})
+            continue
+        }
+        while l<to && row.lines[l].end<a { l+=1 }
+        for k in l..to {
+            let line=row.lines[k]
+            if line.at>=z { break }
+            let (x0,x1)=bed_span(line,std.num.max(a,line.at),std.num.min(z,line.end),row.font)
+            let _=v.paint_rect(ui.PaintRect {at:ui.Rect {x:row.gutter+x0,y:bed_y(row,k),w:x1-x0,h:row.font.line},fill:b.t.accent.scale_alpha(0.24)})
+        }
+    }
+}
+
+/// One model edit and one undo entry regardless of how many carets changed.
+priv fn bui_many_input(mut b:Bui,mut w:ui.Scene<BMsg>,m:BMsg)->bool needs {Mac} {
+    let i=m.i
+    if m.op=="editor-occurrences" { bui_pick_many(mut b,i,m.j==151); return true }
+    if !bui_many(b,i) { return false }
+    let erase=m.op=="editor-erase"
+    if !erase && m.op!="editor-text" && m.op!="editor-paste" && m.op!="editor-newline" {
+        if m.op!="editor-focus" && m.op!="editor-up" { b.editor.many=BOccurrences {} }
+        return false
+    }
+    let value=if erase {""} else if m.op=="editor-paste" {bed_clean(bed_board_read(b))}
+        else if m.op=="editor-newline" {"\n"} else {bed_clean(m.text)}
+    if !erase && value.is_empty() { return true }
+    let group=b.editor.many
+    if value.len()>16777216/group.points.len() { b.notice="This edit would insert more than 16 MiB."; return true }
+    let row=b.editor.rows[i]
+    let original=row.book.doc.text
+    let out=""
+    let start=std.u64.MAX
+    let end=0u64
+    let points:Vec<u64>=[]
+    for pos in group.points {
+        let lo=pos
+        let hi=pos+group.length
+        if erase && group.length==0 {
+            if m.j==1 { hi=bed_step(row,pos,m.value,true) } else { lo=bed_step(row,pos,m.value,false) }
+        }
+        if lo<end || hi>original.len() { b.notice="The selected ranges overlap."; return true }
+        if start==std.u64.MAX { start=lo }
+        else { out.push(original[end..lo]) }
+        end=hi
+        out.push(value)
+        let at=start+out.len()
+        if points.is_empty() || points[points.len()-1]!=at { points.push(at) }
+    }
+    if original[start..end].contains("\u{FFFC}") { b.notice="Edit one range at a time across images."; return true }
+    let serial=group.serial
+    if bed_replace(mut b,mut w,i,start,end,out,0) {
+        b.editor.many=BOccurrences {serial,generation:b.generation,points:move points}
+    }
+    true
+}

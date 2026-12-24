@@ -1,0 +1,296 @@
+namespace scratch
+
+// Event models: numbered frames in time order, one lane for each kind of entity
+// and namespace. Statements are read as tokens because Mermaid ignores line ends
+// everywhere except in titles and data.
+
+const FMK_MAX_FRAMES:u64 = 96
+const FMK_MAX_DATA:u64 = 4096
+const FMK_MAX_NOTES:u64 = 48
+
+priv struct FmkScan { s:str, at:u64 = 0, error:str = "" }
+priv struct FmkFrame { id:str = "", kind:str = "", name:str = "", space:str = "", reset:bool = false, sources:Vec<str> = [], block:str = "", data:str = "", line:u64 = 0 }
+priv struct FmkModel {
+    title:str = ""
+    frames:Vec<FmkFrame> = []
+    blocks:Vec<(str,str)> = []
+    // Frame number, heading, text.
+    notes:Vec<(str,str,str)> = []
+}
+
+priv fn fmk_line_at(s:str,at:u64)->u64 {
+    let n=1u64
+    for i in 0..std.num.min(at,s.len()) { if s.byte(i)==10 { n+=1 } }
+    n
+}
+priv fn fmk_wrong(mut c:FmkScan,why:str) { if c.error.is_empty() { c.error="Line ${fmk_line_at(c.s,c.at)}: $why" } }
+priv fn fmk_gap(mut c:FmkScan) {
+    loop {
+        c.at=mer_skip_ws(c.s,c.at)
+        if mer_at(c.s,c.at,"%%") || mer_at(c.s,c.at,"//") { c.at=c.s.find_from("\n",c.at) ?? c.s.len() }
+        else if mer_at(c.s,c.at,"/*") {
+            let end=c.s.find_from("*/",c.at+2) ?? FMB_NONE
+            if end==FMB_NONE { fmk_wrong(mut c,"Comment needs a closing */"); c.at=c.s.len(); return }
+            c.at=end+2
+        } else { return }
+    }
+}
+priv fn fmk_take(mut c:FmkScan,sign:str)->bool {
+    fmk_gap(mut c)
+    if !mer_at(c.s,c.at,sign) { return false }
+    c.at+=sign.len()
+    true
+}
+/// The next name, without moving past it.
+priv fn fmk_peek(mut c:FmkScan)->str {
+    fmk_gap(mut c)
+    let i=c.at
+    if i>=c.s.len() || c.s.byte(i)>=128 || !mer_ident_start(c.s.byte(i)) { return "" }
+    while i<c.s.len() && c.s.byte(i)<128 && mer_ident_char(c.s.byte(i)) { i+=1 }
+    c.s[c.at..i].clone()
+}
+priv fn fmk_name(mut c:FmkScan,what:str)->str {
+    let word=fmk_peek(mut c)
+    if word.is_empty() || word.len()>120 { fmk_wrong(mut c,"Expected $what"); return "" }
+    c.at+=word.len()
+    word
+}
+priv fn fmk_frame_number(mut c:FmkScan)->str {
+    fmk_gap(mut c)
+    let i=c.at
+    while i<c.s.len() && fp_digit(c.s.byte(i)) { i+=1 }
+    if i==c.at || i-c.at>3 || i<c.s.len() && mer_ident_char(c.s.byte(i)) { fmk_wrong(mut c,"Expected a frame number of one to three digits"); return "" }
+    let out=c.s[c.at..i].clone()
+    c.at=i
+    out
+}
+priv fn fmk_kind(word:str)->str {
+    match word {
+        "ui" => "UI", "pcr" | "processor" => "Processor", "cmd" | "command" => "Command",
+        "rmo" | "readmodel" => "Read model", "evt" | "event" => "Event", _ => "",
+    }
+}
+priv fn fmk_entity(mut c:FmkScan)->str {
+    let kind=fmk_kind(fmk_peek(mut c))
+    if kind.is_empty() { fmk_wrong(mut c,"Expected ui, pcr, cmd, rmo or evt"); return "" }
+    let _=fmk_name(mut c,"an entity type")
+    kind.clone()
+}
+priv fn fmk_qualified(mut c:FmkScan)->str {
+    let out=fmk_name(mut c,"an entity name")
+    while c.error.is_empty() && fmk_take(mut c,".") { out.push("."); out.push(fmk_name(mut c,"a name after the dot")) }
+    out
+}
+priv fn fmk_data_type(mut c:FmkScan) {
+    if !fmk_take(mut c,"`") { return }
+    let word=fmk_name(mut c,"a data type")
+    let allowed:Vec<str>=["json","jsobj","figma","salt","uri","md","html","text"]
+    if !word.is_empty() && !allowed.contains(word) { fmk_wrong(mut c,"Unknown data type '$word'") }
+    if !fmk_take(mut c,"`") { fmk_wrong(mut c,"Expected a closing ` after the data type") }
+}
+/// The rest of the line, which must close with the same kind of mark.
+priv fn fmk_inline(mut c:FmkScan)->str {
+    fmk_gap(mut c)
+    let end=c.s.find_from("\n",c.at) ?? c.s.len()
+    if c.at>=end { fmk_wrong(mut c,"Expected data in braces"); return "" }
+    let open=c.s.byte(c.at)
+    let close=if open=='{' { '}' } else { open }
+    let i=end
+    while i>c.at+1 && c.s.byte(i-1)!=close { i-=1 }
+    if open!='{' && open!=34 && open!=39 || i<=c.at+1 { fmk_wrong(mut c,"Expected data in braces on one line"); return "" }
+    let out=c.s[c.at+1..i-1].trim().clone()
+    if out.len()>FMK_MAX_DATA { fmk_wrong(mut c,"Data is longer than $FMK_MAX_DATA bytes"); return "" }
+    c.at=i
+    if out.starts_with("{") && out.ends_with("}") && open!='{' { out=out[1..out.len()-1].trim().clone() }
+    out
+}
+/// Lines between "{" and a "}" that is indented no deeper than its statement.
+priv fn fmk_block(mut c:FmkScan)->str {
+    if !fmk_take(mut c,"{") { fmk_wrong(mut c,"Expected {"); return "" }
+    let from=c.at
+    while from>0 && c.s.byte(from-1)!=10 { from-=1 }
+    let depth=0u64
+    while from+depth<c.s.len() && (c.s.byte(from+depth)==32 || c.s.byte(from+depth)==9) { depth+=1 }
+    let end=c.s.find_from("\n",c.at) ?? c.s.len()
+    if !c.s[c.at..end].trim().is_empty() || end==c.s.len() { fmk_wrong(mut c,"Start the data on the line below {"); return "" }
+    let lines:Vec<str>=[]
+    let at=end+1
+    while at<=c.s.len() {
+        if at-end>FMK_MAX_DATA { fmk_wrong(mut c,"Data is longer than $FMK_MAX_DATA bytes, or needs a closing } on its own line"); return "" }
+        let stop=c.s.find_from("\n",at) ?? c.s.len()
+        let line=c.s[at..stop].trim_end().clone()
+        let indent=line.len()-line.trim().len()
+        if line.trim()=="}" && indent<=depth {
+            c.at=stop
+            let shared=FMB_NONE
+            for l in lines { if !l.is_empty() { shared=std.num.min(shared,l.len()-l.trim().len()) } }
+            let out:Vec<str>=[]
+            for l in lines { if !l.is_empty() { out.push(l[shared..].clone()) } }
+            return std.text.join(out,"\n")
+        }
+        lines.push(line)
+        at=stop+1
+    }
+    fmk_wrong(mut c,"Data needs a closing } on its own line")
+    ""
+}
+
+priv fn fmk_frame(mut c:FmkScan,reset:bool)->FmkFrame {
+    let f=FmkFrame {reset,line:fmk_line_at(c.s,c.at)}
+    f.id=fmk_frame_number(mut c)
+    if c.error.is_empty() { f.kind=fmk_entity(mut c) }
+    if c.error.is_empty() { f.name=fmk_qualified(mut c) }
+    // Only a two-part name has a namespace.
+    let parts=f.name.split(".")
+    if parts.len()==2 { f.space=parts[0].clone(); f.name=parts[1].clone() }
+    while c.error.is_empty() {
+        if fmk_take(mut c,"->>") { f.sources.push(fmk_frame_number(mut c)); continue }
+        if fmk_take(mut c,"[[") {
+            f.block=fmk_name(mut c,"a data block name")
+            if !fmk_take(mut c,"]]") { fmk_wrong(mut c,"Expected ]]") }
+            continue
+        }
+        if c.at<c.s.len() && (c.s.byte(c.at)=='`' || c.s.byte(c.at)=='{' || c.s.byte(c.at)==34 || c.s.byte(c.at)==39) {
+            fmk_data_type(mut c)
+            if c.error.is_empty() { f.data=fmk_inline(mut c) }
+            continue
+        }
+        break
+    }
+    f
+}
+
+priv fn fmk_events_read(source:str)->(FmkModel,str) {
+    let m=FmkModel {}
+    let c=FmkScan {s:source.replace("\r",""),at:13}
+    while c.error.is_empty() {
+        let word=fmk_peek(mut c)
+        if c.at>=c.s.len() { break }
+        let from=c.at
+        c.at+=word.len()
+        if word=="title" || (word=="accTitle" || word=="accDescr") && fmk_take(mut c,":") {
+            let end=c.s.find_from("\n",c.at) ?? c.s.len()
+            let text=fmb_words(c.s[c.at..end])
+            if word=="title" || word=="accTitle" && m.title.is_empty() { m.title=text }
+            c.at=end
+            continue
+        }
+        match word {
+            "accDescr" => {
+                let end=c.s.find_from("}",c.at) ?? FMB_NONE
+                if end==FMB_NONE { fmk_wrong(mut c,"accDescr needs a closing brace") } else { c.at=end+1 }
+            }
+            "tf" | "timeframe" | "rf" | "resetframe" => {
+                if m.frames.len()>=FMK_MAX_FRAMES { return (move m,"An event model holds at most $FMK_MAX_FRAMES frames. Split it into smaller diagrams.") }
+                let f=fmk_frame(mut c,word=="rf" || word=="resetframe")
+                for o in m.frames { if o.id==f.id && c.error.is_empty() { c.error="Line ${f.line}: Frame ${f.id} is already used" } }
+                m.frames.push(move f)
+            }
+            "entity" => { let _=fmk_qualified(mut c) }
+            "data" => {
+                let name=fmk_name(mut c,"a data block name")
+                fmk_data_type(mut c)
+                if c.error.is_empty() { m.blocks.push((name,fmk_block(mut c))) }
+            }
+            "note" => {
+                let id=fmk_frame_number(mut c)
+                fmk_data_type(mut c)
+                if c.error.is_empty() { m.notes.push((id,"Note",fmb_words(fmk_block(mut c)))) }
+            }
+            "gwt" => {
+                let id=fmk_frame_number(mut c)
+                let text=""
+                for part in ["given","when","then"] {
+                    if fmk_peek(mut c)!=part {
+                        if part!="when" { fmk_wrong(mut c,"Expected '$part'") }
+                        continue
+                    }
+                    c.at+=part.len()
+                    if !text.is_empty() { text.push("\n") }
+                    text.push(match part { "given" => "Given ", "when" => "When ", _ => "Then " })
+                    let first=true
+                    while c.error.is_empty() && (first || !fmk_kind(fmk_peek(mut c)).is_empty()) {
+                        let _=fmk_entity(mut c)
+                        if !first { text.push(", ") }
+                        text.push(fmk_name(mut c,"an entity name"))
+                        first=false
+                    }
+                }
+                m.notes.push((id,"Given, when, then",text))
+            }
+            _ => { c.at=from; fmk_wrong(mut c,"Expected a frame, data, note or gwt, found '${mer_snippet(c.s,from)}'") }
+        }
+    }
+    if c.error.is_empty() && m.notes.len()>FMK_MAX_NOTES { c.error="An event model holds at most $FMK_MAX_NOTES notes and specifications" }
+    (move m,c.error)
+}
+
+/// Lanes run from what people see, through commands and views, to events.
+priv fn fmk_group(kind:str)->u64 { match kind { "UI" | "Processor" => 0, "Event" => 2, _ => 1 } }
+priv fn fmk_lane_name(group:u64,space:str)->str {
+    let plain=match group { 0 => "UI and automation", 1 => "Commands and read models", _ => "Events" }
+    if space.is_empty() { return plain.clone() }
+    "$space\n${match group { 0 => "UI and automation", 1 => "commands and read models", _ => "events" }}"
+}
+
+priv fn fmk_events_board(m:FmkModel)->(FmkBoard,str) {
+    let b=FmkBoard {down:false,title:m.title.clone()}
+    if m.frames.is_empty() { return (move b,"Expected a frame, for example tf 01 ui Cart") }
+    let at=Map.new<str,u64>()
+    for group in 0..3u64 {
+        // The lane without a namespace leads its group.
+        for named in [false,true] {
+            for f in m.frames {
+                let key="$group ${f.space}"
+                if fmk_group(f.kind)!=group || f.space.is_empty()==named || at.contains(key) { continue }
+                at.insert(key,b.lanes.len())
+                b.lanes.push(FmkLane {title:fmk_lane_name(group,f.space)})
+            }
+        }
+    }
+    if b.lanes.len()>24 { return (move b,"An event model holds at most 24 lanes") }
+    for i in 0..m.frames.len() {
+        let f=m.frames[i].clone()
+        let data=f.data.clone()
+        if !f.block.is_empty() {
+            let found=false
+            for pair in m.blocks { if pair.0==f.block { data=pair.1.clone(); found=true; break } }
+            if !found { return (move b,"Line ${f.line}: Unknown data block '${f.block}'") }
+        }
+        let hue=match f.kind { "UI" => "muted", "Processor" => "violet", "Command" => "blue", "Read model" => "green", _ => "orange" }
+        let lane=at.lookup("${fmk_group(f.kind)} ${f.space}") ?? 0
+        b.steps.push(FmkStep {title:f.name.clone(),kicker:"${f.id} · ${f.kind}",body:data,hue:hue.clone(),lane,rank:i})
+        if !f.sources.is_empty() {
+            for id in f.sources {
+                let from=FMB_NONE
+                for k in 0..i { if m.frames[k].id==id { from=k; break } }
+                if from==FMB_NONE { return (move b,"Line ${f.line}: Frame $id must come before frame ${f.id}") }
+                let again=false
+                for e in b.links { if e.from==from && e.to==i { again=true; break } }
+                if !again { b.links.push(FmkLink {from,to:i}) }
+            }
+        } else if !f.reset {
+            // The nearest earlier frame in another lane feeds this one.
+            let k=i
+            while k>0 { k-=1; if b.steps[k].lane!=lane { b.links.push(FmkLink {from:k,to:i}); break } }
+        }
+    }
+    for note in m.notes {
+        let name=""
+        for f in m.frames { if f.id==note.0 { name=f.name.clone(); break } }
+        if name.is_empty() { return (move b,"Unknown frame '${note.0}' in ${if note.1=="Note" { "note" } else { "gwt" }}") }
+        b.feet.push(FmkFoot {head:"${note.1} · ${note.0} $name",text:note.2.clone()})
+    }
+    if b.title.is_empty() { b.title="Event model · ${m.frames.len()} ${if m.frames.len()==1 { "frame" } else { "frames" }}" }
+    (move b,"")
+}
+
+priv fn fmk_events(source:str)->FmResult {
+    let (m,error)=fmk_events_read(source)
+    if !error.is_empty() { return fm_fail(error) }
+    let (b,wrong)=fmk_events_board(m)
+    if !wrong.is_empty() { return fm_fail(wrong) }
+    let large=fmk_fit(mut b)
+    if !large.is_empty() { return fm_fail(large) }
+    fmk_board_draw(b)
+}

@@ -1,0 +1,485 @@
+namespace scratch
+
+// Page output for `::evidence`. Every view is ordinary rows, actions and one
+// native figure, so the reader, frozen exports and agents all see the same
+// result. A claim's standing is a check action. Prose cannot produce one.
+
+const FX_HELP:str = "Expected claims, sources, map, record, or cite, trace, vary or combine with an ID"
+
+/// `::evidence …` at one-based `row`. The only entry point the page calls.
+priv fn folio_emit_evidence(doc:Document,scope:FolioScope,row:u64,mut d:FolioDraft) {
+    let rest=scope.lines[row-1][10..].trim().clone()
+    let end=fp_name(rest,0)
+    let word=rest[0..end].clone()
+    let arg=rest[end..].trim().clone()
+    d.gap=true
+    fp_break(mut d)
+    let alone=word=="claims" || word=="sources" || word=="record"
+    let named=word=="cite" || word=="trace" || word=="vary" || word=="combine"
+    if !alone && !named && word!="map" { fp_verbatim(doc,scope,row,FX_HELP,mut d); return }
+    if (word=="claims" || word=="sources") && !arg.is_empty() { fp_verbatim(doc,scope,row,"Unexpected text after $word",mut d); return }
+    if named && arg.is_empty() { fp_verbatim(doc,scope,row,"Name what to $word, such as ::evidence $word depth",mut d); return }
+    let m=fx_model(doc,scope,mut d)
+    let need=if word=="sources" { "source-records" } else if word=="cite" || word=="combine" { "evidence-records" } else if word=="trace" { "" } else { "claim-records" }
+    if !need.is_empty() && !m.found.contains(need) {
+        fp_verbatim(doc,scope,row,if m.sound { "Add a #$need table to this page" } else { "" },mut d)
+        // A missing table must not read as a page with nothing to check.
+        fp_checked(scope,row,"unavailable","::evidence $rest",mut d)
+        return
+    }
+    match word {
+        "claims" => fx_claims(doc,scope,row,m,mut d),
+        "sources" => fx_sources(scope,m,mut d),
+        "cite" => fx_cite(doc,scope,row,m,arg,mut d),
+        "trace" => fx_trace(doc,scope,row,m,arg,mut d),
+        "map" => fx_map(doc,scope,row,m,arg,mut d),
+        "record" => fx_record(doc,scope,row,m,arg,mut d),
+        "vary" => fx_vary(doc,scope,row,m,arg,mut d),
+        _ => fx_combine(doc,scope,row,m,arg,mut d),
+    }
+    d.gap=true
+}
+
+// ---- Shared rows ---------------------------------------------------------
+
+/// The question a missing answer needs, in the reader's usual words.
+priv fn fx_ask(scope:FolioScope,at:u64,mut d:FolioDraft) {
+    let label="Needs answer: ${fp_prompt(scope.defs[at])}"
+    fp_input(scope,scope.defs[at],label,mut d)
+    fp_push(mut d,fp_escape(label,true,false))
+}
+priv fn fx_go(mut d:FolioDraft,label:str,block:u64,line:u64,detail:str) {
+    fp_act(mut d,FolioAction {row:fp_row(d),label:label.clone(),kind:"jump",block:block,line:line,detail:detail.clone()})
+}
+priv fn fx_title(m:FxModel,e:FxEvidence)->str {
+    if e.source==std.u64.MAX { "Unknown source" } else { m.sources[e.source].title.clone() }
+}
+priv fn fx_locator(m:FxModel,e:FxEvidence)->str {
+    let title=fx_title(m,e)
+    if e.kind!="quote" || !e.trouble.is_empty() { return title }
+    if e.last>e.first { "$title, lines ${e.first}–${e.last}" } else { "$title, line ${e.first}" }
+}
+/// What a piece of evidence says, without its source.
+priv fn fx_says(e:FxEvidence)->str {
+    let text=fp_clean(e.text)
+    if e.kind=="quote" { return "“$text”" }
+    if e.kind!="measurement" { return "$text (paraphrase)" }
+    let out=if e.value.is_empty() { "Unavailable" } else { e.value.clone() }
+    if !e.spread.is_empty() { out.push(" ± ${e.spread}") }
+    if !e.note.is_empty() { out.push(" ${e.note}") }
+    out
+}
+/// Jump to the passage itself, or to the record when there is none.
+priv fn fx_open(scope:FolioScope,m:FxModel,e:FxEvidence,label:str,mut d:FolioDraft) {
+    let live=e.source!=std.u64.MAX && m.sources[e.source].trouble.is_empty()
+    fx_go(mut d,label,if live { e.block } else { scope.index },if live { e.first } else { e.line },e.id)
+}
+priv fn fx_support(doc:Document,scope:FolioScope,m:FxModel,link:FxLink,lead:str,mut d:FolioDraft) {
+    if link.claim {
+        let c=m.claims[link.at]
+        let name=fx_short(fx_sentence(doc,scope,c.text,mut d),160)
+        if name.is_empty() { name=c.id.clone() }
+        fx_go(mut d,name,scope.index,c.line,c.id)
+        fp_push(mut d,"$lead${fp_escape(name,false,false)} · ${fx_state_name(c.state)}")
+        return
+    }
+    let e=m.evidence[link.at]
+    let place=fx_locator(m,e)
+    fx_open(scope,m,e,place,mut d)
+    let out="$lead${fp_escape(fx_says(e),false,false)} · ${fp_escape(place,false,false)}"
+    if !e.trouble.is_empty() { out.push(" · **${if e.need!=std.u64.MAX { "Not answered" } else { "Problem" }}** · ${fp_escape(e.trouble,false,false)}") }
+    fp_push(mut d,out)
+}
+priv fn fx_count(n:u64,one:str,many:str)->str { "$n ${if n==1 { one } else { many }}" }
+
+// ---- Claims --------------------------------------------------------------
+
+priv fn fx_claims(doc:Document,scope:FolioScope,row:u64,m:FxModel,mut d:FolioDraft) {
+    if m.claims.is_empty() { fp_push(mut d,"No claims yet."); return }
+    let parts:Vec<str> = []
+    for state in ["supported","contested","review","failed","broken","resting","waiting","unsupported","unreviewed","invalid"] {
+        let n=0u64
+        for c in m.claims { if c.state==state { n+=1 } }
+        if n>0 { parts.push("$n ${std.text.ascii_lower_str(fx_state_name(state))}") }
+    }
+    fp_push(mut d,"${fx_count(m.claims.len(),"claim","claims")} · ${std.text.join(parts," · ")}")
+    let nl=if doc.blocks[scope.index].text.contains("\r\n") { "\r\n" } else { "\n" }
+    if !m.started {
+        let body="::data$nl## Evidence ledger$nl$nl| claim | basis | reviewer | note |$nl| --- | --- | --- | --- |"
+        for c in m.claims { body.push("$nl| ${c.id} | | | |") }
+        let before=scope.lines[row-1].clone()
+        fp_push(mut d,"")
+        fp_act(mut d,FolioAction {row:fp_row(d),label:"Start reviewing",kind:"replace",block:scope.index,line:row,after:"$before$nl$nl$body$nl::end",before:before.clone(),detail:"Add a ledger that records what each review was based on"})
+        fp_push(mut d,"- Start reviewing")
+    }
+    for c in m.claims {
+        if d.stopped { return }
+        fp_break(mut d)
+        let detail="${c.id}: ${fx_state_name(c.state)}"
+        if !c.changes.is_empty() { detail.push(". ${std.text.join(c.changes,". ")}") }
+        if !c.why.is_empty() { detail.push(". ${std.text.join(c.why,". ")}") }
+        fp_checked(scope,c.line,fx_outcome(c.state),detail,mut d)
+        let sign=if c.state=="supported" { "✓ " } else if fx_outcome(c.state)=="failed" { "✗ " } else { "" }
+        let text="**$sign${fx_state_name(c.state)}** · "
+        text.push(fp_inline(doc,scope,c.text,c.line,mut d))
+        fp_push(mut d,text)
+        fp_push(mut d,"")
+        for link in c.pro { fx_support(doc,scope,m,link,"- **For** · ",mut d) }
+        for link in c.con { fx_support(doc,scope,m,link,"- **Against** · ",mut d) }
+        if !c.check.is_empty() {
+            let word=if c.result=="passed" { "✓ Check" } else if c.result=="failed" { "✗ Check" } else { "Check unavailable" }
+            let seen=if c.result=="unavailable" { "" } else { fp_observed(doc,scope,c.check,mut d) }
+            fp_act(mut d,FolioAction {row:fp_row(d),kind:"trace",block:scope.index,line:c.line,detail:c.check.clone()})
+            fp_push(mut d,"- **$word** · ${fp_code(c.check,false)}${fp_escape(seen,false,false)}")
+        }
+        if c.need!=std.u64.MAX {
+            let label="Needs answer: ${fp_prompt(scope.defs[c.need])}"
+            fp_input(scope,scope.defs[c.need],label,mut d)
+            fp_push(mut d,"- ${fp_escape(label,true,false)}")
+        }
+        if c.origins.len()<c.sources.len() {
+            fp_push(mut d,"- **Shared origin** · ${fx_count(c.sources.len(),"source","sources")}, but only ${fx_count(c.origins.len(),"independent set","independent sets")} of observations")
+        }
+        if !c.refute.is_empty() {
+            let line="- **Would be wrong if** · "
+            line.push(fp_inline(doc,scope,c.refute,c.line,mut d))
+            fp_push(mut d,line)
+        }
+        for text in c.changes { fp_push(mut d,"- **Changed since review** · ${fp_escape(text,false,false)}") }
+        for text in c.why { if text.starts_with("Rests on ") { fp_push(mut d,"- ${fp_escape(text,true,false)}") } }
+        for text in c.wrong { fp_push(mut d,"- ${fp_escape(text,true,false)}") }
+        fx_review(scope,m,c,nl,mut d)
+    }
+}
+/// Reviewing records the current fingerprints. A failing or broken claim
+/// offers nothing to accept.
+priv fn fx_review(scope:FolioScope,m:FxModel,c:FxClaim,nl:str,mut d:FolioDraft) {
+    if !m.started || c.state=="invalid" { return }
+    let .Some(at)=c.entry else {
+        let line=m.ledger.last
+        let before=scope.lines[line-1].clone()
+        let fresh="|"
+        for name in m.ledger.header { fresh.push(if name=="claim" { " ${c.id} |" } else { " |" }) }
+        fp_act(mut d,FolioAction {row:fp_row(d),label:"Add to ledger",kind:"replace",block:scope.index,line:line,after:"$before$nl$fresh",before:before.clone(),detail:"Add an unreviewed row for this claim"})
+        fp_push(mut d,"- Add to ledger")
+        return
+    }
+    if c.state!="unreviewed" && c.state!="review" { return }
+    let origin=m.ledger.rows[at]
+    let label=if c.state=="review" { "Still holds" } else { "Mark reviewed" }
+    fp_act(mut d,FolioAction {row:fp_row(d),label:label.clone(),kind:"replace",block:scope.index,line:origin.line,before:origin.raw.clone(),after:fw_set(m.ledger,origin,[("basis",fx_basis(c.deps))]),detail:"Record the evidence as it is now"})
+    fp_push(mut d,"- $label")
+}
+
+// ---- Sources and citations -----------------------------------------------
+
+priv fn fx_byline(s:FxSource)->str {
+    let parts:Vec<str> = []
+    if !s.author.is_empty() { parts.push(s.author.clone()) }
+    if !s.date.is_empty() { parts.push(s.date.clone()) }
+    std.text.join(parts,", ")
+}
+priv fn fx_sources(scope:FolioScope,m:FxModel,mut d:FolioDraft) {
+    if m.sources.is_empty() { fp_push(mut d,"No sources yet."); return }
+    for i in 0..m.sources.len() {
+        let s=m.sources[i]
+        let live=s.trouble.is_empty()
+        fx_go(mut d,s.title,if live { s.block } else { scope.index },if live { s.first } else { s.line },if s.url.is_empty() { s.id.clone() } else { s.url.clone() })
+        let line="- **${fp_escape(s.title,false,false)}**"
+        let by=fx_byline(s)
+        if !by.is_empty() { line.push(" · ${fp_escape(by,false,false)}") }
+        if !s.status.is_empty() { line.push(" · **${fp_escape(s.status,false,false)}**") }
+        fp_push(mut d,line)
+        let facts:Vec<str> = []
+        let used=0u64
+        let quotes=0u64
+        let exact=0u64
+        for e in m.evidence {
+            if e.source!=i { continue }
+            used+=1
+            if e.kind=="quote" { quotes+=1; if e.trouble.is_empty() { exact+=1 } }
+        }
+        if quotes>0 { facts.push("$exact of ${fx_count(quotes,"quote","quotes")} found word for word") }
+        else { facts.push(if used==0 { "Not cited" } else { "Cited ${fx_count(used,"time","times")}" }) }
+        facts.push(if live { "Copy ${s.print[0..8]}" } else { s.trouble.clone() })
+        if !s.retrieved.is_empty() { facts.push("Retrieved ${s.retrieved}") }
+        let origin=fx_origin(m,i)
+        if origin!=s.id {
+            let name=if fx_source_at(m,origin) is .Some(at) { m.sources[at].title.clone() } else { origin }
+            facts.push("Repeats $name")
+        }
+        fp_push(mut d,"  - ${fp_escape(std.text.join(facts," · "),false,false)}")
+    }
+}
+priv fn fx_cite(doc:Document,scope:FolioScope,row:u64,m:FxModel,id:str,mut d:FolioDraft) {
+    let at=std.u64.MAX
+    if fx_link(m,id) is .Some(link) { if !link.claim { at=link.at } }
+    if at==std.u64.MAX { fp_verbatim(doc,scope,row,"Nothing in the evidence is called “$id”",mut d); fp_checked(scope,row,"unavailable","cite $id",mut d); return }
+    let e=m.evidence[at]
+    if e.need!=std.u64.MAX { fp_checked(scope,row,"unavailable","cite $id",mut d); fx_ask(scope,e.need,mut d); return }
+    if e.kind=="quote" || !e.trouble.is_empty() {
+        fp_checked(scope,row,if e.trouble.is_empty() { "passed" } else { "failed" },if e.trouble.is_empty() { "$id matches ${fx_locator(m,e)}" } else { "$id: ${e.trouble}" },mut d)
+    }
+    fp_push(mut d,"> ${fp_escape(fx_says(e),false,false)}")
+    fp_push(mut d,"")
+    let place=fx_locator(m,e)
+    let by=if e.source==std.u64.MAX { "" } else { fx_byline(m.sources[e.source]) }
+    if e.trouble.is_empty() {
+        fx_open(scope,m,e,place,mut d)
+        fp_push(mut d,"— ${if by.is_empty() { "" } else { "${fp_escape(by,false,false)} · " }}${fp_escape(place,false,false)}")
+    } else {
+        fx_open(scope,m,e,place,mut d)
+        fp_push(mut d,"**Not verified** · ${fp_escape(place,false,false)} · ${fp_escape(e.trouble,false,false)}")
+    }
+}
+
+// ---- Tracing -------------------------------------------------------------
+
+priv fn fx_below(doc:Document,scope:FolioScope,m:FxModel,at:u64,depth:u64,mut d:FolioDraft) {
+    let c=m.claims[at]
+    let pad=std.text.repeat("  ",depth)
+    for side in [true,false] {
+        for link in if side { c.pro } else { c.con } {
+            fx_support(doc,scope,m,link,"$pad- ${if side { "" } else { "**Against** · " }}",mut d)
+            // Loops are already marked as mistakes, so depth only bounds them.
+            if link.claim && depth<6 { fx_below(doc,scope,m,link.at,depth+1,mut d) }
+        }
+    }
+}
+/// Claims that use an item directly, for or against.
+priv fn fx_users(m:FxModel,claim:bool,at:u64)->Vec<u64> {
+    let out:Vec<u64> = []
+    for i in 0..m.claims.len() {
+        for side in [true,false] {
+            for link in if side { m.claims[i].pro } else { m.claims[i].con } {
+                if link.claim==claim && link.at==at && !out.contains(i) { out.push(i) }
+            }
+        }
+    }
+    out
+}
+priv fn fx_above(doc:Document,scope:FolioScope,m:FxModel,claim:bool,at:u64,depth:u64,mut d:FolioDraft) {
+    let pad=std.text.repeat("  ",depth)
+    for i in fx_users(m,claim,at) {
+        fx_support(doc,scope,m,FxLink {claim:true,at:i},"$pad- ",mut d)
+        if depth<6 { fx_above(doc,scope,m,true,i,depth+1,mut d) }
+    }
+}
+priv fn fx_trace(doc:Document,scope:FolioScope,row:u64,m:FxModel,id:str,mut d:FolioDraft) {
+    if fx_source_at(m,id) is .Some(at) {
+        fx_go(mut d,m.sources[at].title,scope.index,m.sources[at].line,id)
+        fp_push(mut d,"**${fp_escape(m.sources[at].title,false,false)}** is behind")
+        fp_push(mut d,"")
+        let any=false
+        for i in 0..m.evidence.len() {
+            if m.evidence[i].source!=at { continue }
+            any=true
+            fx_support(doc,scope,m,FxLink {claim:false,at:i},"- ",mut d)
+            fx_above(doc,scope,m,false,i,1,mut d)
+        }
+        if !any { fp_push(mut d,"- Nothing on this page") }
+        return
+    }
+    let .Some(link)=fx_link(m,id) else { fp_verbatim(doc,scope,row,"Nothing on this page is called “$id”",mut d); return }
+    if link.claim {
+        let c=m.claims[link.at]
+        let text="**${fp_escape(c.id,false,false)}** · "
+        text.push(fp_inline(doc,scope,c.text,c.line,mut d))
+        fp_push(mut d,text)
+        fp_push(mut d,"")
+        fp_push(mut d,"Rests on")
+        fp_push(mut d,"")
+        if c.pro.is_empty() && c.con.is_empty() { fp_push(mut d,"- Nothing yet") }
+        fx_below(doc,scope,m,link.at,0,mut d)
+    } else { fx_support(doc,scope,m,link,"",mut d) }
+    if !fx_users(m,link.claim,link.at).is_empty() {
+        fp_break(mut d)
+        fp_push(mut d,"Used by")
+        fp_push(mut d,"")
+        fx_above(doc,scope,m,link.claim,link.at,0,mut d)
+    }
+}
+
+// ---- Map -----------------------------------------------------------------
+
+priv fn fx_node(mut ui:FolioComponent,parent:u64,kind:str,text:str,style:str)->u64 {
+    ui.nodes.push(FolioNode {parent:parent,kind:kind.clone(),text:fv_plain(text),style:style.clone()})
+    ui.nodes.len()-1
+}
+priv fn fx_target(mut ui:FolioComponent,node:u64,block:u64,line:u64,detail:str) {
+    ui.nodes[node].action=.Some(FolioAction {row:0,kind:"jump",block:block,line:line,detail:detail.clone()})
+}
+priv fn fx_tone(state:str)->str {
+    let result=fx_outcome(state)
+    if result=="passed" { "positive" } else if result=="failed" { "accent" } else { "muted" }
+}
+priv fn fx_short(text:str,limit:u64)->str {
+    let clean=fp_clean(text)
+    if clean.len()<=limit { return clean }
+    let cut=clean[0..clean.floor_char_boundary(limit)].clone()
+    let at=std.text.rfind(cut," ") ?? cut.len()
+    "${cut[0..at]}…"
+}
+/// Sentence with its values filled in, for a figure that cannot hold links.
+priv fn fx_sentence(doc:Document,scope:FolioScope,text:str,mut d:FolioDraft)->str {
+    let out=""
+    let i=0u64
+    while i<text.len() {
+        if text[i..].starts_with("{{") {
+            let end=fp_close(text,i+2)
+            if end!=std.u64.MAX {
+                let v=fp_eval(doc,scope,text[i+2..end].trim(),mut d)
+                out.push(if fp_scalar(v) { v.text.clone() } else { "…" })
+                i=end+2
+                continue
+            }
+        }
+        if md_wiki_span(text,i) is .Some(link) {
+            let (end,_,label)=link
+            out.push(label)
+            i=end
+            continue
+        }
+        if text[i..].starts_with("[[") {
+            let t=fp_target(text,i)
+            if t.error.is_empty() { out.push(if t.label.is_empty() { t.detail.clone() } else { t.label.clone() }); i=t.end; continue }
+        }
+        i=linked_copy_char(mut out,text,i)
+    }
+    out
+}
+/// One lane per claim, read left to right: source, what it says, claim.
+priv fn fx_map(doc:Document,scope:FolioScope,row:u64,m:FxModel,id:str,mut d:FolioDraft) {
+    let only=std.u64.MAX
+    if !id.is_empty() {
+        if fx_link(m,id) is .Some(link) { if link.claim { only=link.at } }
+        if only==std.u64.MAX { fp_verbatim(doc,scope,row,"Nothing in the claims is called “$id”",mut d); return }
+    }
+    if m.claims.is_empty() { fp_push(mut d,"No claims yet."); return }
+    let panels=0u64
+    for f in d.figures { if f.ui.is_some() { panels+=1 } }
+    if panels>=4+d.diagrams || d.figures.len()>=24 { fp_verbatim(doc,scope,row,"Too many figures on this page",mut d); return }
+    let ui=FolioComponent {}
+    let _=fx_node(mut ui,std.u64.MAX,"stack","","gap=12")
+    let left=0u64
+    for i in 0..m.claims.len() {
+        if only!=std.u64.MAX && only!=i { continue }
+        let c=m.claims[i]
+        if ui.nodes.len()+(c.pro.len()+c.con.len())*7+8>FOLIO_UI_MAX_NODES { left+=1; continue }
+        let tone=fx_tone(c.state)
+        let lane=fx_node(mut ui,0,"card","","pad=14 radius=14 gap=10")
+        let flow=fx_node(mut ui,lane,"row","","gap=14 align=center")
+        let rows=fx_node(mut ui,flow,"stack","","gap=8 grow=3 min=300")
+        for side in [true,false] {
+            for link in if side { c.pro } else { c.con } {
+                let line=fx_node(mut ui,rows,"row","","gap=8 align=center")
+                let trouble=false
+                let box=0u64
+                if link.claim {
+                    let other=m.claims[link.at]
+                    trouble=side && !fx_settled(other.state)
+                    let name=fx_node(mut ui,line,"badge",other.id,"color=${fx_tone(other.state)}")
+                    fx_target(mut ui,name,scope.index,other.line,other.id)
+                    let _=fx_node(mut ui,line,"caption","→","")
+                    box=fx_node(mut ui,line,"stack","","gap=2 pad=8 radius=8 bg=surface grow=1 min=150")
+                    if !side { let _=fx_node(mut ui,box,"badge","Against","color=accent align=start") }
+                    let _=fx_node(mut ui,box,"text",fx_short(fx_sentence(doc,scope,other.text,mut d),110),"size=12")
+                    fx_target(mut ui,box,scope.index,other.line,other.id)
+                } else {
+                    let e=m.evidence[link.at]
+                    trouble= !e.trouble.is_empty()
+                    let live=e.source!=std.u64.MAX && m.sources[e.source].trouble.is_empty()
+                    let name=fx_node(mut ui,line,"badge",fx_short(fx_title(m,e),34),"color=muted")
+                    if e.source!=std.u64.MAX { fx_target(mut ui,name,scope.index,m.sources[e.source].line,fx_title(m,e)) }
+                    let _=fx_node(mut ui,line,"caption","→","")
+                    box=fx_node(mut ui,line,"stack","","gap=2 pad=8 radius=8 bg=surface grow=1 min=150")
+                    if !side { let _=fx_node(mut ui,box,"badge","Against","color=accent align=start") }
+                    let _=fx_node(mut ui,box,"text",fx_short(fx_says(e),110),"size=12")
+                    let facts=if trouble { e.trouble.clone() } else if e.kind=="quote" { "Line ${e.first}, word for word" } else if e.kind=="measurement" { if fp_literal(e.text,0).end==e.text.len() { "Recorded value" } else { "Calculated from ${if scope.names.lookup(e.text) is .Some(k) { fp_prompt(scope.defs[k]) } else { fx_short(e.text,56) }}" } } else { "Paraphrase" }
+                    let _=fx_node(mut ui,box,"caption",facts,if trouble { "size=11 color=accent" } else { "size=11" })
+                    fx_target(mut ui,box,if live { e.block } else { scope.index },if live { e.first } else { e.line },e.id)
+                }
+                if trouble { ui.nodes[box].style.push(" border=accent") }
+            }
+        }
+        if c.pro.is_empty() && c.con.is_empty() { let _=fx_node(mut ui,rows,"caption","No evidence linked","") }
+        let end=fx_node(mut ui,flow,"row","","gap=14 align=center grow=2 min=230")
+        let _=fx_node(mut ui,end,"caption","→","size=16")
+        let goal=fx_node(mut ui,end,"stack","","gap=6 grow=1 min=180")
+        let _=fx_node(mut ui,goal,"badge",fx_state_name(c.state),"color=$tone")
+        let _=fx_node(mut ui,goal,"text",fx_short(fx_sentence(doc,scope,c.text,mut d),220),"weight=semibold")
+        if !c.changes.is_empty() { let _=fx_node(mut ui,goal,"caption",fx_short("${std.text.join(c.changes,". ")}.",180),"color=accent") }
+        fx_target(mut ui,goal,scope.index,c.line,c.id)
+    }
+    if left>0 { let _=fx_node(mut ui,0,"caption","${fx_count(left,"more claim is","more claims are")} listed under claims","") }
+    ui.row=fp_row(d)
+    let text=""
+    for n in ui.nodes {
+        if !n.text.is_empty() { if !text.is_empty() { text.push(" · ") }; text.push(n.text) }
+        if n.action is .Some(a) { let act=a.clone(); act.row=ui.row; fp_act(mut d,move act) }
+    }
+    d.figures.push(FolioFigure {row:ui.row,caption:text.clone(),ui:.Some(move ui)})
+    fp_push(mut d,fv_escape(text))
+}
+
+// ---- Reproducible record -------------------------------------------------
+
+/// Everything the claims read, in one table with one fingerprint. Pinning it
+/// lets a later reader see whether the page still gives the same result.
+priv fn fx_record(doc:Document,scope:FolioScope,row:u64,m:FxModel,arg:str,mut d:FolioDraft) {
+    let pinned=""
+    if !arg.is_empty() {
+        if !arg.starts_with("pinned=") || arg.len()!=23 { fp_verbatim(doc,scope,row,"Expected nothing or pinned= and a fingerprint",mut d); return }
+        pinned=arg[7..].clone()
+    }
+    let all=FxDeps {}
+    let ends:Vec<str> = []
+    for c in m.claims {
+        for (key,print) in c.deps.items { if !key.starts_with(":") && !fx_has(all,key) { all.items.push((key.clone(),print.clone())) } }
+        ends.push("${c.id}=${c.result}=${fw_print("${c.text}\n${c.check}")}")
+    }
+    // Moving a row on the page is not a different result.
+    let parts:Vec<str> = []
+    for (key,print) in all.items { parts.push("$key=$print") }
+    parts.sort()
+    ends.sort()
+    let total=fw_print("${std.text.join(parts,"\n")}\n\n${std.text.join(ends,"\n")}")
+    let before=scope.lines[row-1].clone()
+    if pinned.is_empty() { fp_push(mut d,"**Record** · ${fp_code(total,false)}") }
+    else {
+        let same=pinned==total
+        fp_checked(scope,row,if same { "passed" } else { "failed" },if same { "Reproduces $total" } else { "Pinned $pinned, now $total" },mut d)
+        fp_push(mut d,if same { "**✓ Reproduces the pinned record** · ${fp_code(total,false)}" } else { "**✗ Differs from the pinned record** · ${fp_code(pinned,false)} is now ${fp_code(total,false)}" })
+    }
+    if pinned!=total {
+        fp_push(mut d,"")
+        let label=if pinned.is_empty() { "Pin this record" } else { "Pin the new record" }
+        fp_act(mut d,FolioAction {row:fp_row(d),label:label.clone(),kind:"replace",block:scope.index,line:row,before:before.clone(),after:"::evidence record pinned=$total",detail:"Store this fingerprint in the page"})
+        fp_push(mut d,"- $label")
+    }
+    fp_push(mut d,"")
+    fp_push(mut d,"| Input | Value | Fingerprint |")
+    fp_push(mut d,"| --- | --- | --- |")
+    let shown=0u64
+    for s in m.sources {
+        fx_go(mut d,s.title,scope.index,s.line,s.id)
+        fp_push(mut d,"| ${fp_escape(s.title,false,true)} | ${fp_escape(if s.trouble.is_empty() { fx_byline(s) } else { s.trouble.clone() },false,true)} | ${if s.print.is_empty() { "" } else { s.print[0..8].clone() }} |")
+    }
+    for (key,print) in all.items {
+        let name=key.replace("\u{a0}"," ")
+        let value=""
+        if scope.names.lookup(name) is .Some(at) {
+            let v=fp_eval(doc,scope,name,mut d)
+            value=if fp_scalar(v) { fp_clean(v.text) } else { fp_clean(scope.defs[at].expr) }
+            fx_go(mut d,fp_prompt(scope.defs[at]),scope.index,scope.defs[at].line,name)
+            name=fp_prompt(scope.defs[at])
+        } else if name.starts_with("@") || name.starts_with("#") {
+            let v=fp_eval(doc,scope,name,mut d)
+            value=if fp_scalar(v) { fp_clean(v.text) } else if v.kind=="rows" { fx_count(v.rows.len(),"row","rows") } else if v.kind=="column" { fx_count(v.values.len(),"value","values") } else { "Unavailable" }
+        } else { continue }
+        if shown>=60 { shown+=1; continue }
+        shown+=1
+        fp_push(mut d,"| ${fp_escape(name,false,true)} | ${fp_escape(value,false,true)} | ${print[0..8]} |")
+    }
+    if shown>60 { fp_push(mut d,""); fp_push(mut d,"${shown-60} more inputs are covered by the fingerprint.") }
+}

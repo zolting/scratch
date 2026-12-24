@@ -1,0 +1,1050 @@
+namespace scratch
+
+// Read-only reference pane, detached view, pinned tabs, navigation history and
+// the stored list of named workspaces. Buffer ownership stays with the primary
+// Session; every reference surface is a selectable read-only NSTextView.
+
+pub const WORKSPACE_TAG_SPLIT_RIGHT: u64 = 1050
+pub const WORKSPACE_TAG_SPLIT_BELOW: u64 = 1051
+pub const WORKSPACE_TAG_CLOSE_SPLIT: u64 = 1052
+pub const WORKSPACE_TAG_DETACHED: u64 = 1053
+pub const WORKSPACE_TAG_PIN: u64 = 1054
+pub const WORKSPACE_TAG_BACK: u64 = 1055
+pub const WORKSPACE_TAG_FORWARD: u64 = 1056
+pub const WORKSPACE_TAG_SWAP: u64 = 1057
+pub const WORKSPACE_TAG_TOGGLE_ORIENTATION: u64 = 1058
+pub const WORKSPACE_TAG_REFRESH: u64 = 1059
+pub const WORKSPACE_TAG_SAVE_LAYOUT: u64 = 1012
+pub const WORKSPACE_TAG_RESTORE_LAYOUT: u64 = 1013
+pub const WORKSPACE_TAG_CLOSE_DETACHED: u64 = 1014
+pub const WORKSPACE_TAG_RESET_RATIO: u64 = 1015
+pub const WORKSPACE_TAG_CYCLE_LAYOUT: u64 = 1016
+pub const WORKSPACE_TAG_CYCLE_REFERENCE: u64 = 1017
+// 1200 belongs to the transform palette. 1208–1249 stay free for workspaces.
+pub const WORKSPACE_TAG_PIN_RIGHT: u64 = 1201
+pub const WORKSPACE_TAG_PIN_BELOW: u64 = 1202
+pub const WORKSPACE_TAG_EDIT_SOURCE: u64 = 1203
+pub const WORKSPACE_TAG_CHOOSE_REFERENCE: u64 = 1204
+pub const WORKSPACE_TAG_OPEN: u64 = 1205
+pub const WORKSPACE_TAG_MISSING: u64 = 1206
+pub const WORKSPACE_TAG_FOCUS: u64 = 1207
+
+/// The range reserved for workspace commands added after 1059.
+priv fn workspace_tag(tag: u64) -> bool { tag > 1200 && tag < 1250 }
+
+const WS_NONE: u64 = 0
+const WS_RIGHT: u64 = 1
+const WS_BELOW: u64 = 2
+const WS_HISTORY_LIMIT: u64 = 64
+const WS_HEADER: f64 = 34.0
+const WS_GAP: f64 = 1.0
+const WS_MIN_PANE: f64 = 120.0
+/// A block header and a line of text in the editor below an open Find bar.
+const WS_EDITOR_LEAST: f64 = 70.0
+/// The header and two lines of a reference below, kept free of that room.
+const WS_SIDE_LEAST: f64 = 75.0
+const WS_VERSION: u64 = 2
+const REFERENCE_FILE_BYTES: u64 = 4194304
+
+priv struct NavEntry {
+    name: str
+    block: u64
+    cursor: u64
+}
+
+@derive(std.Json)
+priv struct NamedLayout {
+    name: str = ""
+    mode: u64 = 0
+    ratio: f64 = 0.5
+    secondary: str = ""
+    // Everything below is absent from layouts saved before version 2.
+    version: u64 = 0
+    active: str = ""
+    buffers: Vec<WorkspaceBuffer> = []
+    secondary_id: str = ""
+    reference_block: str = ""
+    reference_index: u64 = 0
+    reference_at: u64 = 0
+}
+
+@derive(std.Json)
+priv struct WorkspaceState {
+    mode: u64 = 0
+    ratio: f64 = 0.5
+    secondary: str = ""
+    pinned: Vec<str> = []
+    layouts: Vec<NamedLayout> = []
+    layout_name: str = ""
+    secondary_id: str = ""
+}
+
+/// State and native handles for the split workspace. `Workspace {}` is the
+/// disabled default, so a Desk without a split has no extra views or cost.
+pub struct Workspace {
+    mode: u64 = 0
+    ratio: f64 = 0.5
+    secondary: str = ""
+    /// The buffer that name stood for when it was pinned, once known.
+    secondary_id: str = ""
+    pinned: Vec<str> = []
+    history: Vec<NavEntry> = []
+    nav_index: u64 = 0
+    navigating: bool = false
+    loaded: bool = false
+    laying_out: bool = false
+    dragging: bool = false
+    side: u64 = 0
+    side_card: u64 = 0
+    side_scroll: u64 = 0
+    side_text: u64 = 0
+    side_title: u64 = 0
+    side_pin: u64 = 0
+    swap_button: u64 = 0
+    close_button: u64 = 0
+    divider: u64 = 0
+    detached: u64 = 0
+    detached_scroll: u64 = 0
+    detached_text: u64 = 0
+    detached_name: str = ""
+    layouts: Vec<NamedLayout> = []
+    layout_name: str = ""
+    side_title_text: str = ""
+    // The polling stamp can advance before a large file is redrawn.
+    // Keep the rendered block identities tied to their own snapshot.
+    side_ids: Vec<str> = []
+    side_ids_stamp: Option<std.sys.Stat> = .None
+    edit_button: u64 = 0
+    /// Source file and appearance the reference was last drawn from.
+    side_stamp: Option<std.sys.Stat> = .None
+    side_style: str = ""
+    side_missing: bool = false
+    /// What the last opened workspace could not find.
+    missing: Vec<str> = []
+}
+
+priv fn workspace_clamp_ratio(ratio: f64) -> f64 {
+    std.num.clamp(ratio, 0.2, 0.8)
+}
+
+priv fn workspace_state_path(d: Desk) -> str {
+    if d.base.is_empty() { return "" }
+    let path = d.base.clone()
+    path.push(".workspace")
+    path
+}
+
+priv fn workspace_persist(d: Desk) needs { std.sys.Fs } { let _ = workspace_write(d) }
+
+priv fn workspace_write(d: Desk) -> bool needs { std.sys.Fs } {
+    let path = workspace_state_path(d)
+    if path.is_empty() { return false }
+    let state = WorkspaceState {
+        mode: d.workspace.mode,
+        ratio: d.workspace.ratio,
+        secondary: d.workspace.secondary.clone(),
+        pinned: d.workspace.pinned.clone(),
+        layouts: d.workspace.layouts.clone(),
+        layout_name: d.workspace.layout_name.clone(),
+        secondary_id: d.workspace.secondary_id.clone(),
+    }
+    try { std.sys.Fs.write_atomic(path, std.json.encode(state))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn workspace_load_state(mut d: Desk) needs { Mac, std.sys.Fs } {
+    d.workspace.loaded = true
+    let path = workspace_state_path(d)
+    if path.is_empty() { return }
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let raw = std.sys.Fs.read_text(path) ?? return
+    let state: WorkspaceState = std.json.decode(raw) catch {
+        std.json.Bad { .. } => {
+            // The next change replaces this file. Keep the unreadable copy.
+            std.sys.Fs.write_atomic("$path.damaged",raw) ?? ()
+            WorkspaceState {}
+        }
+    }
+    d.workspace.mode = if state.mode == WS_RIGHT || state.mode == WS_BELOW { state.mode } else { WS_NONE }
+    d.workspace.ratio = workspace_clamp_ratio(state.ratio)
+    d.workspace.secondary = state.secondary.clone()
+    d.workspace.secondary_id = state.secondary_id.clone()
+    d.workspace.pinned = state.pinned.clone()
+    d.workspace.layouts = state.layouts.clone()
+    d.workspace.layout_name = state.layout_name.clone()
+}
+
+priv fn workspace_ensure_loaded(mut d: Desk) needs { Mac, std.sys.Fs } {
+    if !d.workspace.loaded { workspace_load_state(mut d) }
+}
+
+priv fn workspace_make_text(parent: u64, editable: bool) -> (u64, u64) needs { Mac } {
+    let scroll = make(c"NSScrollView")
+    set(scroll, c"setHasVerticalScroller:", 1)
+    set(scroll, c"setHasHorizontalScroller:", 0)
+    set(scroll, c"setAutohidesScrollers:", 1)
+    set(scroll, c"setDrawsBackground:", 1)
+    attach(parent, scroll)
+    let text = make(c"NSTextView")
+    set(text, c"setEditable:", if editable { 1 } else { 0 })
+    set(text, c"setSelectable:", 1)
+    set(text, c"setRichText:", 1)
+    set(text, c"setAutoresizingMask:",2)
+    set(text, c"setDrawsBackground:", 0)
+    set(text, c"setAllowsUndo:", 0)
+    set(text, c"setAutomaticQuoteSubstitutionEnabled:", 0)
+    set(text, c"setAutomaticDashSubstitutionEnabled:", 0)
+    set(text, c"setAutomaticTextReplacementEnabled:", 0)
+    set(text, c"setAutomaticSpellingCorrectionEnabled:", 0)
+    set(text, c"setHorizontallyResizable:", 0)
+    set(text, c"setVerticallyResizable:", 1)
+    set(get(text,c"layoutManager"),c"setAllowsNonContiguousLayout:",1)
+    Mac.size(text, Mac.sel(c"setTextContainerInset:"), 12.0, 8.0)
+    let container = get(text, c"textContainer")
+    set(container, c"setWidthTracksTextView:", 1)
+    Mac.size(container, Mac.sel(c"setContainerSize:"), 320.0, 10000000.0)
+    let paragraph = make(c"NSMutableParagraphStyle")
+    Mac.scalar(paragraph, Mac.sel(c"setLineSpacing:"), 2.0)
+    set(text, c"setDefaultParagraphStyle:", paragraph)
+    set(scroll, c"setDocumentView:", text)
+    frame(text, 0.0, 0.0, 320.0, 120.0)
+    (scroll, text)
+}
+
+priv fn workspace_fit_text(text: u64, width: f64, height: f64) needs { Mac } {
+    if text == 0 { return }
+    let container = get(text, c"textContainer")
+    if container == 0 { return }
+    let w = std.num.max(80.0, width)
+    let h = std.num.max(40.0, height)
+    let current = bounds(text)
+    if current.w != w {
+        let stored=Mac.assoc_get(text,Mac.sel(c"scratchReferencePhotos"))
+        if stored!=0 {
+            let photos:Vec<MdPhoto> = std.json.decode(read_string(stored)) ?? []
+            md_fit_photos(text,photos,w)
+        }
+    }
+    if current.w != w || current.h < h {
+        Mac.size(text, Mac.sel(c"setFrameSize:"), w, std.num.max(current.h,h))
+    }
+    let lm = get(text, c"layoutManager")
+    if lm != 0 {
+        // For long references let TextKit lay out visible paragraphs on
+        // demand. A divider drag must not synchronously wrap a whole file.
+        if get(get(text,c"string"),c"length") <= HEAVY_UNITS {
+            set(lm, c"ensureLayoutForTextContainer:", container)
+        }
+        let used = Mac.used(lm, Mac.sel(c"usedRectForTextContainer:"), container)
+        Mac.size(text, Mac.sel(c"setFrameSize:"), w, std.num.max(h, used.h + 24.0))
+    }
+}
+
+priv fn workspace_ensure_views(mut d: Desk) needs { Mac } {
+    if d.workspace.side != 0 { return }
+    if d.window == 0 { return }
+    let root = get(d.window, c"contentView")
+    if root == 0 { return }
+    let slot = make(c"NSView")
+    set(slot, c"setHidden:", 1)
+    attach(root, slot)
+    let side = make(c"NSView")
+    attach(slot, side)
+    let title = label(side, "")
+    set(title, c"setLineBreakMode:", 5)
+    set(title, c"setMaximumNumberOfLines:", 1)
+    set(title, c"setFont:", font(12.5, 0.16))
+    d.workspace.side_pin=icon(side,"pin","Pinned reference")
+    soft_shadow(side,0.07,2.0)
+    d.workspace.close_button = icon_button(side,"xmark","Close reference")
+    set(d.workspace.close_button,c"setTag:",1052)
+    d.workspace.swap_button = icon_button(side,"arrow.left.arrow.right","Swap reference and editor")
+    set(d.workspace.swap_button,c"setTag:",1057)
+    d.workspace.edit_button = icon_button(side,"pencil","Edit source")
+    set(d.workspace.edit_button,c"setTag:",WORKSPACE_TAG_EDIT_SOURCE)
+    let (scroll, text) = workspace_make_text(side, false)
+    let divider = rule(root)
+    set(divider, c"setHidden:", 1)
+    d.workspace.side = slot
+    d.workspace.side_card = side
+    d.workspace.side_title = title
+    d.workspace.side_scroll = scroll
+    d.workspace.side_text = text
+    d.workspace.divider = divider
+    workspace_configure_views(d)
+}
+
+priv fn workspace_configure_views(d: Desk) needs { Mac } {
+    if d.workspace.side == 0 { return }
+    let night = d.night
+    let surface = themed(T_SIDE, if night { 0x1B1C21 } else { 0xF4F4F7 })
+    let paper = themed(T_PAPER, if night { 0x222329 } else { 0xFCFCFD })
+    let muted = role(T_MUTED, ink(c"secondaryLabelColor"))
+    background(d.workspace.side_card, blend_color(paper,surface,0.23), 10.0)
+    set(d.workspace.side_scroll,c"setDrawsBackground:",0)
+    set(d.workspace.side_pin,c"setContentTintColor:",muted)
+    set(d.workspace.side_title, c"setTextColor:",role(T_TEXT,ink(c"labelColor")))
+    workspace_label_side(d)
+}
+
+/// The source and its read-only state are always on screen together.
+priv fn workspace_label_side(d: Desk) needs { Mac } {
+    let name = if d.workspace.side_title_text.is_empty() { "Reference" } else { d.workspace.side_title_text.clone() }
+    let title = if !d.projects.book.items.is_empty() && !d.workspace.side_missing { proj_tab_title(proj_folder(d),name) }
+        else { "$name  ·  ${if d.workspace.side_missing { "Unavailable" } else { "Read-only" }}" }
+    set(d.workspace.side_title,c"setStringValue:",ns(title))
+    set(d.workspace.side_title,c"setToolTip:",ns("$name · Read-only reference"))
+    set(d.workspace.side_text,c"setAccessibilityLabel:",ns("Reference, $name, read-only"))
+    set(d.workspace.edit_button,c"setEnabled:",if d.workspace.side_missing { 0 } else { 1 })
+}
+
+priv fn workspace_set_side(mut d: Desk, title: str, doc: Document) needs { Mac } {
+    workspace_ensure_views(mut d)
+    if d.workspace.side == 0 { return }
+    d.workspace.side_title_text = title.clone()
+    d.workspace.side_ids_stamp=d.workspace.side_stamp
+    d.workspace.side_ids=[b.uid.clone() ?? "" for b in doc.blocks]
+    d.workspace.side_missing = false
+    render_reference(d,d.workspace.side_text,doc)
+    Mac.two(d.workspace.side_text, Mac.sel(c"setSelectedRange:"), 0u64, 0u64)
+    workspace_label_side(d)
+}
+
+priv fn workspace_peer_tab(d: Desk) -> str {
+    let count = d.tabs.len()
+    if count < 2 { return d.name.clone() }
+    let at: u64 = std.u64.MAX
+    for i in 0..count {
+        if d.tabs[i].name == d.name { at = i; break }
+    }
+    if at == std.u64.MAX {
+        for tab in d.tabs {
+            if tab.name != d.name { return tab.name.clone() }
+        }
+        return d.name.clone()
+    }
+    let next = (at + 1) % count
+    if d.tabs[next].name == d.name { return d.name.clone() }
+    d.tabs[next].name.clone()
+}
+
+priv fn workspace_stamp(d: Desk, name: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let path = buffer_path(d.base,name)
+    if path.is_empty() { return .None }
+    try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn workspace_style(d: Desk) -> str {
+    "${d.night} ${d.settings.appearance} ${d.settings.font} ${d.point_size}"
+}
+
+/// Point the reference at whatever buffer has this name now.
+priv fn workspace_point(mut d: Desk, name: str) {
+    d.workspace.secondary = name.clone()
+    d.workspace.secondary_id = ""
+}
+
+/// Whether the document is the pinned buffer and not a later one that took
+/// its name.
+priv fn workspace_pinned_doc(d: Desk, doc: Document) -> bool {
+    workspace_same(doc,d.workspace.secondary_id,WorkspaceView {})
+}
+
+priv fn workspace_render_reference(mut d: Desk, s: Session) needs { Mac, std.sys.Fs } {
+    let name = if d.workspace.secondary.is_empty() { d.name.clone() } else { d.workspace.secondary.clone() }
+    d.workspace.side_style = workspace_style(d)
+    let replaced = false
+    if d.workspace.secondary.is_empty() { d.workspace.secondary_id = "" }
+    if name == d.name {
+        d.workspace.side_stamp = s.disk
+        if workspace_pinned_doc(d,s.doc) {
+            d.workspace.secondary_id = s.doc.uid.clone() ?? ""
+            workspace_set_side(mut d,name,s.doc)
+            return
+        }
+        replaced = true
+    } else {
+        // Take the stamp first. A write that lands during the read is then newer.
+        let shown = d.workspace.side_stamp
+        d.workspace.side_stamp = workspace_stamp(d,name)
+        let other = Session { path: buffer_path(d.base,name), doc: blank() }
+        if d.workspace.side_stamp.is_some() && read_snapshot(mut other).ok && other.disk.is_some() {
+            // The very file already on show stays the source, even if its ID
+            // was only ever assigned in memory.
+            let untouched = !d.workspace.side_missing && d.workspace.side_title_text == name && shown == other.disk
+            d.workspace.side_stamp = other.disk
+            if untouched || workspace_pinned_doc(d,other.doc) {
+                d.workspace.secondary_id = other.doc.uid.clone() ?? ""
+                workspace_set_side(mut d,name,other.doc)
+                return
+            }
+            replaced = true
+        }
+    }
+    workspace_ensure_views(mut d)
+    if d.workspace.side == 0 { return }
+    d.workspace.side_title_text = name.clone()
+    d.workspace.side_missing = true
+    d.workspace.side_ids.clear()
+    d.workspace.side_ids_stamp=.None
+    let e = d.workspace.side_text
+    reference_forget(e)
+    set(e,c"setString:",ns(if replaced {
+        "“$name” is now a different buffer. This pane updates if the original returns. To use the new one, choose it as the reference."
+    } else if d.workspace.side_stamp.is_some() {
+        "“$name” could not be opened. This pane updates when the file can be read again."
+    } else { "“$name” is missing. It may have been moved or deleted. This pane updates when the buffer returns, or you can choose another reference." }))
+    set(e,c"setFont:",font(13.0,0.0))
+    set(e,c"setTextColor:",role(T_MUTED,ink(c"secondaryLabelColor")))
+    workspace_label_side(d)
+}
+
+/// Draw the source again without moving the reader.
+priv fn workspace_update_reference(mut d: Desk, s: Session) needs { Mac, std.sys.Fs } {
+    let view = bounds(get(d.workspace.side_scroll,c"contentView"))
+    let range = selected(d.workspace.side_text)
+    workspace_render_reference(mut d,s)
+    reference_keep(d,view,range)
+}
+
+/// Runs once a second while a reference is open. An unchanged source costs one
+/// file stamp. Contents are read only after that stamp moves.
+priv fn workspace_tick(mut d: Desk, s: Session) needs { Mac, std.sys.Fs } {
+    if d.workspace.mode == WS_NONE || d.workspace.side_text == 0 || d.workspace.dragging { return }
+    let restyle = d.workspace.side_style != workspace_style(d)
+    if d.workspace.secondary.is_empty() || d.workspace.secondary == d.name {
+        if d.pending.is_some() || s.dirty || (!restyle && d.workspace.side_stamp == s.disk) { return }
+        d.workspace.side_stamp = s.disk
+        if restyle || (reference_live(s.doc) && !reference_shows(d.workspace.side_text,s.doc)) { workspace_update_reference(mut d,s) }
+        return
+    }
+    let now = workspace_stamp(d,d.workspace.secondary)
+    if now == d.workspace.side_stamp && !restyle { return }
+    if now is .Some(stat) && stat.len > REFERENCE_FILE_BYTES && !d.workspace.side_missing {
+        d.workspace.side_stamp = now
+        d.workspace.side_style = workspace_style(d)
+        set(d.workspace.side_title,c"setStringValue:",ns("${d.workspace.side_title_text}  ·  Read-only  ·  Refresh to update"))
+        return
+    }
+    workspace_update_reference(mut d,s)
+}
+
+priv fn workspace_available(d: Desk, name: str) -> bool needs { std.sys.Fs } {
+    if name == d.name { return true }
+    let path = buffer_path(d.base, name)
+    if path.is_empty() { return false }
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn workspace_axis_split(total: f64, ratio: f64, gap: f64) -> f64 {
+    if total <= gap { return total * 0.5 }
+    let usable = total - gap
+    let min = std.num.min(WS_MIN_PANE, usable * 0.35)
+    std.num.clamp(total * ratio, min, total - gap - min)
+}
+
+/// How much of `full` the editor side gets, up to the divider. With the
+/// reference below, an open Find or Replace bar and a usable editor come before
+/// the chosen ratio. This never changes the ratio, so the split returns when
+/// the bar closes or the window grows.
+priv fn workspace_extent(d: Desk, full: Rect, ratio: f64) -> f64 {
+    if d.workspace.mode == WS_RIGHT {
+        return std.num.max(std.num.min(320.0, full.w - 110.0), workspace_axis_split(full.w, ratio, WS_GAP))
+    }
+    let h = workspace_axis_split(full.h, ratio, WS_GAP)
+    if !d.finding { return h }
+    // A query pane beside the editor makes the bar narrower, so it needs more
+    // rows. query_layout and find_layout then divide the same height.
+    let w = if d.query.root == 0 { full.w } else {
+        let (editor, _) = query_split(Rect { x: 0.0, y: 0.0, w: full.w, h }, find_height(full.w, d.find.replacing))
+        editor.w
+    }
+    let room = find_height(w, d.find.replacing) + WS_EDITOR_LEAST
+    std.num.max(h, std.num.min(room, full.h - WS_GAP - WS_SIDE_LEAST))
+}
+
+priv fn workspace_full_rect(d: Desk) -> Rect needs { Mac } {
+    let root = get(d.window, c"contentView")
+    let area = bounds(root)
+    let left = if d.zen {
+        0.0
+    } else if d.outline.visible {
+        d.outline.laid_width
+    } else { 0.0 }
+    let footer = if d.zen { 0.0 } else { 28.0 }
+    Rect {
+        x: left
+        y: footer
+        w: std.num.max(0.0, area.w - left)
+        h: std.num.max(0.0, area.h - 42.0 - footer - (if d.zen || d.activity.text.is_empty() || d.activity.root==0 {0.0} else {PACT_STRIP}))
+    }
+}
+
+/// Lay out the split from chrome's full editor rectangle, never from the
+/// already-reduced scroll frame. Re-entrant calls (frame notifications from
+/// the same pass) return immediately.
+priv fn workspace_layout(mut d: Desk) needs { Mac } {
+    if d.workspace.laying_out { return }
+    d.workspace.laying_out = true
+    defer d.workspace.laying_out = false
+    if d.window == 0 { return }
+    let mode = d.workspace.mode
+    let full = workspace_full_rect(d)
+    if mode != WS_RIGHT && mode != WS_BELOW {
+        if d.workspace.side != 0 {
+            set(d.workspace.side, c"setHidden:", 1)
+            set(d.workspace.divider, c"setHidden:", 1)
+            if full.w > 0.0 && full.h > 0.0 {
+                frame(d.scroll, full.x, full.y, full.w, full.h)
+            }
+        }
+        return
+    }
+    workspace_ensure_views(mut d)
+    if d.workspace.side == 0 { return }
+    workspace_configure_views(d)
+    if full.w <= 0.0 || full.h <= 0.0 {
+        set(d.workspace.side, c"setHidden:", 1)
+        set(d.workspace.divider, c"setHidden:", 1)
+        return
+    }
+    let ratio = workspace_clamp_ratio(d.workspace.ratio)
+    let gap = WS_GAP
+    let side_rect = Rect { x: full.x, y: full.y, w: full.w, h: full.h }
+    if mode == WS_RIGHT {
+        let pw = workspace_extent(d, full, ratio)
+        frame(d.scroll, full.x, full.y, pw, full.h)
+        frame(d.workspace.divider, full.x + pw, full.y, gap, full.h)
+        side_rect.x = full.x + pw + gap
+        side_rect.y = full.y
+        side_rect.w = std.num.max(0.0, full.w - pw - gap)
+        side_rect.h = full.h
+    } else {
+        let ph = workspace_extent(d, full, ratio)
+        let py = full.y + full.h - ph
+        frame(d.scroll, full.x, py, full.w, ph)
+        frame(d.workspace.divider, full.x, full.y + full.h - ph - gap, full.w, gap)
+        side_rect.x = full.x
+        side_rect.y = full.y
+        side_rect.w = full.w
+        side_rect.h = std.num.max(0.0, full.h - ph - gap)
+    }
+    set(d.workspace.side, c"setHidden:", 0)
+    set(d.workspace.divider, c"setHidden:", 0)
+    // Keep the split contiguous for divider drags and agent geometry. Spend
+    // only the height left over after the minimum readable reference on trim.
+    frame(d.workspace.side, side_rect.x, side_rect.y, side_rect.w, side_rect.h)
+    let trim=if d.zen {0.0f64} else {std.num.clamp(side_rect.h-WS_SIDE_LEAST,0.0,14.0)}
+    let inset=std.num.min(4.0,(trim*0.5).floor())
+    let bottom=trim-2.0*inset
+    side_rect.w=std.num.max(0.0,side_rect.w-inset*3.0)
+    side_rect.h=std.num.max(0.0,side_rect.h-inset*2.0)
+    frame(d.workspace.side_card, inset, inset, side_rect.w, side_rect.h)
+    let header_h = WS_HEADER
+    let body_h = std.num.max(0.0, side_rect.h - header_h)
+    let head_y = std.num.max(0.0, side_rect.h - 29.0)
+    // A narrow pane gives the source name the room of the swap shortcut.
+    let roomy = side_rect.w >= 240.0
+    set(d.workspace.swap_button,c"setHidden:",if roomy { 0 } else { 1 })
+    frame(d.workspace.side_pin,14.0,head_y+5.5,15.0,15.0)
+    frame(d.workspace.side_title, 36.0, head_y + 4.0, std.num.max(25.0, side_rect.w - if roomy { 128.0 } else { 100.0 }), 18.0)
+    frame(d.workspace.edit_button,side_rect.w - 60.0,head_y,26.0,26.0)
+    frame(d.workspace.swap_button,side_rect.w - 88.0,head_y,26.0,26.0)
+    frame(d.workspace.close_button,side_rect.w - 32.0,head_y,26.0,26.0)
+    let visible_h=std.num.max(0.0,body_h-bottom)
+    frame(d.workspace.side_scroll, 0.0, bottom, side_rect.w, visible_h)
+    workspace_fit_text(d.workspace.side_text, bounds(get(d.workspace.side_scroll,c"contentView")).w, visible_h)
+    for tab in d.tabs {
+        let pinned = d.workspace.pinned.contains(tab.name)
+        set(tab.select, c"setToolTip:", ns(if pinned { "Pinned · ${tab.name}" } else { tab.name }))
+    }
+}
+
+/// Native divider drag. Route mouse down/drag/up (kinds 1, 6, 2) here before
+/// tab, sidebar or editor mouse handling. Returns true while the divider owns
+/// the event. Uses the same full chrome rectangle as workspace_layout.
+priv fn workspace_drag(mut d: Desk, ev: u64, kind: u64) -> bool needs { Mac } {
+    if ev == 0 || d.window == 0 { return false }
+    let event_window = get(ev, c"window")
+    if event_window != 0 && event_window != d.window { return false }
+    let down = kind == 1
+    let up = kind == 2
+    let moved = kind == 6
+    if !down && !up && !moved { return false }
+    if !d.workspace.dragging && !down { return false }
+    if d.workspace.mode != WS_RIGHT && d.workspace.mode != WS_BELOW { return false }
+    let root = get(d.window, c"contentView")
+    if root == 0 { return false }
+    let p = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+    let local = Mac.local(root, Mac.sel(c"convertRect:fromView:"), p.w, p.h, 0.0, 0.0, 0)
+    let x = local.x
+    let y = local.y
+    if down {
+        if d.workspace.divider == 0 || flag(d.workspace.divider, c"isHidden") {
+            d.workspace.dragging = false
+            return false
+        }
+        let divider = Mac.rect(d.workspace.divider, Mac.sel(c"frame"))
+        let full = workspace_full_rect(d)
+        let slop = 6.0
+        let in_divider = x >= divider.x - slop && x <= divider.x + divider.w + slop &&
+            y >= divider.y - slop && y <= divider.y + divider.h + slop
+        let in_area = x >= full.x - slop && x <= full.x + full.w + slop &&
+            y >= full.y - slop && y <= full.y + full.h + slop
+        if !in_divider || !in_area {
+            d.workspace.dragging = false
+            return false
+        }
+        d.workspace.dragging = true
+        return true
+    }
+    if up {
+        if !d.workspace.dragging { return false }
+        d.workspace.dragging = false
+        return true
+    }
+    if !d.workspace.dragging { return false }
+    let full = workspace_full_rect(d)
+    if full.w <= WS_GAP || full.h <= WS_GAP { return true }
+    let gap = WS_GAP
+    let ratio = if d.workspace.mode == WS_RIGHT {
+        (x - full.x) / full.w
+    } else {
+        (full.y + full.h - y - gap) / full.h
+    }
+    let next = workspace_clamp_ratio(ratio)
+    let size = workspace_extent(d, full, next)
+    let line = Mac.rect(d.workspace.divider, Mac.sel(c"frame"))
+    let now = if d.workspace.mode == WS_RIGHT { line.x - full.x } else { full.y + full.h - line.y - gap }
+    // Pulling on a divider that is already at its limit chooses nothing.
+    if (size - now).abs() < 0.01 { return true }
+    // Stopped by the Find bar, it keeps the place it shows, not the pointer's.
+    if d.workspace.mode == WS_BELOW && size > workspace_axis_split(full.h, next, gap) {
+        next = workspace_clamp_ratio(size / full.h)
+    }
+    if next != d.workspace.ratio {
+        d.workspace.ratio = next
+        workspace_layout(mut d)
+        d.width = 0.0
+    }
+    true
+}
+
+priv fn workspace_relayout(mut d: Desk, s: Session) needs { Mac } {
+    d.width = 0.0
+    resize_layout(mut d, s.doc)
+}
+
+priv fn workspace_open_split(mut d: Desk, mut s: Session, mode: u64) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    sync_edit(mut d, mut s)
+    let current = d.workspace.secondary.clone()
+    if current.is_empty() || (current != d.name && !d.names.contains(current) && !(workspace_available(d, current))) {
+        workspace_point(mut d,workspace_peer_tab(d))
+    }
+    if d.workspace.secondary.is_empty() { workspace_point(mut d,d.name.clone()) }
+    workspace_show_reference(mut d,s,mode)
+    status(d, if mode == WS_RIGHT { "Reference on the right · ${d.workspace.secondary}" } else { "Reference below · ${d.workspace.secondary}" })
+}
+
+priv fn workspace_show_reference(mut d: Desk, s: Session, mode: u64) needs { Mac, std.sys.Fs } {
+    if d.workspace.mode == WS_NONE { d.workspace.ratio = 0.5 }
+    d.workspace.mode = mode
+    workspace_render_reference(mut d,s)
+    workspace_persist(d)
+    workspace_relayout(mut d,s)
+}
+
+/// Pin what the user is looking at, so switching tabs keeps it in view.
+priv fn workspace_pin_reference(mut d: Desk, mut s: Session, mode: u64) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    sync_edit(mut d,mut s)
+    workspace_point(mut d,d.name.clone())
+    let block = d.active
+    workspace_show_reference(mut d,s,mode)
+    if d.tabs.len() > 0 { reference_show(d.workspace.side_text,d.workspace.side_scroll,block,0) }
+    status(d,"Pinned ${d.name} · Switch buffers to keep it beside your work")
+}
+
+/// Move the editor to the block the user is reading. The reference stays
+/// pinned and follows the edits. Go Back returns to the previous buffer.
+priv fn workspace_edit_source(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    if d.workspace.mode == WS_NONE || d.workspace.side_text == 0 { status(d,"Pin a reference first"); return }
+    let name = if d.workspace.secondary.is_empty() { d.name.clone() } else { d.workspace.secondary.clone() }
+    let range = selected(d.workspace.side_text)
+    let (top,_) = reference_place(d.workspace.side_text,d.workspace.side_scroll)
+    let block = if range.start == 0 && range.length == 0 { top } else { reference_block(reference_starts(d.workspace.side_text),range.start) }
+    if name != d.name {
+        let probe = Session { path: buffer_path(d.base,name), doc: blank() }
+        if !read_snapshot(mut probe).ok || probe.disk.is_none() || (probe.disk != d.workspace.side_ids_stamp && !workspace_pinned_doc(d,probe.doc)) || d.workspace.side_missing {
+            status(d,"$name is unavailable")
+            return
+        }
+        // Record one step from here to the source, so Go Back needs one press.
+        workspace_visit(mut d)
+        d.workspace.navigating = true
+        let ok = proj_visit(mut d,mut s,name)
+        d.workspace.navigating = false
+        if !ok { return }
+    } else if d.workspace.side_missing { status(d,"$name is unavailable"); return }
+    go_to_block(mut d,mut s,std.num.min(block,s.doc.blocks.len() - 1))
+    status(d,"Editing $name · Go Back returns to where you were")
+}
+
+priv fn workspace_set_reference(mut d: Desk, mut s: Session, name: str) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    sync_edit(mut d,mut s)
+    workspace_point(mut d,name)
+    let mode = if d.workspace.mode == WS_NONE { WS_RIGHT } else { d.workspace.mode }
+    workspace_show_reference(mut d,s,mode)
+    status(d,"Reference · $name")
+}
+
+priv fn workspace_close_split(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    d.workspace.mode = WS_NONE
+    if d.workspace.side != 0 {
+        set(d.workspace.side, c"setHidden:", 1)
+        set(d.workspace.divider, c"setHidden:", 1)
+    }
+    workspace_persist(d)
+    workspace_relayout(mut d, s)
+    status(d, "Reference closed")
+}
+
+priv fn workspace_swap(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    if d.workspace.mode == WS_NONE { status(d, "Pin a reference first"); return }
+    let target = d.workspace.secondary.clone()
+    let old = d.name.clone()
+    if target.is_empty() || target == old {
+        status(d, "Reference shows the active buffer")
+        return
+    }
+    if d.workspace.side_missing || !workspace_available(d, target) {
+        status(d, "Reference buffer is unavailable")
+        return
+    }
+    sync_edit(mut d, mut s)
+    if workspace_stamp(d,target)!=d.workspace.side_ids_stamp || d.workspace.side_ids_stamp.is_none() {
+        let probe=Session { path:buffer_path(d.base,target), doc:blank() }
+        if !read_snapshot(mut probe).ok || probe.disk.is_none() || !workspace_pinned_doc(d,probe.doc) {
+            status(d,"The pinned note has been moved or replaced")
+            return
+        }
+    }
+    let mode=d.workspace.mode
+    let ratio=d.workspace.ratio
+    // On departure, project resume assigns IDs to legacy documents. Pin
+    // the same identity even on the first trip across this boundary.
+    let old_id=s.doc.uid.clone() ?? ""
+    if proj_owner(d,target)!=d.projects.book.active && !old_id.starts_with("d_") {
+        if !flush(mut d,mut s) { return }
+        old_id=resume_capture_active(mut d,mut s).id
+    }
+    workspace_visit(mut d)
+    let nested=d.workspace.navigating
+    d.workspace.navigating = true
+    let ok = proj_visit(mut d, mut s, target)
+    d.workspace.navigating = nested
+    if !ok { status(d, "Cannot swap the reference and editor"); return }
+    d.workspace.mode=mode
+    d.workspace.ratio=ratio
+    workspace_point(mut d,old)
+    d.workspace.secondary_id=old_id
+    workspace_render_reference(mut d, s)
+    workspace_persist(d)
+    workspace_relayout(mut d, s)
+    workspace_visit(mut d)
+    status(d, "Swapped · editing $target")
+}
+
+priv fn workspace_toggle_pin(mut d: Desk) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    let name = d.name.clone()
+    if name.is_empty() { return }
+    let pinned = d.workspace.pinned.contains(name)
+    if pinned {
+        let kept: Vec<str> = []
+        for item in d.workspace.pinned {
+            if item != name { kept.push(item.clone()) }
+        }
+        d.workspace.pinned = move kept
+        status(d, "Unpinned $name")
+    } else {
+        d.workspace.pinned.push(name.clone())
+        status(d, "Pinned $name")
+    }
+    workspace_persist(d)
+    for tab in d.tabs {
+        let pinned = d.workspace.pinned.contains(tab.name)
+        set(tab.select, c"setToolTip:", ns(if pinned { "Pinned · ${tab.name}" } else { tab.name }))
+    }
+}
+
+priv fn workspace_tab_pinned(d: Desk, name: str) -> bool {
+    d.workspace.pinned.contains(name)
+}
+
+priv fn workspace_tab_closable(d: Desk, name: str) -> bool {
+    !workspace_tab_pinned(d, name)
+}
+
+priv fn workspace_cycle_reference(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    sync_edit(mut d, mut s)
+    let candidates: Vec<str> = []
+    for tab in d.tabs {
+        if !candidates.contains(tab.name) { candidates.push(tab.name.clone()) }
+    }
+    for name in d.names {
+        if !candidates.contains(name) { candidates.push(name.clone()) }
+    }
+    if candidates.is_empty() { return }
+    let current = if d.workspace.secondary.is_empty() { d.name.clone() } else { d.workspace.secondary.clone() }
+    let found: u64 = std.u64.MAX
+    for i in 0..candidates.len() {
+        if candidates[i] == current { found = i; break }
+    }
+    let next = if found == std.u64.MAX || found + 1 >= candidates.len() { 0 } else { found + 1 }
+    let name = candidates[next].clone()
+    workspace_set_reference(mut d,mut s,name)
+}
+
+priv fn workspace_open_detached(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    sync_edit(mut d, mut s)
+    if d.workspace.detached != 0 {
+        d.workspace.detached_name = d.name.clone()
+        set(d.workspace.detached, c"setTitle:", ns("Scratch — ${d.name} (Detached · Read-only)"))
+        render_reference(d,d.workspace.detached_text,s.doc)
+        workspace_configure_detached(d)
+        let clip = get(d.workspace.detached_scroll, c"contentView")
+        let area = bounds(clip)
+        workspace_fit_text(d.workspace.detached_text, std.num.max(80.0, area.w), std.num.max(40.0, area.h))
+        if flag(d.window, c"isVisible") { set(d.workspace.detached, c"makeKeyAndOrderFront:", 0) }
+        status(d, "Detached view refreshed")
+        return
+    }
+    let win = Mac.init_window(get(Mac.cls(c"NSWindow"), c"alloc"),
+        Mac.sel(c"initWithContentRect:styleMask:backing:defer:"), 180.0, 180.0, 540.0, 420.0, 15u64, 2u64, false)
+    if win == 0 { status(d, "Cannot open detached view"); return }
+    set(win, c"setReleasedWhenClosed:", 0)
+    set(win, c"setTitle:", ns("Scratch — ${d.name} (Detached · Read-only)"))
+    Mac.size(win, Mac.sel(c"setContentMinSize:"), 320.0, 220.0)
+    let root = get(win, c"contentView")
+    let (scroll, text) = workspace_make_text(root, false)
+    let area = bounds(root)
+    frame(scroll, 0.0, 0.0, std.num.max(320.0, area.w), std.num.max(220.0, area.h))
+    set(scroll, c"setAutoresizingMask:", 18)
+    render_reference(d,text,s.doc)
+    d.workspace.detached = win
+    d.workspace.detached_scroll = scroll
+    d.workspace.detached_text = text
+    d.workspace.detached_name = d.name.clone()
+    workspace_configure_detached(d)
+    workspace_fit_text(text, std.num.max(80.0, area.w), std.num.max(40.0, area.h))
+    if flag(d.window, c"isVisible") { set(win, c"makeKeyAndOrderFront:", 0) }
+    status(d, "Opened detached view")
+}
+
+priv fn workspace_configure_detached(d: Desk) needs { Mac } {
+    if d.workspace.detached == 0 { return }
+    let night = d.night
+    let surface = themed(T_CANVAS, if night { 0x17181D } else { 0xFCFCFD })
+    let paper = themed(T_PAPER, if night { 0x222329 } else { 0xFFFFFF })
+    set(d.workspace.detached, c"setBackgroundColor:", surface)
+    set(d.workspace.detached_scroll, c"setBackgroundColor:", paper)
+}
+
+priv fn workspace_close_detached(mut d: Desk) needs { Mac } {
+    if d.workspace.detached == 0 { status(d, "No detached view"); return }
+    call(d.workspace.detached, c"close")
+    call(d.workspace.detached, c"release")
+    d.workspace.detached = 0
+    d.workspace.detached_scroll = 0
+    d.workspace.detached_text = 0
+    d.workspace.detached_name = ""
+    status(d, "Closed detached view")
+}
+
+priv fn workspace_refresh(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    sync_edit(mut d, mut s)
+    if d.workspace.mode != WS_NONE {
+        workspace_follow_reference(mut d,s)
+        workspace_render_reference(mut d, s)
+        workspace_relayout(mut d, s)
+    }
+    if d.workspace.detached != 0 {
+        d.workspace.detached_name = d.name.clone()
+        set(d.workspace.detached, c"setTitle:", ns("Scratch — ${d.name} (Detached · Read-only)"))
+        render_reference(d,d.workspace.detached_text,s.doc)
+        workspace_configure_detached(d)
+        let clip = get(d.workspace.detached_scroll, c"contentView")
+        let area = bounds(clip)
+        workspace_fit_text(d.workspace.detached_text, std.num.max(80.0, area.w), std.num.max(40.0, area.h))
+    }
+    status(d, "Reference refreshed")
+}
+
+priv fn workspace_visit(mut d: Desk) needs { Mac } {
+    if d.window == 0 || d.workspace.navigating { return }
+    let name = d.name.clone()
+    if name.is_empty() { return }
+    let block = if d.active < d.panes.len() { d.active } else { 0 }
+    let cursor = if block < d.panes.len() && d.panes[block].editor != 0 {
+        selected(d.panes[block].editor).start
+    } else { 0 }
+    let count = d.workspace.history.len()
+    if count == 0 {
+        d.workspace.history.push(NavEntry { name, block, cursor })
+        d.workspace.nav_index = 0
+        return
+    }
+    let index = std.num.min(d.workspace.nav_index, count - 1)
+    if d.workspace.history[index].name == name && d.workspace.history[index].block == block && d.workspace.history[index].cursor == cursor {
+        d.workspace.nav_index = index
+        return
+    }
+    while d.workspace.history.len() > index + 1 {
+        let _ = d.workspace.history.try_remove(d.workspace.history.len() - 1)
+    }
+    d.workspace.history.push(NavEntry { name, block, cursor })
+    while d.workspace.history.len() > WS_HISTORY_LIMIT {
+        let _ = d.workspace.history.try_remove(0)
+    }
+    d.workspace.nav_index = d.workspace.history.len() - 1
+}
+
+priv fn workspace_restore_entry(mut d: Desk, mut s: Session, index: u64) -> bool needs { Mac, std.sys.Fs } {
+    if index >= d.workspace.history.len() { return false }
+    let name = d.workspace.history[index].name.clone()
+    let block = d.workspace.history[index].block
+    let cursor = d.workspace.history[index].cursor
+    d.workspace.navigating = true
+    let ok = if name == d.name {
+        sync_edit(mut d, mut s)
+        true
+    } else { proj_visit(mut d, mut s, name) }
+    if ok {
+        if s.doc.blocks.is_empty() {
+            d.workspace.navigating = false
+            return false
+        }
+        let target = std.num.min(block, s.doc.blocks.len() - 1)
+        go_to_block(mut d, mut s, target)
+        let pos = safe_cursor(s.doc.blocks[target].text, cursor)
+        focus(mut d, target, pos, 0)
+        position(d)
+        d.workspace.nav_index = index
+    }
+    d.workspace.navigating = false
+    ok
+}
+
+priv fn workspace_go_back(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let count = d.workspace.history.len()
+    if count == 0 || d.workspace.nav_index == 0 {
+        status(d, "No earlier view")
+        return
+    }
+    let target = std.num.min(d.workspace.nav_index, count) - 1
+    let name = d.workspace.history[target].name.clone()
+    if workspace_restore_entry(mut d, mut s, target) {
+        status(d, "Back · $name")
+    } else { status(d, "Cannot go back") }
+}
+
+priv fn workspace_go_forward(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let count = d.workspace.history.len()
+    if count == 0 {
+        status(d, "No forward view")
+        return
+    }
+    let index = std.num.min(d.workspace.nav_index, count - 1)
+    if index + 1 >= count {
+        status(d, "No forward view")
+        return
+    }
+    let target = index + 1
+    let name = d.workspace.history[target].name.clone()
+    if workspace_restore_entry(mut d, mut s, target) {
+        status(d, "Forward · $name")
+    } else { status(d, "Cannot go forward") }
+}
+
+priv fn workspace_next_name(d: Desk) -> str {
+    let count = d.workspace.layouts.len()
+    if count == 0 { return "" }
+    let next = if workspace_find(d,d.workspace.layout_name) is .Some(i) { (i + 1) % count } else { 0 }
+    d.workspace.layouts[next].name.clone()
+}
+
+/// Call after the startup session restore once `d.base` and tabs exist. It
+/// loads the persisted workspace state, hydrates a restored split reference
+/// without touching status text, and lays out the native split. A missing
+/// source keeps its place in the pane instead of silently showing another.
+priv fn workspace_after_restore(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    if d.workspace.mode != WS_NONE {
+        if d.workspace.secondary.is_empty() { workspace_point(mut d,workspace_peer_tab(d)) }
+        workspace_follow_reference(mut d, s)
+        workspace_render_reference(mut d, s)
+        workspace_relayout(mut d, s)
+    }
+}
+
+priv fn workspace_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    match tag {
+        WORKSPACE_TAG_SPLIT_RIGHT => workspace_open_split(mut d, mut s, WS_RIGHT),
+        WORKSPACE_TAG_SPLIT_BELOW => workspace_open_split(mut d, mut s, WS_BELOW),
+        WORKSPACE_TAG_CLOSE_SPLIT => workspace_close_split(mut d, mut s),
+        WORKSPACE_TAG_DETACHED => workspace_open_detached(mut d, mut s),
+        WORKSPACE_TAG_PIN => workspace_toggle_pin(mut d),
+        WORKSPACE_TAG_BACK => workspace_go_back(mut d, mut s),
+        WORKSPACE_TAG_FORWARD => workspace_go_forward(mut d, mut s),
+        WORKSPACE_TAG_SWAP => workspace_swap(mut d, mut s),
+        WORKSPACE_TAG_TOGGLE_ORIENTATION => {
+            let next = if d.workspace.mode == WS_RIGHT { WS_BELOW } else { WS_RIGHT }
+            workspace_open_split(mut d, mut s, next)
+        }
+        WORKSPACE_TAG_REFRESH => workspace_refresh(mut d, mut s),
+        WORKSPACE_TAG_PIN_RIGHT => workspace_pin_reference(mut d, mut s, WS_RIGHT),
+        WORKSPACE_TAG_PIN_BELOW => workspace_pin_reference(mut d, mut s, WS_BELOW),
+        WORKSPACE_TAG_FOCUS => {
+            if !proj_wiki_reading(d) { status(d,"Open a reference first"); return }
+            tree_blur(mut d)
+            let target=if get(d.window,c"firstResponder")==d.workspace.side_text { pane_responder(d.panes[d.active]) } else { d.workspace.side_text }
+            let _=Mac.one(d.window,Mac.sel(c"makeFirstResponder:"),target)
+        }
+        WORKSPACE_TAG_EDIT_SOURCE => workspace_edit_source(mut d, mut s),
+        WORKSPACE_TAG_CHOOSE_REFERENCE => workspace_choose_reference(mut d, mut s),
+        WORKSPACE_TAG_OPEN => workspace_choose(mut d, mut s),
+        WORKSPACE_TAG_MISSING => workspace_show_missing(mut d),
+        WORKSPACE_TAG_SAVE_LAYOUT => {
+            workspace_ensure_loaded(mut d)
+            if workspace_prompt_name(d.workspace.layout_name) is .Some(name) { let _ = workspace_save_current(mut d, mut s, name) }
+        }
+        WORKSPACE_TAG_RESTORE_LAYOUT => {
+            workspace_ensure_loaded(mut d)
+            let name = if d.workspace.layout_name.is_empty() { "Default" } else { d.workspace.layout_name.clone() }
+            let _ = workspace_open_named(mut d, mut s, name, true)
+        }
+        WORKSPACE_TAG_CLOSE_DETACHED => workspace_close_detached(mut d),
+        WORKSPACE_TAG_RESET_RATIO => {
+            workspace_ensure_loaded(mut d)
+            d.workspace.ratio = 0.5
+            workspace_persist(d)
+            if d.workspace.mode != WS_NONE { workspace_relayout(mut d, s) }
+            status(d, "Reference size reset")
+        }
+        WORKSPACE_TAG_CYCLE_LAYOUT => {
+            workspace_ensure_loaded(mut d)
+            let name = workspace_next_name(d)
+            if name.is_empty() { status(d,"No saved workspaces") } else { let _ = workspace_open_named(mut d, mut s, name, true) }
+        }
+        WORKSPACE_TAG_CYCLE_REFERENCE => workspace_cycle_reference(mut d, mut s),
+        _ => ()
+    }
+}

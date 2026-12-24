@@ -1,0 +1,87 @@
+namespace scratch
+
+/// Limit the memory reserved for optional three-way conflict resolution.
+priv fn remember_ancestor(mut s: Session) {
+    s.ancestor = .None
+    if s.disk.is_none() || s.doc.blocks.len() > 4096 { return }
+    let bytes: u64 = 0
+    for b in s.doc.blocks {
+        bytes += block_size(b)
+        if bytes > 2097152 { return }
+    }
+    s.ancestor = .Some(s.doc.clone())
+}
+
+/// A reordering, insertion or deletion is ambiguous without permanent IDs.
+/// Restrict merges to edits at stable, distinct positions.
+priv fn merge_disjoint(s: Session, disk: Document) -> Option<Document> {
+    let .Some(base) = s.ancestor else { return .None }
+    if disk.blocks.len() != base.blocks.len() || s.doc.blocks.len() != base.blocks.len() ||
+        disk.metadata != base.metadata || disk.source_name != base.source_name { return .None }
+    let merged = s.doc.clone()
+    for i in 0..base.blocks.len() {
+        let b = base.blocks[i]
+        let local = s.doc.blocks[i]
+        let other = disk.blocks[i]
+        if b.created != local.created || b.created != other.created || b.alias != other.alias || b.alias != local.alias { return .None }
+        if same_block(b,other) || same_block(local,other) { continue }
+        if !same_block(local,b) { return .None }
+        merged.blocks[i] = other.clone()
+    }
+    if !valid(merged) { return .None }
+    .Some(move merged)
+}
+
+priv fn restore_failed_file(mut s: Session, doc: Document, stamp: std.sys.Stat, backup: str) -> bool needs { std.sys.Fs } {
+    if !valid(doc) || !(stamp.kind is .File) || (std.sys.Fs.lstat(s.path) ?? return false) != stamp { return false }
+    let bytes = std.sys.Fs.read(s.path) ?? return false
+    let file = std.sys.Fs.open(backup,std.sys.OpenHow.CreateNew) ?? return false
+    let ok = try {
+        std.sys.Fs.write_all(file,bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move file) ?? return false
+    if !ok || (std.sys.Fs.read(backup) ?? return false) != bytes { return false }
+    if (std.sys.Fs.lstat(s.path) ?? return false) != stamp { return false }
+    std.sys.Fs.write_atomic(s.path,encode_document(doc)) ?? return false
+    load(mut s).ok
+}
+
+priv fn offer_recovery(mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    let stamp = std.sys.Fs.lstat(s.path) ?? return false
+    if !(stamp.kind is .File) || stamp.len > 134217728 { return false }
+    let .Some(doc) = revision_recovery(s.path) else { return false }
+    let dialog = make(c"NSAlert")
+    set(dialog,c"setMessageText:",ns("Recover the latest readable version?"))
+    let id = read_string(get(make(c"NSUUID"),c"UUIDString"))
+    let backup = "${s.path}.unreadable-$id"
+    set(dialog,c"setInformativeText:",ns("Scratch could not load this file. Restore ${doc.blocks.len()} blocks from local history and keep the original at\n$backup"))
+    let _ = Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns("Restore and Keep Original"))
+    let _ = Mac.one(dialog,Mac.sel(c"addButtonWithTitle:"),ns("Cancel"))
+    if get(dialog,c"runModal") != 1000 { return false }
+    restore_failed_file(mut s,doc,stamp,backup)
+}
+
+priv fn move_library_state(mut d: Desk, mut s: Session, from: str, to: str) needs { Mac, std.sys.Fs } {
+    let old = revision_load_meta(d.base,from)
+    if old.present && old.ok && revision_kind(revision_buffer_dir(d.base,to)) == 0 {
+        let src = revision_buffer_dir(d.base,from)
+        let dst = revision_buffer_dir(d.base,to)
+        if try { std.sys.Fs.rename(src,dst)?; true } catch { std.sys.IoError { .. } => false } {
+            old.meta.name = to.clone()
+            if !revision_write_meta(d.base,to,old.meta) {
+                let _ = try { std.sys.Fs.rename(dst,src)?; true } catch { std.sys.IoError { .. } => false }
+                status(d,"Versions kept under the original name")
+            }
+        }
+    }
+    if d.name == from {
+        s.revision_name = to.clone()
+        let meta = revision_load_meta(d.base,to)
+        s.revision_enabled = meta.ok && meta.present && meta.meta.enabled
+    }
+    workspace_renamed(mut d,s,from,to)
+    proj_moved(mut d,from,to)
+    if d.workspace.loaded { workspace_persist(d) }
+    ag_buffer_moved(mut d,from,to)
+}

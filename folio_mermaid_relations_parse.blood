@@ -1,0 +1,649 @@
+namespace scratch
+
+// Parsers for Mermaid classDiagram and erDiagram. Both build one model of
+// boxes, some inside groups, joined by marked lines. The layout places them.
+
+const FMR_MAX_BOXES:u64 = 64
+const FMR_MAX_EDGES:u64 = 128
+const FMR_MAX_ROWS:u64 = 64
+const FMR_MAX_TEXT:u64 = 240
+const FMR_MAX_GROUPS:u64 = 32
+/// Line ends from here on are groups, counted from zero.
+const FMR_GROUPS:u64 = 1000000
+
+@derive(Copy, Eq)
+priv enum FmrMark { Bare, Triangle, Diamond, Hollow, Arrow, Lollipop, One, MaybeOne, Many, MaybeMany, Whole }
+@derive(Copy, Eq)
+priv enum FmrFlow { Down, Up, Right, Left }
+
+/// `lead` is a visibility sign or a column type, `tail` a classifier or keys.
+priv struct FmrRow { method:bool = false, lead:str = "", name:str = "", tail:str = "", note:str = "" }
+priv struct FmrBox {
+    id:str = ""
+    title:str = ""
+    generic:str = ""
+    kicker:str = ""
+    space:str = ""
+    memo:bool = false
+    rows:Vec<FmrRow> = []
+    group:Option<u64> = .None
+    classes:Vec<str> = []
+    wish:FmrLook = FmrLook {}
+    // A line's way through the frame around it: 1 where the flow enters, 2 where it leaves.
+    pin:u8 = 0
+}
+/// A subgraph or namespace. `implied` ones only come from a dotted name.
+priv struct FmrGroup {
+    title:str = ""
+    parent:Option<u64> = .None
+    flow:Option<FmrFlow> = .None
+    implied:bool = false
+    // Folded into its only child, which carries both names.
+    gone:bool = false
+    classes:Vec<str> = []
+    wish:FmrLook = FmrLook {}
+}
+priv struct FmrEdge {
+    a:u64 = 0
+    b:u64 = 0
+    start:FmrMark = .Bare
+    end:FmrMark = .Bare
+    dash:bool = false
+    label:str = ""
+    // Multiplicity words beside each end.
+    near:str = ""
+    far:str = ""
+}
+priv struct FmrModel {
+    er:bool = false
+    flow:FmrFlow = .Down
+    title:str = ""
+    error:str = ""
+    boxes:Vec<FmrBox> = []
+    edges:Vec<FmrEdge> = []
+    ids:Map<str,u64> = Map.new<str,u64>()
+    // Box whose braces are open, and the namespaces around it.
+    inside:Option<u64> = .None
+    spaces:Vec<str> = []
+    groups:Vec<FmrGroup> = []
+    group_ids:Map<str,u64> = Map.new<str,u64>()
+    open:Vec<u64> = []
+    // One group for each dotted namespace instead of nested ones.
+    whole:bool = false
+    defs:Map<str,FmrLook> = Map.new<str,FmrLook>()
+    // Name, class, look. Without a class the look applies directly.
+    wishes:Vec<(str,str,FmrLook)> = []
+}
+
+priv fn fmr_error(mut m:FmrModel,message:str) { if m.error.is_empty() { m.error=message.clone() } }
+
+/// Authored words, bounded, with quotes and escapes resolved.
+priv fn fmr_words(mut m:FmrModel,raw:str)->str {
+    let text=raw.replace("<br/>","\n").replace("<br />","\n").replace("<br>","\n").replace("\\n","\n").replace("#quot;","\"").trim()
+    if text.len()>FMR_MAX_TEXT { fmr_error(mut m,"Text is longer than $FMR_MAX_TEXT bytes. Shorten it."); return "" }
+    text
+}
+
+priv fn fmr_box(mut m:FmrModel,id:str)->u64 {
+    let here:Option<u64>=if m.open.is_empty() { .None } else { .Some(m.open[m.open.len()-1]) }
+    if m.ids.lookup(id) is .Some(at) {
+        // An entity belongs to the first subgraph that names it.
+        if m.er && m.boxes[at].group.is_none() { m.boxes[at].group=here }
+        return at
+    }
+    if m.boxes.len()>=FMR_MAX_BOXES {
+        fmr_error(mut m,"More than $FMR_MAX_BOXES boxes. Split the diagram.")
+        return 0
+    }
+    let at=m.boxes.len()
+    let space=if m.spaces.is_empty() { "" } else { std.text.join(m.spaces,".") }
+    m.boxes.push(FmrBox { id:id.clone(),title:id.clone(),space:space,group:here })
+    m.ids.insert(id.clone(),at)
+    at
+}
+/// The group called `id` inside the open one, made on first use.
+priv fn fmr_group(mut m:FmrModel,id:str,implied:bool)->u64 {
+    if m.group_ids.lookup(id) is .Some(at) { if !implied { m.groups[at].implied=false }; return at }
+    if m.groups.len()>=FMR_MAX_GROUPS { fmr_error(mut m,"More than $FMR_MAX_GROUPS groups. Split the diagram."); return 0 }
+    let at=m.groups.len()
+    let cut=0u64
+    if !m.er && !m.whole { for i in 0..id.len() { if id.byte(i)=='.' { cut=i+1 } } }
+    m.groups.push(FmrGroup { title:id[cut..].clone(),parent:if m.open.is_empty() { .None } else { .Some(m.open[m.open.len()-1]) },implied:implied })
+    m.group_ids.insert(id.clone(),at)
+    at
+}
+priv fn fmr_edge(mut m:FmrModel,move e:FmrEdge) {
+    if m.edges.len()>=FMR_MAX_EDGES { fmr_error(mut m,"More than $FMR_MAX_EDGES relationships. Split the diagram."); return }
+    m.edges.push(move e)
+}
+priv fn fmr_row(mut m:FmrModel,at:u64,move row:FmrRow) {
+    if m.boxes[at].rows.len()>=FMR_MAX_ROWS { fmr_error(mut m,"More than $FMR_MAX_ROWS rows in one box. Split it."); return }
+    m.boxes[at].rows.push(move row)
+}
+
+// ---- Tokens ----
+
+/// Letters, digits and `_`, with single dots or hyphens between them.
+priv fn fmr_name(s:str,mut at:u64)->str {
+    if at<s.len() && (s.byte(at)=='`' || s.byte(at)=='"') {
+        let quote=s.byte(at)
+        let i=at+1
+        while i<s.len() && s.byte(i)!=quote { i+=1 }
+        if i>=s.len() { return "" }
+        let name=s[at+1..i].clone()
+        at=i+1
+        return name.trim()
+    }
+    let from=at
+    while at<s.len() {
+        let b=s.byte(at)
+        let joins=(b=='-' || b=='.') && at>from && at+1<s.len() && mer_ident_char(s.byte(at+1))
+        if !mer_ident_char(b) && !joins { break }
+        at+=1
+    }
+    s[from..at].clone()
+}
+priv fn fmr_quoted(s:str,mut at:u64)->Option<str> {
+    if at>=s.len() || s.byte(at)!='"' { return .None }
+    let i=at+1
+    while i<s.len() && s.byte(i)!='"' { i+=1 }
+    if i>=s.len() { return .None }
+    let text=s[at+1..i].clone()
+    at=i+1
+    .Some(text)
+}
+/// `List~int~` as `List<int>`: a tilde opens before a name and closes elsewhere.
+priv fn fmr_generics(s:str)->str {
+    if !s.contains("~") { return s.clone() }
+    let out=""
+    let from=0u64
+    for i in 0..s.len() {
+        if s.byte(i)!='~' { continue }
+        out.push(s[from..i])
+        out.push(if i+1<s.len() && mer_ident_char(s.byte(i+1)) { "<" } else { ">" })
+        from=i+1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+priv fn fmr_generic(s:str,mut at:u64)->str {
+    if at>=s.len() || s.byte(at)!='~' { return "" }
+    let i=at+1
+    while i<s.len() {
+        if s.byte(i)=='~' && (i+1==s.len() || !mer_ident_char(s.byte(i+1)) && s.byte(i+1)!='~') {
+            let text=fmr_generics(s[at..i+1].clone())
+            at=i+1
+            return text
+        }
+        i+=1
+    }
+    ""
+}
+/// Collect `:::name` for a box.
+priv fn fmr_take_classes(mut m:FmrModel,box:u64,s:str,mut at:u64) {
+    for name in fmr_classes(s,mut at) { m.boxes[box].classes.push(name.clone()) }
+}
+/// Emphasis marks around words, dropped. `snake_case` and `2 * 3` stay.
+priv fn fmr_plain(raw:str)->str {
+    let out=raw.clone()
+    for mark in ["**","__","*","_"] {
+        let at=0u64
+        loop {
+            let a=out.find_from(mark,at) ?? break
+            let n=mark.len()
+            let opens=(a==0 || !mer_ident_char(out.byte(a-1))) && a+n<out.len() && out.byte(a+n)>32
+            if !opens { at=a+n; continue }
+            let b=out.find_from(mark,a+n) ?? break
+            let closes=b>a+n && out.byte(b-1)>32 && (b+n==out.len() || !mer_ident_char(out.byte(b+n)))
+            if !closes { at=b+n; continue }
+            out="${out[0..a]}${out[a+n..b]}${out[b+n..]}"
+            at=b-n
+        }
+    }
+    out
+}
+/// `[Text]` or `["Text"]` after a name.
+priv fn fmr_alias(mut m:FmrModel,s:str,mut at:u64)->str {
+    if at>=s.len() || s.byte(at)!='[' { return "" }
+    let i=at+1
+    let quoted=i<s.len() && s.byte(i)=='"'
+    let open=quoted
+    if quoted { i+=1 }
+    while i<s.len() && (open || s.byte(i)!=']') { if s.byte(i)=='"' { open=false }; i+=1 }
+    if i>=s.len() { fmr_error(mut m,"A label is missing its closing ]."); return "" }
+    let text=s[at+1..i].trim()
+    if quoted && text.len()>=2 { text=text[1..text.len()-1].clone() }
+    at=i+1
+    fmr_words(mut m,text)
+}
+/// A direction applies to the innermost open group.
+priv fn fmr_flow(mut m:FmrModel,text:str) {
+    let flow:FmrFlow=match text.trim() {
+        "TB" | "TD" => .Down, "BT" => .Up, "LR" => .Right, "RL" => .Left,
+        _ => { fmr_error(mut m,"Direction must be TB, BT, LR or RL."); return }
+    }
+    if m.open.is_empty() { m.flow=flow; return }
+    let at=m.open[m.open.len()-1]
+    m.groups[at].flow=.Some(flow)
+}
+
+// ---- Lines ----
+
+priv fn fmr_parse(source:str)->FmrModel {
+    let m=FmrModel {}
+    if source.len()>MER_MAX_SOURCE { m.error="Diagram source is over 128 KiB."; return m }
+    let header=false
+    // 1 front matter, 2 directive, 3 description
+    let skip=0u8
+    let number=0u64
+    for raw in source.lines() {
+        number+=1
+        let line=raw.trim()
+        if skip==1 {
+            if line=="---" { skip=0 } else if line.starts_with("title:") { m.title=fmr_title(line[6..line.len()]) }
+            else if line.starts_with("hierarchicalNamespaces:") { m.whole=line.ends_with("false") }
+            continue
+        }
+        if skip==2 { if line.contains("}%%") { skip=0 }; continue }
+        if skip==3 { if line.contains("}") { skip=0 }; continue }
+        if line=="---" && !header { skip=1; continue }
+        if line.starts_with("%%") { if line.starts_with("%%{") && !line.contains("}%%") { skip=2 }; continue }
+        while line.ends_with(";") { line=line[0..line.len()-1].trim() }
+        if line.is_empty() { continue }
+        if !header {
+            let kind=std.text.lower(line)
+            if kind=="erdiagram" { m.er=true } else if kind!="classdiagram" && kind!="classdiagram-v2" {
+                m.error="Line $number: Start with classDiagram or erDiagram on its own line."
+                return m
+            }
+            header=true
+            continue
+        }
+        if m.inside.is_none() && line.starts_with("accDescr") {
+            if line.contains("{") && !line.contains("}") { skip=3 }
+            continue
+        }
+        if m.inside.is_none() && line.starts_with("accTitle") {
+            let cut=line.find(":") ?? line.len()-1
+            if m.title.is_empty() { m.title=fmr_title(line[cut+1..line.len()]) }
+            continue
+        }
+        if m.er { fmr_er_line(mut m,line) } else { fmr_class_line(mut m,line) }
+        if !m.error.is_empty() { let why=m.error.clone(); m.error="Line $number: $why"; return m }
+    }
+    if skip!=0 { m.error="A header or description block is not closed." }
+    else if !header { m.error="Start with classDiagram or erDiagram." }
+    else if m.inside is .Some(at) { let name=m.boxes[at].title.clone(); m.error="$name is missing its closing }." }
+    else if !m.spaces.is_empty() { let name=m.spaces[m.spaces.len()-1].clone(); m.error="Namespace $name is missing its closing }." }
+    else if !m.open.is_empty() { let name=m.groups[m.open[m.open.len()-1]].title.clone(); m.error="Subgraph $name is missing its closing end." }
+    else if m.boxes.is_empty() && m.groups.is_empty() { m.error=if m.er { "Add an entity, such as CUSTOMER ||--o{ ORDER : places." } else { "Add a class, such as Animal <|-- Duck." } }
+    if m.error.is_empty() { fmr_resolve(mut m) }
+    m
+}
+priv fn fmr_within(m:FmrModel,at:Option<u64>,group:u64)->bool {
+    let g=at
+    while g is .Some(i) { if i==group { return true }; g=m.groups[i].parent }
+    false
+}
+/// Settle what could only be known at the end: which line ends name a group,
+/// where notes sit, which namespaces say nothing alone, and the styles.
+priv fn fmr_resolve(mut m:FmrModel) {
+    fmr_dress(mut m)
+    let to:Vec<u64>=[]
+    let kept:Vec<FmrBox>=[]
+    for b in m.boxes {
+        if m.group_ids.lookup(b.id) is .Some(g) {
+            if !b.memo && b.rows.is_empty() && b.title==b.id && b.kicker.is_empty() && !fmr_within(m,b.group,g) { to.push(FMR_GROUPS+g); continue }
+        }
+        to.push(kept.len())
+        kept.push(b.clone())
+    }
+    if kept.len()<m.boxes.len() {
+        m.boxes=kept
+        for e in mut m.edges { e.a=to[e.a]; e.b=to[e.b] }
+        m.ids=Map.new<str,u64>()
+        for i in 0..m.boxes.len() { m.ids.insert(m.boxes[i].id.clone(),i) }
+    }
+    for e in m.edges { if m.boxes.get_view(e.a) is .Some(n) { if n.memo { m.boxes[e.a].group=if e.b>=FMR_GROUPS { m.groups[e.b-FMR_GROUPS].parent } else { m.boxes[e.b].group } } } }
+    // A dotted name with one thing inside reads better as one frame.
+    for g in 0..m.groups.len() {
+        if !m.groups[g].implied { continue }
+        let only=0u64
+        let count=0u64
+        for k in 0..m.groups.len() { if m.groups[k].parent is .Some(p) { if p==g { only=k; count+=1 } } }
+        for b in m.boxes { if b.group is .Some(p) { if p==g { count+=2 } } }
+        for e in m.edges { if e.a==FMR_GROUPS+g || e.b==FMR_GROUPS+g { count+=2 } }
+        if count!=1 { continue }
+        m.groups[g].gone=true
+        m.groups[only].parent=m.groups[g].parent
+        m.groups[only].title="${m.groups[g].title}.${m.groups[only].title}"
+    }
+}
+priv fn fmr_title(raw:str)->str {
+    let text=raw.trim()
+    if text.len()>=2 && text.starts_with("\"") && text.ends_with("\"") { text=text[1..text.len()-1].clone() }
+    let end=text.floor_char_boundary(std.num.min(text.len(),FMR_MAX_TEXT))
+    text[0..end].clone()
+}
+
+// ---- Classes ----
+
+priv fn fmr_class_line(mut m:FmrModel,line:str) {
+    if line=="}" {
+        if m.inside.is_some() { m.inside=.None; return }
+        if m.spaces.is_empty() { fmr_error(mut m,"This } closes nothing."); return }
+        m.spaces.truncate(m.spaces.len()-1)
+        m.open.truncate(m.open.len()-1)
+        return
+    }
+    if m.inside is .Some(box) {
+        let body=line.clone()
+        let closes=body.ends_with("}") && !body.contains("{")
+        if closes { body=body[0..body.len()-1].trim() }
+        if !body.is_empty() { fmr_member(mut m,box,body) }
+        if closes { m.inside=.None }
+        return
+    }
+    let word=mer_first_word(line)
+    let at=mer_skip_ws(line,word.len())
+    match word {
+        "direction" => { fmr_flow(mut m,line[at..line.len()]); return }
+        "classDef" | "style" | "cssClass" => { fmr_style_line(mut m,word,line,at); return }
+        "click" | "link" | "callback" => { return }
+        "note" => { fmr_note(mut m,line,at); return }
+        "namespace" => {
+            let name=fmr_name(line,mut at)
+            at=mer_skip_ws(line,at)
+            let label=fmr_alias(mut m,line,mut at)
+            at=mer_skip_ws(line,at)
+            let look=fmr_classes(line,mut at)
+            if name.is_empty() || line[at..line.len()]!="{" { fmr_error(mut m,"Write a namespace as: namespace Name {"); return }
+            if m.spaces.len()>=8 { fmr_error(mut m,"Namespaces are nested too deeply."); return }
+            m.spaces.push(name)
+            fmr_space(mut m,label)
+            for c in look { let g=m.open[m.open.len()-1]; m.groups[g].classes.push(c.clone()) }
+            return
+        }
+        "class" => { fmr_class(mut m,line,at); return }
+        _ => {}
+    }
+    if line.starts_with("<<") {
+        let end=line.find(">>") ?? { fmr_error(mut m,"An annotation is missing its closing >>."); return }
+        let kind=fmr_words(mut m,line[2..end])
+        at=mer_skip_ws(line,end+2)
+        let name=fmr_name(line,mut at)
+        if name.is_empty() || at<line.len() { fmr_error(mut m,"Write an annotation as: <<interface>> Name"); return }
+        let box=fmr_box(mut m,name)
+        m.boxes[box].kicker=kind
+        return
+    }
+    at=0
+    let a=fmr_class_ref(mut m,line,mut at) ?? return
+    if at>=line.len() && line.contains(":::") { return }
+    if at>=line.len() { fmr_error(mut m,"Declare a class as: class ${m.boxes[a].id}"); return }
+    if line.byte(at)==':' {
+        let text=line[at+1..line.len()].trim()
+        if text.is_empty() { fmr_error(mut m,"Add a member after the colon."); return }
+        fmr_member(mut m,a,text)
+        return
+    }
+    let e=FmrEdge { a:a }
+    if line.byte(at)=='"' { e.near=fmr_end_words(mut m,line,mut at) }
+    if mer_at(line,at,"<|") { e.start=.Triangle; at+=2 }
+    else if mer_at(line,at,"()") { e.start=.Lollipop; at+=2 }
+    else if mer_at(line,at,"*") { e.start=.Diamond; at+=1 }
+    else if mer_at(line,at,"o") { e.start=.Hollow; at+=1 }
+    else if mer_at(line,at,"<") { e.start=.Arrow; at+=1 }
+    if mer_at(line,at,"..") { e.dash=true } else if !mer_at(line,at,"--") {
+        let near=mer_snippet(line,at)
+        fmr_error(mut m,"Expected a relationship such as <|--, *--, o--, --> or ..> at “$near”.")
+        return
+    }
+    at+=2
+    if mer_at(line,at,"|>") { e.end=.Triangle; at+=2 }
+    else if mer_at(line,at,"()") { e.end=.Lollipop; at+=2 }
+    else if mer_at(line,at,"*") { e.end=.Diamond; at+=1 }
+    else if mer_at(line,at,"o") && (at+1>=line.len() || !mer_ident_char(line.byte(at+1))) { e.end=.Hollow; at+=1 }
+    else if mer_at(line,at,">") { e.end=.Arrow; at+=1 }
+    at=mer_skip_ws(line,at)
+    if at<line.len() && line.byte(at)=='"' { e.far=fmr_end_words(mut m,line,mut at) }
+    e.b=fmr_class_ref(mut m,line,mut at) ?? return
+    if at<line.len() {
+        if line.byte(at)!=':' { let near=mer_snippet(line,at); fmr_error(mut m,"Unexpected text “$near”."); return }
+        e.label=fmr_words(mut m,line[at+1..line.len()])
+    }
+    fmr_edge(mut m,move e)
+}
+/// Open the groups of the namespace just pushed, one for each dotted part.
+priv fn fmr_space(mut m:FmrModel,label:str) {
+    let id=std.text.join(m.spaces,".")
+    let own=id.len()-m.spaces[m.spaces.len()-1].len()
+    let depth=m.open.len()
+    if !m.whole {
+        for i in own..id.len() { if id.byte(i)=='.' { let g=fmr_group(mut m,id[0..i].clone(),true); m.open.push(g) } }
+    }
+    let at=fmr_group(mut m,id,false)
+    if !m.error.is_empty() { return }
+    if !label.is_empty() { m.groups[at].title=label.clone() }
+    m.open.truncate(depth)
+    m.open.push(at)
+}
+/// A class name with its generic type, creating the class on first use.
+priv fn fmr_class_ref(mut m:FmrModel,line:str,mut at:u64)->Option<u64> {
+    let from=at
+    // Quotes here belong to multiplicities, so only backticks escape a name.
+    let name=if at<line.len() && line.byte(at)=='"' { "" } else { fmr_name(line,mut at) }
+    if name.is_empty() { let near=mer_snippet(line,from); fmr_error(mut m,"Expected a class name at “$near”."); return .None }
+    if name.len()>FMR_MAX_TEXT { fmr_error(mut m,"A class name is too long."); return .None }
+    let generic=fmr_generic(line,mut at)
+    let box=fmr_box(mut m,name)
+    if !m.error.is_empty() { return .None }
+    if !generic.is_empty() { m.boxes[box].generic=generic }
+    at=mer_skip_ws(line,at)
+    fmr_take_classes(mut m,box,line,mut at)
+    .Some(box)
+}
+priv fn fmr_end_words(mut m:FmrModel,line:str,mut at:u64)->str {
+    let text=fmr_quoted(line,mut at) ?? { fmr_error(mut m,"A quoted multiplicity is not closed."); return "" }
+    at=mer_skip_ws(line,at)
+    if text.len()>32 { fmr_error(mut m,"A multiplicity is longer than 32 bytes."); return "" }
+    text.trim().replace("\\n"," ")
+}
+priv fn fmr_class(mut m:FmrModel,line:str,from:u64) {
+    let at=from
+    let box=fmr_class_ref(mut m,line,mut at) ?? return
+    if !m.spaces.is_empty() { m.boxes[box].space=std.text.join(m.spaces,"."); m.boxes[box].group=.Some(m.open[m.open.len()-1]) }
+    let label=fmr_alias(mut m,line,mut at)
+    if !label.is_empty() { m.boxes[box].title=label }
+    at=mer_skip_ws(line,at)
+    fmr_take_classes(mut m,box,line,mut at)
+    if mer_at(line,at,"<<") {
+        let end=line.find(">>") ?? { fmr_error(mut m,"An annotation is missing its closing >>."); return }
+        m.boxes[box].kicker=fmr_words(mut m,line[at+2..end])
+        at=mer_skip_ws(line,end+2)
+    }
+    if at>=line.len() || !m.error.is_empty() { return }
+    if line.byte(at)!='{' { let near=mer_snippet(line,at); fmr_error(mut m,"Unexpected text “$near” after a class."); return }
+    let body=line[at+1..line.len()].trim()
+    let closed=body.ends_with("}")
+    if closed { body=body[0..body.len()-1].trim() }
+    if !body.is_empty() { fmr_member(mut m,box,body) }
+    if !closed { m.inside=.Some(box) }
+}
+priv fn fmr_member(mut m:FmrModel,box:u64,raw:str) {
+    let text=fmr_words(mut m,raw).replace("\n"," ")
+    if text.is_empty() { return }
+    if text.starts_with("<<") && text.ends_with(">>") && text.len()>4 { m.boxes[box].kicker=text[2..text.len()-2].trim(); return }
+    let row=FmrRow {}
+    let first=text.byte(0)
+    if first=='+' || first=='-' || first=='#' || first=='~' {
+        row.lead=if first=='-' { "−" } else { text[0..1].clone() }
+        text=text[1..text.len()].trim()
+    }
+    let sort:u8=0
+    if text.ends_with("*") || text.ends_with("$") { sort=text.byte(text.len()-1); text=text[0..text.len()-1].trim() }
+    let close=0u64
+    for i in 0..text.len() { if text.byte(i)==')' { close=i+1 } }
+    if close>0 && text.contains("(") {
+        row.method=true
+        let after=text[close..text.len()].trim()
+        if after.starts_with("*") || after.starts_with("$") { sort=after.byte(0); after=after[1..after.len()].trim() }
+        if after.starts_with(":") { after=after[1..after.len()].trim() }
+        let head=text[0..close].clone()
+        text=if after.is_empty() { head } else { "$head: $after" }
+    }
+    if text.is_empty() { fmr_error(mut m,"A member needs a name."); return }
+    row.tail=if sort=='*' { "abstract" } else if sort=='$' { "static" } else { "" }
+    row.name=fmr_generics(text)
+    fmr_row(mut m,box,move row)
+}
+priv fn fmr_note(mut m:FmrModel,line:str,from:u64) {
+    let at=from
+    let target:Option<u64>=.None
+    if mer_at(line,at,"for ") {
+        at=mer_skip_ws(line,at+4)
+        target=fmr_class_ref(mut m,line,mut at)
+        if target.is_none() { return }
+    }
+    let text=fmr_quoted(line,mut at) ?? { fmr_error(mut m,"Write a note as: note for Name \"Text\""); return }
+    if mer_skip_ws(line,at)<line.len() { fmr_error(mut m,"Unexpected text after a note."); return }
+    text=fmr_words(mut m,text)
+    if text.is_empty() { fmr_error(mut m,"A note needs text."); return }
+    // A space cannot appear in a bare name and newlines never reach one.
+    let id="\n${m.boxes.len()}"
+    let note=fmr_box(mut m,id)
+    if !m.error.is_empty() { return }
+    m.boxes[note].memo=true
+    m.boxes[note].title=text
+    if target is .Some(b) { fmr_edge(mut m,FmrEdge { a:note,b:b,dash:true }) }
+}
+
+// ---- Entities ----
+
+priv fn fmr_er_line(mut m:FmrModel,line:str) {
+    if m.inside is .Some(box) {
+        let body=line.clone()
+        let closes=body.ends_with("}")
+        if closes { body=body[0..body.len()-1].trim() }
+        if !body.is_empty() { fmr_attribute(mut m,box,body) }
+        if closes { m.inside=.None }
+        return
+    }
+    let word=mer_first_word(line)
+    match word {
+        "direction" => { fmr_flow(mut m,line[word.len()..line.len()]); return }
+        "classDef" | "style" | "class" => { fmr_style_line(mut m,word,line,mer_skip_ws(line,word.len())); return }
+        "subgraph" => { fmr_subgraph(mut m,line); return }
+        "end" => {
+            if m.open.is_empty() { fmr_error(mut m,"This end closes nothing."); return }
+            m.open.truncate(m.open.len()-1)
+            return
+        }
+        _ => {}
+    }
+    let at=0u64
+    let a=fmr_entity(mut m,line,mut at) ?? return
+    if at>=line.len() { return }
+    if line.byte(at)=='{' {
+        let body=line[at+1..line.len()].trim()
+        let closed=body.ends_with("}")
+        if closed { body=body[0..body.len()-1].trim() }
+        if !body.is_empty() { fmr_attribute(mut m,a,body) }
+        if !closed { m.inside=.Some(a) }
+        return
+    }
+    let e=FmrEdge { a:a }
+    e.start=fmr_count(line,mut at) ?? {
+        let near=mer_snippet(line,at)
+        fmr_error(mut m,"Expected a relationship such as ||--o{ at “$near”.")
+        return
+    }
+    at=mer_skip_ws(line,at)
+    if mer_at(line,at,"--") { at+=2 }
+    else if mer_at(line,at,"..") || mer_at(line,at,".-") || mer_at(line,at,"-.") { e.dash=true; at+=2 }
+    else if mer_at(line,at,"optionally to ") { e.dash=true; at+=14 }
+    else if mer_at(line,at,"to ") { at+=3 }
+    else { fmr_error(mut m,"Join the two ends with -- or .., such as ||--o{."); return }
+    at=mer_skip_ws(line,at)
+    e.end=fmr_count(line,mut at) ?? { fmr_error(mut m,"The right end must be ||, o|, |{ or o{."); return }
+    at=mer_skip_ws(line,at)
+    e.b=fmr_entity(mut m,line,mut at) ?? return
+    if at<line.len() {
+        if line.byte(at)!=':' { let near=mer_snippet(line,at); fmr_error(mut m,"Unexpected text “$near”. Put a label after a colon."); return }
+        let text=line[at+1..line.len()].trim()
+        if text.len()>=2 && text.starts_with("\"") && text.ends_with("\"") { text=text[1..text.len()-1].clone() }
+        e.label=fmr_words(mut m,text)
+    }
+    fmr_edge(mut m,move e)
+}
+/// `subgraph name`, `subgraph "Name"` or `subgraph id [Name]`.
+priv fn fmr_subgraph(mut m:FmrModel,line:str) {
+    let at=mer_skip_ws(line,8)
+    let rest=line[at..].trim()
+    if rest.is_empty() { fmr_error(mut m,"Write a subgraph as: subgraph Name"); return }
+    let id=fmr_name(line,mut at)
+    at=mer_skip_ws(line,at)
+    let title=fmr_alias(mut m,line,mut at)
+    if title.is_empty() { title=id.clone() }
+    at=mer_skip_ws(line,at)
+    let classes=fmr_classes(line,mut at)
+    // Bare words are the whole name.
+    if at<line.len() { id=rest.clone(); title=fmr_words(mut m,rest) }
+    if id.is_empty() { fmr_error(mut m,"Write a subgraph as: subgraph Name"); return }
+    if id.len()>FMR_MAX_TEXT || title.len()>FMR_MAX_TEXT { fmr_error(mut m,"A subgraph name is too long."); return }
+    if m.open.len()>=8 { fmr_error(mut m,"Subgraphs are nested too deeply."); return }
+    let g=fmr_group(mut m,id,false)
+    if !m.error.is_empty() { return }
+    if m.open.contains(g) { fmr_error(mut m,"Subgraph $id cannot hold itself."); return }
+    m.groups[g].title=fmr_plain(title)
+    for c in classes { m.groups[g].classes.push(c.clone()) }
+    m.open.push(g)
+}
+priv fn fmr_entity(mut m:FmrModel,line:str,mut at:u64)->Option<u64> {
+    let from=at
+    let name=fmr_name(line,mut at)
+    if name.is_empty() { let near=mer_snippet(line,from); fmr_error(mut m,"Expected an entity name at “$near”."); return .None }
+    if name.len()>FMR_MAX_TEXT { fmr_error(mut m,"An entity name is too long."); return .None }
+    let box=fmr_box(mut m,name)
+    let label=fmr_alias(mut m,line,mut at)
+    if !m.error.is_empty() { return .None }
+    if !label.is_empty() { m.boxes[box].title=fmr_plain(label) }
+    else if line.byte(from)=='"' && m.boxes[box].title==name { m.boxes[box].title=fmr_plain(name) }
+    at=mer_skip_ws(line,at)
+    fmr_take_classes(mut m,box,line,mut at)
+    .Some(box)
+}
+/// How many of an entity take part, as symbols or words.
+priv fn fmr_count(s:str,mut at:u64)->Option<FmrMark> {
+    let signs:Vec<(str,FmrMark)>=[("||",.One),("|o",.MaybeOne),("o|",.MaybeOne),("}|",.Many),("|{",.Many),("}o",.MaybeMany),("o{",.MaybeMany)]
+    for p in signs { if mer_at(s,at,p.0) { at+=2; return .Some(p.1) } }
+    let words:Vec<(str,FmrMark)>=[("one or zero",.MaybeOne),("zero or one",.MaybeOne),("one or more",.Many),("one or many",.Many),("many(1)",.Many),("1+",.Many),
+        ("zero or more",.MaybeMany),("zero or many",.MaybeMany),("many(0)",.MaybeMany),("0+",.MaybeMany),("only one",.One),("one",.One),("1",.One)]
+    for p in words {
+        let end=at+p.0.len()
+        if mer_at(s,at,p.0) && end<s.len() && !mer_ident_char(s.byte(end)) { at=end; return .Some(p.1) }
+    }
+    .None
+}
+priv fn fmr_attribute(mut m:FmrModel,box:u64,raw:str) {
+    let cut=raw.find("\"") ?? raw.len()
+    let row=FmrRow {}
+    if cut<raw.len() {
+        let at=cut
+        let note=fmr_quoted(raw,mut at) ?? { fmr_error(mut m,"A comment is missing its closing quote."); return }
+        if !raw[at..raw.len()].trim().is_empty() { fmr_error(mut m,"Unexpected text after a comment. Put one attribute on each line."); return }
+        row.note=fmr_words(mut m,note)
+    }
+    let parts=fg_words(raw[0..cut].clone())
+    if parts.len()<2 { fmr_error(mut m,"Write an attribute as: type name PK \"comment\""); return }
+    row.lead=fmr_generics(fmr_words(mut m,parts[0]))
+    row.name=fmr_words(mut m,parts[1])
+    let keys:Vec<str>=[]
+    for i in 2..parts.len() {
+        let key=parts[i].clone()
+        if key!="PK" && key!="FK" && key!="UK" { fmr_error(mut m,"“$key” is not a key. Use PK, FK or UK, one attribute on each line."); return }
+        if !keys.contains(key) { keys.push(key) }
+    }
+    row.tail=std.text.join(keys," ")
+    fmr_row(mut m,box,move row)
+}

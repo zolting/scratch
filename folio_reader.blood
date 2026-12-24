@@ -1,0 +1,303 @@
+namespace scratch
+
+priv struct FolioHit { start:u64,length:u64,action:u64 }
+
+// Index by projection row once. TextKit can coalesce multiple Markdown rows.
+priv fn folio_row_actions(actions:Vec<FolioAction>)->Vec<Vec<u64>> {
+    let rows:Vec<Vec<u64>> = []
+    for i in 0..actions.len() {
+        let row=actions[i].row
+        if row==0 || row>PG_MD_MAX_LINES { continue }
+        while rows.len()<=row { rows.push([]) }
+        rows[row].push(i)
+    }
+    rows
+}
+
+priv fn folio_mark_actions(out:u64,start:u64,part:PgMdBlock,actions:Vec<FolioAction>,rows:Vec<Vec<u64>>,night:bool,mut hits:Vec<FolioHit>) needs { Mac } {
+    let end=get(out,c"length")
+    if end<=start+1 || part.row>=rows.len() { return }
+    let rendered=""
+    let cursor=0u64
+    // Install broad source links first so they never mask a specific control.
+    for broad in [true,false] {
+        let line_at=0u64
+        let line_pos=start
+        for row in part.row..std.num.min(rows.len(),part.last_row+1) {
+        let quote=broad && part.kind==3 && part.last_row>part.row
+        let quote_start=line_pos
+        if quote {
+            if rendered.is_empty() { rendered=md_substr(get(out,c"string"),start,end-start-1) }
+            let next=rendered.find_from("\n",line_at) ?? rendered.len()
+            line_pos+=utf16_width(rendered[line_at..next])+1
+            line_at=std.num.min(rendered.len(),next+1)
+        }
+        for i in rows[row] {
+            if actions[i].label.is_empty()!=broad { continue }
+            if rendered.is_empty() { rendered=md_substr(get(out,c"string"),start,end-start-1) }
+            let action=actions[i]
+            if action.kind=="check" { continue }
+            let pos=start
+            let count=end-start-1
+            if rendered=="\u{FFFC}" && (action.kind=="plan" || action.kind=="replace" || action.kind=="input" || action.kind=="field" || action.kind=="jump") {
+                hits.push(FolioHit {start,length:0,action:i})
+                continue
+            }
+            if !action.label.is_empty() {
+                let index=rendered.find_from(action.label,cursor) ?? rendered.find(action.label) ?? continue
+                pos+=utf16_width(rendered[0..index])
+                count=utf16_width(action.label)
+                cursor=index+action.label.len()
+            } else if part.kind==6 { count=utf16_width(part.marker) }
+            else if quote { pos=quote_start; count=line_pos-quote_start-1 }
+            if count==0 || pos+count>end { continue }
+            hits.push(FolioHit {start:pos,length:count,action:i})
+            pg_attrs_attr(out,"ScratchFolio",pg_md_number(i+1),pos,count)
+            if !broad || action.kind=="replace" { pg_attrs_attr(out,"NSColor",accent(night),pos,count) }
+            let scrub=action.kind=="trace" && !action.before.is_empty()
+            if scrub {
+                pg_attrs_attr(out,"NSUnderline",pg_md_number(257),pos,count)
+                pg_attrs_attr(out,"NSCursor",get(Mac.cls(c"NSCursor"),c"resizeLeftRightCursor"),pos,count)
+            }
+            let tip=if scrub { "Drag to adjust · Double-click for source · Option-click to inspect" }
+                else if action.kind=="trace" { "Option-click to inspect" }
+                else if action.kind=="plan" { "Apply together · Option-click to preview" }
+                else if action.kind=="reveal" { "Reveal answer" }
+                else if action.kind=="replace" { "Change value · Option-click to preview" }
+                else if action.detail.is_empty() || action.detail.len()>72 || action.detail.contains("\n") { "Show source" } else { action.detail.clone() }
+            pg_attrs_attr(out,"NSToolTip",ns(tip),pos,count)
+        }
+        }
+    }
+}
+
+// Replace only the verified span, preserving original line endings.
+priv fn folio_line_span(text:str,row:u64)->Option<(u64,u64)> {
+    if row==0 || row>text.len()+1 { return .None }
+    let lo=0u64
+    for _ in 1..row {
+        let at=text.find_from("\n",lo) ?? return .None
+        lo=at+1
+    }
+    let hi=text.find_from("\n",lo) ?? text.len()
+    if hi>lo && text.byte(hi-1)==13 { hi-=1 }
+    .Some((lo,hi))
+}
+
+priv fn folio_replacement(doc:Document,a:FolioAction)->Option<str> {
+    if a.kind=="plan" { return folio_batch_text(doc,a) }
+    if a.block>=doc.blocks.len() || a.kind!="replace" { return .None }
+    let b=doc.blocks[a.block]
+    if b.lang=="Image" || a.before==a.after { return .None }
+    let .Some((lo,hi))=folio_line_span(b.text,a.line) else { return .None }
+    if b.text[lo..hi]!=a.before || image_slots(a.before)!=image_slots(a.after) { return .None }
+    let next=b.text[0..lo].clone()
+    next.push(a.after)
+    next.push(b.text[hi..b.text.len()])
+    .Some(move next)
+}
+
+priv fn folio_commit(mut d:Desk,mut s:Session,a:FolioAction)->bool needs { Mac } {
+    let .Some(next)=folio_replacement(s.doc,a) else { return false }
+    folio_commit_text(mut d,mut s,a.block,move next)
+}
+
+priv fn folio_commit_text(mut d:Desk,mut s:Session,index:u64,move next:str)->bool needs { Mac } {
+    if index>=d.panes.len() || index>=s.doc.blocks.len() { return false }
+    let target=d.panes[index].editor
+    if target!=0 && flag(target,c"hasMarkedText") { return false }
+    if !record_replacements(mut s.history,mut s.doc,[BlockChange {index:index,text:move next,count:1}]) { return false }
+    s.dirty=true
+    let active=d.active
+    refresh_edits(mut d,s.doc,s.history.undo,active,0,false)
+    refresh_reference(d,s.doc)
+    status(d,"Unsaved changes")
+    true
+}
+
+priv fn folio_jump(mut d:Desk,mut s:Session,a:FolioAction) needs { Mac } {
+    if a.block>=s.doc.blocks.len() { return }
+    if s.doc.blocks[a.block].preview ?? false { let _=reader_set(mut d,mut s,a.block,false) }
+    let text=s.doc.blocks[a.block].text
+    let (lo,hi)=folio_line_span(text,a.line) ?? (0u64,0u64)
+    let start=utf16_width(text[0..lo])
+    let length=utf16_width(text[lo..hi])
+    search_reveal_hit(mut d,s,a.block,start,length)
+    focus(mut d,a.block,start,length)
+}
+
+priv fn folio_refresh(mut d:Desk,doc:Document,changed:Option<u64>) needs { Mac } {
+    if d.panes.len()!=doc.blocks.len() { return }
+    let resized=false
+    for i in d.live {
+        if d.panes[i].reader==0 || doc.blocks[i].lang!="Folio" { continue }
+        if changed is .Some(j) {
+            if j==i { continue }
+            let .Some(name)=doc.blocks[j].alias else { continue }
+            if d.panes[i].folio_sources is .Some(names) && !names.contains(name) { continue }
+        }
+        reader_render(mut d.panes[i],doc,i,d.night,d.base)
+        let h=pane_height(d.panes[i])
+        if h!=d.panes[i].height { d.panes[i].height=h; resized=true }
+    }
+    if resized { let y=scroll_offset(d); reflow_live(mut d,y); d.last_y= -1.0 }
+}
+
+priv fn folio_hit(mut d:Desk,mut s:Session,i:u64,at:u64,simulate:bool)->bool needs { Mac } {
+    let v=d.panes[i].reader
+    if v==0 || at>=get(get(v,c"string"),c"length") { return false }
+    let attr=Mac.three(get(v,c"textStorage"),Mac.sel(c"attribute:atIndex:effectiveRange:"),ns("ScratchFolio"),at,0)
+    if attr==0 { return false }
+    let n=get(attr,c"unsignedIntegerValue")
+    if n==0 || n>d.panes[i].folio_actions.len() { return false }
+    let a=d.panes[i].folio_actions[n-1].clone()
+    sync_edit(mut d,mut s)
+    d.active=i
+    folio_perform(mut d,mut s,a,simulate)
+    true
+}
+
+priv fn folio_answer(a:FolioAction,answer:str)->Option<FolioAction> {
+    if ag_folio_slot(a.before).is_none() { return .None }
+    folio_component_answer(a,answer)
+}
+
+priv fn folio_perform(mut d:Desk,mut s:Session,action:FolioAction,simulate:bool) needs { Mac } {
+    let a=action.clone()
+    // Following a note can leave this buffer, so proj_wiki_key owns it.
+    if a.kind=="wiki" { return }
+    if a.kind=="plan" { folio_apply_plan(mut d,mut s,a,simulate); return }
+    if a.kind=="timeline" { folio_play(mut d,mut s,a); return }
+    if a.kind=="reveal" { alert("Answer",a.detail); return }
+    if a.kind=="trace" && simulate {
+        alert(a.label,folio_inspect_value(s.doc,a))
+        return
+    }
+    if a.kind=="jump" && a.block<s.doc.blocks.len() && brief_copy(s.doc.blocks[a.block]) {
+        d.projects.source=.Some(a.block)
+        return
+    }
+    if a.kind=="jump" || a.kind=="trace" || a.kind=="check" {
+        folio_jump(mut d,mut s,a)
+        if !a.detail.is_empty() { status(d,a.detail) }
+        return
+    }
+    if a.kind=="field" {
+        let def=fp_def(a.before,a.line)
+        let value=fp_unquote(def.expr)
+        let hint=if def.kind==4 { "Enter a whole number from ${def.low} to ${def.high}" } else { "Enter a value" }
+        let .Some(answer)=library_prompt(LibraryPromptSpec {title:a.detail.clone(),informative:hint.clone(),placeholder:hint.clone(),initial:value,button:"Set Value"}) else { return }
+        let .Some(edit)=folio_component_answer(a,answer) else { status(d,"Value doesn’t match the source · $hint"); return }
+        a=edit
+    }
+    if a.kind=="input" {
+        let .Some(answer)=library_prompt(LibraryPromptSpec { title:"Fill in a value",informative:a.detail.clone(),placeholder:"Enter a number or text",initial:"",button:"Set Value" }) else { return }
+        if answer.is_empty() { return }
+        a=folio_answer(a,answer) ?? return
+    }
+    if a.before==a.after { return }
+    if simulate {
+        let .Some(next)=folio_replacement(s.doc,a) else { status(d,"Source changed"); return }
+        let trial=s.doc.clone()
+        trial.blocks[a.block].text=move next
+        let summary=folio_impact(s.doc,trial)
+        if !library_confirm("Try change","${a.before}\n→ ${a.after}\n\n$summary","Apply") { return }
+    }
+    if !folio_commit(mut d,mut s,a) {
+        folio_refresh(mut d,s.doc,.None)
+        status(d,"Source changed or unavailable · review the original")
+    }
+}
+
+priv fn folio_tab(mut p:Pane,reverse:bool)->bool needs { Mac } {
+    let ranges=p.folio_ranges
+    if ranges.is_empty() { return false }
+    let sel=selected(p.reader)
+    let next=if reverse { ranges.len()-1 } else { 0u64 }
+    for k in 0..ranges.len() {
+        let i=if reverse { ranges.len()-1-k } else { k }
+        let r=ranges[i]
+        if (reverse && r.start<sel.start) || (!reverse && r.start>=sel.start+sel.length) { next=i; break }
+    }
+    if p.folio_key<ranges.len() && ranges[p.folio_key].start==sel.start && ranges[p.folio_key].length==sel.length {
+        next=if reverse { (p.folio_key+ranges.len()-1)%ranges.len() } else { (p.folio_key+1)%ranges.len() }
+    }
+    p.folio_key=next
+    folio_select_focus(p)
+    true
+}
+
+priv fn folio_local_action(mut d:Desk,mut s:Session,tag:u64) needs { Mac } {
+    let i=d.active
+    if tag==1805 {
+        if s.doc.blocks[i].lang!="Folio" { status(d,"Select a Folio block"); return }
+        let ok=if folio_frozen(s.doc,i,d.base,false) is .Some(snapshot) { pg_clipboard_copy(snapshot) } else { false }
+        status(d,if ok { "Copied Folio snapshot" } else { "Could not copy" })
+        return
+    }
+    if s.doc.blocks[i].lang=="Image" || d.panes[i].reader!=0 {
+        status(d,"Select a line in the source to try a change")
+        return
+    }
+    let e=d.panes[i].editor
+    if flag(e,c"hasMarkedText") { return }
+    let start=selected(e).start
+    let prefix=md_substr(get(e,c"string"),0,start)
+    let row=prefix.split("\n").len()
+    let text=s.doc.blocks[i].text
+    let .Some((lo,hi))=folio_line_span(text,row) else { return }
+    let initial=text[lo..hi].clone()
+    let .Some(next)=library_prompt(LibraryPromptSpec {title:"Try a line change",informative:"Review the effect on Folio pages before saving.",initial:initial.clone(),preserve:true,placeholder:"Replacement line",button:"Preview"}) else { return }
+    folio_perform(mut d,mut s,FolioAction {row,block:i,line:row,kind:"replace",before:move initial,after:move next},true)
+}
+
+// Preserve physical line numbers so source jumps and figures survive a
+// narrow column. The clipboard and agent projections retain the pipe table.
+priv fn folio_reading_text(source:str)->str {
+    if !source.contains("|") { return source.clone() }
+    let lines=source.split("\n")
+    let fence=MdFence {}
+    let i=0u64
+    let budget=FOLIO_MAX_BYTES
+    while i+1<lines.len() {
+        if md_fence_line(lines[i],mut fence) || fence.ch!=0 || !lines[i].starts_with("|") || !fe_pipe_rule(lines[i+1]) { i+=1; continue }
+        let cols=fe_pipe_cells(lines[i])
+        if cols.is_empty() || cols.len()>32 || lines[i].len()>1024 { i+=1; continue }
+        let end=i+2
+        while end<lines.len() && lines[end].starts_with("|") {
+            if fe_pipe_cells(lines[end]).len()!=cols.len() { break }
+            end+=1
+        }
+        let cost=(end-i)*(lines[i].len()+cols.len()*8)
+        if end==i+2 || cost>budget { i+=1; continue }
+        budget-=cost
+        lines[i]=""
+        lines[i+1]=""
+        for j in i+2..end {
+            let cells=fe_pipe_cells(lines[j])
+            let first=if cells[0].is_empty() {"—"} else if cells[0].contains("\\") || cells[0].contains("[[") {cells[0].clone()} else {fv_strong(cells[0])}
+            let row="- $first"
+            for k in 1..cells.len() {
+                if !cells[k].is_empty() { row.push(" · ${cols[k]} ${cells[k]}") }
+            }
+            lines[j]=move row
+        }
+        i=end
+    }
+    std.text.join(lines,"\n")
+}
+
+// This example is self-contained and uses the same compiler as a pasted page.
+const FOLIO_STARTER:str = "# Edition 01\n\n::data\n::let copies = 80 from 20..200\n::let foil = true\n::let cost = 95 + copies * if(foil, 4.5, 3)\n::end\n\n::ui gap=16\ncard pad=20 gap=16\n  title | Print a small run\n  slider bind=copies | {{copies}} copies\n  toggle bind=foil | Foil cover\n  divider\n  grid columns=2 min=120\n    stack gap=4\n      caption | Print bill\n      metric | {{cost | usd}}\n    stack gap=4\n      caption | Break even\n      metric color=positive | {{ceil(cost / 12)}} sales\n  row gap=8\n    for n in 1..3\n      button set=copies value=n*50 | {{n * 50}} copies\n::end\n\nAt $$12 per copy, selling the whole run leaves **{{copies * 12 - cost | usd}}**.\n"
+
+priv fn folio_insert(mut d:Desk,mut s:Session) needs { Mac } {
+    let index=d.active+1
+    let block=Block {lang:"Folio",text:FOLIO_STARTER,preview:.Some(true),automatic:.Some(false),created:.Some(creation_time()),uid:.Some("b_${ag_uuid()}")}
+    if !revision_insert_block(mut s,block,index) { status(d,"Could not insert example"); return }
+    if s.doc.tiles.is_some() { ag_ensure(mut s.doc) }
+    d.outline.first=std.u64.MAX
+    patch_rows(mut d,s.doc,"below",index-1,index,0)
+    folio_refresh(mut d,s.doc,.None)
+    position(d)
+    status(d,"Edit the example with ⇧⌘M")
+}

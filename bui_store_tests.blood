@@ -1,0 +1,586 @@
+namespace scratch
+
+const BST:str = "lib/pad.json"
+
+priv fn bst_doc(id:str,texts:Vec<str>)->Document {
+    let doc=Document {blocks:[]}
+    if !id.is_empty() { doc.uid=.Some("d_$id") }
+    for i in 0..texts.len() {
+        let block=Block {lang:"Text",text:texts[i].clone()}
+        if !id.is_empty() { block.uid=.Some("b_${id}_$i") }
+        doc.blocks.push(move block)
+    }
+    doc
+}
+/// Write a note the way another program would.
+priv fn bst_put(name:str,doc:Document) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(buffer_path(BST,name),encode_document(doc))?
+}
+priv fn bst_text(name:str)->str needs { std.sys.Fs } {
+    let doc:Document=std.json.decode(std.sys.Fs.read_text(buffer_path(BST,name)) ?? "") ?? return "?"
+    std.text.join([b.text.clone() for b in doc.blocks],"|")
+}
+priv fn bst_library() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("lib")?
+    bst_put("Scratchpad",bst_doc("pad",["pad"]))?
+    for name in ["Alpha","Beta","Work/Brief","Work/Tasks"] {
+        let error=create_buffer(BST,name,bst_doc(leaf_name(name),["$name one","$name two"])); assert error==""
+    }
+}
+priv fn bst_open()->Bui needs { std.sys.Fs,Mac } {
+    let b=Bui {base:BST}
+    let ok=bui_store_start(mut b)
+    assert ok
+    b
+}
+priv fn bst_edit(mut b:Bui,i:u64,text:str) {
+    let old=b.s.doc.blocks[i].text.clone()
+    b.s.doc.blocks[i].text=text.clone()
+    record_edit(mut b.s.history,i,old,text)
+    b.s.dirty=true
+}
+priv fn bst_do(mut b:Bui,op:str,text:str) needs { Mac,std.sys.Fs } { bui_store_on(mut b,BMsg {op:op.clone(),text:text.clone()}) }
+priv fn bst_book(active:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let book=ProjectBook {active:active.clone(),items:[
+        Project {id:"p_work",folder:"Work",refs:[ProjectRef {note:"Work/Tasks",uid:"d_Tasks"}]},
+        Project {id:"p_old",folder:"Old",archived:true},
+    ]}
+    std.sys.Fs.write_atomic("$BST.projects",std.json.encode(book))?
+}
+
+test "blood store: a new library opens blank and start writes nothing" {
+    provide { Mac,std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("lib")?
+        let b=bst_open()
+        assert b.name=="Scratchpad" && b.tabs==["Scratchpad"] && b.names==["Scratchpad"] && b.generation==1
+        assert std.sys.Fs.list("lib")?.is_empty()
+        assert bui_store_save(mut b)
+        assert std.sys.Fs.list("lib")?.is_empty()
+        bst_edit(mut b,0,"hello")
+        assert bui_store_save(mut b) && bst_text("Scratchpad")=="hello"
+    }
+}
+
+test "blood store: an unreadable Scratchpad is never written over" {
+    provide { Mac,std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("lib")?
+        std.sys.write_text(BST,"{ broken")?
+        let b=Bui {base:BST}
+        assert !bui_store_start(mut b) && !b.error.is_empty()
+        bst_edit(mut b,0,"typed")
+        assert !bui_store_save(mut b)
+        for op in ["open","save","new-note","refresh","prefs"] { bst_do(mut b,op,"Alpha") }
+        bui_store_stop(mut b)
+        assert std.sys.Fs.read_text(BST)?=="{ broken"
+        assert std.sys.Fs.list("lib")?.len()==1
+        assert !bui_store_start(mut Bui {})
+    }
+}
+
+test "blood store: switching saves, and tabs come back with place and undo" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        let b=bst_open()
+        b.panel="goto"
+        let was=b.generation
+        bst_do(mut b,"open","Alpha")
+        assert b.name=="Alpha" && b.panel.is_empty() && b.generation==was+1 && b.tabs==["Scratchpad","Alpha"]
+        bst_edit(mut b,1,"changed")
+        b.active=1
+        b.store.cursor=4
+        bst_do(mut b,"open","Scratchpad")
+        assert bst_text("Alpha")=="Alpha one|changed" && b.active==0
+        bst_do(mut b,"open","Alpha")
+        assert b.active==1 && b.store.cursor==4 && b.s.history.undo.len()==1
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks[1].text=="Alpha two"
+        b.s.dirty=true
+        // Closing keeps the place and undo of that exact file only.
+        bst_do(mut b,"close-tab","Alpha")
+        assert b.name=="Scratchpad" && b.tabs==["Scratchpad"] && bst_text("Alpha")=="Alpha one|Alpha two"
+        bst_do(mut b,"open","Alpha")
+        assert b.s.history.redo.len()==1 && b.active==1
+        bst_do(mut b,"open","Beta")
+        bst_put("Alpha",bst_doc("Alpha",["Alpha one","Alpha two","more"]))?
+        bst_do(mut b,"open","Alpha")
+        assert b.s.history.redo.is_empty() && b.s.doc.blocks.len()==3 && b.active==1
+        // Search opens a block by ID.
+        bui_store_on(mut b,BMsg {op:"open",text:"Beta",value:"b_Beta_1"})
+        assert b.name=="Beta" && b.active==1 && b.notice.is_empty()
+        let at=b.generation
+        bui_store_on(mut b,BMsg {op:"open",text:"Beta",value:"b_Beta_0"})
+        assert b.active==0 && b.generation==at+1
+        bui_store_on(mut b,BMsg {op:"open",text:"Beta",value:"b_gone"})
+        assert !b.error.is_empty() && b.active==0
+        // And it all survives a restart.
+        b.active=1
+        b.sidebar=false
+        bui_store_stop(mut b)
+        let next=bst_open()
+        assert next.name=="Beta" && next.active==1 && next.tabs==["Scratchpad","Alpha","Beta"] && !next.sidebar
+    }
+}
+
+test "blood store: bad, missing and damaged notes leave the screen alone" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        std.sys.write_text(buffer_path(BST,"Beta"),"nonsense")?
+        let b=bst_open()
+        let was=b.generation
+        b.panel="goto"
+        for name in ["","Nope","../pad","/etc/passwd","Work/../Alpha","scratchpad","Beta"] {
+            bst_do(mut b,"open",name)
+            assert !b.error.is_empty() && b.name=="Scratchpad" && b.tabs==["Scratchpad"] && b.generation==was && b.panel=="goto"
+        }
+        assert std.sys.Fs.read_text(buffer_path(BST,"Beta"))?=="nonsense"
+    }
+}
+
+test "blood store: a conflict keeps both versions and refuses to leave" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        bst_edit(mut b,0,"mine")
+        bst_put("Alpha",bst_doc("Alpha",["theirs","Alpha two"]))?
+        assert !bui_store_save(mut b) && b.store.conflict && b.s.dirty
+        // Dismissed once, it doesn't return with each autosave.
+        b.error=""
+        assert !bui_store_save(mut b) && b.error.is_empty()
+        for op in ["open","close-tab","rename-note","new-note","refresh"] {
+            bst_do(mut b,op,if op=="close-tab" { "Alpha" } else if op=="open" { "Beta" } else { "Fresh" })
+            assert b.name=="Alpha" && b.tabs==["Scratchpad","Alpha"] && b.s.doc.blocks[0].text=="mine"
+        }
+        assert !b.names.contains("Fresh")
+        b.error=""
+        b.closing=true
+        assert !bui_store_save(mut b) && !b.error.is_empty()
+        b.closing=false
+        bst_do(mut b,"save","merge")
+        assert b.s.dirty && bst_text("Alpha")=="theirs|Alpha two"
+        bst_do(mut b,"save","copy")
+        assert b.name=="Alpha recovered" && !b.s.dirty && !b.store.conflict && b.error.is_empty()
+        assert b.tabs==["Scratchpad","Alpha","Alpha recovered"]
+        assert bst_text("Alpha")=="theirs|Alpha two" && bst_text("Alpha recovered")=="mine|Alpha two"
+        assert b.s.doc.uid.is_none() && b.s.history.undo.len()==1
+        bst_edit(mut b,0,"mine again")
+        assert bui_store_save(mut b) && bst_text("Alpha recovered")=="mine again|Alpha two"
+    }
+}
+
+test "blood store: separate blocks merge" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        bst_edit(mut b,0,"mine")
+        bst_put("Alpha",bst_doc("Alpha",["Alpha one","theirs"]))?
+        bst_do(mut b,"save","")
+        assert b.store.conflict
+        let was=b.generation
+        bst_do(mut b,"save","merge")
+        assert bst_text("Alpha")=="mine|theirs" && !b.s.dirty && !b.store.conflict && b.generation==was+1 && b.error.is_empty()
+    }
+}
+
+test "blood store: refresh follows outside edits and never takes a swap for the original" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        let was=b.generation
+        bst_do(mut b,"refresh","")
+        assert b.generation==was && b.notice.is_empty()
+        b.active=1
+        bst_put("Alpha",bst_doc("Alpha",["Alpha one","outside"]))?
+        let error=create_buffer(BST,"Gamma",blank()); assert error==""
+        bst_do(mut b,"refresh","")
+        assert b.s.doc.blocks[1].text=="outside" && b.active==1 && b.generation==was+1 && b.names.contains("Gamma")
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks[1].text=="Alpha two"
+        let _=undo_change(mut b.s.history,mut b.s.doc,true)
+        bst_put("Alpha",bst_doc("other",["different"]))?
+        bst_do(mut b,"refresh","")
+        assert b.s.doc.blocks[0].text=="different" && b.s.history.undo.is_empty() && b.notice.contains("different note")
+        // A background tab gets the same check.
+        bst_do(mut b,"open","Beta")
+        bst_edit(mut b,0,"edit")
+        bst_do(mut b,"open","Scratchpad")
+        bst_put("Beta",bst_doc("swap",["swapped"]))?
+        bst_do(mut b,"open","Beta")
+        assert b.s.history.undo.is_empty() && b.notice.contains("different note")
+        std.sys.Fs.remove(buffer_path(BST,"Beta"))?
+        bst_do(mut b,"refresh","")
+        assert b.s.doc.blocks[0].text=="swapped" && !b.error.is_empty()
+        b.error=""
+        bst_do(mut b,"refresh","")
+        assert b.error.is_empty()
+    }
+}
+
+test "blood store: closing tabs" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        let b=bst_open()
+        bst_do(mut b,"close-tab","Scratchpad")
+        assert b.tabs==["Scratchpad"]
+        bst_do(mut b,"open","Alpha")
+        bst_do(mut b,"open","Beta")
+        bst_do(mut b,"close-tab","Scratchpad")
+        assert b.name=="Beta" && b.tabs==["Alpha","Beta"]
+        // A neighbor that can't open doesn't trap the user in this tab.
+        std.sys.write_text(buffer_path(BST,"Alpha"),"broken")?
+        bst_do(mut b,"close-tab","Beta")
+        assert b.name=="Scratchpad" && b.tabs==["Alpha","Scratchpad"] && b.error.is_empty()
+        bst_do(mut b,"close-tab","Alpha")
+        assert b.tabs==["Scratchpad"]
+    }
+}
+
+test "blood store: new notes never replace one and stay in the open project" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        bst_book("p_work")?
+        let b=bst_open()
+        assert b.book.active=="p_work"
+        b.panel="new"
+        bst_do(mut b,"new-note"," Ideas ")
+        assert b.name=="Work/Ideas" && b.panel.is_empty() && b.names.contains("Work/Ideas") && b.book.active=="p_work"
+        b.panel="new"
+        for name in ["","tasks","work/New","../x","Work/.","Old/Note"] {
+            bst_do(mut b,"new-note",name)
+            assert !b.error.is_empty() && b.name=="Work/Ideas" && b.panel=="new"
+        }
+        assert bst_text("Work/Tasks")=="Work/Tasks one|Work/Tasks two"
+        bst_do(mut b,"new-note","Loose/Note")
+        assert b.name=="Loose/Note" && b.book.active.is_empty()
+    }
+}
+
+test "blood store: rename moves everything kept under the name" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        bst_book("p_work")?
+        let meta=RevisionMeta {name:"Work/Tasks",enabled:true}
+        assert revision_write_meta(BST,"Work/Tasks",meta)
+        let ws=WorkspaceState {pinned:["Work/Tasks"],layouts:[NamedLayout {name:"w",active:"Work/Tasks",buffers:[WorkspaceBuffer {name:"Work/Tasks",id:"d_Tasks"}]}]}
+        std.sys.Fs.write_atomic("$BST.workspace",std.json.encode(ws))?
+        std.sys.Fs.write_atomic("$BST.tree",std.json.encode(TreeState {favorites:["Work/Tasks","Alpha"],width:.Some(300.0)}))?
+        let b=bst_open()
+        bst_do(mut b,"open","Work/Tasks")
+        bst_edit(mut b,0,"edited")
+        bst_do(mut b,"rename-note","Work/Brief")
+        assert !b.error.is_empty() && b.name=="Work/Tasks" && bst_text("Work/Brief")=="Work/Brief one|Work/Brief two"
+        bst_do(mut b,"rename-note","Work/Plan")
+        assert b.error.is_empty() && b.notice.is_empty()
+        assert b.name=="Work/Plan" && b.s.path==buffer_path(BST,"Work/Plan") && !b.names.contains("Work/Tasks") && b.tabs.contains("Work/Plan") && !b.tabs.contains("Work/Tasks")
+        assert bst_text("Work/Plan")=="edited|Work/Tasks two" && b.s.history.undo.len()==1 && !disk_changed(b.s)
+        assert revision_load_meta(BST,"Work/Plan").present && !revision_load_meta(BST,"Work/Tasks").present
+        assert b.book.items[0].refs[0].note=="Work/Plan" && b.book.items[0].epoch==1 && b.book.items[0].layout.active=="Work/Plan"
+        let moved:WorkspaceState=std.json.decode(std.sys.Fs.read_text("$BST.workspace")?)?
+        assert moved.pinned==["Work/Plan"] && moved.layouts[0].buffers[0].name=="Work/Plan" && moved.layouts[0].active=="Work/Plan"
+        let tree:TreeState=std.json.decode(std.sys.Fs.read_text("$BST.tree")?)?
+        assert tree.favorites==["Work/Plan","Alpha"] && tree.width==.Some(300.0)
+        bst_edit(mut b,0,"after")
+        assert bui_store_save(mut b) && bst_text("Work/Plan")=="after|Work/Tasks two"
+        // Leaving the project ends its agents' access.
+        bst_do(mut b,"rename-note","Plan")
+        assert b.name=="Plan" && b.book.active.is_empty() && b.book.items[0].epoch==2 && b.s.history.undo.len()==2
+        for item in b.book.items[0].layout.buffers { assert proj_contains("Work",item.name) }
+        assert b.tabs.contains("Plan") && b.book.home.active=="Plan"
+        bst_do(mut b,"rename-note","plan")
+        assert b.name=="plan" && b.names.contains("plan") && !b.names.contains("Plan")
+        for name in ["","scratchpad","a/../b","Old/x"] { bst_do(mut b,"rename-note",name); assert !b.error.is_empty() && b.name=="plan" }
+        bst_do(mut b,"open","Scratchpad")
+        bst_do(mut b,"rename-note","Other")
+        assert !b.error.is_empty() && b.name=="Scratchpad"
+    }
+}
+
+test "blood store: each project keeps its own tabs" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        bst_book("")?
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        bst_do(mut b,"project","p_work")
+        // Nothing remembered yet, so the Brief stands in.
+        assert b.name=="Work/Brief" && b.tabs==["Work/Brief"] && b.book.active=="p_work"
+        bst_do(mut b,"open","Work/Tasks")
+        b.active=1
+        bst_do(mut b,"project","")
+        assert b.name=="Alpha" && b.tabs==["Scratchpad","Alpha"]
+        // Opening a note opens its project around it.
+        bst_do(mut b,"open","Work/Brief")
+        assert b.book.active=="p_work" && b.name=="Work/Brief" && b.tabs==["Work/Brief","Work/Tasks"]
+        bst_do(mut b,"open","Work/Tasks")
+        assert b.active==1
+        bui_store_stop(mut b)
+        let next=bst_open()
+        assert next.book.active=="p_work" && next.name=="Work/Tasks" && next.active==1 && next.tabs==["Work/Brief","Work/Tasks"]
+        bst_do(mut next,"project","p_old")
+        assert !next.error.is_empty() && next.book.active=="p_work" && next.name=="Work/Tasks"
+        bst_do(mut next,"project","p_none")
+        assert !next.error.is_empty() && next.book.active=="p_work"
+        let raw=std.sys.Fs.read_text("$BST.projects")?
+        assert proj_decode(raw).is_some()
+    }
+}
+
+test "blood store: a missing or replaced note stays listed in its project" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        bst_book("p_work")?
+        let b=bst_open()
+        bst_do(mut b,"open","Work/Brief")
+        bst_do(mut b,"open","Work/Tasks")
+        bst_do(mut b,"project","")
+        let held=std.sys.Fs.read_text(buffer_path(BST,"Work/Tasks"))?
+        bst_put("Work/Tasks",bst_doc("impostor",["not yours"]))?
+        bst_do(mut b,"project","p_work")
+        assert b.name=="Work/Brief"
+        bst_do(mut b,"project","")
+        std.sys.Fs.remove(buffer_path(BST,"Work/Tasks"))?
+        bst_do(mut b,"project","p_work")
+        assert b.name=="Work/Brief" && b.tabs==["Work/Brief"] && b.notice.contains("unavailable")
+        bst_do(mut b,"project","")
+        std.sys.Fs.write_atomic(buffer_path(BST,"Work/Tasks"),held)?
+        bst_do(mut b,"project","p_work")
+        assert b.tabs.len()==2 && b.tabs.contains("Work/Tasks")
+        // Without its folder a project stays closed and is not made again.
+        bui_store_stop(mut b)
+        std.sys.Fs.rename("$BST.buffers/Work","lib/away")?
+        let next=bst_open()
+        assert next.book.active.is_empty() && next.name=="Scratchpad" && next.error.contains("folder is missing")
+        bst_do(mut next,"project","p_work")
+        assert !next.error.is_empty() && !std.sys.Fs.exists("$BST.buffers/Work")?
+        std.sys.Fs.rename("lib/away","$BST.buffers/Work")?
+        bst_do(mut next,"project","p_work")
+        assert next.tabs.len()==2
+    }
+}
+
+test "blood store: an empty project gets one note" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        std.sys.Fs.make_dir_all("$BST.buffers/Empty")?
+        std.sys.Fs.write_atomic("$BST.projects",std.json.encode(ProjectBook {items:[Project {id:"p_e",folder:"Empty"}]}))?
+        let b=bst_open()
+        bst_do(mut b,"project","p_e")
+        assert b.name=="Empty/Notes" && b.names.contains("Empty/Notes")
+        std.sys.Fs.remove(buffer_path(BST,"Empty/Notes"))?
+        bst_do(mut b,"project","")
+        bst_do(mut b,"project","p_e")
+        assert !b.error.is_empty() && b.book.active.is_empty() && !std.sys.Fs.exists(buffer_path(BST,"Empty/Notes"))?
+    }
+}
+
+test "blood store: the project list is never written over" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        bst_book("p_work")?
+        let b=bst_open()
+        let theirs=b.book.clone()
+        theirs.items[0].epoch=7
+        theirs.items[1].archived=false
+        let raw=std.json.encode(theirs)
+        std.sys.Fs.write_atomic("$BST.projects",raw)?
+        b.book.items[0].refs=[]
+        assert !bui_store_commit(mut b) && !b.error.is_empty()
+        b.error=""
+        assert !bui_store_commit(mut b) && !b.error.is_empty()
+        bst_do(mut b,"open","Work/Tasks")
+        assert std.sys.Fs.read_text("$BST.projects")?==raw
+        // Loading theirs keeps a copy of ours.
+        bst_do(mut b,"refresh","")
+        assert !b.store.book_conflict && b.book.items[0].epoch==7 && !b.book.items[1].archived && b.book.items[0].refs.len()==1 && b.book.active=="p_work"
+        let copy:ProjectBook=std.json.decode(std.sys.Fs.read_text("$BST.projects.copy-1")?)?
+        assert copy.items[0].refs.is_empty()
+        b.book.items[1].archived=true
+        assert bui_store_commit(mut b)
+        // Archived elsewhere while open here.
+        let gone=b.book.clone()
+        gone.items[0].archived=true
+        gone.active=""
+        std.sys.Fs.write_atomic("$BST.projects",std.json.encode(gone))?
+        bst_do(mut b,"refresh","")
+        assert b.book.active.is_empty() && b.name=="Scratchpad"
+        // The same bytes from a sync tool aren't a conflict.
+        std.sys.Fs.write_atomic("$BST.projects",std.sys.Fs.read_text("$BST.projects")?)?
+        b.book.items[0].archived=false
+        assert bui_store_commit(mut b)
+        std.sys.write_text("$BST.projects","{ broken")?
+        let next=bst_open()
+        assert next.store.book_broken && !next.error.is_empty() && next.names.contains("Work/Tasks")
+        bst_do(mut next,"open","Work/Tasks")
+        bui_store_stop(mut next)
+        assert next.name=="Work/Tasks" && !bui_store_commit(mut next) && std.sys.Fs.read_text("$BST.projects")?=="{ broken"
+    }
+}
+
+test "blood store: sparse, old and damaged sidecars" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        std.sys.write_text("$BST.position","{\"open\":[\"Alpha\",\"Gone\",\"Alpha\",\"../x\"],\"size\":18.0,\"library\":true}")?
+        std.sys.write_text("$BST.tree","{ damaged")?
+        std.sys.write_text("$BST.settings","{\"font_size\":17.0,\"future\":{\"a\":1}}")?
+        let b=bst_open()
+        assert b.tabs==["Alpha","Scratchpad"] && b.name=="Scratchpad" && b.prefs.font_size==17.0
+        bst_do(mut b,"open","Beta")
+        let mark:BPosition=std.json.decode(std.sys.Fs.read_text("$BST.position")?)?
+        assert mark.size==.Some(18.0) && mark.library==.Some(true) && mark.name=="Beta"
+        // The native window reads the same file.
+        let old:Bookmark=std.json.decode(std.sys.Fs.read_text("$BST.position")?)?
+        assert old.name=="Beta" && old.open==.Some(["Alpha","Scratchpad","Beta"])
+        assert std.sys.Fs.read_text("$BST.tree")?=="{ damaged"
+        b.prefs.font_size=99.0
+        bst_do(mut b,"prefs","")
+        assert b.prefs.font_size==30.0 && b.error.is_empty() && std.sys.Fs.read_text("$BST.settings")?.contains("\"future\"")
+        std.sys.write_text("$BST.position","not json")?
+        assert bst_open().name=="Scratchpad"
+        std.sys.write_text("$BST.position","{\"name\":\"Alpha\",\"index\":40,\"cursor\":3}")?
+        let last=bst_open()
+        assert last.name=="Alpha" && last.active==1
+    }
+}
+
+test "blood store: undo survives a restart when versions are on" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        assert revision_write_meta(BST,"Alpha",RevisionMeta {name:"Alpha",enabled:true})
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        bst_edit(mut b,0,"edited")
+        bui_store_stop(mut b)
+        let next=bst_open()
+        assert next.name=="Alpha" && next.s.history.undo.len()==1
+        assert undo_change(mut next.s.history,mut next.s.doc,false).is_some() && next.s.doc.blocks[0].text=="Alpha one"
+    }
+}
+
+test "blood store: stopping with a conflict keeps the edits in a copy" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        let b=bst_open()
+        bst_edit(mut b,0,"mine")
+        bst_put("Scratchpad",bst_doc("pad",["theirs"]))?
+        bui_store_stop(mut b)
+        bui_store_stop(mut b)
+        assert bst_text("Scratchpad")=="theirs" && bst_text("Scratchpad recovered")=="mine"
+        let next=bst_open()
+        assert next.name=="Scratchpad recovered" && !next.names.contains("Scratchpad recovered 2")
+    }
+}
+
+test "blood store: a renamed folder takes its tabs, places and versions along" {
+    provide { Mac,std.sys.MemFs } {
+        bst_library()?
+        bst_book("p_work")?
+        assert revision_write_meta(BST,"Work/Tasks",RevisionMeta {name:"Work/Tasks",enabled:true})
+        std.sys.Fs.write_atomic("$BST.tree",std.json.encode(TreeState {favorites:["Work/Tasks"],open:.Some(["Work"]),selected:.Some("b:Work/Tasks")}))?
+        std.sys.Fs.write_atomic("$BST.workspace",std.json.encode(WorkspaceState {pinned:["Work/Brief","Workshop"]}))?
+        let b=bst_open()
+        bst_do(mut b,"open","Work/Brief")
+        bst_edit(mut b,0,"edit")
+        bst_do(mut b,"open","Work/Tasks")
+        std.sys.Fs.rename("$BST.buffers/Work","$BST.buffers/Job")?
+        proj_remap(mut b.book,"Work","Job",true)
+        assert bui_store_commit(mut b)
+        bui_store_folder_moved(mut b,"Work","Job")
+        assert b.name=="Job/Tasks" && b.tabs.contains("Job/Brief") && b.names.contains("Job/Brief") && b.notice.is_empty()
+        assert !disk_changed(b.s) && revision_load_meta(BST,"Job/Tasks").meta.enabled
+        bst_edit(mut b,0,"still works")
+        bst_do(mut b,"open","Job/Brief")
+        assert bst_text("Job/Tasks")=="still works|Work/Tasks two" && b.s.history.undo.len()==1
+        let tree:TreeState=std.json.decode(std.sys.Fs.read_text("$BST.tree")?)?
+        assert tree.favorites==["Job/Tasks"] && tree.open==.Some(["Job"]) && tree.selected==.Some("b:Job/Tasks")
+        let ws:WorkspaceState=std.json.decode(std.sys.Fs.read_text("$BST.workspace")?)?
+        assert ws.pinned==["Job/Brief","Workshop"]
+        assert bst_open().name=="Job/Brief"
+    }
+}
+
+test "blood store: links can't lead a note outside the library" {
+    provide { Mac,std.sys.Host } {
+        let dir=std.r#test.TempDir.with_prefix("bui-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base=dir.join("pad.json")?
+        let error=create_buffer(base,"Real",bst_doc("Real",["real"]))
+        assert error==""
+        std.sys.write_text(dir.join("outside.json")?,std.json.encode(bst_doc("out",["outside"])))?
+        std.sys.Fs.symlink(dir.join("outside.json")?,"$base.buffers/Link.json")?
+        let b=Bui {base:base.clone()}
+        assert bui_store_start(mut b)
+        for op in ["open","new-note"] {
+            bst_do(mut b,op,"Link")
+            assert b.name=="Scratchpad" && !b.error.is_empty()
+        }
+        // On a real disk, a rename keeps the note clean and never replaces one.
+        bst_do(mut b,"open","Real")
+        bst_edit(mut b,0,"edited")
+        bst_do(mut b,"rename-note","Link")
+        assert b.name=="Real" && !b.error.is_empty()
+        bst_do(mut b,"rename-note","Folder/Moved")
+        assert b.name=="Folder/Moved" && b.error.is_empty() && !disk_changed(b.s)
+        bst_do(mut b,"rename-note","Folder/moved")
+        assert b.name=="Folder/moved" && b.names==["Scratchpad","Folder/moved"] && !disk_changed(b.s)
+        bst_edit(mut b,0,"again")
+        assert bui_store_save(mut b)
+        bui_store_stop(mut b)
+        let next=Bui {base}
+        assert bui_store_start(mut next) && next.name=="Folder/moved" && next.s.doc.blocks[0].text=="again"
+    }
+}
+
+test "blood store: Today reopens a clean daily tab without a replacement warning" {
+    provide {Mac,ui.WindowHost,ui.desktop.Host.Memory,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let b=bst_open()
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+        let today=capture_daily_name()
+        for op in ["library-today","open","library-today"] {
+            b.pending.push(BMsg {op:op.clone(),text:"Alpha"})
+            bui_drain(mut b,mut sh,mut w)
+            bui_prepare(mut b,mut sh,mut w)
+            assert b.name==if op=="open" {"Alpha"} else {today}
+            assert b.error.is_empty() && b.notice.is_empty() && !b.s.dirty
+        }
+        let disk:Document=std.json.decode(std.sys.Fs.read_text(b.s.path)?) ?? blank()
+        assert disk.uid.is_some() && disk.uid==b.s.doc.uid && disk.blocks[0].uid==b.s.doc.blocks[0].uid
+    }
+}
+
+test "blood store: Today opens legacy notes without rewriting them or saving temporary identities" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let today=capture_daily_name()
+        assert create_buffer(BST,today,bst_doc("",["One","Two"]))==""
+        let path=buffer_path(BST,today)
+        let before=std.sys.Fs.lstat(path)?
+        bst_book("")?
+        let b=bst_open()
+        blx_do(mut b,"library-today","")
+        ag_ensure(mut b.s.doc)
+        b.active=1
+        b.store.cursor=2
+        bst_do(mut b,"open","Alpha")
+        blx_do(mut b,"library-today","")
+        assert b.name==today && b.notice.is_empty() && b.error.is_empty()
+        assert b.active==1 && b.store.cursor==2 && std.sys.Fs.lstat(path)?==before
+        ag_ensure(mut b.s.doc)
+        let layout=bui_store_layout(b,"",b.book.home)
+        assert layout.active==today
+        for item in layout.buffers { if item.name==today { assert item.id.is_empty() && item.view.block.is_empty() } }
+        bui_store_stop(mut b)
+        let resumed=bst_open()
+        assert resumed.name==today && resumed.active==1 && resumed.store.cursor==2 && resumed.notice.is_empty()
+        assert std.sys.Fs.lstat(path)?==before
+        bst_do(mut b,"open","Alpha")
+        bst_put(today,bst_doc("swapped",["Replacement"]))?
+        blx_do(mut b,"library-today","")
+        assert b.notice.contains("different note") && b.active==0 && b.store.cursor==0
+    }
+}

@@ -1,0 +1,672 @@
+namespace scratch
+
+priv struct Tab {
+    name: str
+    index: u64 = 0
+    cursor: u64 = 0
+    places:TilePlaces = TilePlaces {}
+    view: Option<WorkspaceView> = .None
+    view_pending: bool = false
+    uid: str = ""
+    disk: Option<std.sys.Stat> = .None
+    history: History = History {}
+    glyph: u64 = 0
+    select: u64
+    close: u64
+    root: u64
+}
+
+pub struct ClosedTab {
+    block: u64 = 0
+    cursor: u64 = 0
+    places:TilePlaces = TilePlaces {}
+    disk: Option<std.sys.Stat> = .None
+    history: History = History {}
+    pub name: str
+    pub index: u64
+}
+
+/// Drag tracking, the reopen history and the tab targeted by a context menu.
+pub struct TabState {
+    pub closed: Vec<ClosedTab> = []
+    pub press: str = ""
+    pub press_close: bool = false
+    pub press_x: f64 = 0.0
+    pub dragging: bool = false
+    pub context: str = ""
+}
+
+@derive(Copy)
+priv struct TabHit {
+    index: u64
+    close: bool
+}
+
+priv fn tab_index(d: Desk, name: str) -> Option<u64> {
+    for i in 0..d.tabs.len() {
+        if d.tabs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_tab(mut d: Desk, name: str) -> u64 needs { Mac } {
+    if tab_index(d, name) is .Some(i) { return i }
+    let root = make(c"NSView")
+    attach(d.tab_paper, root)
+    let glyph = icon(root, "doc.text", "Note")
+    let select = button(root, name, name)
+    set(select, c"setFont:", font(13.0, 0.06))
+    set(select, c"setBordered:", 0)
+    set(select, c"setAlignment:", 0)
+    set(get(select, c"cell"), c"setLineBreakMode:", 5)
+    let close = icon_button(root, "xmark", "Close $name")
+    set(close, c"setHidden:", 1)
+    let i = d.tabs.len()
+    d.tabs.push(Tab { name: name.clone(), root, select, close, glyph })
+    i
+}
+
+// Lead, gap and the add button. The overflow button takes the same again.
+const TAB_CHROME: f64 = 37.0
+const TAB_MORE: f64 = 32.0
+/// A title stays recognizable at this width. Tabs collapse whole below it.
+const TAB_FLOOR: f64 = 112.0
+const TAB_LIMIT: f64 = 198.0
+const TAB_STRIP_MIN: f64 = 238.0
+// The last tag is Go To, for more tabs than a menu can usefully show.
+const TAB_MENU_ROWS: u64 = 40
+
+/// Notes in the open project go by their own name, or their path inside the
+/// project when two share one.
+priv fn tab_labels(d: Desk) -> Vec<str> {
+    let folder = proj_folder(d)
+    let counts: Map<str,u64> = Map.new()
+    if !folder.is_empty() {
+        for t in d.tabs {
+            let title = proj_tab_title(folder, t.name)
+            let seen = counts.lookup(title) ?? 0
+            counts.insert(move title, seen + 1)
+        }
+    }
+    let labels: Vec<str> = []
+    for t in d.tabs {
+        let label = proj_tab_title(folder, t.name)
+        if label != t.name && (counts.lookup(label) ?? 0) > 1 { label = t.name[folder.len()+1..t.name.len()].clone() }
+        labels.push(move label)
+    }
+    labels
+}
+
+priv fn tab_measure(d: Desk) -> Vec<f64> needs { Mac } {
+    let labels = tab_labels(d)
+    let widths: Vec<f64> = []
+    for i in 0..d.tabs.len() {
+        let t = d.tabs[i]
+        if !d.projects.book.items.is_empty() || t.name.contains("/") { set(t.select, c"setTitle:", ns(labels[i])) }
+        let title = Mac.measure(get(t.select, c"attributedTitle"), Mac.sel(c"size"))
+        widths.push(std.num.clamp(title.w.ceil() + 52.0, 100.0, TAB_LIMIT))
+    }
+    widths
+}
+
+priv fn tab_strip_width(widths: Vec<f64>) -> f64 {
+    let sum = TAB_CHROME
+    for w in widths { sum += w }
+    sum
+}
+
+priv fn tab_capped(widths: Vec<f64>, shown: Vec<bool>, cap: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..widths.len() { if shown[i] { sum += std.num.min(widths[i], cap) } }
+    sum
+}
+
+/// Final tab widths for a strip. Long titles shrink together first. After that
+/// whole tabs leave from the right, and zero marks one that moved to the menu.
+/// `keep` always stays: the open tab, then one being dragged.
+priv fn tab_fit(widths: Vec<f64>, keep: Vec<u64>, width: f64) -> Vec<f64> {
+    let room = width - TAB_CHROME
+    let shown: Vec<bool> = Vec.filled(widths.len(), true)
+    if tab_capped(widths, shown, TAB_FLOOR) > room {
+        room -= TAB_MORE
+        for i in 0..shown.len() { shown[i] = false }
+        let left = room
+        for i in keep {
+            if i >= widths.len() || shown[i] { continue }
+            let w = std.num.min(widths[i], TAB_FLOOR)
+            if w > left && left < room { continue }
+            shown[i] = true
+            left -= w
+        }
+        for i in 0..widths.len() {
+            if shown[i] { continue }
+            let w = std.num.min(widths[i], TAB_FLOOR)
+            // A gap here would make the order in the menu hard to predict.
+            if w > left { break }
+            shown[i] = true
+            left -= w
+        }
+    }
+    let cap = TAB_LIMIT
+    if tab_capped(widths, shown, cap) > room {
+        let low = TAB_FLOOR
+        let high = TAB_LIMIT
+        for _ in 0..10 {
+            let mid = (low + high) * 0.5
+            if tab_capped(widths, shown, mid) <= room { low = mid } else { high = mid }
+        }
+        // Whole points. The search stops just short of an exact fit.
+        cap = if tab_capped(widths, shown, low.ceil()) <= room { low.ceil() } else { low.floor() }
+    }
+    let out: Vec<f64> = []
+    for i in 0..widths.len() { out.push(if shown[i] { std.num.min(std.num.min(widths[i], cap), std.num.max(room, 1.0)) } else { 0.0 }) }
+    out
+}
+
+priv fn layout_tabs(d: Desk, left: f64, width: f64, middle: f64, natural: Vec<f64>) needs { Mac } {
+    set(d.tab_scroll, c"setHidden:", 0)
+    frame(d.tab_scroll, left, middle - 17.0, width, 34.0)
+    // Everything fits by construction, so the strip itself never scrolls.
+    frame(d.tab_paper, 0.0, 0.0, width, 34.0)
+    let keep: Vec<u64> = [tab_index(d, d.name) ?? 0]
+    if d.tab_state.dragging { if tab_index(d, d.tab_state.press) is .Some(held) { keep.push(held) } }
+    let widths = tab_fit(natural, keep, width)
+    let raised = themed(T_RAISED, if d.night { 0x414249 } else { 0xFFFFFF })
+    Mac.scalar(d.tab_highlight, Mac.sel(c"setCornerRadius:"), 11.0)
+    Mac.scalar(d.tab_highlight, Mac.sel(c"setBorderWidth:"), 0.5)
+    set(d.tab_highlight, c"setBorderColor:", tint(ink(c"labelColor"), 0.075))
+    set(d.tab_highlight, c"setFillColor:", blend_color(raised, ink(c"labelColor"), if d.night { 0.075 } else { 0.055 }))
+    let x = 3.0
+    let selected_x = 3.0
+    let selected_w = 0.0
+    let hidden: u64 = 0
+    let muted = role(T_MUTED, ink(c"secondaryLabelColor"))
+    let strong = role(T_TEXT, ink(c"labelColor"))
+    for i in 0..d.tabs.len() {
+        let t = d.tabs[i]
+        let w = widths[i]
+        set(t.root, c"setHidden:", if w == 0.0 { 1 } else { 0 })
+        if w == 0.0 { hidden += 1; continue }
+        let active = t.name == d.name
+        frame(t.root, x, 3.0, w, 28.0)
+        // The close button replaces the icon without shifting the text.
+        language_frame(t.glyph, get(t.glyph, c"tag") == 2, 17.0, 14.0)
+        frame(t.select, 29.0, 1.5, w - 39.0, 26.0)
+        frame(t.close, 5.0, 3.0, 22.0, 22.0)
+        set(t.close, c"setContentTintColor:", muted)
+        set(t.select, c"setContentTintColor:", if active { strong } else { muted })
+        if get(t.glyph, c"tag") == 0 { set(t.glyph, c"setContentTintColor:", muted) }
+        Mac.scalar(t.glyph, Mac.sel(c"setAlphaValue:"), if active { 1.0 } else { 0.72 })
+        if active { selected_x = x; selected_w = w }
+        x += w
+    }
+    let old = Mac.rect(d.tab_highlight, Mac.sel(c"frame"))
+    frame(d.tab_highlight, selected_x, 3.0, selected_w, 28.0)
+    if old.w == selected_w && !d.tab_state.dragging && (old.x - selected_x).abs() < width {
+        animate_value(d.tab_highlight, "transform.translation.x", old.x - selected_x, 0.0, 0.15)
+    }
+    set(d.tab_more, c"setHidden:", if hidden == 0 { 1 } else { 0 })
+    if hidden > 0 {
+        let hint = ns(if hidden == 1 { "1 more tab" } else { "$hidden more tabs" })
+        set(d.tab_more, c"setToolTip:", hint)
+        set(d.tab_more, c"setAccessibilityLabel:", hint)
+        set(d.tab_more, c"setContentTintColor:", muted)
+        frame(d.tab_more, x + 4.0, 3.0, 28.0, 28.0)
+        x += TAB_MORE
+    }
+    frame(d.tab_add, x + 6.0, 3.0, 28.0, 28.0)
+}
+
+priv fn tab_hidden_names(d: Desk) -> Vec<str> needs { Mac } {
+    let names: Vec<str> = []
+    if flag(d.tab_scroll, c"isHidden") { return names }
+    for t in d.tabs { if flag(t.root, c"isHidden") { names.push(t.name.clone()) } }
+    names
+}
+
+/// Tabs that did not fit, in tab order. Tags count from PROJ_SIDE_TAG.
+priv fn tab_overflow_menu(d: Desk) -> u64 needs { Mac } {
+    let menu = make(c"NSMenu")
+    set(menu, c"setAutoenablesItems:", 0)
+    let labels = tab_labels(d)
+    let row: u64 = 0
+    for i in 0..d.tabs.len() {
+        let t = d.tabs[i]
+        if !flag(t.root, c"isHidden") { continue }
+        if row == TAB_MENU_ROWS {
+            set(menu, c"addItem:", get(Mac.cls(c"NSMenuItem"), c"separatorItem"))
+            tab_menu_item(menu, "Go To…", PROJ_SIDE_TAG + row, true)
+            break
+        }
+        tab_menu_item(menu, labels[i], PROJ_SIDE_TAG + row, true)
+        let item = get(get(menu, c"itemArray"), c"lastObject")
+        set(item, c"setImage:", get(t.glyph, c"image"))
+        set(item, c"setToolTip:", ns(t.name))
+        row += 1
+    }
+    menu
+}
+
+priv fn tab_overflow_pick(mut d: Desk, mut s: Session, names: Vec<str>, pick: u64) needs { Mac, std.sys.Fs } {
+    if pick == TAB_MENU_ROWS { palette_open(mut d, mut s, 0) }
+    else if pick < names.len() { tab_open(mut d, mut s, names[pick]) }
+}
+
+priv fn tab_overflow(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let names = tab_hidden_names(d)
+    if names.is_empty() { return }
+    let menu = tab_overflow_menu(d)
+    if !Mac.tile_popup(menu, Mac.sel(c"popUpMenuPositioningItem:atLocation:inView:"), 0, 0.0, -3.0, d.tab_more) { return }
+    let .Some(pick) = proj_side_picked(0.2) else { return }
+    tab_overflow_pick(mut d, mut s, names, pick)
+}
+
+/// Choosing a tab always means editing it, even the one already open.
+priv fn tab_open(mut d: Desk, mut s: Session, name: str) needs { Mac, std.sys.Fs } {
+    if switch_to(mut d, mut s, name) && d.outline.focused { proj_side_edit(mut d) }
+}
+
+priv fn tab_symbol(tab: Tab, language: str) needs { Mac } {
+    let previous = Mac.assoc_get(tab.glyph, Mac.sel(c"scratchTabLanguage"))
+    let next = ns(language)
+    if previous != 0 && Mac.one(previous, Mac.sel(c"isEqualToString:"), next) & 1 == 1 { return }
+    Mac.assoc_set(tab.glyph, Mac.sel(c"scratchTabLanguage"), next, 1)
+    set(tab.glyph, c"setTag:", if language == "Math" { 2 } else { 1 })
+    language_frame(tab.glyph, language == "Math", 16.0, 14.0)
+    set(tab.glyph, c"setImage:", symbol(lang_icon(language), language))
+    set(tab.glyph, c"setContentTintColor:", language_ink(language))
+}
+
+priv fn hover_tab(mut d: Desk, event: u64) needs { Mac } {
+    let next: u64 = 0
+    if get(event, c"window") == d.window && !flag(d.tab_scroll, c"isHidden") && d.palette.root == 0 {
+        let pt = tree_to_view(d.tab_scroll, tree_event_point(event))
+        let b = bounds(d.tab_scroll)
+        if pt.x >= 0.0 && pt.x < b.w && pt.y >= 0.0 && pt.y < b.h {
+            let (x,y) = tab_point(d, event)
+            if hit_tab(d,x,y) is .Some(hit) { next = d.tabs[hit.index].close }
+        }
+    }
+    if next == d.tab_hover { return }
+    for t in d.tabs {
+        if t.close==d.tab_hover { set(t.glyph,c"setHidden:",0); set(t.close,c"setHidden:",1) }
+        if t.close==next { set(t.glyph,c"setHidden:",1) }
+    }
+    d.tab_hover = next
+    if next != 0 { set(next, c"setHidden:", 0); fade_in(next, 0.08) }
+}
+
+priv fn activate_tab(mut d: Desk, mut s: Session, move next: Session, name: str) needs { Mac } {
+    let old_name = d.name.clone()
+    let old = ensure_tab(mut d, old_name)
+    let new = ensure_tab(mut d, name)
+    let places=tile_capture(d)
+    d.tabs[old].places=move places
+    workspace_leave_tab(mut d,s.doc,old)
+    d.tabs[old].index = d.active
+    d.tabs[old].cursor = selected(d.panes[d.active].editor).start
+    d.tabs[old].disk = s.disk
+    d.tabs[old].history = std.mem.replace(mut s.history, History {})
+    s = move next
+    // The file may have changed while its tab was inactive. Never apply
+    // an old delta to a different document with a coincidentally equal size.
+    if d.tabs[new].disk == s.disk && d.tabs[new].history.bytes > 0 {
+        s.history = std.mem.replace(mut d.tabs[new].history, History {})
+    } else { d.tabs[new].history = History {} }
+    note_recent(mut d.outline, name)
+    d.name = name.clone()
+    set(d.buffers, c"selectItemWithTitle:", ns(name))
+    let index = std.num.min(d.tabs[new].index, s.doc.blocks.len() - 1)
+    let cursor = safe_cursor(s.doc.blocks[index].text, d.tabs[new].cursor)
+    reset_views(mut d, s.doc, index, cursor)
+    if d.tabs[new].disk==s.disk { tile_restore(d,s.doc,d.tabs[new].places) }
+    d.tabs[new].places=TilePlaces {}
+    workspace_enter_tab(mut d,mut s,new)
+    position(d)
+    workspace_visit(mut d)
+}
+
+priv fn safe_cursor(text: str, target: u64) -> u64 {
+    let cursor: u64 = 0
+    for ch in text.chars() {
+        let width: u64 = if ch > 65535 { 2 } else { 1 }
+        if cursor + width > target { break }
+        cursor += width
+    }
+    cursor
+}
+
+priv fn relayout_tabs(mut d: Desk) needs { Mac } {
+    d.width = 0.0
+    chrome(mut d)
+}
+
+priv fn remember_tabs(d: Desk) needs { Mac, std.sys.Fs } {
+    if d.tabs.len() == 0 { return }
+    if d.active >= d.panes.len() || d.panes[d.active].editor == 0 { return }
+    remember(d)
+}
+
+priv fn push_closed(mut d: Desk, name: str, index: u64) {
+    let tab = d.tabs[index]
+    let entry = ClosedTab { name: name.clone(), index, block: tab.index, cursor: tab.cursor, disk: tab.disk }
+    entry.places = std.mem.replace(mut d.tabs[index].places,TilePlaces {})
+    entry.history = std.mem.replace(mut d.tabs[index].history,History {})
+    let _ = d.tab_state.closed.insert(0, move entry) ?? ()
+    let budget = HISTORY_MAX_BYTES
+    for c in mut d.tab_state.closed {
+        if c.history.bytes > budget { c.history = History {} }
+        else { budget -= c.history.bytes }
+    }
+    while d.tab_state.closed.len() > 10 {
+        let _ = d.tab_state.closed.try_remove(10)
+    }
+}
+
+priv fn remove_tab(mut d: Desk, i: u64, record_closed: bool) -> bool needs { Mac } {
+    if i >= d.tabs.len() { return false }
+    let name = d.tabs[i].name.clone()
+    if record_closed { push_closed(mut d, name, i) }
+    let .Some(tab) = d.tabs.try_remove(i) else { return false }
+    if d.tab_hover == tab.close { d.tab_hover = 0 }
+    call(tab.root, c"removeFromSuperview")
+    true
+}
+
+priv fn move_tab_to(mut d: Desk, from: u64, to: u64) -> bool {
+    if from == to || from >= d.tabs.len() || to >= d.tabs.len() { return false }
+    if from < to {
+        for i in from..to { d.tabs.swap(i, i + 1) }
+    } else {
+        let i = from
+        while i > to {
+            d.tabs.swap(i - 1, i)
+            i -= 1
+        }
+    }
+    true
+}
+
+priv fn close_tab(mut d: Desk, mut s: Session, i: u64) needs { Mac, std.sys.Fs } {
+    if i >= d.tabs.len() { return }
+    if !workspace_tab_closable(d,d.tabs[i].name) { status(d,"Unpin this tab to close it"); return }
+    if d.tabs.len() <= 1 {
+        let only = d.tabs[0].name.clone()
+        // The permanent Scratchpad cannot be closed as the only tab.
+        if only == "Scratchpad" { return }
+        if !proj_visit(mut d, mut s, "Scratchpad") { return }
+        let .Some(old) = tab_index(d, only) else { return }
+        let _ = remove_tab(mut d, old, true)
+        relayout_tabs(mut d)
+        return
+    }
+    let closing = d.tabs[i].name.clone()
+    if closing == d.name {
+        let target = if i + 1 == d.tabs.len() { i - 1 } else { i + 1 }
+        let name = d.tabs[target].name.clone()
+        if !switch_to(mut d, mut s, name) { return }
+    }
+    let .Some(index) = tab_index(d, closing) else { return }
+    let _ = remove_tab(mut d, index, true)
+    relayout_tabs(mut d)
+}
+
+priv fn tab_control(mut d: Desk, mut s: Session, sender: u64) -> bool needs { Mac, std.sys.Fs } {
+    if sender == d.tab_add { palette_open(mut d, mut s, 0); return true }
+    if sender == d.tab_more { tab_overflow(mut d, mut s); return true }
+    for i in 0..d.tabs.len() {
+        if d.tabs[i].select == sender {
+            let name = d.tabs[i].name.clone()
+            tab_open(mut d, mut s, name)
+            return true
+        }
+        if d.tabs[i].close == sender {
+            close_tab(mut d, mut s, i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn tab_point(d: Desk, ev: u64) -> (f64, f64) needs { Mac } {
+    let p = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+    let local = Mac.local(d.tab_paper, Mac.sel(c"convertRect:fromView:"), p.w, p.h, 1.0, 1.0, 0)
+    (local.x, local.y)
+}
+
+priv fn hit_tab(d: Desk, x: f64, y: f64) -> Option<TabHit> needs { Mac } {
+    for i in 0..d.tabs.len() {
+        if flag(d.tabs[i].root, c"isHidden") { continue }
+        let r = Mac.rect(d.tabs[i].root, Mac.sel(c"frame"))
+        if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h {
+            let c = Mac.rect(d.tabs[i].close, Mac.sel(c"frame"))
+            let cx = r.x + c.x
+            let cy = r.y + c.y
+            let close = !flag(d.tabs[i].close, c"isHidden") && x >= cx && x <= cx + c.w && y >= cy && y <= cy + c.h
+            return .Some(TabHit { index: i, close })
+        }
+    }
+    .None
+}
+
+priv fn tab_drag_target(d: Desk, x: f64) -> u64 needs { Mac } {
+    // Dropping past the end stays among the tabs that are on screen.
+    let last: u64 = 0
+    for i in 0..d.tabs.len() {
+        if flag(d.tabs[i].root, c"isHidden") { continue }
+        let r = Mac.rect(d.tabs[i].root, Mac.sel(c"frame"))
+        if x <= r.x + r.w * 0.5 { return i }
+        last = i
+    }
+    last
+}
+
+priv fn tab_menu_item(menu: u64, title: str, tag: u64, enabled: bool) needs { Mac } {
+    let item = Mac.three(menu, Mac.sel(c"addItemWithTitle:action:keyEquivalent:"), ns(title), Mac.sel(c"scratchAction:"), ns(""))
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    set(item, c"setTarget:", get(app, c"delegate"))
+    set(item, c"setTag:", tag)
+    set(item, c"setEnabled:", if enabled { 1 } else { 0 })
+}
+
+priv fn tab_context_menu(d: Desk, index: u64) -> u64 needs { Mac } {
+    let menu = make(c"NSMenu")
+    set(menu, c"setAutoenablesItems:", 0)
+    let name = d.tabs[index].name.clone()
+    // The permanent Scratchpad cannot be closed as the only tab.
+    let only = d.tabs.len() == 1 && name == "Scratchpad"
+    tab_menu_item(menu, "Close Tab", 180, !only && workspace_tab_closable(d, name))
+    tab_menu_item(menu, "Close Other Tabs", 181, d.tabs.len() > 1)
+    tab_menu_item(menu, "Close Tabs to the Right", 182, index + 1 < d.tabs.len())
+    set(menu, c"addItem:", get(Mac.cls(c"NSMenuItem"), c"separatorItem"))
+    tab_menu_item(menu, "Reopen Closed Tab", 183, !d.tab_state.closed.is_empty())
+    menu
+}
+
+priv fn tab_menu_show(mut d: Desk, index: u64, ev: u64, view: u64) needs { Mac } {
+    d.tab_state.context = d.tabs[index].name.clone()
+    let menu = tab_context_menu(d, index)
+    let _ = Mac.three(Mac.cls(c"NSMenu"), Mac.sel(c"popUpContextMenu:withEvent:forView:"), menu, ev, view)
+}
+
+/// The open tab when the compact title stands in for the strip.
+priv fn tab_title_hit(d: Desk, ev: u64) -> Option<u64> needs { Mac } {
+    if d.zen || flag(d.buffers, c"isHidden") || !flag(d.tab_scroll, c"isHidden") { return .None }
+    let pt = tree_to_view(d.buffers, tree_event_point(ev))
+    let b = bounds(d.buffers)
+    if pt.x < 0.0 || pt.x >= b.w || pt.y < 0.0 || pt.y >= b.h { return .None }
+    tab_index(d, d.name)
+}
+
+priv fn tab_event(mut d: Desk, mut s: Session, ev: u64) -> bool needs { Mac, std.sys.Fs } {
+    if ev == 0 { return false }
+    let kind = get(ev, c"type")
+    if kind == 1 && (get(ev, c"modifierFlags") & MOD_CTRL) != 0 { kind = 3 }
+    if (kind == 1 || kind == 3) && flag(d.tab_scroll, c"isHidden") {
+        if kind == 1 { return false }
+        let .Some(i) = tab_title_hit(d, ev) else { return false }
+        tab_menu_show(mut d, i, ev, d.buffers)
+        return true
+    }
+    if kind == 1 || kind == 3 {
+        let pt = tree_to_view(d.tab_scroll, tree_event_point(ev))
+        let b = bounds(d.tab_scroll)
+        if pt.x < 0.0 || pt.x >= b.w || pt.y < 0.0 || pt.y >= b.h { return false }
+    }
+    if kind == 1 {
+        let (x, y) = tab_point(d, ev)
+        let .Some(hit) = hit_tab(d, x, y) else {
+            d.tab_state.press = ""
+            d.tab_state.press_close = false
+            d.tab_state.dragging = false
+            d.tab_state.context = ""
+            return false
+        }
+        d.tab_state.press = d.tabs[hit.index].name.clone()
+        d.tab_state.press_close = hit.close
+        d.tab_state.press_x = x
+        d.tab_state.dragging = false
+        d.tab_state.context = ""
+        return true
+    }
+    if kind == 6 {
+        if d.tab_state.press.is_empty() { return false }
+        let (x, _y) = tab_point(d, ev)
+        if !d.tab_state.dragging {
+            if x < d.tab_state.press_x - 4.0 || x > d.tab_state.press_x + 4.0 {
+                d.tab_state.dragging = true
+            } else { return true }
+        }
+        let name = d.tab_state.press.clone()
+        let .Some(from) = tab_index(d, name) else { return true }
+        let target = tab_drag_target(d, x)
+        if target != from && move_tab_to(mut d, from, target) {
+            relayout_tabs(mut d)
+        }
+        return true
+    }
+    if kind == 2 {
+        if d.tab_state.press.is_empty() { return false }
+        let name = d.tab_state.press.clone()
+        let close = d.tab_state.press_close
+        let dragging = d.tab_state.dragging
+        d.tab_state.press = ""
+        d.tab_state.press_close = false
+        d.tab_state.dragging = false
+        let .Some(i) = tab_index(d, name) else { return true }
+        if dragging {
+            remember_tabs(d)
+        } else if close {
+            let (x, y) = tab_point(d, ev)
+            if hit_tab(d, x, y) is .Some(hit) && hit.index == i && hit.close { close_tab(mut d, mut s, i) }
+        } else { tab_open(mut d, mut s, name) }
+        return true
+    }
+    if kind == 3 {
+        let (x, y) = tab_point(d, ev)
+        let .Some(hit) = hit_tab(d, x, y) else { return false }
+        tab_menu_show(mut d, hit.index, ev, d.tab_paper)
+        return true
+    }
+    false
+}
+
+priv fn tab_close_others(mut d: Desk, mut s: Session, keep: u64) needs { Mac, std.sys.Fs } {
+    if keep >= d.tabs.len() { return }
+    let keep_name = d.tabs[keep].name.clone()
+    if d.name != keep_name {
+        if !switch_to(mut d, mut s, keep_name) { return }
+    } else {
+        sync_edit(mut d, mut s)
+    }
+    let .Some(k) = tab_index(d, keep_name) else { return }
+    let target = k
+    let idx = d.tabs.len()
+    while idx > 0 {
+        idx -= 1
+        if idx == target { continue }
+        if workspace_tab_pinned(d,d.tabs[idx].name) { continue }
+        let _ = remove_tab(mut d, idx, true)
+        if idx < target { target -= 1 }
+    }
+    relayout_tabs(mut d)
+}
+
+priv fn tab_close_right(mut d: Desk, mut s: Session, from: u64) needs { Mac, std.sys.Fs } {
+    if from >= d.tabs.len() { return }
+    let keep_name = d.tabs[from].name.clone()
+    let .Some(active) = tab_index(d, d.name) else { return }
+    if active > from {
+        if !switch_to(mut d, mut s, keep_name) { return }
+    } else {
+        sync_edit(mut d, mut s)
+    }
+    let idx = d.tabs.len()
+    while idx > from + 1 {
+        idx -= 1
+        if workspace_tab_pinned(d,d.tabs[idx].name) { continue }
+        let _ = remove_tab(mut d, idx, true)
+    }
+    relayout_tabs(mut d)
+}
+
+priv fn reopen_tab(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    while d.tab_state.closed.len() > 0 {
+        let name = d.tab_state.closed[0].name.clone()
+        let original = d.tab_state.closed[0].index
+        if tab_index(d, name).is_some() || !d.names.contains(name) {
+            let _ = d.tab_state.closed.try_remove(0)
+            continue
+        }
+        if !flush(mut d, mut s) { return }
+        let .Some(entry) = d.tab_state.closed.try_remove(0) else { return }
+        if !proj_visit(mut d, mut s, name) {
+            let _ = d.tab_state.closed.insert(0,move entry) ?? ()
+            return
+        }
+        if entry.disk == s.disk {
+            if entry.history.bytes > 0 { s.history = entry.history }
+            let block = std.num.min(entry.block,s.doc.blocks.len() - 1)
+            let cursor = safe_cursor(s.doc.blocks[block].text,entry.cursor)
+            show_rows(mut d,s.doc,d.tops[block])
+            focus(mut d,block,cursor,0)
+            tile_restore(d,s.doc,entry.places)
+            position(d)
+        }
+        let .Some(current) = tab_index(d, name) else { return }
+        let target = std.num.min(original, d.tabs.len() - 1)
+        if current != target { let _ = move_tab_to(mut d, current, target) }
+        relayout_tabs(mut d)
+        return
+    }
+}
+
+priv fn step_tab(mut d: Desk, mut s: Session, forward: bool) needs { Mac, std.sys.Fs } {
+    if d.tabs.len() < 2 { return }
+    let .Some(i) = tab_index(d, d.name) else { return }
+    let n = d.tabs.len()
+    let next = if forward { (i + 1) % n } else { (i + n - 1) % n }
+    let name = d.tabs[next].name.clone()
+    let _ = switch_to(mut d, mut s, name)
+}
+
+/// Tags wired through the menu action queue:
+/// 180 Close Tab, 181 Close Other Tabs, 182 Close Tabs to the Right,
+/// 183 Reopen Closed Tab, 184 Next Tab, 185 Previous Tab.
+priv fn tab_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    let context = d.tab_state.context.clone()
+    d.tab_state.context = ""
+    let target = tab_index(d, d.name)
+    if !context.is_empty() {
+        if tab_index(d, context) is .Some(found) { target = .Some(found) }
+    }
+    match tag {
+        180 => { if target is .Some(i) { close_tab(mut d, mut s, i) } }
+        181 => { if target is .Some(i) { tab_close_others(mut d, mut s, i) } }
+        182 => { if target is .Some(i) { tab_close_right(mut d, mut s, i) } }
+        183 => reopen_tab(mut d, mut s)
+        184 => step_tab(mut d, mut s, true)
+        185 => step_tab(mut d, mut s, false)
+        _ => ()
+    }
+}

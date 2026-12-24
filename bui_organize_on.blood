@@ -1,0 +1,505 @@
+namespace scratch
+
+// Actions for bui_organize.blood. Everything is checked again here, because
+// the library can change between a draw and an answer.
+//
+// The order is always the same: leave what is open, change one thing, write
+// the project list, and undo the change if the list could not be written.
+
+// ---- Reading the library ---------------------------------------------------
+
+/// Read folders and deleted notes. Runs when the panel opens and after a change.
+priv fn bui_org_scan(mut b:Bui) needs {std.sys.Fs} {
+    let paths:Vec<str> = []
+    b.names=enumerate_library(b.base,mut paths)
+    let at:Map<str,u64> = Map.new()
+    let out:Vec<BOrgFolder> = []
+    for path in paths { at.insert(path.clone(),out.len()); out.push(BOrgFolder {path:path.clone()}) }
+    for path in paths { if at.lookup(tree_parent(path)) is .Some(i) { out[i].bare=false } }
+    for name in b.names {
+        let folder=tree_parent(name)
+        while !folder.is_empty() {
+            if at.lookup(folder) is .Some(i) { out[i].notes+=1 }
+            folder=tree_parent(folder)
+        }
+    }
+    b.organize.folders=move out
+    b.organize.deleted=library_trash_entries(b.base)
+}
+
+/// Select a row by its ID, or stay near where the selection was.
+priv fn bui_org_select(mut b:Bui,id:str) {
+    let (rows,_)=bui_org_rows(b)
+    for i in 0..rows.len() { if rows[i].id==id { b.selected=i; bui_org_show(mut b); return } }
+    b.selected=std.num.min(b.selected,if rows.is_empty() { 0 } else { rows.len()-1 })
+    bui_org_show(mut b)
+}
+
+/// Bring the selected row into view.
+priv fn bui_org_show(mut b:Bui) {
+    let count=bui_org_length(b)
+    let view=bui_org_view(b)
+    let at=bui_lib_clamp(b.organize.at,count,BORG_ROW,view)
+    b.organize.at=bui_lib_clamp(bui_lib_reveal(at,b.selected,BORG_ROW,view),count,BORG_ROW,view)
+}
+
+/// Back to the list after a change. Opening a project closes the panel.
+priv fn bui_org_settle(mut b:Bui,id:str) needs {std.sys.Fs} {
+    b.organize.ask=BOrgAsk {}
+    b.organize.found=[]
+    b.query=""
+    b.panel="organize"
+    b.focus=bui_org_query()
+    bui_org_scan(mut b)
+    bui_org_select(mut b,id)
+}
+
+priv fn bui_organize_begin(mut b:Bui) needs {std.sys.Fs} {
+    b.organize=BOrganize {}
+    if b.store.ready { let _=bui_store_refresh(mut b) }
+    bui_org_scan(mut b)
+    bui_org_select(mut b,b.book.active.clone())
+    b.focus=bui_org_query()
+}
+
+// ---- Shared steps ----------------------------------------------------------
+
+priv fn bui_org_fail(mut b:Bui,why:str)->bool {
+    // The store's own message is more precise than ours.
+    if b.error.is_empty() { b.error=why.clone() }
+    false
+}
+
+/// Write the project list, or put back the one in `before`.
+priv fn bui_org_commit(mut b:Bui,move before:ProjectBook)->bool needs {std.sys.Fs} {
+    if bui_store_commit(mut b) { return true }
+    b.book=move before
+    false
+}
+
+/// Close this project if it is open. The store saves its note and tabs first,
+/// and refuses when they can't be saved.
+priv fn bui_org_leave(mut b:Bui,id:str)->bool needs {std.sys.Fs} {
+    if b.book.active!=id { return true }
+    if bui_store_view(mut b,"","","",true) { return true }
+    bui_org_fail(mut b,"The open note could not be saved, so the project stays open.")
+}
+
+/// The project, if it still is what the user was shown.
+priv fn bui_org_project(mut b:Bui,ask:BOrgAsk)->Option<u64> {
+    if bui_store_project(b.book,ask.id) is .Some(i) && b.book.items[i].folder==ask.name { return .Some(i) }
+    let _=bui_org_fail(mut b,"“${tree_leaf(ask.name)}” changed. Check the list and try again.")
+    .None
+}
+
+// ---- Projects --------------------------------------------------------------
+
+/// Make a project and open it. An existing folder keeps its notes in place,
+/// and is only used once the user has said so.
+priv fn bui_org_create(mut b:Bui,text:str,agreed:bool)->bool needs {std.sys.Fs,Mac} {
+    let folder=text.trim().clone()
+    if !proj_path_ok(folder) || !library_base_ok(b.base) { return bui_org_fail(mut b,"That name can’t be used for a project.") }
+    if !bui_org_free(b.book,folder) { return bui_org_fail(mut b,"“$folder” overlaps another project. Projects can’t be nested.") }
+    let there=proj_directory(b.base,folder)
+    if there && !proj_exact_folder(b.base,folder) { return bui_org_fail(mut b,"A folder with that name exists in a different case.") }
+    let notes=false
+    for name in buffer_names(b.base) { if proj_contains(folder,name) { notes=true } }
+    if notes && !agreed {
+        b.organize.ask=BOrgAsk {kind:"use",id:folder.clone(),name:folder.clone()}
+        b.focus=bui_org_answer("no")
+        return true
+    }
+    let before=b.book.clone()
+    let made:Vec<str> = []
+    let project=Project {id:"p_${ag_uuid()}",folder:folder.clone()}
+    let id=project.id.clone()
+    b.book.items.push(move project)
+    if !proj_valid(b.book) || !library_ensure_folder_chain(b.base,folder,448,mut made) || !proj_exact_folder(b.base,folder) {
+        b.book=move before
+        library_remove_empty_dirs(made)
+        return bui_org_fail(mut b,"The folder “$folder” could not be created.")
+    }
+    if !bui_org_commit(mut b,move before) { library_remove_empty_dirs(made); return false }
+    // A new project starts with a Brief. If that fails, opening makes a note.
+    if !notes {
+        let page=Block {lang:"Folio",text:"# ${tree_leaf(folder)}\n\n",automatic:.Some(false),created:.Some(creation_time()),uid:.Some("b_${ag_uuid()}")}
+        let uid="d_${ag_uuid()}"
+        if create_buffer(b.base,"$folder/Brief",Document {uid:.Some(uid.clone()),blocks:[move page]}).is_empty() {
+            if bui_store_project(b.book,id) is .Some(i) { b.book.items[i].brief=move uid }
+        }
+    }
+    bui_org_open(mut b,id)
+}
+
+priv fn bui_org_open(mut b:Bui,id:str)->bool needs {std.sys.Fs} {
+    if id==b.book.active || bui_store_view(mut b,id,"","",true) { bui_store_close_panel(mut b); return true }
+    let why=b.error.clone()
+    bui_org_settle(mut b,id)
+    b.error=move why
+    bui_org_fail(mut b,"The project could not be opened.")
+}
+
+/// Archive a project, or turn it back into a folder. No note is touched.
+/// Raising the epoch ends every grant, and restoring does not bring them back.
+priv fn bui_org_retire(mut b:Bui,ask:BOrgAsk,detach:bool)->bool needs {std.sys.Fs} {
+    if bui_org_project(mut b,ask).is_none() || !bui_org_leave(mut b,ask.id) { return false }
+    let .Some(i)=bui_org_project(mut b,ask) else { return false }
+    let before=b.book.clone()
+    if detach { let _=b.book.items.try_remove(i) }
+    else {
+        b.book.items[i].archived=true
+        b.book.items[i].epoch+=1
+    }
+    if !bui_org_commit(mut b,move before) { return false }
+    b.notice=if detach { "“${ask.name}” is now a plain folder." } else { "Archived “${tree_leaf(ask.name)}”." }
+    true
+}
+
+priv fn bui_org_restore(mut b:Bui,id:str)->bool needs {std.sys.Fs} {
+    let .Some(i)=bui_store_project(b.book,id) else { return bui_org_fail(mut b,"That project is no longer in the list.") }
+    if !b.book.items[i].archived { return true }
+    let before=b.book.clone()
+    b.book.items[i].archived=false
+    let name=tree_leaf(b.book.items[i].folder)
+    if !bui_org_commit(mut b,move before) { return false }
+    b.notice="Restored “$name”."
+    true
+}
+
+/// Rename a project's folder. It is closed for the move, so nothing on screen
+/// refers to a path that is about to go.
+priv fn bui_org_rename(mut b:Bui,ask:BOrgAsk)->bool needs {std.sys.Fs} {
+    let leaf=ask.text.trim().clone()
+    let old=ask.name.clone()
+    let next=if tree_parent(old).is_empty() { leaf.clone() } else { "${tree_parent(old)}/$leaf" }
+    if next==old { return true }
+    if bui_org_project(mut b,ask).is_none() { return false }
+    if !safe_component(leaf) || !proj_path_ok(next) { return bui_org_fail(mut b,"That name can’t be used for a project.") }
+    if !proj_directory(b.base,old) || !proj_exact_folder(b.base,old) { return bui_org_fail(mut b,"The folder “$old” is missing.") }
+    let names=buffer_names(b.base)
+    names.retain(|name| proj_contains(old,name))
+    for name in names { if !safe_name(proj_repath(name,old,next,true)) { return bui_org_fail(mut b,"That name is too long for the notes inside.") } }
+
+    let reopen=b.book.active==ask.id
+    if !bui_org_leave(mut b,ask.id) || bui_org_project(mut b,ask).is_none() { return false }
+    let before=b.book.clone()
+    proj_remap(mut b.book,old,next,true)
+    let root=buffers_dir(b.base)
+    let problem=if !proj_valid(b.book) { "“$next” overlaps another project. Projects can’t be nested." }
+        else if !proj_recase(b.base,old,next) && library_folder_occupied(b.base,next) { "A folder with that name already exists." }
+        else if !bui_org_move_dir("$root/$old","$root/$next") { "The folder could not be renamed. Check that the library is writable." }
+        else { "" }
+    if !problem.is_empty() {
+        b.book=move before
+        if reopen { let _=bui_store_view(mut b,ask.id,"","",false) }
+        return bui_org_fail(mut b,problem)
+    }
+    if !bui_org_commit(mut b,move before) {
+        if !bui_org_move_dir("$root/$next","$root/$old") {
+            b.error="The notes are now in “$next”, but the project list could not be saved. Use Find Folder to reconnect the project."
+            return false
+        }
+        if reopen { let _=bui_store_view(mut b,ask.id,"","",false) }
+        return false
+    }
+    bui_store_folder_moved(mut b,old,next)
+    if reopen { let _=bui_store_view(mut b,ask.id,"","",false) }
+    if b.error.is_empty() && b.notice.is_empty() { b.notice="Renamed to “$leaf”." }
+    true
+}
+
+priv fn bui_org_move_dir(from:str,to:str)->bool needs {std.sys.Fs} {
+    try { std.sys.Fs.rename(from,to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ---- Missing folders -------------------------------------------------------
+
+/// Every note under a project's folder that the list knows by ID.
+priv fn bui_org_known(b:Bui,i:u64)->Vec<ProjKnown> {
+    let p=b.book.items[i]
+    let all:Vec<ProjKnown> = []
+    proj_known_in(p.layout,p.folder,mut all)
+    for place in b.store.places { if proj_contains(p.folder,place.name) && !place.uid.is_empty() { all.push(ProjKnown {id:place.uid.clone(),name:place.name.clone()}) } }
+    if !p.brief.is_empty() { all.push(ProjKnown {id:p.brief.clone(),name:"${p.folder}/Brief"}) }
+    if !p.inbox.is_empty() { all.push(ProjKnown {id:p.inbox.clone(),name:"${p.folder}/Inbox"}) }
+    proj_known_in(b.book.home,p.folder,mut all)
+    for q in b.book.items {
+        if q.id!=p.id { proj_known_in(q.layout,p.folder,mut all) }
+        for r in q.refs { if proj_contains(p.folder,r.note) && !r.uid.is_empty() { all.push(ProjKnown {id:r.uid.clone(),name:r.note.clone()}) } }
+    }
+    let seen:Set<str> = Set.new()
+    let out:Vec<ProjKnown> = []
+    for k in all { if seen.insert(k.id.clone()) { out.push(k.clone()) } }
+    out
+}
+
+/// Where each ID is now. Reads every note, so only the user can start it.
+priv fn bui_org_places_now(b:Bui)->Map<str,Vec<str>> needs {std.sys.Fs} {
+    let catalog=WorkspaceCatalog {ready:true}
+    for name in b.names {
+        let why=""
+        let id=if bui_store_read(b.base,name,mut why) is .Some(s) { s.doc.uid.clone() ?? "" } else { "" }
+        catalog.names.push(name.clone())
+        catalog.ids.push(move id)
+    }
+    proj_places(catalog)
+}
+
+/// Folders that hold the project's notes, best match first. A folder with the
+/// right file names and other notes in it is never offered.
+priv fn bui_org_candidates(b:Bui,i:u64,known:Vec<ProjKnown>,places:Map<str,Vec<str>>)->Vec<BOrgFound> {
+    let p=b.book.items[i]
+    let others=b.book.clone()
+    let _=others.items.try_remove(i)
+    let count:Map<str,ProjMatch> = Map.new()
+    for k in known {
+        let seen:Set<str> = Set.new()
+        for name in places.lookup(k.id) ?? [] {
+            let folder=tree_parent(name)
+            while !folder.is_empty() {
+                let m=count.lookup(folder) ?? ProjMatch {}
+                if seen.insert(folder.clone()) { m.total+=1 }
+                if name==proj_repath(k.name,p.folder,folder,true) { m.exact+=1 }
+                count.insert(folder.clone(),m)
+                folder=tree_parent(folder)
+            }
+        }
+    }
+    let out:Vec<BOrgFound> = []
+    let exact=false
+    for f in b.organize.folders {
+        if f.path==p.folder || !bui_org_free(others,f.path) { continue }
+        let m=count.lookup(f.path) ?? ProjMatch {}
+        if !known.is_empty() && m.total==0 { continue }
+        if m.exact>0 { exact=true }
+        out.push(BOrgFound {path:f.path.clone(),exact:m.exact,total:m.total})
+    }
+    // A parent of the right folder also holds the notes, but not in place.
+    if exact { out.retain(|f| f.exact>0) }
+    out.sort_by(|x,y| {
+        if x.exact!=y.exact { if x.exact>y.exact { .Less } else { .Greater } }
+        else if x.total!=y.total { if x.total>y.total { .Less } else { .Greater } }
+        else { .Equal }
+    })
+    out
+}
+
+priv fn bui_org_locate(mut b:Bui,id:str) needs {std.sys.Fs} {
+    bui_org_scan(mut b)
+    let .Some(i)=bui_store_project(b.book,id) else { let _=bui_org_fail(mut b,"That project is no longer in the list."); return }
+    let folder=b.book.items[i].folder.clone()
+    if bui_org_folder(b,folder).is_some() { b.notice="“${tree_leaf(folder)}” is back in place."; bui_org_settle(mut b,id); return }
+    let known=bui_org_known(b,i)
+    let places=bui_org_places_now(b)
+    b.organize.known=known.len()
+    b.organize.found=bui_org_candidates(b,i,known,places)
+    if b.organize.found.is_empty() {
+        let _=bui_org_fail(mut b,"No folder in this library has notes from “${tree_leaf(folder)}”. Put the folder back, then try again.")
+        return
+    }
+    b.organize.ask=BOrgAsk {kind:"locate",id:id.clone(),name:move folder}
+    b.organize.at=0.0
+    b.focus=bui_org_answer("no")
+}
+
+/// Use the folder a project's notes are in now. No file moves. Notes follow
+/// their IDs, and one that can't be found stays listed as missing.
+priv fn bui_org_use(mut b:Bui,ask:BOrgAsk,next:str)->bool needs {std.sys.Fs} {
+    if bui_org_project(mut b,ask).is_none() || !bui_org_leave(mut b,ask.id) { return false }
+    bui_org_scan(mut b)
+    let .Some(i)=bui_org_project(mut b,ask) else { return false }
+    let old=ask.name.clone()
+    let known=bui_org_known(b,i)
+    let places=bui_org_places_now(b)
+    let fits=false
+    for f in bui_org_candidates(b,i,known,places) { if f.path==next { fits=true } }
+    if !fits || bui_org_folder(b,old).is_some() { return bui_org_fail(mut b,"That folder can’t be used for this project any more.") }
+    let names:Set<str> = Set.new()
+    for name in b.names { let _=names.insert(name.clone()) }
+
+    let before=b.book.clone()
+    proj_relocate_layout(mut b.book.home,old,next,places,names)
+    for p in mut b.book.items {
+        proj_relocate_layout(mut p.layout,old,next,places,names)
+        for r in mut p.refs {
+            if !proj_contains(old,r.note) { continue }
+            let now=proj_place(r.note,r.uid,old,next,places,names)
+            r.note=if now.is_empty() { proj_repath(r.note,old,next,true) } else { now }
+        }
+        if p.id!=ask.id { continue }
+        p.folder=next.clone()
+        for path in mut p.expanded { path=if path==old { next.clone() } else { proj_repath(path,old,next,true) } }
+    }
+    if !bui_org_commit(mut b,move before) { return false }
+
+    // IDs decide which note is which. The rest keep their place in the folder.
+    let taken:Set<str> = Set.new()
+    let owned:Set<str> = Set.new()
+    for k in known {
+        let _=owned.insert(k.name.clone())
+        let now=proj_place(k.name,k.id,old,next,places,names)
+        if now.is_empty() || now==k.name || names.contains(k.name) || !taken.insert(now.clone()) { continue }
+        let _=bui_store_follow(mut b,k.name,now)
+    }
+    for name in b.names.clone() {
+        if !proj_contains(next,name) { continue }
+        let was=proj_repath(name,next,old,true)
+        if names.contains(was) || owned.contains(was) || !taken.insert(name.clone()) { continue }
+        let _=bui_store_follow(mut b,was,name)
+    }
+    bui_store_move_marks(b.base,b.s.doc,old,next,true)
+    bui_org_open(mut b,ask.id)
+}
+
+// ---- Notes and folders -----------------------------------------------------
+
+/// Move a note, with its versions, to the library's recovery folder. Nothing
+/// in this panel empties that folder.
+priv fn bui_org_delete(mut b:Bui,name:str)->bool needs {std.sys.Fs} {
+    if name=="Scratchpad" { return bui_org_fail(mut b,"The Scratchpad can’t be deleted.") }
+    if library_buffer_file_path(b.base,name).is_none() { return bui_org_fail(mut b,"“$name” is no longer in the library.") }
+    if b.name==name && !b.s.dirty && disk_changed(b.s) { return bui_org_fail(mut b,"“$name” changed on disk. Look at the new version first.") }
+    if !bui_store_close(mut b,name) || b.name==name || b.tabs.contains(name) {
+        return bui_org_fail(mut b,"“$name” is still open because it could not be saved.")
+    }
+    // The next note to open may have had something to say. This matters more.
+    b.error=""
+    let error=library_move_to_recovery(b.base,name)
+    if !error.is_empty() { return bui_org_fail(mut b,bui_store_words(error)) }
+    b.notice="Moved “${tree_leaf(name)}” to Deleted."
+    true
+}
+
+/// Put a deleted note back. `name` is where the user was told it would go.
+priv fn bui_org_recover(mut b:Bui,text:str,name:str)->bool needs {std.sys.Fs} {
+    let id=std.num.parse_u64(text) ?? 0
+    let entry=library_trash_entry(b.base,id)
+    let same=if entry is .Some(e) { e.name==name } else { false }
+    if !same { return bui_org_fail(mut b,"The deleted notes changed. Check the list and try again.") }
+    let error=library_restore_entry(b.base,id)
+    if !error.is_empty() && !error.starts_with("Buffer restored") { return bui_org_fail(mut b,bui_store_words(error)) }
+    b.notice=if error.is_empty() { "Put back “$name”." } else { bui_store_words(error) }
+    true
+}
+
+priv fn bui_org_new_folder(mut b:Bui,text:str)->bool needs {std.sys.Fs} {
+    let error=library_create_folder(b.base,text.trim().clone())
+    if error.is_empty() { return true }
+    bui_org_fail(mut b,bui_store_words(error))
+}
+
+priv fn bui_org_unfolder(mut b:Bui,folder:str)->bool needs {std.sys.Fs} {
+    for p in b.book.items { if p.folder==folder || proj_contains(folder,p.folder) { return bui_org_fail(mut b,"This folder belongs to a project.") } }
+    let error=library_delete_folder(b.base,folder)
+    if !error.is_empty() { return bui_org_fail(mut b,error) }
+    b.notice="Deleted the empty folder “$folder”."
+    true
+}
+
+// ---- Dispatch --------------------------------------------------------------
+
+priv fn bui_org_answer(key:str)->ui.Id { bui_org_body().child("detail").child("answer").child(key) }
+
+/// Fill in the question. This never changes the library.
+priv fn bui_org_ask(mut b:Bui,kind:str,id:str) needs {std.sys.Fs} {
+    b.organize.ask=BOrgAsk {}
+    if kind=="locate" { bui_org_locate(mut b,id); return }
+    let ask=BOrgAsk {kind:kind.clone(),id:id.clone(),name:id.clone()}
+    match kind {
+        "archive" | "detach" | "rename" => {
+            let .Some(i)=bui_store_project(b.book,id) else { let _=bui_org_fail(mut b,"That project is no longer in the list."); return }
+            ask.name=b.book.items[i].folder.clone()
+            if kind=="rename" { ask.text=tree_leaf(ask.name) }
+        }
+        "delete" => { if id=="Scratchpad" { let _=bui_org_fail(mut b,"The Scratchpad can’t be deleted."); return } }
+        "unfolder" => ()
+        _ => return
+    }
+    b.organize.ask=move ask
+    b.focus=if kind=="rename" { bui_org_body().child("detail").child("rename") } else { bui_org_answer("no") }
+}
+
+priv fn bui_org_yes(mut b:Bui) needs {std.sys.Fs,Mac} {
+    // Taken, so a second click can't answer the same question twice.
+    let ask=std.mem.replace(mut b.organize.ask,BOrgAsk {})
+    if ask.kind=="use" { let _=bui_org_create(mut b,ask.id,true); return }
+    let ok=match ask.kind {
+        "archive" => bui_org_retire(mut b,ask,false)
+        "detach" => bui_org_retire(mut b,ask,true)
+        "rename" => bui_org_rename(mut b,ask)
+        "delete" => bui_org_delete(mut b,ask.id)
+        "unfolder" => bui_org_unfolder(mut b,ask.id)
+        _ => return
+    }
+    let query=b.query.clone()
+    bui_org_settle(mut b,ask.id)
+    if ok { return }
+    b.query=move query
+    bui_org_select(mut b,ask.id)
+    if ask.kind=="rename" {
+        b.focus=bui_org_body().child("detail").child("rename")
+        b.organize.ask=move ask
+    }
+}
+
+/// "organize-delete" with a note's name asks from anywhere in the app. The
+/// rest belong to the panel.
+priv fn bui_organize_on(mut b:Bui,move m:BMsg) needs {std.sys.Fs,Mac} {
+    match m.op {
+        "organize-query" => { b.query=m.text.clone(); b.selected=0; b.organize.at=0.0; b.organize.ask=BOrgAsk {}; return }
+        "organize-text" => { b.organize.ask.text=m.text.clone(); return }
+        "organize-pick" => { b.selected=m.i; b.organize.ask=BOrgAsk {}; bui_org_show(mut b); return }
+        "organize-scroll" => {
+            let count=bui_org_length(b)
+            let view=bui_org_view(b)
+            b.organize.at=bui_lib_clamp(bui_lib_clamp(b.organize.at,count,BORG_ROW,view)+bui_lib_unpack(m.i),count,BORG_ROW,view)
+            return
+        }
+        "organize-focus" => { b.focus=bui_org_query(); return }
+        "organize-no" => {
+            b.organize.ask=BOrgAsk {}
+            b.organize.found=[]
+            bui_org_show(mut b)
+            b.focus=bui_org_query()
+            return
+        }
+        "organize-view" => {
+            b.organize.view=m.text.clone()
+            b.organize.ask=BOrgAsk {}
+            b.query=""
+            b.selected=0
+            b.organize.at=0.0
+            b.focus=bui_org_query()
+            bui_org_scan(mut b)
+            return
+        }
+        _ => ()
+    }
+    if !b.store.ready { b.error="The library isn’t open."; return }
+    b.error=""
+    b.notice=""
+    match m.op {
+        "organize-reload" => { let _=bui_store_refresh(mut b); bui_org_settle(mut b,b.book.active.clone()) }
+        "organize-ask" => bui_org_ask(mut b,m.text,m.value)
+        "organize-yes" => bui_org_yes(mut b)
+        "organize-open" => { let _=bui_org_open(mut b,m.text) }
+        "organize-create" => { let _=bui_org_create(mut b,m.text,m.value=="use") }
+        "organize-restore" => { if bui_org_restore(mut b,m.text) { bui_org_settle(mut b,m.text) } }
+        "organize-use" => {
+            let ask=std.mem.replace(mut b.organize.ask,BOrgAsk {})
+            if ask.kind!="locate" { return }
+            if !bui_org_use(mut b,ask,m.text) { bui_org_settle(mut b,ask.id) }
+        }
+        "organize-folder" => { if bui_org_new_folder(mut b,m.text) { bui_org_settle(mut b,m.text.trim()) } }
+        "organize-recover" => { if bui_org_recover(mut b,m.text,m.value) { bui_org_settle(mut b,"") } else { bui_org_scan(mut b) } }
+        "organize-delete" => {
+            b.panel="organize"
+            bui_organize_begin(mut b)
+            b.organize.view="notes"
+            b.query=""
+            bui_org_select(mut b,m.text)
+            bui_org_ask(mut b,"delete",m.text)
+        }
+        _ => ()
+    }
+}

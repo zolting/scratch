@@ -1,0 +1,567 @@
+namespace scratch
+
+/// Only visible rows, a small overscan and the first responder own native
+/// views. Unmeasured blocks use a default height until first presentation.
+priv fn first_at(tops: Vec<f64>, offset: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = tops.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if tops[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn scroll_offset(d: Desk) -> f64 needs { Mac } {
+    let viewport = bounds(get(d.scroll, c"contentView"))
+    std.num.max(0.0, bounds(d.paper).h - viewport.y - viewport.h)
+}
+
+priv fn reflow(mut d: Desk, offset: f64) needs { Mac } {
+    if !d.tiling.tokens.is_empty() { tile_draw(mut d,offset,false); return }
+    let total = measure_rows(mut d)
+    layout_live(d, offset, total)
+}
+
+priv fn measure_rows(mut d: Desk) -> f64 {
+    let total = 0.0
+    d.tops.clear()
+    for p in d.panes {
+        d.tops.push(total)
+        total += p.height
+    }
+    total
+}
+
+/// During scrolling, live resize or typing only mounted heights can
+/// change. Update contiguous runs of offsets without reading cold panes.
+/// Structural edits still use measure_rows, including equal-length moves.
+priv fn remeasure_live(mut d: Desk) -> f64 {
+    if d.panes.len() < 128 || d.tops.len() != d.panes.len() { return measure_rows(mut d) }
+    let indices = d.live.clone()
+    indices.sort()
+    let last = d.panes.len() - 1
+    let delta: f64 = 0.0
+    let start: u64 = 0
+    for i in indices {
+        if i == last { break }
+        let old = d.tops[i + 1] - d.tops[i]
+        let change = d.panes[i].height - old
+        if change == 0.0 { continue }
+        if delta != 0.0 {
+            for j in start..=i { d.tops[j] += delta }
+        }
+        start = i + 1
+        delta += change
+    }
+    if delta != 0.0 {
+        for j in start..d.tops.len() { d.tops[j] += delta }
+    }
+    d.tops[last] + d.panes[last].height
+}
+
+priv fn reflow_live(mut d: Desk, offset: f64) needs { Mac } {
+    if !d.tiling.tokens.is_empty() { tile_draw(mut d,offset,false); return }
+    let total = remeasure_live(mut d)
+    layout_live(d, offset, total)
+}
+
+/// Scroll jumps between equal-height rows need only lay out mounted views.
+/// The cached prefix offsets stay valid regardless of the document length.
+priv fn layout_live(d: Desk, offset: f64, total: f64) needs { Mac } {
+    layout_rows(d, offset, total, 0, true)
+}
+
+/// Unchanged-height scrolling appends new mounts to d.live. Only these
+/// rows need fresh geometry, labels and active-state styling.
+priv fn layout_rows(d: Desk, offset: f64, total: f64, start: u64, refresh: bool) needs { Mac } {
+    let clip = get(d.scroll, c"contentView")
+    let viewport = bounds(clip)
+    let w = viewport.w
+    let h = std.num.max(total, viewport.h)
+    frame(d.paper, 0.0, 0.0, w, h)
+    for j in start..d.live.len() {
+        let i = d.live[j]
+        let p = d.panes[i]
+        let last = i + 1 == d.panes.len() && !p.folded
+        let extent = if last { h - d.tops[i] } else { p.height }
+        let top = extent - 37.0
+        frame(p.root, 0.0, h - d.tops[i] - extent, w, extent)
+        frame(p.surface, 8.0, 4.0, w - 16.0, extent - 8.0)
+        frame(p.rim, 19.0, extent - 5.0, w - 38.0, 0.5)
+        frame(p.fold, w - 48.0, top - 2.0, 30.0, 30.0)
+        frame(p.editor, 0.0, 0.0, w, if p.folded { 0.0 } else { top })
+        if p.reader!=0 { frame(p.reader,0.0,0.0,w,if p.folded {0.0} else {top}) }
+        if get(p.image, c"image") != 0 {
+            frame(p.image, 24.0, top - p.height + 58.0, image_width(p, w), std.num.max(0.0, p.height - 66.0))
+            picture_grip(p)
+        }
+        frame(p.hint, if d.settings.line_numbers { 57.0 } else { 24.0 }, top - d.point_size * 1.4 - 8.0, w - 48.0, d.point_size * 1.4)
+        block_header(p, top, w)
+        if p.presence!=0 { frame(p.presence,11.5,top+10.0,6.0,6.0) }
+        position_answers(p)
+        frame(p.up, w - 104.0, top - 2.0, 30.0, 30.0)
+        frame(p.down, w - 76.0, top - 2.0, 30.0, 30.0)
+        if refresh {
+            set(p.editor, c"setAccessibilityLabel:", ns("Block ${i + 1}"))
+            set(p.up, c"setEnabled:", if i > 0 { 1 } else { 0 })
+            set(p.down, c"setEnabled:", if i + 1 < d.panes.len() { 1 } else { 0 })
+        }
+    }
+    if refresh { mark_from(d, start) }
+    Mac.size(clip, Mac.sel(c"scrollToPoint:"), 0.0, std.num.max(0.0, h - viewport.h - offset))
+    set(d.scroll, c"reflectScrolledClipView:", clip)
+}
+
+priv fn measured(editor: u64) -> f64 needs { Mac } {
+    let container = get(editor, c"textContainer")
+    let manager = get(editor, c"layoutManager")
+    set(manager, c"ensureLayoutForTextContainer:", container)
+    let used = Mac.used(manager, Mac.sel(c"usedRectForTextContainer:"), container)
+    text_extent(editor, used.h)
+}
+
+priv fn text_extent(editor: u64, height: f64) -> f64 needs { Mac } {
+    if Mac.assoc_get(editor, Mac.sel(c"scratchCompact")) != 0 {
+        std.num.max(94.0, height + 64.0)
+    } else { std.num.max(142.0, height + 86.0) }
+}
+
+priv fn mount(mut d: Desk, doc: Document, index: u64) needs { Mac } {
+    let p = d.recycled.pop() catch {
+        std.NotFound { .. } => pane(d.paper)
+    }
+    set(p.root, c"setHidden:", 0)
+    editor_font(mut p, d.settings, d.point_size, doc.blocks[index].lang)
+    let attributes = get(get(p.editor, c"typingAttributes"), c"mutableCopy")
+    Mac.two(attributes, Mac.sel(c"setObject:forKey:"), get(p.editor, c"defaultParagraphStyle"), ns("NSParagraphStyle"))
+    set(p.editor, c"setTypingAttributes:", attributes)
+    call(attributes, c"release")
+    let photo = doc.blocks[index].lang == "Image"
+    let image = if photo { attachment_image(d.base, doc.blocks[index].text) } else { 0 }
+    if photo { set(p.image, c"setImage:", image) }
+    if photo == flag(p.editor, c"isEditable") {
+        let editable: u64 = if photo { 0 } else { 1 }
+        set(p.editor, c"setEditable:", editable)
+        set(p.editor, c"setSelectable:", 1)
+        call(p.picker, c"removeAllItems")
+        if photo {
+            for title in ["Image", "Edit Inline", "Replace Image…", "Draw on Image…", "Crop Image…", "Extract Text…", "Export Image…", "Copy Image", "Delete Image"] {
+                set(p.picker, c"addItemWithTitle:", ns(title))
+            }
+            if p.trash == 0 { p.trash = icon_button(p.root, "trash", "Delete image  ⌫") }
+        } else { language_items(p.picker) }
+        set(p.picker, c"setAccessibilityLabel:", ns(if photo { "Image actions" } else { "Language" }))
+        set(p.language, c"setTag:", 0)
+    }
+    let language = ns(doc.blocks[index].lang)
+    if Mac.one(get(p.picker, c"titleOfSelectedItem"), Mac.sel(c"isEqualToString:"), language) & 1 == 0 {
+        set(p.picker, c"selectItemWithTitle:", language)
+    }
+    set(p.editor, c"setString:", ns(if photo { "" } else { doc.blocks[index].text }))
+    restore_inline(p.editor, d.base, doc.blocks[index])
+    Mac.two(p.editor, Mac.sel(c"setSelectedRange:"), 0, 0)
+    let w = bounds(get(d.scroll, c"contentView")).w
+    frame(p.editor, 0.0, 0.0, w, 105.0)
+    p.picture_width = (doc.blocks[index].width ?? 0).to_f64()
+    p.folded = d.panes[index].folded
+    p.layout_next = 0
+    if !p.folded && !photo && doc.blocks[index].text.len() >= 131072 && heavy(p) {
+        p.height = estimated(p)
+        p.layout_next = 1
+        d.measuring = true
+    } else { p.height = pane_height(p) }
+    p.previews = d.previews
+    decorate(mut p, doc,index, d.settings,d.base)
+    if p.reader!=0 { p.height=pane_height(p) }
+    fold_visibility(p)
+    d.panes[index] = move p
+    d.live.push(index)
+}
+
+priv fn show_rows(mut d: Desk, doc: Document, offset: f64) needs { Mac } {
+    if !d.tiling.tokens.is_empty() { tile_scroll_outer(mut d,offset); return }
+    let first = first_at(d.tops, offset - 320.0)
+    let last = first_at(d.tops, offset + d.height + 320.0)
+    let anchor = first_at(d.tops, offset)
+    let corrected = offset
+    let resized = false
+    let keep: Vec<u64> = []
+    // Rebuilding a large editor costs a full TextKit layout. Keep the two
+    // most recently mounted ones attached while they are off screen.
+    let spare: [u64; 2] = [std.u64.MAX, std.u64.MAX]
+    for i in d.live {
+        if i != d.active && (i < first || i > last) && !d.panes[i].folded && doc.blocks[i].text.len() > HEAVY_UNITS && doc.blocks[i].text.len() <= 2097152 && heavy(d.panes[i]) {
+            spare[0] = spare[1]
+            spare[1] = i
+        }
+    }
+    for i in d.live {
+        if i == d.active || (i >= first && i <= last) || i == spare[0] || i == spare[1] {
+            keep.push(i)
+        } else {
+            recycle(mut d.recycled, mut d.panes[i])
+            d.panes[i].root = 0
+            d.panes[i].editor = 0
+        }
+    }
+    d.live = move keep
+    let retained = d.live.len()
+    // Use the actual measured bottom, not the stale placeholder range. A
+    // single tall first block can cover the entire viewport and overscan.
+    // Always reach the anchor even if a row above it grew during mounting.
+    let bottom = d.tops[first]
+    let i = first
+    while i < d.panes.len() && (i <= anchor || bottom < corrected + d.height + 320.0) {
+        if d.panes[i].root == 0 {
+            let old = d.panes[i].height
+            mount(mut d, doc, i)
+            if old != d.panes[i].height {
+                resized = true
+                if i < anchor { corrected += d.panes[i].height - old }
+            }
+        }
+        bottom += d.panes[i].height
+        i += 1
+    }
+    if d.panes[d.active].root == 0 {
+        let active = d.active
+        let old = d.panes[active].height
+        mount(mut d, doc, active)
+        if old != d.panes[active].height {
+            resized = true
+            if active < anchor { corrected += d.panes[active].height - old }
+        }
+    }
+    if resized {
+        let total = remeasure_live(mut d)
+        let h = std.num.max(total, bounds(get(d.scroll, c"contentView")).h)
+        // A newly measured row changes document coordinates. Retained
+        // controls are already sized, except a stretched final pane.
+        let start = retained
+        for j in 0..retained {
+            let i = d.live[j]
+            if i + 1 == d.panes.len() { start = 0; break }
+            Mac.size(d.panes[i].root, Mac.sel(c"setFrameOrigin:"), 0.0, h - d.tops[i] - d.panes[i].height)
+        }
+        layout_rows(d, corrected, total, start, true)
+    }
+    else if retained < d.live.len() {
+        let end = d.panes.len() - 1
+        layout_rows(d, offset, d.tops[end] + d.panes[end].height, retained, true)
+    }
+    else if offset != scroll_offset(d) {
+        // Navigation within already-mounted rows still needs to move the clip.
+        let clip = get(d.scroll, c"contentView")
+        Mac.size(clip, Mac.sel(c"scrollToPoint:"), 0.0, std.num.max(0.0, bounds(d.paper).h - bounds(clip).h - offset))
+        set(d.scroll, c"reflectScrolledClipView:", clip)
+    }
+    if retained < d.live.len() { linked_refresh(d,doc) }
+    d.last_y = scroll_offset(d)
+    if d.multi.active { selection_refresh(mut d) }
+    for i in d.live {
+        color_viewport(mut d.panes[i])
+        if !d.panes[i].math_rows.is_empty() { position_answers(d.panes[i]) }
+        if d.settings.line_numbers && d.pending != .Some(i) { line_gutter(mut d.panes[i]) }
+        if doc.blocks[i].text.len() > MD_STYLE_BYTES && d.pending != .Some(i) {
+            viewport_markup(mut d.panes[i], doc.blocks[i], false)
+        }
+    }
+}
+
+priv fn reset_views(mut d: Desk, doc: Document, index: u64, cursor: u64) needs { Mac } {
+    cancel_block_drag(mut d)
+    d.hover = std.u64.MAX
+    selection_reset(mut d)
+    // A reloaded file can share its path and history position with the old one.
+    find_forget(mut d.find, 0)
+    let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), 0)
+    for i in d.live { recycle(mut d.recycled, mut d.panes[i]) }
+    d.live.clear()
+    d.active = index
+    let empty = placeholder()
+    if d.settings.compact { empty.height = 94.0 }
+    d.panes = Vec.filled(doc.blocks.len(), empty)
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].folded ?? false {
+            d.panes[i].folded = true
+            d.panes[i].height = 47.0
+        }
+    }
+    if tab_index(d, d.name) is .Some(tab) {
+        tab_symbol(d.tabs[tab], doc.blocks[index].lang)
+    }
+    chrome(mut d)
+    tile_prepare(mut d,doc)
+    reflow(mut d, 0.0)
+    let offset = std.num.max(0.0, d.tops[index] - d.height * 0.35)
+    show_rows(mut d, doc, offset)
+    if !d.panes[index].folded { focus(mut d, index, cursor, 0) }
+    else { select_range(d.panes[index].editor, cursor, 0) }
+    outline_update(mut d, doc)
+}
+
+priv fn recycle(mut pool: Vec<Pane>, mut p: Pane) needs { Mac } {
+    if p.reader!=0 { call(p.reader,c"removeFromSuperview"); p.reader=0; p.reader_photos.clear(); set(p.inspect,c"setTag:",0) }
+    if p.tile_scroll!=0 { call(p.root,c"removeFromSuperview"); return }
+    call(get(p.root, c"layer"), c"removeAllAnimations")
+    p.tokens = []
+    p.math_rows = []
+    p.starts = []
+    for n in p.numbers { set(n, c"setHidden:", 1) }
+    if pool.len() >= 32 || get(get(p.editor, c"string"), c"length") > 262144 {
+        call(p.root, c"removeFromSuperview")
+        return
+    }
+    set(p.image, c"setImage:", 0)
+    if p.presence!=0 { set(p.presence,c"setHidden:",1) }
+    set(p.root, c"setHidden:", 1)
+    pool.push(p.clone())
+}
+
+priv fn placeholder() -> Pane {
+    Pane { surface: 0, hint: 0, language: 0, root: 0, editor: 0, label: 0, picker: 0, format: 0, up: 0, down: 0, result: 0 }
+}
+
+/// Keep measured heights and unaffected TextKit objects across a block command.
+/// The active pane can be outside the viewport (for example after Find).
+priv fn patch_rows(mut d: Desk, doc: Document, op: str, from: u64, to: u64, cursor: u64) needs { Mac } {
+    let offset = scroll_offset(d)
+    if !d.tiling.tokens.is_empty() || tile_enabled(doc) {
+        let places=tile_capture(d)
+        reset_views(mut d,doc,to,cursor)
+        tile_restore_others(d,doc,places,to)
+        return
+    }
+    let origins = if op == "up" || op == "down" { moving_rows(d, from, to) } else { [] }
+    if op == "delete" && doc.blocks.len() == d.panes.len() { reset_views(mut d, doc, 0, 0); return }
+    if op == "append" || op == "split" || op == "duplicate" || op == "image" || op == "below" || op == "above" {
+        let empty = placeholder()
+        if d.settings.compact { empty.height = 94.0 }
+        d.panes.insert(to, empty) catch {
+            std.NotFound { .. } => { reset_views(mut d, doc, to, cursor); return }
+        }
+        for i in mut d.live { if i >= to { i += 1 } }
+    } else if op == "merge" || op == "delete" {
+        let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), 0)
+        if d.panes[from].root != 0 { recycle(mut d.recycled, mut d.panes[from]) }
+        let _ = d.panes.try_remove(from)
+        let live: Vec<u64> = []
+        for i in d.live {
+            if i != from { live.push(if i > from { i - 1 } else { i }) }
+        }
+        d.live = move live
+    } else if op == "up" || op == "down" {
+        d.panes.swap(from, to)
+        for i in mut d.live {
+            if i == from { i = to } else if i == to { i = from }
+        }
+    }
+    d.active = to
+    if op == "split" || op == "merge" || op == "format" {
+        let index = if op == "split" { from } else { to }
+        if d.panes[index].editor != 0 {
+            let editor = d.panes[index].editor
+            set(editor, c"setString:", ns(doc.blocks[index].text))
+            restore_inline(editor, d.base, doc.blocks[index])
+            d.panes[index].height = measured(editor)
+            decorate(mut d.panes[index], doc,index, d.settings,d.base)
+        }
+    }
+    reflow(mut d, offset)
+    let y = if op == "append" { std.num.max(0.0, d.tops[to] - d.height * 0.5) } else { offset }
+    show_rows(mut d, doc, y)
+    focus(mut d, to, cursor, 0)
+    glide_rows(d, origins)
+}
+
+priv fn block_header(p: Pane, top: f64, w: f64) needs { Mac } {
+    language_frame(p.language, get(p.picker, c"indexOfSelectedItem") == 1, 33.0, top + 13.0)
+    let width = std.num.max(36.0, std.num.min(picker_width(p.picker), w - 214.0))
+    frame(p.picker, 40.0, top - 0.5, width, 28.0)
+    let x = 50.0 + width
+    let tool = p.inspect != 0 && get(p.inspect,c"tag") != 0
+    let right = w - if tool || get(p.format,c"tag") == 1 { 164.0 } else { 136.0 }
+    if p.named {
+        let room = std.num.max(0.0,right - x)
+        let size = std.num.min(room,Mac.measure(p.label,Mac.sel(c"fittingSize")).w + 4.0)
+        set(p.label,c"setHidden:",if size < 32.0 { 1 } else { 0 })
+        if size >= 32.0 { frame(p.label,x,top + 4.0,size,18.0); x += size + 8.0 }
+    }
+    if tool { frame(p.inspect,w - 160.0,top - 2.0,28.0,30.0) }
+    if p.trash != 0 { frame(p.trash, w - 160.0, top - 2.0, 28.0, 30.0) }
+    frame(p.format, w - 132.0, top - 2.0, 28.0, 30.0)
+    frame(p.result, x, top + 3.0, if right - x < 76.0 { 0.0 } else { right - x }, 20.0)
+    frame(p.summary, x, top + 4.0, std.num.max(0.0, right - x), 18.0)
+}
+
+priv fn image_width(p: Pane, width: f64) -> f64 {
+    if p.picture_width == 0.0 { return width - 48.0 }
+    std.num.min(width - 48.0, p.picture_width)
+}
+
+priv fn pane_height(p: Pane) -> f64 needs { Mac } {
+    if p.folded { return 47.0 }
+    if p.reader!=0 { return reader_height(p) }
+    let image = get(p.image, c"image")
+    if image == 0 { return measured(p.editor) }
+    let size = Mac.measure(image, Mac.sel(c"size"))
+    let width = image_width(p, bounds(p.editor).w)
+    std.num.clamp(size.h * std.num.min(1.0, width / std.num.max(1.0, size.w)) + 66.0, 142.0, 480.0)
+}
+
+priv fn fold_visibility(p: Pane) needs { Mac } {
+    if p.folded != (get(p.fold, c"tag") == 1) {
+        set(p.fold, c"setTag:", if p.folded { 1 } else { 0 })
+        set(p.fold, c"setImage:", symbol(if p.folded { "chevron.right.circle.fill" } else { "chevron.down.circle" }, "Toggle fold"))
+    }
+    set(p.summary, c"setHidden:", if p.folded { 0 } else { 1 })
+    if p.folded {
+        let raw = get(p.editor, c"string")
+        let end = std.num.min(96u64, get(raw, c"length"))
+        let prefix = if end < get(raw, c"length") { Mac.cluster(raw, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), end).start } else { end }
+        let title = if get(p.image, c"image") != 0 { "Image" } else { outline_title(read_string(Mac.one(raw, Mac.sel(c"substringToIndex:"), prefix))) }
+        set(p.summary, c"setStringValue:", ns(title))
+    }
+    let math = Mac.one(get(p.picker, c"titleOfSelectedItem"), Mac.sel(c"isEqualToString:"), ns("Math")) & 1 == 1
+    set(p.result, c"setHidden:", if p.folded || !math || get(get(p.answers, c"subviews"), c"count") > 0 { 1 } else { 0 })
+    set(p.answers, c"setHidden:", if p.folded || !math { 1 } else { 0 })
+    set(p.format, c"setHidden:", if p.folded || p.reader!=0 || get(p.summary, c"tag") == 0 { 1 } else { 0 })
+    if p.reader!=0 { set(p.reader,c"setHidden:",if p.folded {1} else {0}) }
+    set(p.editor, c"setHidden:", if p.folded || p.reader!=0 { 1 } else { 0 })
+    let image = get(p.image, c"image") != 0
+    set(p.image, c"setHidden:", if p.folded || !image { 1 } else { 0 })
+    let empty = !image && get(get(p.editor, c"string"), c"length") == 0
+    set(p.hint, c"setHidden:", if p.folded || p.reader!=0 || !empty { 1 } else { 0 })
+}
+
+priv fn fold_pane(mut d: Desk, i: u64, fold: bool) needs { Mac } {
+    let offset = scroll_offset(d)
+    if fold && get(d.window, c"firstResponder") == pane_responder(d.panes[i]) {
+        let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), 0)
+    }
+    d.panes[i].folded = fold
+    set(d.panes[i].fold, c"setHidden:", if d.settings.fold_controls || fold { 0 } else { 1 })
+    let editor = pane_responder(d.panes[i])
+    fold_visibility(d.panes[i])
+    d.panes[i].height = pane_height(d.panes[i])
+    reflow(mut d, offset)
+    d.last_y = -1.0
+    if !fold && i == d.active { let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), editor) }
+}
+
+/// Use the layout manager's actual glyph geometry. Omit a result whenever
+/// showing it would overlap the expression or a wrapped continuation.
+priv fn position_answers(p: Pane) needs { Mac } {
+    if p.folded || flag(p.answers, c"isHidden") { return }
+    let area = bounds(p.editor)
+    frame(p.answers, 0.0, 0.0, area.w, area.h)
+    let manager = get(p.editor, c"layoutManager")
+    let size = get(get(p.editor, c"string"), c"length")
+    let labels = get(p.answers, c"subviews")
+    let count = get(labels,c"count")
+    if !p.math_rows.is_empty() {
+        let visible = visible_text_range(p.editor)
+        let lo: u64 = 0
+        let hi = p.math_rows.len()
+        while lo < hi {
+            let mid = lo + (hi-lo)/2
+            if p.math_rows[mid].offset < visible.start { lo = mid + 1 } else { hi = mid }
+        }
+        let used: u64 = 0
+        let night = dark()
+        while lo < p.math_rows.len() && p.math_rows[lo].offset < visible.start + visible.length {
+            let row = p.math_rows[lo]
+            let view = if used < count { Mac.one(labels,Mac.sel(c"objectAtIndex:"),used) } else {
+                let created = label(p.answers,"")
+                set(created,c"setAlignment:",2)
+                set(created,c"setFont:",Mac.font(Mac.cls(c"NSFont"),Mac.sel(c"monospacedDigitSystemFontOfSize:weight:"),13.0,0.18))
+                created
+            }
+            set(view,c"setTag:",row.offset)
+            set(view,c"setStringValue:",ns(row.value))
+            set(view,c"setTextColor:",if row.value.starts_with("=") { themed(T_POSITIVE,if night { 0x87DCC0 } else { 0x176E58 }) } else { accent(night) })
+            used += 1
+            lo += 1
+        }
+        for i in used..count { set(Mac.one(labels,Mac.sel(c"objectAtIndex:"),i),c"setHidden:",1) }
+        count = used
+        labels = get(p.answers,c"subviews")
+    }
+    for i in 0..count {
+        let answer = Mac.one(labels, Mac.sel(c"objectAtIndex:"), i)
+        let start = get(answer, c"tag")
+        if start >= size { set(answer, c"setHidden:", 1); continue }
+        let glyph = Mac.one(manager, Mac.sel(c"glyphIndexForCharacterAtIndex:"), start)
+        let rect = Mac.line_rect(manager, Mac.sel(c"lineFragmentUsedRectForGlyphAtIndex:effectiveRange:"), glyph, 0)
+        let room = area.w - rect.x - rect.w - 72.0
+        let width = Mac.measure(get(answer, c"attributedStringValue"), Mac.sel(c"size")).w + 6.0
+        set(answer, c"setHidden:", if width <= room { 0 } else { 1 })
+        frame(answer, area.w - width - 26.0, area.h - rect.y - rect.h * 0.5 - 16.5, width, 17.0)
+    }
+}
+
+/// A text replacement never changes row order. Refresh mounted editors for
+/// matching blocks only. Keep estimated heights for blocks outside the view
+/// until their first mount, just as we do during window resizing.
+priv fn restore_replacement_views(mut d: Desk, doc: Document, stack: Vec<Change>, active: u64, cursor: u64) needs { Mac } {
+    refresh_edits(mut d,doc,stack,active,cursor,true)
+}
+
+priv fn refresh_edits(mut d: Desk, doc: Document, stack: Vec<Change>, active: u64, cursor: u64, reveal:bool) needs { Mac } {
+    if stack.is_empty() || doc.blocks.len() != d.panes.len() {
+        reset_views(mut d, doc, active, cursor)
+        return
+    }
+    let change = stack[stack.len() - 1]
+    if change.kind != 2 && change.kind != 0 {
+        reset_views(mut d, doc, active, cursor)
+        return
+    }
+    selection_reset(mut d)
+    let offset = scroll_offset(d)
+    let resized = false
+    let count = if change.kind == 0 { 1 } else { change.replacements.len() }
+    for j in 0..count {
+        let i = if change.kind == 0 { change.index } else { change.replacements[j].index }
+        let editor = d.panes[i].editor
+        if editor == 0 { continue }
+        // An incoming delta refers to the synchronized, pre-edit storage.
+        // History offsets are UTF-8 bytes, TextKit takes UTF-16 units.
+        let patched=false
+        if !reveal && change.kind==0 && doc.blocks[i].images.is_none() && (change.prefix!=0 || change.suffix!=0) {
+            let length=get(get(editor,c"string"),c"length")
+            let removed=utf16_width(change.removed)
+            if removed<=length {
+                let start=if change.suffix==0 { length-removed } else { utf16_width(doc.blocks[i].text[0..change.prefix]) }
+                if start<=length-removed {
+                    Mac.replace_chars(get(editor,c"textStorage"),Mac.sel(c"replaceCharactersInRange:withString:"),start,removed,ns(change.inserted))
+                    patched=true
+                }
+            }
+        }
+        if !patched { set(editor, c"setString:", ns(doc.blocks[i].text)) }
+        set(d.panes[i].picker, c"selectItemWithTitle:", ns(doc.blocks[i].lang))
+        restore_inline(editor, d.base, doc.blocks[i])
+        decorate(mut d.panes[i], doc,i, d.settings,d.base)
+        fold_visibility(d.panes[i])
+        let defer_wrap=!d.panes[i].folded && (!reveal || doc.blocks[i].text.len()>=131072) && heavy(d.panes[i])
+        d.panes[i].layout_next=if defer_wrap { 1 } else { 0 }
+        if defer_wrap { d.measuring=true }
+        let height = if defer_wrap { estimated(d.panes[i]) } else { pane_height(d.panes[i]) }
+        if d.panes[i].height != height {
+            d.panes[i].height = height
+            if d.tiling.tokens.is_empty() { resized = true }
+            else { tile_reframe(mut d,i) }
+        }
+    }
+    folio_refresh(mut d,doc,if count==1 { .Some(if change.kind==0 {change.index} else {change.replacements[0].index}) } else { .None })
+    linked_refresh(d,doc)
+    if resized { reflow_live(mut d, offset) }
+    d.active = active
+    d.outline.first = std.u64.MAX
+    if d.panes[active].editor == 0 { show_rows(mut d, doc, d.tops[active]) }
+    if reveal { focus(mut d, active, cursor, 0) }
+    outline_update(mut d, doc)
+    d.last_y = -1.0
+}

@@ -1,0 +1,275 @@
+namespace scratch
+
+// Regex Playground uses Foundation's ICU NSRegularExpression through the
+// existing objc_msgSend bridge. Pattern size, input size, match count and
+// replacement output are bounded so hostile or huge input cannot stall a keypress.
+
+pub const PG_REGEX_MAX_TEXT: u64 = 131072
+pub const PG_REGEX_MAX_PATTERN: u64 = 1024
+pub const PG_REGEX_MAX_REPLACEMENT: u64 = 4096
+pub const PG_REGEX_MAX_MATCHES: u64 = 500
+pub const PG_REGEX_MAX_RESULT: u64 = 262144
+
+pub const PG_REGEX_IGNORE_CASE: u64 = 1
+pub const PG_REGEX_DOT_ALL: u64 = 2
+pub const PG_REGEX_MULTILINE: u64 = 4
+
+@derive(Copy)
+pub struct PgRegexMatch {
+    pub start: u64
+    pub length: u64
+}
+
+pub struct PgRegexChunk {
+    pub text: str
+    pub hit: bool
+}
+
+pub struct PgRegexResult {
+    pub ok: bool = false
+    pub error: str = ""
+    pub matches: Vec<PgRegexMatch> = []
+    pub source_chunks: Vec<PgRegexChunk> = []
+    pub result_chunks: Vec<PgRegexChunk> = []
+    pub result_text: str = ""
+    pub count: u64 = 0
+    pub limited: bool = false
+    pub source_truncated: bool = false
+    pub replacement_truncated: bool = false
+    pub changed: bool = false
+}
+
+priv fn pg_regex_diagnose(pattern: str) -> str {
+    let depth: u64 = 0
+    let in_class = false
+    let escaped = false
+    let i: u64 = 0
+    let n = pattern.len()
+    let prev_kind: u8 = 0 // 0 start, 1 atom, 2 quantifier, 3 open/alt
+    while i < n {
+        let b = pattern.byte(i)
+        if escaped {
+            escaped = false
+            prev_kind = 1
+            i += 1
+            continue
+        }
+        if b == 92 {
+            escaped = true
+            i += 1
+            continue
+        }
+        if in_class {
+            if b == 93 { in_class = false; prev_kind = 1 }
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_class = true
+            i += 1
+            continue
+        }
+        if b == 40 {
+            depth += 1
+            prev_kind = 3
+            i += 1
+            continue
+        }
+        if b == 41 {
+            if depth == 0 { return "unmatched closing parenthesis" }
+            depth -= 1
+            prev_kind = 1
+            i += 1
+            continue
+        }
+        if b == 124 {
+            prev_kind = 3
+            i += 1
+            continue
+        }
+        if b == 42 || b == 43 || b == 63 {
+            if prev_kind == 0 || prev_kind == 3 { return "nothing to repeat" }
+            prev_kind = 2
+            i += 1
+            continue
+        }
+        if b == 123 {
+            // A numeric quantifier is only a quantifier if it looks like {n} or {n,m}.
+            let j = i + 1
+            let digits: u64 = 0
+            while j < n && pattern.byte(j) >= 48 && pattern.byte(j) <= 57 { j += 1; digits += 1 }
+            if digits > 0 && j < n && (pattern.byte(j) == 125 || pattern.byte(j) == 44) {
+                if prev_kind == 0 || prev_kind == 3 { return "nothing to repeat" }
+            }
+            prev_kind = 1
+            i += 1
+            continue
+        }
+        prev_kind = 1
+        i += 1
+    }
+    if escaped { return "trailing backslash" }
+    if in_class { return "unclosed character class" }
+    if depth > 0 { return "unclosed group" }
+    ""
+}
+
+priv fn pg_regex_ns_options(mask: u64) -> u64 {
+    let out: u64 = 0
+    if (mask & PG_REGEX_IGNORE_CASE) != 0 { out |= 1 }
+    if (mask & PG_REGEX_DOT_ALL) != 0 { out |= 8 }
+    if (mask & PG_REGEX_MULTILINE) != 0 { out |= 16 }
+    out
+}
+
+priv fn pg_ns_substr(text_obj: u64, start: u64, length: u64) -> str needs { Mac } {
+    if length == 0 { return "" }
+    let sub = Mac.pair(text_obj, Mac.sel(c"substringWithRange:"), start, length)
+    if sub == 0 { return "" }
+    read_string(sub)
+}
+
+priv fn pg_chunk_push(mut chunks: Vec<PgRegexChunk>, text: str, hit: bool) {
+    if text.is_empty() { return }
+    chunks.push(PgRegexChunk { text: text.clone(), hit })
+}
+
+priv fn pg_regex_compute(pattern: str, replacement: str, source: str, options: u64) -> PgRegexResult needs { Mac } {
+    if pattern.len() > PG_REGEX_MAX_PATTERN {
+        return PgRegexResult { error: "Pattern is longer than the 1 KB limit.", ..PgRegexResult {} }
+    }
+    if replacement.len() > PG_REGEX_MAX_REPLACEMENT {
+        return PgRegexResult { error: "Replacement is longer than the 4 KB limit.", ..PgRegexResult {} }
+    }
+    let (text, source_truncated) = pg_prefix_bytes(source, PG_REGEX_MAX_TEXT)
+    let text_obj = ns(text)
+    let total = get(text_obj, c"length")
+    if pattern.is_empty() {
+        let source_chunks: Vec<PgRegexChunk> = []
+        let result_chunks: Vec<PgRegexChunk> = []
+        if !text.is_empty() {
+            source_chunks.push(PgRegexChunk { text: text.clone(), hit: false })
+            result_chunks.push(PgRegexChunk { text: text.clone(), hit: false })
+        }
+        return PgRegexResult {
+            ok: true, error: "", source_chunks, result_chunks,
+            result_text: text.clone(), source_truncated,
+        }
+    }
+    let mask = pg_regex_ns_options(options)
+    let regex_obj = Mac.three(
+        Mac.cls(c"NSRegularExpression"),
+        Mac.sel(c"regularExpressionWithPattern:options:error:"),
+        ns(pattern), mask, 0
+    )
+    if regex_obj == 0 {
+        let hint = pg_regex_diagnose(pattern)
+        let message = if hint.is_empty() { "Invalid regular expression." }
+            else { "Invalid regular expression: ${hint}." }
+        let source_chunks: Vec<PgRegexChunk> = []
+        if !text.is_empty() { source_chunks.push(PgRegexChunk { text: text.clone(), hit: false }) }
+        return PgRegexResult { error: message, source_chunks, source_truncated, ..PgRegexResult {} }
+    }
+    let template = ns(replacement)
+    let matches: Vec<PgRegexMatch> = []
+    let source_chunks: Vec<PgRegexChunk> = []
+    let result_chunks: Vec<PgRegexChunk> = []
+    let result_text = ""
+    let cursor: u64 = 0
+    let search_pos: u64 = 0
+    let limited = false
+    let replacement_truncated = false
+    let failed = false
+    let finished = false
+    while !finished {
+        if search_pos > total { break }
+        let res = Mac.matches(
+            regex_obj, Mac.sel(c"firstMatchInString:options:range:"),
+            text_obj, 24, search_pos, total - search_pos
+        )
+        if res == 0 { break }
+        let r = Mac.range(res, Mac.sel(c"range"))
+        if r.start < cursor { break }
+        if r.start > cursor {
+            let plain = pg_ns_substr(text_obj, cursor, r.start - cursor)
+            pg_chunk_push(mut source_chunks, plain, false)
+            pg_chunk_push(mut result_chunks, plain, false)
+            result_text.push(plain)
+        }
+        if r.length > 0 {
+            let hit_text = pg_ns_substr(text_obj, r.start, r.length)
+            pg_chunk_push(mut source_chunks, hit_text, true)
+        }
+        matches.push(PgRegexMatch { start: r.start, length: r.length })
+        let expanded_obj = Mac.matches(
+            regex_obj, Mac.sel(c"replacementStringForResult:inString:offset:template:"),
+            res, text_obj, 0, template
+        )
+        if expanded_obj == 0 {
+            cursor = r.start + r.length
+            failed = true
+            break
+        }
+        let expanded = read_string(expanded_obj)
+        if result_text.len() + expanded.len() > PG_REGEX_MAX_RESULT {
+            cursor = r.start + r.length
+            replacement_truncated = true
+            finished = true
+            break
+        }
+        pg_chunk_push(mut result_chunks, expanded, true)
+        result_text.push(expanded)
+        if r.length == 0 {
+            if r.start >= total {
+                cursor = total
+                search_pos = total + 1
+                finished = true
+            } else {
+                let cluster = Mac.cluster(text_obj, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), r.start)
+                let next = std.num.min(total, std.num.max(r.start + 1, cluster.start + cluster.length))
+                let ch = pg_ns_substr(text_obj, r.start, next - r.start)
+                pg_chunk_push(mut source_chunks, ch, false)
+                pg_chunk_push(mut result_chunks, ch, false)
+                result_text.push(ch)
+                cursor = next
+                search_pos = next
+            }
+        } else {
+            cursor = r.start + r.length
+            search_pos = cursor
+        }
+        if matches.len() >= PG_REGEX_MAX_MATCHES && !finished {
+            if search_pos <= total {
+                let more = Mac.matches(
+                    regex_obj, Mac.sel(c"firstMatchInString:options:range:"),
+                    text_obj, 24, search_pos, total - search_pos
+                )
+                if more != 0 {
+                    limited = true
+                    replacement_truncated = true
+                }
+            }
+            finished = true
+        }
+    }
+    if cursor < total {
+        let tail = pg_ns_substr(text_obj, cursor, total - cursor)
+        pg_chunk_push(mut source_chunks, tail, false)
+        if !replacement_truncated && !failed {
+            pg_chunk_push(mut result_chunks, tail, false)
+            result_text.push(tail)
+        }
+    }
+    if failed {
+        return PgRegexResult {
+            ok: false, error: "Invalid replacement template.", matches, source_chunks,
+            source_truncated, count: matches.len(), limited,
+        }
+    }
+    let count = matches.len()
+    let changed = !replacement_truncated && result_text != text
+    PgRegexResult {
+        ok: true, error: "", matches, source_chunks, result_chunks, result_text,
+        count, limited, source_truncated, replacement_truncated, changed,
+    }
+}

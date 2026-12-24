@@ -1,0 +1,126 @@
+namespace scratch
+
+priv struct FmDrag {
+    id:str
+    row:u64
+    box:Rect
+    area:Rect
+    x:f64
+    y:f64
+    scale:f64
+    offset_x:f64
+    offset_y:f64
+}
+
+priv fn fm_drag_at(p:Pane,wx:f64,wy:f64)->Option<FmDrag> needs { Mac } {
+    let v=p.reader
+    let pt=Mac.local(v,Mac.sel(c"convertRect:fromView:"),wx,wy,0.0,0.0,0)
+    for photo in p.reader_photos {
+        let .Some(ui)=photo.ui else { continue }
+        if ui.nodes.len()<3 || ui.nodes[1].kind!="canvas" { continue }
+        let rect=inline_bounds(v,photo.at)
+        let x=pt.x-rect.x
+        let y=pt.y-rect.y
+        if x<0.0 || y<0.0 || x>=rect.w || y>=rect.h { continue }
+        let hits=Mac.assoc_get(inline_image(v,photo.at),Mac.sel(c"scratchFolioLayout"))
+        let k=std.num.min(get(hits,c"count"),ui.nodes.len())
+        while k>2 {
+            k-=1
+            let n=ui.nodes[k]
+            if n.source_line==0 { continue }
+            let at=n.style.find(" fmnode=") ?? continue
+            let id=mer_first_word(n.style[at+8..])
+            if !fm_editable_id(id) { continue }
+            let b=Mac.rect(Mac.one(hits,Mac.sel(c"objectAtIndex:"),k),Mac.sel(c"rectValue"))
+            if x<b.x || x>=b.x+b.w || y<b.y || y>=b.y+b.h { continue }
+            let a=Mac.rect(Mac.one(hits,Mac.sel(c"objectAtIndex:"),1),Mac.sel(c"rectValue"))
+            let camera=fm_camera_shown(inline_image(v,photo.at))
+            let view=fm_camera_view(ui,1)
+            if view.len()!=4 || a.w<=0.0 || a.h<=0.0 { return .None }
+            view[0]+=camera.x*view[2]
+            view[1]+=camera.y*view[3]
+            view[2]/=camera.z
+            view[3]/=camera.z
+            let scale=std.num.min(a.w/view[2],a.h/view[3])
+            let area=Rect {x:rect.x+a.x+(a.w-view[2]*scale)*0.5,y:rect.y+a.y+(a.h-view[3]*scale)*0.5,w:view[2]*scale,h:view[3]*scale}
+            let box=Rect {x:rect.x+b.x,y:rect.y+b.y,w:b.w,h:b.h}
+            // The painted hit target is clipped to the viewport. Use the
+            // full shape to preserve the grab point on a partly visible node.
+            if b.x<=a.x || b.y<=a.y || b.x+b.w>=a.x+a.w || b.y+b.h>=a.y+a.h {
+                let shape=fg_shape(fg_spec(n.kind,n.style),FgMat {},false)
+                let full=fg_bounds(shape.line)
+                if full.w>0.0 && full.h>0.0 {
+                    box=Rect {x:area.x+(full.x-view[0])*scale,y:area.y+(full.y-view[1])*scale,w:full.w*scale,h:full.h*scale}
+                }
+            }
+            return .Some(FmDrag {id,row:n.source_line,box,area,x:pt.x,y:pt.y,scale,offset_x:view[0],offset_y:view[1]})
+        }
+    }
+    .None
+}
+
+// Keep the original newline convention and every unrelated byte. A second
+// move replaces the pin in place. New edges go before the closing directive.
+priv fn fm_drag_text(raw:str,row:u64,id:str,to:str,x:u64,y:u64)->Option<str> {
+    if !fm_editable_id(id) || (!to.is_empty() && !fm_editable_id(to)) || to==id { return .None }
+    let .Some((lo,hi))=folio_line_span(raw,row) else { return .None }
+    if mer_first_word(raw[lo..hi].trim())!="::mermaid" { return .None }
+    let nl=if hi<raw.len() && raw.byte(hi)==13 { "\r\n" } else { "\n" }
+    let start=hi+nl.len()
+    let command=if to.is_empty() { "%% folio pin $id $x $y" } else { "$id --> $to" }
+    let replacement:Option<(u64,u64)>=.None
+    while start<raw.len() {
+        let stop=raw.find_from("\n",start) ?? raw.len()
+        let line=raw[start..stop].trim()
+        if line=="::end" {
+            if replacement is .Some((a,b)) { return .Some(fp_swap(raw,a,b,command)) }
+            return .Some(fp_swap(raw,start,start,"  $command$nl"))
+        }
+        if line.starts_with("::") || line==command { return .None }
+        if to.is_empty() && line.starts_with("%% folio ") {
+            let c=fm_cue(line)
+            if c.op=="pin" && c.id==id {
+                // A calculated position is not a drag's to overwrite.
+                if c.arg.contains("{{") { return .None }
+                let a=start+(raw[start..stop].find("%%") ?? 0)
+                replacement=.Some((a,a+line.len()))
+            }
+        }
+        start=stop+1
+    }
+    .None
+}
+
+priv fn fm_drop(mut d:Desk,mut s:Session,i:u64,m:FmDrag,wx:f64,wy:f64) needs { Mac } {
+    let pt=Mac.local(d.panes[i].reader,Mac.sel(c"convertRect:fromView:"),wx,wy,0.0,0.0,0)
+    let a=m.area
+    if pt.x<a.x || pt.y<a.y || pt.x>=a.x+a.w || pt.y>=a.y+a.h { status(d,"Drop inside this diagram"); return }
+    let to=""
+    if fm_drag_at(d.panes[i],wx,wy) is .Some(hit) {
+        if hit.row!=m.row { return }
+        if hit.id!=m.id { to=hit.id.clone() }
+    }
+    let x=m.box.x+pt.x-m.x-a.x+m.box.w*0.5
+    let y=m.box.y+pt.y-m.y-a.y+m.box.h*0.5
+    let cx=std.num.clamp(m.offset_x+x/m.scale+0.5,0.0,16384.0).to_u64()
+    let cy=std.num.clamp(m.offset_y+y/m.scale+0.5,0.0,16384.0).to_u64()
+    let .Some(next)=fm_drag_text(s.doc.blocks[i].text,m.row,m.id,to,cx,cy) else {
+        status(d,if to.is_empty() { "This position is set in the source" } else { "Already connected" })
+        return
+    }
+    // Project synchronously, without copying all sibling buffers and images.
+    let previous=std.mem.replace(mut s.doc.blocks[i].text,move next)
+    let page=folio_page(s.doc,i)
+    let proposed=std.mem.replace(mut s.doc.blocks[i].text,move previous)
+    for fig in page.figures {
+        let .Some(ui)=fig.ui else { continue }
+        for n in ui.nodes {
+            if n.source_line!=m.row || !n.style.ends_with(" fmnode=${m.id}") && !n.style.contains(" fmnode=${m.id} ") { continue }
+            if folio_commit_text(mut d,mut s,i,move proposed) {
+                status(d,if to.is_empty() { "Moved ${m.id} · ⌘Z to undo" } else { "Connected ${m.id} → $to · ⌘Z to undo" })
+            }
+            return
+        }
+    }
+    status(d,"Couldn’t lay out this change · Source unchanged")
+}

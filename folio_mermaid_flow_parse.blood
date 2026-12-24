@@ -1,0 +1,965 @@
+namespace scratch
+
+// Mermaid flowchart source, read into nodes, links and nested subgraphs.
+// Everything here is data: click targets, scripts and CSS never leave this file.
+
+const FMF_MAX_LABEL:u64 = 480
+const FMF_MAX_CLUSTERS:u64 = 32
+
+priv struct FmfStmt { text:str, line:u64 }
+
+/// How one node looks, beside its text and place in `g.nodes`.
+priv struct FmLook {
+    panel_w:f64 = 0.0
+    panel_h:f64 = 0.0
+    shape:FmShape = .Rect
+    parent:u64 = std.u64.MAX
+    classes:Vec<str> = []
+    paint:FmPaint = FmPaint {}
+    lines:Vec<str> = []
+    dx:f64 = 0.0
+    dy:f64 = 0.0
+}
+/// A place a link passes on its way, with a straight run of `half` either side.
+@derive(Copy)
+priv struct FmfVia { x:f64, y:f64, half:f64, label:bool }
+/// How one link looks, beside its ends in `g.edges`.
+priv struct FmLink {
+    id:str = ""
+    // 0 none, 1 arrow, 2 circle, 3 cross
+    head:u8 = 0
+    tail:u8 = 0
+    len:u64 = 1
+    hidden:bool = false
+    // 0 still, 1 slow, 2 fast
+    animate:u8 = 0
+    // 0 smooth, 1 straight, 2 stepped, 9 not given
+    curve:u8 = 9
+    classes:Vec<str> = []
+    paint:FmPaint = FmPaint {}
+    lines:Vec<str> = []
+    lw:f64 = 0.0
+    lh:f64 = 0.0
+    // Set when an end is a subgraph and not a node.
+    from_group:u64 = std.u64.MAX
+    to_group:u64 = std.u64.MAX
+    home:u64 = std.u64.MAX
+    via:Vec<FmfVia> = []
+    // Where the ranks of both ends stop, along the flow.
+    gated:bool = false
+    leave:f64 = 0.0
+    enter:f64 = 0.0
+}
+priv struct FmCluster {
+    id:str
+    name:str = ""
+    parent:u64 = std.u64.MAX
+    direction:Option<CanvasDir> = .None
+    members:Vec<u64> = []
+    collapsed:bool = false
+    classes:Vec<str> = []
+    paint:FmPaint = FmPaint {}
+    lines:Vec<str> = []
+    // Where the contents start, from the top left corner.
+    inner_x:f64 = 0.0
+    inner_y:f64 = 0.0
+    x:f64 = 0.0
+    y:f64 = 0.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+}
+priv struct FmfNamed { id:str, name:str = "", paint:FmPaint = FmPaint {}, line:u64 = 0 }
+priv struct FmfLinkStyle { all:bool = false, picks:Vec<u64> = [], paint:FmPaint = FmPaint {}, curve:u8 = 9, line:u64 = 0 }
+
+priv struct FmFlow {
+    g:MerDiagram = MerDiagram {}
+    looks:Vec<FmLook> = []
+    links:Vec<FmLink> = []
+    clusters:Vec<FmCluster> = []
+    // Open subgraphs, innermost last.
+    open:Vec<u64> = []
+    classes:Vec<FmfNamed> = []
+    uses:Vec<FmfNamed> = []
+    styles:Vec<FmfNamed> = []
+    link_styles:Vec<FmfLinkStyle> = []
+    state:bool = false
+    start:u64 = std.u64.MAX
+    stop:u64 = std.u64.MAX
+    title:str = ""
+}
+
+// ---- Statements ----
+
+priv fn fmf_word_is(s:str,at:u64,word:str)->bool {
+    if !mer_at(s,at,word) { return false }
+    let end=at+word.len()
+    end==s.len() || s.byte(end)<=32 || s.byte(end)==';'
+}
+priv fn fmf_link_at(s:str,at:u64)->bool {
+    mer_at(s,at,"--") || mer_at(s,at,"==") || mer_at(s,at,"-.") || mer_at(s,at,"~~~") || mer_at(s,at,"<--") || mer_at(s,at,"<==") || mer_at(s,at,"<-.")
+}
+/// A link may end one line or start the next.
+priv fn fmf_continues(s:str,start:u64,end:u64)->bool {
+    let last=end
+    while last>start && s.byte(last-1)<=32 { last-=1 }
+    if last==start { return false }
+    let before=s[start..last]
+    for tail in ["-->","---","==>","===",".->","-.-","~~~","&"] { if before.ends_with(tail) { return true } }
+    if before.ends_with("|") { return true }
+    let next=mer_skip_ws(s,end)
+    fmf_link_at(s,next) || mer_at(s,next,"& ")
+}
+/// Statements end at a new line or `;` outside quotes, brackets and |labels|.
+priv fn fmf_statements(s:str)->Vec<FmfStmt> {
+    let out:Vec<FmfStmt>=[]
+    let i=0u64
+    let line=1u64
+    while i<s.len() {
+        let b=s.byte(i)
+        if b=='\n' { line+=1; i+=1; continue }
+        if b<=32 || b==';' { i+=1; continue }
+        if mer_at(s,i,"%%") { i=s.find_from("\n",i) ?? s.len(); continue }
+        let start=i
+        let from=line
+        if mer_at(s,i,"accDescr") && mer_at(s,mer_skip_ws(s,i+8),"{") {
+            let end=s.find_from("}",i) ?? s.len()
+            for k in i..end { if s.byte(k)=='\n' { line+=1 } }
+            out.push(FmfStmt { text:"accDescr:",line:from })
+            i=std.num.min(end+1,s.len())
+            continue
+        }
+        let plain=false
+        for word in ["style","classDef","linkStyle","class","direction"] { if fmf_word_is(s,i,word) { plain=true } }
+        for word in ["accTitle","accDescr"] { if mer_at(s,i,word) { plain=true } }
+        let heading=fmf_word_is(s,i,"subgraph") || fmf_word_is(s,i,"click")
+        let depth=0u64
+        let quote=false
+        let pipe=false
+        let end=std.u64.MAX
+        while i<s.len() {
+            let c=s.byte(i)
+            if quote {
+                if c=='\n' { line+=1 }
+                if c=='\\' && mer_at(s,i+1,"\"") { i+=2; continue }
+                if c=='"' { quote=false }
+                i+=1
+                continue
+            }
+            if c=='"' && !plain { quote=true; i+=1; continue }
+            let bare=plain || depth==0 && !pipe
+            if bare && mer_at(s,i,"%%") {
+                end=i
+                i=s.find_from("\n",i) ?? s.len()
+                break
+            }
+            if bare && c==';' { end=i; break }
+            if c=='\n' {
+                if bare && (plain || heading || !fmf_continues(s,start,i)) { end=i; break }
+                line+=1
+            } else if !plain && !heading {
+                if c=='|' && depth==0 { pipe=!pipe }
+                else if !pipe && (c=='[' || c=='(' || c=='{') { depth+=1 }
+                else if !pipe && depth>0 && (c==']' || c==')' || c=='}') { depth-=1 }
+            }
+            i+=1
+        }
+        if end==std.u64.MAX { end=i }
+        out.push(FmfStmt { text:s[start..end].trim().clone(),line:from })
+    }
+    out
+}
+
+// ---- Text ----
+
+priv struct FmfText { ok:bool = true, error:str = "", text:str = "", next:u64 = 0 }
+
+priv fn fmf_bad(message:str)->FmfText { FmfText { ok:false,error:message.clone() } }
+
+/// The text of an entity such as `quot` or `9829`, or "" when there is none.
+priv fn fmf_entity(name:str)->str {
+    match name {
+        "quot" => { return "\"" }, "amp" => { return "&" }, "lt" => { return "<" }, "gt" => { return ">" }, "nbsp" => { return " " },
+        "apos" => { return "'" }, "lbrace" | "lcub" => { return "{" }, "rbrace" | "rcub" => { return "}" }, "lpar" => { return "(" }, "rpar" => { return ")" },
+        "lsqb" | "lbrack" => { return "[" }, "rsqb" | "rbrack" => { return "]" }, "vert" => { return "|" }, "semi" => { return ";" }, "colon" => { return ":" },
+        "num" => { return "#" }, "copy" => { return "©" }, "reg" => { return "®" }, "trade" => { return "™" }, "deg" => { return "°" }, "euro" => { return "€" },
+        "hearts" => { return "♥" }, "check" => { return "✓" }, "cross" => { return "✗" }, "infin" => { return "∞" }, "times" => { return "×" }, "divide" => { return "÷" },
+        "plusmn" => { return "±" }, "le" => { return "≤" }, "ge" => { return "≥" }, "ne" => { return "≠" }, "rarr" => { return "→" }, "larr" => { return "←" },
+        "uarr" => { return "↑" }, "darr" => { return "↓" }, "harr" => { return "↔" }, "mdash" => { return "—" }, "ndash" => { return "–" }, "hellip" => { return "…" },
+        "middot" => { return "·" }, "bull" => { return "•" }, "micro" => { return "µ" }, "sect" => { return "§" }, "para" => { return "¶" },
+        _ => {}
+    }
+    let digits=if name.starts_with("#") { name[1..].clone() } else { name.clone() }
+    if digits.is_empty() || digits.len()>7 { return "" }
+    let code=0u64
+    if digits.starts_with("x") {
+        for k in 1..digits.len() {
+            let v=fmf_nibble(digits.byte(k))
+            if v>15 { return "" }
+            code=code*16+v
+        }
+    } else {
+        for k in 0..digits.len() { if !fp_digit(digits.byte(k)) { return "" } }
+        code=std.num.parse_u64(digits) catch { _ => return "" }
+    }
+    if code<32 || code==127 || code>=0xD800 && code<0xE000 || code>0x10FFFF { return "" }
+    let out=""
+    std.text.push_scalar(mut out,code.to_u32())
+    out
+}
+
+priv fn fmf_known_tag(name:str)->bool {
+    match name {
+        "b" | "i" | "u" | "s" | "em" | "strong" | "small" | "big" | "code" | "span" | "div" | "p" | "sub" | "sup" | "del" | "center" | "font" | "br" | "hr" | "kbd" | "mark" | "a" | "img" => true,
+        _ => false,
+    }
+}
+/// Plain text of a label: entities decoded, tags dropped, breaks kept.
+priv fn fmf_clean(raw:str,markdown:bool)->str {
+    let out=""
+    let i=0u64
+    let from=0u64
+    while i<raw.len() {
+        let b=raw.byte(i)
+        let put=""
+        let next=i
+        if b=='#' || b=='&' {
+            let end=raw.find_from(";",i) ?? raw.len()
+            if end<raw.len() && end>i+1 && end-i<12 {
+                put=fmf_entity(raw[i+1..end])
+                if !put.is_empty() { next=end+1 }
+            }
+        } else if b=='<' {
+            let end=raw.find_from(">",i) ?? raw.len()
+            if end<raw.len() {
+                let k=i+1
+                if raw.byte(k)=='/' { k+=1 }
+                let at=k
+                while k<end && mer_ident_char(raw.byte(k)) { k+=1 }
+                let name=std.text.lower(raw[at..k])
+                if fmf_known_tag(name) && (k==end || raw.byte(k)<=32 || raw.byte(k)=='/') {
+                    if name=="br" || name=="hr" { put="\n" }
+                    next=end+1
+                }
+            }
+        } else if b=='\\' && mer_at(raw,i+1,"n") { put="\n"; next=i+2 }
+        else if b=='\\' && mer_at(raw,i+1,"\"") { put="\""; next=i+2 }
+        else if b=='\r' { next=i+1 }
+        else if markdown && (b=='*' || b=='_') {
+            // Emphasis marks touch a word on one side only.
+            let end=i
+            while end<raw.len() && raw.byte(end)==b { end+=1 }
+            let before=i==0 || !mer_ident_char(raw.byte(i-1))
+            let after=end==raw.len() || !mer_ident_char(raw.byte(end))
+            if (before!=after || b=='*' && !before) && end-i<4 { next=end }
+        }
+        if next>i {
+            out.push(raw[from..i])
+            out.push(put)
+            i=next
+            from=next
+        } else { i+=1 }
+    }
+    out.push(raw[from..])
+    let lines:Vec<str>=[]
+    for l in out.split("\n") { lines.push(fmf_no_icons(l.trim())) }
+    while lines.len()>1 && lines[lines.len()-1].is_empty() { lines.truncate(lines.len()-1) }
+    std.text.join(lines,"\n")
+}
+/// Icon fonts are not loaded. `fa:fa-car Garage` reads "Garage", an icon alone gives its name.
+priv fn fmf_no_icons(line:str)->str {
+    if !line.contains(":fa-") { return line.clone() }
+    let kept:Vec<str>=[]
+    let name=""
+    for word in line.split(" ") {
+        let at=word.find(":fa-") ?? word.len()
+        if at<word.len() && at<=3 && word.starts_with("fa") { name=word[at+4..].clone().replace("-"," ") }
+        else if !word.is_empty() { kept.push(word.clone()) }
+    }
+    if kept.is_empty() { name } else { std.text.join(kept," ") }
+}
+
+/// Read quoted text at a `"`. Markdown strings are marked by a backtick.
+priv fn fmf_quoted(s:str,at:u64)->FmfText {
+    if mer_at(s,at,"\"`") {
+        let end=s.find_from("`\"",at+2) ?? return fmf_bad("Unclosed markdown label: expected a backtick and quote")
+        return FmfText { text:fmf_clean(s[at+2..end],true),next:end+2 }
+    }
+    let k=at+1
+    while k<s.len() && s.byte(k)!='"' { k+=if s.byte(k)=='\\' && mer_at(s,k+1,"\"") { 2 } else { 1 } }
+    if k>=s.len() { return fmf_bad("Unclosed quoted label") }
+    FmfText { text:fmf_clean(s[at+1..k],false),next:k+1 }
+}
+/// Label text up to `close`, which may follow a quoted string.
+priv fn fmf_label(s:str,at:u64,close:str)->FmfText {
+    let i=mer_skip_ws(s,at)
+    if mer_at(s,i,"\"") {
+        let r=fmf_quoted(s,i)
+        if !r.ok { return r }
+        let after=mer_skip_ws(s,r.next)
+        if !mer_at(s,after,close) { return fmf_bad("Expected '$close' after the quoted label") }
+        r.next=after+close.len()
+        return r
+    }
+    let end=std.u64.MAX
+    if close.len()==1 && close!="|" {
+        // Matched brackets may appear inside plain text, as in A[items[0]].
+        let b=close.byte(0)
+        let up:u8=if b==')' { '(' } else if b==']' { '[' } else { '{' }
+        let depth=0u64
+        for k in at..s.len() {
+            if s.byte(k)==up { depth+=1 }
+            else if s.byte(k)==b { if depth==0 { end=k; break }; depth-=1 }
+        }
+    }
+    if end==std.u64.MAX { end=s.find_from(close,at) ?? return fmf_bad("Unclosed label: expected '$close'") }
+    FmfText { text:fmf_clean(s[at..end],false),next:end+close.len() }
+}
+
+// ---- @{ key: value } ----
+
+priv struct FmfData { ok:bool = true, error:str = "", pairs:Vec<(str,str)> = [], next:u64 = 0 }
+
+/// True when `at` starts something like `key:`.
+priv fn fmf_key_at(s:str,at:u64)->bool {
+    let k=mer_skip_ws(s,at)
+    let from=k
+    while k<s.len() && (mer_ident_char(s.byte(k)) || s.byte(k)=='-') { k+=1 }
+    if k==from { return false }
+    k=mer_skip_ws(s,k)
+    k<s.len() && s.byte(k)==':'
+}
+priv fn fmf_data(s:str,at:u64)->FmfData {
+    let d=FmfData {}
+    let i=at+2
+    loop {
+        i=mer_skip_ws(s,i)
+        while i<s.len() && s.byte(i)==',' { i=mer_skip_ws(s,i+1) }
+        if i>=s.len() { return FmfData { ok:false,error:"Unclosed @{ … }: expected '}'" } }
+        if s.byte(i)=='}' { d.next=i+1; return d }
+        if !fmf_key_at(s,i) { return FmfData { ok:false,error:"Expected 'key: value' inside @{ … }" } }
+        let colon=s.find_from(":",i) ?? s.len()
+        let key=s[i..colon].trim().clone()
+        i=colon+1
+        while i<s.len() && (s.byte(i)==' ' || s.byte(i)=='\t') { i+=1 }
+        if i>=s.len() { continue }
+        let b=s.byte(i)
+        if b=='"' {
+            let r=fmf_quoted(s,i)
+            if !r.ok { return FmfData { ok:false,error:r.error.clone() } }
+            d.pairs.push((key,r.text.clone()))
+            i=r.next
+        } else if b=='\'' {
+            let end=s.find_from("'",i+1) ?? return FmfData { ok:false,error:"Unclosed quoted value for '$key'" }
+            d.pairs.push((key,fmf_clean(s[i+1..end],false)))
+            i=end+1
+        } else if (b=='|' || b=='>') && s[i..].contains("\n") {
+            // A block of lines indented alike.
+            let lines:Vec<str>=[]
+            let deep=std.u64.MAX
+            i=(s.find_from("\n",i) ?? s.len()-1)+1
+            while i<s.len() {
+                let end=s.find_from("\n",i) ?? s.len()
+                let row=s[i..end].clone()
+                let k=0u64
+                while k<row.len() && row.byte(k)<=32 { k+=1 }
+                if k<row.len() {
+                    if deep==std.u64.MAX { deep=k }
+                    if k<deep || lines.is_empty() && row.byte(k)=='}' { break }
+                }
+                lines.push(row.trim().clone())
+                i=std.num.min(end+1,s.len())
+            }
+            d.pairs.push((key,fmf_clean(std.text.join(lines,if b=='|' { "\n" } else { " " }),false)))
+        } else {
+            let end=i
+            while end<s.len() {
+                let c=s.byte(end)
+                if c=='}' || c=='\n' || c==',' && (fmf_key_at(s,end+1) || mer_at(s,mer_skip_ws(s,end+1),"}")) { break }
+                end+=1
+            }
+            d.pairs.push((key,fmf_clean(s[i..end].trim(),false)))
+            i=end
+        }
+    }
+    d
+}
+priv fn fmf_pair(d:FmfData,key:str)->str {
+    let out=""
+    for p in d.pairs { if p.0==key { out=p.1.clone() } }
+    out
+}
+priv fn fmf_curve(name:str)->u8 {
+    match std.text.lower(name) {
+        "linear" => 1, "step" | "stepbefore" | "stepafter" => 2,
+        "basis" | "bumpx" | "bumpy" | "cardinal" | "catmullrom" | "monotonex" | "monotoney" | "natural" | "rounded" => 0,
+        _ => 9,
+    }
+}
+
+// ---- Nodes ----
+
+priv fn fmf_id_end(s:str,at:u64)->u64 {
+    let i=at
+    while i<s.len() {
+        let b=s.byte(i)
+        if mer_ident_char(b) { i+=1; continue }
+        let next:u8=if i+1<s.len() { s.byte(i+1) } else { 0 }
+        if b=='-' {
+            if i==at || next<=32 || next=='>' || next=='-' || next=='.' { break }
+            i+=1
+            continue
+        }
+        // `A.->B` and `/]` are not part of a name.
+        if b=='.' && (next=='-' || next=='.') { break }
+        if b=='.' || b=='/' || b=='+' || b=='*' || b=='!' || b=='?' || b=='$' || b=='%' || b=='#' || b=='\\' || b=='\'' { i+=1; continue }
+        if b==':' && next!=':' && next>32 && i>at && !mer_at(s,i-1,"::") { i+=1; continue }
+        break
+    }
+    i
+}
+priv fn fmf_node(mut f:FmFlow,id:str)->Option<u64> {
+    if id.len()>64 { mer_fail(mut f.g,"Node id exceeds 64 bytes"); return .None }
+    if mer_find_node(f.g,id) is .Some(k) { return .Some(k) }
+    let k=mer_add_node(mut f.g,MerRef { ok:true,id:id.clone() }) ?? return .None
+    while f.looks.len()<f.g.nodes.len() { f.looks.push(FmLook {}) }
+    .Some(k)
+}
+priv fn fmf_set_label(mut f:FmFlow,k:u64,text:str) {
+    if text.len()>FMF_MAX_LABEL { mer_fail(mut f.g,"Label exceeds $FMF_MAX_LABEL bytes"); return }
+    f.g.nodes[k].label=text.clone()
+}
+
+/// The bracketed shape after a node id. Returns where it ends.
+priv fn fmf_brackets(mut f:FmFlow,k:u64,s:str,at:u64)->u64 {
+    let shape=FmShape.Rect
+    let r=FmfText {}
+    let id=f.g.nodes[k].id.clone()
+    if mer_at(s,at,"[/") || mer_at(s,at,"[\\") {
+        let start=mer_at(s,at,"[/")
+        let q=mer_skip_ws(s,at+2)
+        let from=if mer_at(s,q,"\"") { let r=fmf_quoted(s,q); if r.ok { r.next } else { q } } else { q }
+        let end=s.find_from("]",from) ?? s.len()
+        let slash=end<s.len() && end>from && s.byte(end-1)=='/'
+        let back=end<s.len() && end>from && s.byte(end-1)=='\\'
+        if slash || back {
+            r=fmf_label(s,at+2,if slash { "/]" } else { "\\]" })
+            shape=if start==slash { if start { .LeanRight } else { .LeanLeft } } else if start { .TrapBottom } else { .TrapTop }
+        } else { r=fmf_label(s,at+1,"]") }
+    } else if mer_at(s,at,"[|") {
+        // Border hints such as [|borders:lt|Text] keep only their text.
+        let bar=s.find_from("|",at+2) ?? at+1
+        r=fmf_label(s,bar+1,"]")
+    } else {
+        let forms:Vec<(str,str,FmShape)>=[
+            ("(((",")))",.DoubleCircle),("((","))",.Circle),("([","])",.Stadium),("(-","-)",.Ellipse),("(",")",.Rounded),
+            ("[[","]]",.Subprocess),("[(",")]",.Cylinder),("[","]",.Rect),("{{","}}",.Hexagon),("{","}",.Diamond),(">","]",.Odd)
+        ]
+        for form in forms {
+            if !mer_at(s,at,form.0) { continue }
+            r=fmf_label(s,at+form.0.len(),form.1)
+            shape=form.2
+            // A(-5) is a rounded box with a minus sign.
+            if !r.ok && form.2 is .Ellipse { continue }
+            break
+        }
+    }
+    if !r.ok { mer_fail(mut f.g,"${r.error} for '$id'"); return at }
+    f.looks[k].shape=shape
+    fmf_set_label(mut f,k,if r.text.is_empty() { id } else { r.text })
+    r.next
+}
+priv fn fmf_node_data(mut f:FmFlow,k:u64,d:FmfData) {
+    let name=fmf_pair(d,"shape")
+    if !name.is_empty() {
+        if fmf_shape(name) is .Some(shape) { f.looks[k].shape=shape }
+        else { mer_fail(mut f.g,"No such shape: ${mer_snippet(name,0)}"); return }
+    }
+    let label=fmf_pair(d,"label")
+    if !label.is_empty() { fmf_set_label(mut f,k,label) }
+    let icon=fmf_pair(d,"icon")
+    let plain=f.g.nodes[k].label==f.g.nodes[k].id
+    if !icon.is_empty() {
+        f.looks[k].shape=match fmf_pair(d,"form") { "square" => .Rect, "circle" => .Circle, "rounded" => .Rounded, _ => .Text }
+        if plain {
+            let at=icon.find(":") ?? 0
+            fmf_set_label(mut f,k,icon[if at>0 { at+1 } else { 0 }..].clone().replace("fa-","").replace("-"," "))
+        }
+    }
+    // Pictures are never fetched. The frame shows where one would be.
+    if !fmf_pair(d,"img").is_empty() {
+        f.looks[k].shape=.Image
+        if plain { fmf_set_label(mut f,k,"Image") }
+    }
+}
+priv fn fmf_group(f:FmFlow,id:str)->u64 {
+    for i in 0..f.clusters.len() { if f.clusters[i].id==id { return i } }
+    std.u64.MAX
+}
+/// `id@{ … }` on its own can describe a link or subgraph that already exists.
+priv fn fmf_other_data(mut f:FmFlow,id:str,d:FmfData)->bool {
+    let group=fmf_group(f,id)
+    if group!=std.u64.MAX {
+        let view=fmf_pair(d,"view")
+        if !view.is_empty() { f.clusters[group].collapsed=view=="collapsed" }
+        return true
+    }
+    for i in 0..f.links.len() {
+        if f.links[i].id!=id { continue }
+        let animate=fmf_pair(d,"animate")
+        let speed=fmf_pair(d,"animation")
+        if animate=="true" { f.links[i].animate=1 } else if animate=="false" { f.links[i].animate=0 }
+        if speed=="fast" { f.links[i].animate=2 } else if speed=="slow" { f.links[i].animate=1 }
+        let curve=fmf_pair(d,"curve")
+        if !curve.is_empty() {
+            f.links[i].curve=fmf_curve(curve)
+            if f.links[i].curve==9 { mer_fail(mut f.g,"Unknown curve '${mer_snippet(curve,0)}'") }
+        }
+        return true
+    }
+    false
+}
+
+/// One or more nodes joined by `&`.
+priv fn fmf_nodes(mut f:FmFlow,s:str,at:u64)->(Vec<u64>,u64) {
+    let ids:Vec<u64>=[]
+    let pos=mer_skip_ws(s,at)
+    loop {
+        let end=fmf_id_end(s,pos)
+        if end==pos {
+            mer_fail(mut f.g,if pos>=s.len() { "Expected a node after the link" } else { "Expected a node near '${mer_snippet(s,pos)}'" })
+            return ([],0)
+        }
+        let id=s[pos..end].clone()
+        if mer_at(s,end,"@{") {
+            let d=fmf_data(s,end)
+            if !d.ok { mer_fail(mut f.g,d.error); return ([],0) }
+            if ids.is_empty() && mer_skip_ws(s,d.next)>=s.len() && at==0 && fmf_other_data(mut f,id,d) { return ([],s.len()) }
+        }
+        let k=fmf_node(mut f,id) ?? return ([],0)
+        pos=end
+        let open=mer_skip_ws(s,pos)
+        if open<s.len() && (s.byte(open)=='[' || s.byte(open)=='(' || s.byte(open)=='{' || s.byte(open)=='>') {
+            pos=fmf_brackets(mut f,k,s,open)
+            if !f.g.error.is_empty() { return ([],0) }
+        }
+        loop {
+            if mer_at(s,pos,":::") {
+                let stop=fmf_id_end(s,pos+3)
+                if stop==pos+3 { mer_fail(mut f.g,"Expected a class name after ':::'"); return ([],0) }
+                f.looks[k].classes.push(s[pos+3..stop].clone())
+                pos=stop
+            } else if mer_at(s,mer_skip_ws(s,pos),"@{") {
+                let d=fmf_data(s,mer_skip_ws(s,pos))
+                if !d.ok { mer_fail(mut f.g,d.error); return ([],0) }
+                fmf_node_data(mut f,k,d)
+                pos=d.next
+            } else { break }
+        }
+        if !f.g.error.is_empty() { return ([],0) }
+        if !f.open.is_empty() {
+            let c=f.open[f.open.len()-1]
+            if !f.clusters[c].members.contains(k) { f.clusters[c].members.push(k) }
+        }
+        if !ids.contains(k) { ids.push(k) }
+        pos=mer_skip_ws(s,pos)
+        if !mer_at(s,pos,"&") { break }
+        pos=mer_skip_ws(s,pos+1)
+    }
+    (move ids,pos)
+}
+
+// ---- Links ----
+
+priv struct FmfEdge { ok:bool = true, error:str = "", link:FmLink = FmLink {}, style:CanvasLine = .Solid, label:str = "", next:u64 = 0 }
+
+priv fn fmf_end(s:str,at:u64)->u8 {
+    if at>=s.len() { return 0 }
+    match s.byte(at) { '>' => 1, 'o' => 2, 'x' => 3, _ => 0 }
+}
+priv fn fmf_run(s:str,at:u64,b:u8)->u64 {
+    let n=0u64
+    while at+n<s.len() && s.byte(at+n)==b { n+=1 }
+    n
+}
+/// The end of a link: (length, end mark, where it stops), or length 0.
+priv fn fmf_tip(s:str,at:u64,style:CanvasLine)->(u64,u8,u64) {
+    if style is .Dotted {
+        let dash=if mer_at(s,at,"-") { 1u64 } else { 0 }
+        let dots=fmf_run(s,at+dash,'.')
+        let stop=at+dash+dots
+        if dots==0 || !mer_at(s,stop,"-") { return (0,0,at) }
+        let end=fmf_end(s,stop+1)
+        return (dots,end,stop+1+(if end>0 { 1 } else { 0 }))
+    }
+    let n=fmf_run(s,at,if style is .Thick { '=' } else { '-' })
+    if n<2 { return (0,0,at) }
+    let end=fmf_end(s,at+n)
+    if end>0 { return (n-1,end,at+n+1) }
+    if n>=3 { (n-2,0,at+n) } else { (0,0,at) }
+}
+priv fn fmf_edge(s:str,start:u64)->FmfEdge {
+    let i=start
+    let e=FmfEdge {}
+    // `e1@-->` names a link.
+    let stop=fmf_id_end(s,i)
+    if stop>i && mer_at(s,stop,"@") && !mer_at(s,stop,"@{") { e.link.id=s[i..stop].clone(); i=mer_skip_ws(s,stop+1) }
+    if mer_at(s,i,"~~~") {
+        let n=fmf_run(s,i,'~')
+        e.link.hidden=true
+        e.link.len=std.num.min(n-2,6)
+        e.next=i+n
+        return e
+    }
+    let mark=fmf_end(s,i)
+    let tail:u8=if mer_at(s,i,"<") { 1 } else if mark>1 { mark } else { 0 }
+    if tail>0 { i+=1 }
+    let style:CanvasLine=if mer_at(s,i,"--") { .Solid } else if mer_at(s,i,"==") { .Thick } else if mer_at(s,i,"-.") { .Dotted }
+        else { return FmfEdge { ok:false,error:"Unsupported link near '${mer_snippet(s,start)}'. Use -->, ---, -.->, ==>, --o, --x, <--> or ~~~" } }
+    e.style=style
+    e.link.tail=tail
+    let (n,end,next)=fmf_tip(s,i,style)
+    let text=""
+    if n>0 {
+        e.link.len=n
+        e.link.head=end
+        e.next=next
+    } else {
+        // Text between the two halves: -- text -->
+        let q=mer_skip_ws(s,i+2)
+        let from_text=q
+        if mer_at(s,q,"\"") {
+            let r=fmf_quoted(s,q)
+            if !r.ok { return FmfEdge { ok:false,error:r.error.clone() } }
+            text=r.text.clone()
+            q=mer_skip_ws(s,r.next)
+            let tip=fmf_tip(s,q,style)
+            if tip.0==0 { return FmfEdge { ok:false,error:"Expected the rest of the link after its text" } }
+            e.link.len=tip.0; e.link.head=tip.1; e.next=tip.2
+        } else {
+            let found=false
+            while q<s.len() {
+                let tip=fmf_tip(s,q,style)
+                if tip.0>0 { found=true; e.link.len=tip.0; e.link.head=tip.1; e.next=tip.2; break }
+                q+=1
+            }
+            if !found {
+                // `A <-- B` points back.
+                if tail==0 { return FmfEdge { ok:false,error:"Unclosed link text: expected ${if style is .Thick { "==>" } else if style is .Dotted { ".->" } else { "-->" }}" } }
+                e.next=i+2
+            } else { text=fmf_clean(s[from_text..q].trim(),false) }
+        }
+    }
+    let after=mer_skip_ws(s,e.next)
+    if mer_at(s,after,"|") {
+        let r=fmf_label(s,after+1,"|")
+        if !r.ok { return FmfEdge { ok:false,error:"Unclosed link label: expected '|'" } }
+        if text.is_empty() { text=r.text.clone() }
+        e.next=r.next
+    }
+    if text.len()>FMF_MAX_LABEL { return FmfEdge { ok:false,error:"Link label exceeds $FMF_MAX_LABEL bytes" } }
+    e.link.len=std.num.min(e.link.len,6)
+    e.label=text
+    e
+}
+priv fn fmf_chain(mut f:FmFlow,s:str) {
+    let (src,pos)=fmf_nodes(mut f,s,0)
+    while pos<s.len() && f.g.error.is_empty() {
+        let e=fmf_edge(s,pos)
+        if !e.ok { mer_fail(mut f.g,e.error); return }
+        let (dst,next)=fmf_nodes(mut f,s,e.next)
+        if !f.g.error.is_empty() { return }
+        for a in src {
+            for b in dst {
+                if f.g.edges.len()>=MER_MAX_EDGES { mer_fail(mut f.g,"Too many connections (max $MER_MAX_EDGES)"); return }
+                f.g.edges.push(MerEdge { from:a,to:b,label:e.label.clone(),style:e.style,arrow:e.link.head==1 })
+                f.links.push(e.link.clone())
+            }
+        }
+        src=move dst
+        pos=next
+    }
+}
+
+// ---- Other statements ----
+
+priv fn fmf_direction(word:str)->Option<CanvasDir> {
+    match std.text.lower(word) { "td" | "tb" | "v" => .Some(.TD), "bt" | "^" => .Some(.BT), "lr" | "br" | ">" => .Some(.LR), "rl" | "<" => .Some(.RL), _ => .None }
+}
+priv fn fmf_header(mut f:FmFlow,s:str) {
+    let word=mer_first_word(s)
+    let kind=std.text.lower(word)
+    if kind!="graph" && kind!="flowchart" && kind!="flowchart-elk" { mer_fail(mut f.g,"Expected flowchart or graph"); return }
+    let rest=s[word.len()..].trim().clone()
+    if rest.is_empty() { return }
+    if fmf_direction(rest) is .Some(d) { f.g.direction=d }
+    else { mer_fail(mut f.g,"Unknown direction '${mer_snippet(rest,0)}'. Use TD, TB, BT, LR or RL") }
+}
+priv fn fmf_open(mut f:FmFlow,raw:str) {
+    let rest=raw.trim().clone()
+    let id=rest.clone()
+    let title=rest.clone()
+    let named=false
+    if rest.starts_with("\"") {
+        let r=fmf_quoted(rest,0)
+        if !r.ok || mer_skip_ws(rest,r.next)<rest.len() { mer_fail(mut f.g,"Expected one quoted subgraph title"); return }
+        id=r.text.clone()
+        title=r.text.clone()
+    } else if rest.ends_with("]") && rest.contains("[") {
+        let at=rest.find("[") ?? 0
+        let r=fmf_label(rest,at+1,"]")
+        if !r.ok { mer_fail(mut f.g,r.error); return }
+        id=rest[0..at].trim().clone()
+        title=r.text.clone()
+        named=true
+    } else { title=fmf_clean(rest,false) }
+    if title.len()>MER_MAX_LABEL { mer_fail(mut f.g,"Subgraph title exceeds $MER_MAX_LABEL bytes"); return }
+    // A title of several words can't be referred to.
+    if id.is_empty() || !named && (id.contains(" ") || id.contains("\n")) { id=" ${f.clusters.len()}" }
+    let known=fmf_group(f,id)
+    if known!=std.u64.MAX && !f.open.contains(known) { f.open.push(known); return }
+    if known!=std.u64.MAX { mer_fail(mut f.g,"Subgraph '$id' can't contain itself"); return }
+    if f.clusters.len()>=FMF_MAX_CLUSTERS { mer_fail(mut f.g,"Too many subgraphs (max $FMF_MAX_CLUSTERS)"); return }
+    let parent=if f.open.is_empty() { std.u64.MAX } else { f.open[f.open.len()-1] }
+    f.open.push(f.clusters.len())
+    f.clusters.push(FmCluster { id:id,name:title,parent:parent })
+}
+priv fn fmf_close(mut f:FmFlow) {
+    if f.open.is_empty() { mer_fail(mut f.g,"Unexpected 'end': no subgraph is open"); return }
+    let c=f.open[f.open.len()-1]
+    f.open.truncate(f.open.len()-1)
+    // A node belongs to the first subgraph to finish with it.
+    for k in f.clusters[c].members.clone() { if f.looks[k].parent==std.u64.MAX { f.looks[k].parent=c } }
+}
+priv fn fmf_paint_or_fail(mut f:FmFlow,raw:str)->FmPaint {
+    let p=FmPaint {}
+    let error=fmf_paint(mut p,raw)
+    if !error.is_empty() { mer_fail(mut f.g,error) }
+    p
+}
+priv fn fmf_split_word(s:str)->(str,str) {
+    let word=mer_first_word(s)
+    (word.clone(),s[word.len()..].trim().clone())
+}
+priv fn fmf_ids(raw:str)->Vec<str> {
+    let out:Vec<str>=[]
+    for part in raw.split(",") { if !part.trim().is_empty() { out.push(part.trim().clone()) } }
+    out
+}
+priv fn fmf_link_style(mut f:FmFlow,rest:str,line:u64) {
+    // Spaces around commas are common in lists of links.
+    let at=0u64
+    while at<rest.len() && (fp_digit(rest.byte(at)) || rest.byte(at)==',' || rest.byte(at)<=32) { at+=1 }
+    let st=FmfLinkStyle { line:line }
+    if fmf_word_is(rest,0,"default") { st.all=true; at=7 }
+    for part in fmf_ids(rest[0..if st.all { 0 } else { at }]) {
+        st.picks.push(std.num.parse_u64(part) catch { _ => { mer_fail(mut f.g,"Expected link numbers or default after linkStyle"); return } })
+    }
+    let body=rest[at..].trim().clone()
+    if !st.all && st.picks.is_empty() || body.is_empty() { mer_fail(mut f.g,"Expected link numbers and a style after linkStyle"); return }
+    if fmf_word_is(body,0,"interpolate") {
+        let (curve,more)=fmf_split_word(body[11..].trim())
+        st.curve=fmf_curve(curve)
+        if st.curve==9 { mer_fail(mut f.g,"Unknown curve '${mer_snippet(curve,0)}'"); return }
+        body=more
+    }
+    if !body.is_empty() { st.paint=fmf_paint_or_fail(mut f,body) }
+    f.link_styles.push(move st)
+}
+priv fn fmf_stmt(mut f:FmFlow,s:str,line:u64) {
+    if s.starts_with("accTitle") && s.contains(":") { f.title=s[(s.find(":") ?? 0)+1..].trim().clone(); return }
+    if s.starts_with("accDescr") && s.contains(":") { return }
+    let (word,rest)=fmf_split_word(s)
+    match word {
+        "subgraph" => { fmf_open(mut f,rest); return }
+        "end" => { if rest.is_empty() { fmf_close(mut f); return } }
+        "direction" => {
+            if fmf_direction(rest) is .Some(d) {
+                if f.open.is_empty() { f.g.direction=d } else { let c=f.open[f.open.len()-1]; f.clusters[c].direction=.Some(d) }
+                return
+            }
+            if !fmf_link_at(rest,0) { mer_fail(mut f.g,"Unknown direction '${mer_snippet(rest,0)}'. Use TB, BT, LR or RL"); return }
+        }
+        // Links and callbacks are read past and never run.
+        "click" => { if rest.is_empty() || !rest.contains(" ") { mer_fail(mut f.g,"Expected a node and an action after click") }; return }
+        "classDef" => {
+            let (names,body)=fmf_split_word(rest)
+            if names.is_empty() || body.is_empty() { mer_fail(mut f.g,"Expected a name and a style after classDef"); return }
+            let paint=fmf_paint_or_fail(mut f,body)
+            for id in fmf_ids(names) { f.classes.push(FmfNamed { id:id.clone(),paint:paint.clone() }) }
+            return
+        }
+        "class" => {
+            let at=rest.len()
+            while at>0 && rest.byte(at-1)>32 { at-=1 }
+            let names=fmf_ids(rest[0..at])
+            if names.is_empty() { mer_fail(mut f.g,"Expected nodes and a class name after class"); return }
+            for id in names { f.uses.push(FmfNamed { id:id.clone(),name:rest[at..].clone() }) }
+            return
+        }
+        "style" => {
+            let (names,body)=fmf_split_word(rest)
+            if names.is_empty() || body.is_empty() { mer_fail(mut f.g,"Expected a node and its style after style"); return }
+            let paint=fmf_paint_or_fail(mut f,body)
+            for id in fmf_ids(names) { f.styles.push(FmfNamed { id:id.clone(),paint:paint.clone() }) }
+            return
+        }
+        "linkStyle" => { fmf_link_style(mut f,rest,line); return }
+        "graph" | "flowchart" => { mer_fail(mut f.g,"Only one flowchart header is allowed"); return }
+        _ => {}
+    }
+    fmf_chain(mut f,s)
+}
+
+// ---- Putting it together ----
+
+priv fn fmf_ancestor(f:FmFlow,group:u64,of:u64)->bool {
+    let at=of
+    while at!=std.u64.MAX { if at==group { return true }; at=f.clusters[at].parent }
+    false
+}
+/// Apply styles, then settle which names are nodes and which are subgraphs.
+priv fn fmf_resolve(mut f:FmFlow) {
+    while f.looks.len()<f.g.nodes.len() { f.looks.push(FmLook {}) }
+    for st in f.styles.clone() {
+        let group=fmf_group(f,st.id)
+        if group!=std.u64.MAX { fmf_over(mut f.clusters[group].paint,st.paint); continue }
+        // Mermaid adds a node when a style names a new one.
+        let k=fmf_node(mut f,st.id) ?? return
+        fmf_over(mut f.looks[k].paint,st.paint)
+    }
+    for use_ in f.uses.clone() {
+        let group=fmf_group(f,use_.id)
+        if group!=std.u64.MAX { f.clusters[group].classes.push(use_.name.clone()) }
+        else if mer_find_node(f.g,use_.id) is .Some(k) { f.looks[k].classes.push(use_.name.clone()) }
+        for i in 0..f.links.len() { if f.links[i].id==use_.id { f.links[i].classes.push(use_.name.clone()) } }
+    }
+    for k in 0..f.looks.len() { f.looks[k].paint=fmf_layered(f.classes,f.looks[k].classes,f.looks[k].paint,true) }
+    for c in 0..f.clusters.len() { f.clusters[c].paint=fmf_layered(f.classes,f.clusters[c].classes,f.clusters[c].paint,false) }
+    for i in 0..f.links.len() {
+        let own=FmPaint {}
+        let curve=f.links[i].curve
+        for pass in [true,false] {
+            for st in f.link_styles { if st.all==pass && (pass || st.picks.contains(i)) { fmf_over(mut own,st.paint); if st.curve!=9 && f.links[i].curve==9 { curve=st.curve } } }
+        }
+        f.links[i].curve=if curve==9 { 0 } else { curve }
+        f.links[i].paint=fmf_layered(f.classes,f.links[i].classes,own,false)
+        if f.links[i].paint.animate && f.links[i].animate==0 { f.links[i].animate=1 }
+    }
+    for st in f.link_styles {
+        for n in st.picks {
+            if n>=f.links.len() {
+                mer_fail(mut f.g,"linkStyle $n is out of range. ${if f.links.is_empty() { "There are no links" } else { "Links are numbered 0 to ${f.links.len()-1}" }}")
+                mer_prefix_line(mut f.g,st.line)
+                return
+            }
+        }
+    }
+    if f.clusters.is_empty() { return }
+    let none=std.u64.MAX
+    // A subgraph named inside another moves into it.
+    for c in 0..f.clusters.len() {
+        for k in f.clusters[c].members.clone() {
+            let inner=fmf_group(f,f.g.nodes[k].id)
+            if inner!=none && f.clusters[inner].parent==none && !fmf_ancestor(f,inner,c) { f.clusters[inner].parent=c }
+        }
+    }
+    let filled:Vec<bool>=Vec.filled(f.clusters.len(),false)
+    for k in 0..f.looks.len() { if fmf_group(f,f.g.nodes[k].id)==none && f.looks[k].parent!=none { filled[f.looks[k].parent]=true } }
+    for c in 0..f.clusters.len() { if f.clusters[c].parent!=none { filled[f.clusters[c].parent]=true } }
+    // Collapsed and empty subgraphs turn into one node each.
+    let nodes:Vec<MerNode>=[]
+    let looks:Vec<FmLook>=[]
+    let clusters:Vec<FmCluster>=[]
+    let group_to:Vec<u64>=Vec.filled(f.clusters.len(),none)
+    let group_node:Vec<u64>=Vec.filled(f.clusters.len(),none)
+    let node_to:Vec<u64>=Vec.filled(f.g.nodes.len(),none)
+    let outer:Vec<u64>=Vec.filled(f.clusters.len(),none)
+    for c in 0..f.clusters.len() {
+        let at=c
+        while at!=none { if f.clusters[at].collapsed || !filled[at] { outer[c]=at }; at=f.clusters[at].parent }
+        if outer[c]==none { group_to[c]=clusters.len(); clusters.push(f.clusters[c].clone()) }
+    }
+    for k in 0..f.g.nodes.len() {
+        let parent=f.looks[k].parent
+        if fmf_group(f,f.g.nodes[k].id)!=none || parent!=none && outer[parent]!=none { continue }
+        node_to[k]=nodes.len()
+        nodes.push(f.g.nodes[k].clone())
+        let look=f.looks[k].clone()
+        look.parent=if parent==none { none } else { group_to[parent] }
+        looks.push(move look)
+    }
+    for c in 0..f.clusters.len() {
+        if outer[c]!=c { continue }
+        let old=f.clusters[c].clone()
+        group_node[c]=nodes.len()
+        nodes.push(MerNode { id:old.id.trim().clone(),label:if old.name.is_empty() { "Subgraph" } else { old.name.clone() } })
+        looks.push(FmLook { shape:if old.collapsed { .Stack } else { .Rect },parent:if old.parent==none { none } else { group_to[old.parent] },paint:old.paint.clone() })
+    }
+    for c in 0..clusters.len() { if clusters[c].parent!=none { clusters[c].parent=group_to[clusters[c].parent] } }
+    if nodes.len()>MER_MAX_NODES { mer_fail(mut f.g,"Too many nodes (max $MER_MAX_NODES)"); return }
+    // The first node inside stands in for a subgraph in `g.edges`.
+    let first:Vec<u64>=Vec.filled(clusters.len(),none)
+    for i in 0..looks.len() {
+        let at=looks[i].parent
+        while at!=none { if first[at]==none { first[at]=i }; at=clusters[at].parent }
+    }
+    let edges:Vec<MerEdge>=[]
+    let links:Vec<FmLink>=[]
+    for i in 0..f.links.len() {
+        let e=f.g.edges[i].clone()
+        let link=f.links[i].clone()
+        let ends:Vec<(u64,u64)>=[]
+        for k in [e.from,e.to] {
+            let group=fmf_group(f,f.g.nodes[k].id)
+            if group==none && node_to[k]!=none { ends.push((node_to[k],none)); continue }
+            let c=if group==none { f.looks[k].parent } else { group }
+            if outer[c]!=none { ends.push((group_node[outer[c]],none)) } else { ends.push((first[group_to[c]],group_to[c])) }
+        }
+        // Links inside a collapsed subgraph go with it.
+        if e.from!=e.to && ends[0]==ends[1] { continue }
+        link.from_group=ends[0].1
+        link.to_group=ends[1].1
+        e.from=ends[0].0
+        e.to=ends[1].0
+        edges.push(move e)
+        links.push(move link)
+    }
+    f.g.nodes=move nodes
+    f.g.edges=move edges
+    f.looks=move looks
+    f.links=move links
+    f.clusters=move clusters
+    for l in 0..f.links.len() {
+        let a=f.links[l].from_group
+        let b=f.links[l].to_group
+        let e=f.g.edges[l].clone()
+        let inside=a!=none && fmf_ancestor(f,a,if b!=none { b } else { f.looks[e.to].parent }) || b!=none && fmf_ancestor(f,b,if a!=none { a } else { f.looks[e.from].parent })
+        if inside {
+            let name=f.clusters[if a!=none { a } else { b }].id.clone()
+            mer_fail(mut f.g,"Subgraph '$name' can't be linked to itself or to something inside it")
+            return
+        }
+    }
+}
+
+priv fn fm_flow_parse(source:str)->FmFlow {
+    let f=fm_flow_read(source)
+    if f.g.error.is_empty() { fmf_layout(mut f) }
+    f
+}
+
+priv fn fm_flow_read(source:str)->FmFlow {
+    let f=FmFlow { state:std.text.lower(mer_first_word(source)).starts_with("statediagram") }
+    if f.state { fm_state_read(mut f,source) }
+    else {
+        let list=fmf_statements(source)
+        for i in 0..list.len() {
+            if i==0 { fmf_header(mut f,list[i].text) } else { fmf_stmt(mut f,list[i].text,list[i].line) }
+            if !f.g.error.is_empty() { mer_prefix_line(mut f.g,list[i].line); return f }
+        }
+        if !f.open.is_empty() { mer_fail(mut f.g,"Expected end after subgraph '${f.clusters[f.open[f.open.len()-1]].name}'"); return f }
+    }
+    if !f.g.error.is_empty() { return f }
+    fmf_resolve(mut f)
+    f
+}

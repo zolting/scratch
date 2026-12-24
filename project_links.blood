@@ -1,0 +1,399 @@
+namespace scratch
+
+// Rendered note links carry their target in the ScratchWiki text attribute.
+// All positions here are TextKit UTF-16 offsets, including after emoji.
+
+/// Marks a rendered link until the reader gives it an action.
+const WIKI_HIT:u64 = std.u64.MAX
+
+/// A copied link keeps its alias bar from splitting a table cell.
+priv fn wiki_source(link:str,cell:bool)->str {
+    if cell && !link.contains("\\|") { link.replace("|","\\|") } else { link.clone() }
+}
+
+priv fn wiki_target(storage:u64,at:u64)->str needs { Mac } {
+    if storage==0 || at>=get(storage,c"length") { return "" }
+    let value=Mac.three(storage,Mac.sel(c"attribute:atIndex:effectiveRange:"),ns("ScratchWiki"),at,0)
+    if value==0 { "" } else { read_string(value) }
+}
+
+/// Runs after Folio marks its rows, whose hover text would otherwise win.
+priv fn wiki_mark(out:u64,hits:Vec<FolioHit>,first:u64) needs { Mac } {
+    for k in first..hits.len() {
+        let hit=hits[k]
+        if hit.action!=WIKI_HIT { continue }
+        pg_attrs_attr(out,"NSCursor",get(Mac.cls(c"NSCursor"),c"pointingHandCursor"),hit.start,hit.length)
+        pg_attrs_attr(out,"NSToolTip",ns("Open ${lens_clip(wiki_target(out,hit.start),36)} · ⌥ Open beside"),hit.start,hit.length)
+    }
+}
+
+/// Links share the reader's action list, so Tab visits them in page order.
+priv fn wiki_actions(mut p:Pane,index:u64,attrs:u64) needs { Mac } {
+    let count=0u64
+    let text=get(attrs,c"string")
+    for k in 0..p.folio_ranges.len() {
+        if p.folio_ranges[k].action!=WIKI_HIT { continue }
+        let start=p.folio_ranges[k].start
+        let label=md_substr(text,start,p.folio_ranges[k].length)
+        p.folio_ranges[k].action=p.folio_actions.len()
+        p.folio_actions.push(FolioAction {row:0,line:0,block:index,kind:"wiki",label,detail:wiki_target(attrs,start)})
+        count+=1
+    }
+    if count!=0 { p.folio_ranges.sort_by { (a:FolioHit,b:FolioHit)->Ordering => a.start.cmp(b.start) } }
+    set(p.reader,c"setAccessibilityHelp:",if count==0 { 0 } else { ns("Contains note links. Press Tab to select a link and Return to open it.") })
+}
+
+/// An insertion index is the nearest gap, so confirm the pointer is on a glyph.
+priv fn wiki_hit(e:u64,ev:u64)->str needs { Mac } {
+    let .Some(at)=md_event_index(e,ev) else { return "" }
+    let pt=Mac.measure(ev,Mac.sel(c"locationInWindow"))
+    let p=Mac.local(e,Mac.sel(c"convertRect:fromView:"),pt.w,pt.h,0.0,0.0,0)
+    for back in 0u64..2 {
+        if at<back { break }
+        let target=wiki_target(get(e,c"textStorage"),at-back)
+        if target.is_empty() { continue }
+        let r=inline_bounds(e,at-back)
+        if p.x>=r.x && p.x<r.x+r.w && p.y>=r.y && p.y<r.y+r.h { return target }
+    }
+    ""
+}
+
+/// Reference ranges are in document order. Binary search avoids a message
+/// to TextKit for each character between the selection and the next link.
+priv fn wiki_step(e:u64,reverse:bool)->bool needs { Mac } {
+    let list=Mac.assoc_get(e,Mac.sel(c"scratchReferenceLinks"))
+    if list==0 { return false }
+    let n=get(list,c"count")
+    if n==0 { return false }
+    let sel=selected(e)
+    let pivot=if reverse { sel.start } else { sel.start+sel.length }
+    let lo=0u64
+    let hi=n
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        let range=Mac.range(Mac.one(list,Mac.sel(c"objectAtIndex:"),mid),Mac.sel(c"rangeValue"))
+        if (if reverse { range.start } else { range.start+range.length }) <= pivot {
+            if reverse && range.start==pivot { hi=mid } else { lo=mid+1 }
+        } else { hi=mid }
+    }
+    let k=if reverse { (lo+n-1)%n } else { lo%n }
+    let hit=Mac.range(Mac.one(list,Mac.sel(c"objectAtIndex:"),k),Mac.sel(c"rangeValue"))
+    if hit.start+hit.length>get(get(e,c"string"),c"length") { return false }
+    select_range(e,hit.start,hit.length)
+    true
+}
+
+/// The note link under a source offset. Reads only the line around it.
+priv fn proj_wiki_at(text:u64,index:u64)->str needs { Mac } {
+    let count=get(text,c"length")
+    if index>=count { return "" }
+    let line=Mac.line_range(text,Mac.sel(c"lineRangeForRange:"),index,0)
+    let i=if index>900 { std.num.max(line.start,index-900) } else { line.start }
+    let end=std.num.min(index+900,line.start+line.length)
+    while i<end && i<=index {
+        let c=md_char(text,i)
+        if c==92 { i+=2; continue }
+        if c==96 {
+            let open=i
+            while i<end && md_char(text,i)==96 { i+=1 }
+            let ticks=i-open
+            let k=i
+            while k<end {
+                if md_char(text,k)!=96 { k+=1; continue }
+                let run=k
+                while k<end && md_char(text,k)==96 { k+=1 }
+                if k-run==ticks { i=k; break }
+            }
+            continue
+        }
+        if c!=91 || i+1>=end || md_char(text,i+1)!=91 { i+=1; continue }
+        let j=i+2
+        while j<end && md_char(text,j)!=93 && md_char(text,j)!=91 { j+=1 }
+        if j+1>=end || md_char(text,j)!=93 || md_char(text,j+1)!=93 { i+=1; continue }
+        if index<=j+1 {
+            if j+2<count && md_char(text,j+2)==40 { return "" }
+            let .Some(parts)=md_wiki_parts(md_substr(text,i+2,j-i-2)) else { return "" }
+            let (target,_)=parts
+            return target
+        }
+        i=j+2
+    }
+    ""
+}
+
+/// Source links work in prose. Lua and shell use double brackets as syntax.
+priv fn proj_wiki_source(e:u64,lang:str,at:u64)->str needs { Mac } {
+    if lang!="Text" && !reader_language(lang) { return "" }
+    let text=get(e,c"string")
+    let target=proj_wiki_at(text,at)
+    if target.is_empty() || lang=="Text" { return target }
+    let line=Mac.line_range(text,Mac.sel(c"lineRangeForRange:"),at,0)
+    if md_fence_before(read_string(text),line.start) { "" } else { target }
+}
+
+priv fn proj_wiki_fold(name:str)->str needs { Mac } {
+    let ascii=true
+    for i in 0..name.len() { if name.byte(i)>=128 { ascii=false; break } }
+    if ascii { return std.text.ascii_lower_str(name) }
+    read_string(get(get(ns(name),c"precomposedStringWithCanonicalMapping"),c"lowercaseString"))
+}
+
+/// How many notes match `path`, or end in it, and one of their names.
+priv fn proj_wiki_pick(names:Vec<str>,keys:Vec<str>,path:str,leaf:bool)->(u64,str) {
+    let count=0u64
+    let one=""
+    let tail="/$path"
+    for i in 0..keys.len() {
+        if if leaf { keys[i].ends_with(tail) } else { keys[i]==path } {
+            count+=1
+            one=names[i].clone()
+        }
+    }
+    (count,one)
+}
+
+/// Resolve from the note that holds the link: its folder, its project, the
+/// library root, then a unique leaf. Exact spelling wins over a case match,
+/// and two candidates in one step never guess.
+priv fn proj_wiki_resolve(d:Desk,from:str,title:str)->str needs { Mac } {
+    if reserved_name(title) { return "Scratchpad" }
+    if !safe_name(title) { return "" }
+    let folder=if proj_index(d,proj_owner(d,from)) is .Some(i) { d.projects.book.items[i].folder.clone() }
+        else if from==d.name { proj_folder(d) } else { "" }
+    for exact in [true,false] {
+        let keys:Vec<str> = []
+        for name in d.names { keys.push(if exact { name.clone() } else { proj_wiki_fold(name) }) }
+        for base in [tree_parent(from),folder.clone(),""] {
+            let path=if base.is_empty() { title.clone() } else { "$base/$title" }
+            let (n,name)=proj_wiki_pick(d.names,keys,if exact { path } else { proj_wiki_fold(path) },false)
+            if n==1 { return name }
+            if n>1 { return "" }
+        }
+        let (n,name)=proj_wiki_pick(d.names,keys,if exact { title.clone() } else { proj_wiki_fold(title) },true)
+        if n==1 { return name }
+        if n>1 { return "" }
+    }
+    ""
+}
+
+priv fn proj_wiki_name(d:Desk,title:str)->str needs { Mac } { proj_wiki_resolve(d,d.name,title) }
+
+priv fn proj_wiki_block(doc:Document,key:str)->Option<u64> needs { Mac } {
+    if linked_block_by_alias(doc,key) is .Some(at) { return .Some(at) }
+    if ag_index(doc,key) is .Some(at) { return .Some(at) }
+    let want=proj_wiki_fold(key)
+    let found:Option<u64> = .None
+    for i in 0..doc.blocks.len() {
+        let .Some(alias)=doc.blocks[i].alias else { continue }
+        if proj_wiki_fold(alias)!=want { continue }
+        if found.is_some() { return .None }
+        found=.Some(i)
+    }
+    found
+}
+
+priv fn proj_wiki_follow(mut d:Desk,mut s:Session,target:str,beside:bool) needs { Mac,std.sys.Fs } {
+    let from=d.name.clone()
+    proj_wiki_go(mut d,mut s,from,target,beside)
+}
+
+priv fn proj_wiki_go(mut d:Desk,mut s:Session,from:str,target:str,beside:bool) needs { Mac,std.sys.Fs } {
+    // A note name may itself contain #, so try the whole target first.
+    let name=proj_wiki_resolve(d,from,target.trim())
+    let key=""
+    if name.is_empty() {
+        let at=target.len()
+        while at>0 && target.byte(at-1)!=35 { at-=1 }
+        if at>0 {
+            name=proj_wiki_resolve(d,from,target[0..at-1].trim())
+            key=target[at..].trim().clone()
+        }
+    }
+    if name.is_empty() { status(d,"No unique note for $target · use its folder path"); return }
+    if name!="Scratchpad" && library_buffer_file_path(d.base,name).is_none() { status(d,"This note is unavailable"); return }
+    if beside {
+        workspace_set_reference(mut d,mut s,name)
+        if key.is_empty() || d.workspace.side_missing { return }
+        let at:Option<u64> = .None
+        if name==d.name { at=proj_wiki_block(s.doc,key) } else {
+            let probe=Session { path:buffer_path(d.base,name),doc:blank() }
+            if read_snapshot(mut probe).ok { at=proj_wiki_block(probe.doc,key) }
+        }
+        if at is .Some(block) { reference_show(d.workspace.side_text,d.workspace.side_scroll,block,0) }
+        else { status(d,"Block $key is no longer in $name") }
+        return
+    }
+    // Record one step from the link to its target, so Go Back needs one press.
+    workspace_visit(mut d)
+    let navigating=d.workspace.navigating
+    let same=name==d.name
+    d.workspace.navigating=true
+    let ok=proj_visit(mut d,mut s,name)
+    let missing=false
+    if ok && !key.is_empty() {
+        if proj_wiki_block(s.doc,key) is .Some(at) { go_to_block(mut d,mut s,at) } else { missing=true }
+    } else if ok && same { go_to_block(mut d,mut s,0) }
+    d.workspace.navigating=navigating
+    if !ok { return }
+    workspace_visit(mut d)
+    if missing { status(d,"Block $key is no longer in $name") }
+}
+
+priv fn proj_wiki_over(e:u64,x:f64,y:f64)->bool needs { Mac } {
+    let r=Mac.rect(e,Mac.sel(c"visibleRect"))
+    let b=Mac.local(e,Mac.sel(c"convertRect:toView:"),r.x,r.y,r.w,r.h,0)
+    x>=b.x && x<b.x+b.w && y>=b.y && y<b.y+b.h
+}
+
+priv fn proj_wiki_reading(d:Desk)->bool needs { Mac } {
+    d.workspace.mode!=WS_NONE && d.workspace.side_text!=0 && !d.workspace.side_missing && !flag(d.workspace.side,c"isHidden")
+}
+
+priv fn proj_wiki_reference(d:Desk)->str {
+    if d.workspace.secondary.is_empty() { d.name.clone() } else { d.workspace.secondary.clone() }
+}
+
+/// Source text in the Reference: a plain block, or a whole large note.
+priv fn proj_wiki_quoted(e:u64,at:u64)->str needs { Mac } {
+    let text=get(e,c"string")
+    let target=proj_wiki_at(text,at)
+    let starts=reference_starts(e)
+    if target.is_empty() || starts.is_empty() { return target }
+    let line=Mac.line_range(text,Mac.sel(c"lineRangeForRange:"),at,0).start
+    let from=starts[reference_block(starts,at)]
+    if line>from && md_fence_state(md_substr(text,from,line-from)).ch!=0 { "" } else { target }
+}
+
+/// A plain click follows a rendered link and Command-click follows one in
+/// source. Option opens the target beside the current note.
+priv fn proj_wiki_click(mut d:Desk,mut s:Session,ev:u64)->bool needs { Mac,std.sys.Fs } {
+    if get(ev,c"window")!=d.window { return false }
+    let stamp=Mac.sel(c"scratchWikiClick")
+    let now=(Mac.float_value(ev,Mac.sel(c"timestamp"))*1000.0).to_u64()
+    if get(ev,c"clickCount")!=1 {
+        // The second half of a double-click must not edit the note it opened.
+        let last=Mac.assoc_get(d.window,stamp)
+        return last!=0 && now-std.num.min(now,get(last,c"unsignedIntegerValue"))<1000
+    }
+    Mac.assoc_set(d.window,stamp,0,1)
+    let flags=get(ev,c"modifierFlags")
+    let command=(flags & MOD_CMD)!=0
+    let beside=(flags & MOD_OPT)!=0
+    let pt=Mac.measure(ev,Mac.sel(c"locationInWindow"))
+    let from=d.name.clone()
+    let target=""
+    if proj_wiki_reading(d) && proj_wiki_over(d.workspace.side_text,pt.w,pt.h) {
+        let e=d.workspace.side_text
+        from=proj_wiki_reference(d)
+        target=wiki_hit(e,ev)
+        if target.is_empty() && command && md_event_index(e,ev) is .Some(at) { target=proj_wiki_quoted(e,at) }
+    } else {
+        for i in d.live.clone() {
+            let pane=d.panes[i]
+            if pane.folded || flag(pane.root,c"isHidden") { continue }
+            let e=pane_responder(pane)
+            if e==0 || flag(e,c"hasMarkedText") || !proj_wiki_over(e,pt.w,pt.h) { continue }
+            let lang=s.doc.blocks[i].lang.clone()
+            if pane.reader!=0 {
+                // Command-drag rearranges a Folio page.
+                if command && lang=="Folio" { return false }
+                target=wiki_hit(e,ev)
+            } else if command && md_event_index(e,ev) is .Some(at) { target=proj_wiki_source(e,lang,at) }
+            if !target.is_empty() { sync_edit(mut d,mut s); d.active=i }
+            break
+        }
+    }
+    if target.is_empty() { return false }
+    Mac.assoc_set(d.window,stamp,pg_md_number(now),1)
+    proj_wiki_go(mut d,mut s,from,target,beside)
+    true
+}
+
+/// Tab and Return for links in a Markdown preview or the Reference. A Folio
+/// page already tabs through its controls, so only Return is handled there.
+priv fn proj_wiki_key(mut d:Desk,mut s:Session,ev:u64)->bool needs { Mac,std.sys.Fs } {
+    let flags=get(ev,c"modifierFlags")
+    if (flags & (MOD_CMD | MOD_CTRL))!=0 || d.palette.root!=0 { return false }
+    let code=get(ev,c"keyCode") & 65535
+    let beside=(flags & MOD_OPT)!=0
+    let reverse=(flags & 0x20000)!=0
+    let enter=code==36 || code==76
+    if !enter && (code!=48 || beside) { return false }
+    let e=get(d.window,c"firstResponder")
+    if e==0 { return false }
+    if proj_wiki_reading(d) && e==d.workspace.side_text {
+        if enter {
+            let target=wiki_target(get(e,c"textStorage"),selected(e).start)
+            if target.is_empty() { return false }
+            let from=proj_wiki_reference(d)
+            proj_wiki_go(mut d,mut s,from,target,beside)
+            return true
+        }
+        if !wiki_step(e,reverse) { return false }
+        status(d,"Link to ${wiki_target(get(e,c"textStorage"),selected(e).start)}")
+        return true
+    }
+    let i=d.active
+    if i>=d.panes.len() || d.panes[i].reader==0 || d.panes[i].reader!=e { return false }
+    if enter { return proj_wiki_caret(mut d,mut s,beside) }
+    if s.doc.blocks[i].lang=="Folio" || !folio_tab(mut d.panes[i],reverse) { return false }
+    status(d,"Link to ${wiki_target(get(e,c"textStorage"),selected(e).start)}")
+    true
+}
+
+/// Follow the link at the caret in the active block, in source or preview.
+priv fn proj_wiki_caret(mut d:Desk,mut s:Session,beside:bool)->bool needs { Mac,std.sys.Fs } {
+    let i=d.active
+    if i>=d.panes.len() || d.panes[i].folded { return false }
+    let e=pane_responder(d.panes[i])
+    if e==0 || flag(e,c"hasMarkedText") { return false }
+    let sel=selected(e)
+    let target=""
+    if d.panes[i].reader==0 { target=proj_wiki_source(e,s.doc.blocks[i].lang,sel.start) }
+    else {
+        // A Folio control under the same words keeps its own Return key.
+        let p=d.panes[i]
+        if p.folio_key<p.folio_ranges.len() {
+            let hit=p.folio_ranges[p.folio_key]
+            if hit.start==sel.start && hit.length==sel.length && p.folio_actions[hit.action].kind!="wiki" { return false }
+        }
+        target=wiki_target(get(e,c"textStorage"),sel.start)
+    }
+    if target.is_empty() { return false }
+    sync_edit(mut d,mut s)
+    proj_wiki_follow(mut d,mut s,target,beside)
+    true
+}
+
+// Only an explicit repair command scans closed documents. Resolve each
+// missing slot by unique ID, keeping duplicate and absent sources unresolved.
+priv fn proj_relink(mut d:Desk,mut s:Session)->u64 needs { Mac,std.sys.Fs } {
+    if !flush(mut d,mut s) || !proj_save_view(mut d,mut s) { return 0 }
+    let id=d.projects.book.active.clone()
+    let .Some(view)=resume_layout(d,id) else { return 0 }
+    let catalog=WorkspaceCatalog {}
+    workspace_scan(d,s,mut catalog)
+    let n=0u64
+    for item in mut view.buffers {
+        if !item.absent || item.id.is_empty() { continue }
+        let found=""
+        for i in 0..catalog.ids.len() {
+            if catalog.ids[i]!=item.id { continue }
+            if !found.is_empty() { found=""; break }
+            found=catalog.names[i].clone()
+        }
+        if found.is_empty() || proj_owner(d,found)!=id { continue }
+        if view.active==item.name { view.active=found.clone() }
+        item.name=found
+        item.absent=false
+        n+=1
+    }
+    if n==0 { return 0 }
+    resume_store(mut d,id,move view)
+    reload_buffers(mut d)
+    d.projects.busy=true
+    let ok=proj_restore_view(mut d,mut s,id)
+    d.projects.busy=false
+    if !ok || !proj_write(mut d) { return 0 }
+    n
+}

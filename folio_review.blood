@@ -1,0 +1,292 @@
+namespace scratch
+
+// What a change does to the Folio pages in a buffer. A page is affected when
+// its own source changes, or when any @name it reaches, directly or through
+// other blocks, stands for something else afterwards. Only affected pages are
+// evaluated. Work past a limit is reported, never dropped quietly.
+
+const FR_LANG: str = "Folio"
+const FR_MAX_PAGES: u64 = 24
+const FR_MAX_SOURCE: u64 = 2097152
+const FR_MAX_SCAN: u64 = 8388608
+const FR_MAX_LINES: u64 = 400
+const FR_MAX_NAMES: u64 = 512
+const FR_TEXT_LINES: u64 = 24
+const FR_TEXT_LINE: u64 = 240
+
+priv struct FolioReview {
+    cards: Vec<AgrCard> = []
+    changed: u64 = 0
+    unchecked: u64 = 0
+}
+
+/// One document's names, with the mentions in each block read at most once.
+priv struct FrNames {
+    owner: Map<str, u64>
+    seen: Map<u64, Vec<str>>
+    scanned: u64 = 0
+    full: bool = false
+}
+
+priv fn fr_names(doc: Document) -> FrNames {
+    let owner: Map<str, u64> = Map.new()
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].alias is .Some(name) && !owner.contains(name) { owner.insert(name.clone(), i) }
+    }
+    FrNames { owner: move owner, seen: Map.new() }
+}
+
+/// Every @name in the text. Reading too much only costs an extra evaluation.
+priv fn fr_mentions(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let had: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '@' { i += 1; continue }
+        let from = i + 1
+        let to = from
+        while to < text.len() && linked_is_ident_part(text.byte(to)) { to += 1 }
+        if to > from {
+            let name: str = text[from..to].clone()
+            if had.insert(name.clone()) { out.push(move name) }
+        }
+        i = to
+    }
+    out
+}
+
+priv fn fr_block_mentions(mut names: FrNames, doc: Document, index: u64) -> Vec<str> {
+    if names.seen.lookup(index) is .Some(found) { return found.clone() }
+    let size = doc.blocks[index].text.len()
+    if names.scanned + size > FR_MAX_SCAN { names.full = true; return [] }
+    names.scanned += size
+    let found = fr_mentions(doc.blocks[index].text)
+    names.seen.insert(index, found.clone())
+    found
+}
+
+/// Names reachable from a block, nearest first.
+priv fn fr_reach(mut names: FrNames, doc: Document, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let had: Set<str> = Set.new()
+    let at = index
+    let next: u64 = 0
+    loop {
+        for name in fr_block_mentions(mut names, doc, at) {
+            if !had.insert(name.clone()) { continue }
+            if out.len() >= FR_MAX_NAMES { names.full = true; return out }
+            out.push(name.clone())
+        }
+        let found = false
+        while next < out.len() && !found {
+            if names.owner.lookup(out[next]) is .Some(i) { at = i; found = true }
+            next += 1
+        }
+        if !found { break }
+    }
+    out
+}
+
+priv fn fr_same_input(a: Block, b: Block) -> bool {
+    a.lang == b.lang && a.text == b.text && a.images == b.images && a.assets == b.assets
+}
+
+/// Why each changed name reads differently, in the order the page reaches them.
+priv fn fr_causes(mut old: FrNames, mut new: FrNames, before: Document, after: Document, i: u64, j: u64) -> Vec<str> {
+    let reached = fr_reach(mut old, before, i)
+    let had: Set<str> = Set.new()
+    for name in reached { let _ = had.insert(name.clone()) }
+    for name in fr_reach(mut new, after, j) { if had.insert(name.clone()) { reached.push(name.clone()) } }
+    let out: Vec<str> = []
+    for name in reached {
+        let a = old.owner.lookup(name)
+        let b = new.owner.lookup(name)
+        if a is .Some(x) && b is .Some(y) {
+            if !fr_same_input(before.blocks[x], after.blocks[y]) { out.push("@$name changes") }
+        } else if a.is_some() { out.push("@$name is no longer available") }
+        else if b.is_some() { out.push("@$name becomes available") }
+    }
+    out
+}
+
+priv fn fr_title(block: Block, index: u64) -> str {
+    for line in block.text.split("\n") {
+        if !line.starts_with("#") { continue }
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) == '#' { at += 1 }
+        let title = line[at..].trim()
+        if !title.is_empty() && at <= 6 && line.byte(at) == ' ' {
+            return if title.len() > 120 { "${title[0..title.floor_char_boundary(120)]}…" } else { title.clone() }
+        }
+    }
+    if block.alias is .Some(name) { return "@$name" }
+    "Block ${index + 1}"
+}
+
+priv fn fr_line_set(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for line in text.split("\n") { let _ = out.insert(line.trim().clone()) }
+    out
+}
+
+/// Readable differences between two pages. With `source` on, lines the source
+/// comparison already shows word for word are left out.
+priv fn fr_lines(before: FolioPage, after: FolioPage, old_source: str, new_source: str, source: bool) -> Vec<AgrLine> {
+    let out: Vec<AgrLine> = []
+    for note in after.diagnostics {
+        if !before.diagnostics.contains(note) { out.push(AgrLine { kind: 4, text: "New problem: $note" }) }
+    }
+    for note in before.diagnostics {
+        if !after.diagnostics.contains(note) { out.push(AgrLine { kind: 4, text: "Resolved: $note" }) }
+    }
+    let a: str = before.text.replace("\r\n", "\n").trim().clone()
+    let b: str = after.text.replace("\r\n", "\n").trim().clone()
+    if a == b { return out }
+    let old_set = if source { fr_line_set(old_source) } else { Set.new() }
+    let new_set = if source { fr_line_set(new_source) } else { Set.new() }
+    let hunk: Vec<AgrLine> = []
+    let useful = false
+    let hunks: u64 = 0
+    let lines = agr_lines(a, b)
+    lines.push(AgrLine { kind: 3, text: "" })
+    for line in lines {
+        if line.kind == 3 {
+            if useful {
+                if hunks > 0 { out.push(AgrLine { kind: 3, text: "⋯" }) }
+                hunks += 1
+                for kept in hunk { out.push(kept.clone()) }
+            }
+            hunk = []
+            useful = false
+            continue
+        }
+        if line.kind == 1 || line.kind == 2 {
+            let text = line.text.trim()
+            if text.is_empty() { continue }
+            let was = old_set.contains(text)
+            let is_now = new_set.contains(text)
+            if (line.kind == 1 && was && !is_now) || (line.kind == 2 && is_now && !was) { continue }
+            useful = true
+        }
+        // Page rows aren't source rows, so they carry no line numbers.
+        let kept = line.clone()
+        kept.old_no = 0
+        kept.new_no = 0
+        hunk.push(move kept)
+    }
+    out
+}
+
+priv fn fr_match(before: Document, after: Document) -> Vec<u64> {
+    let b_to_a: Vec<u64> = Vec.filled(before.blocks.len(), AG_REVIEW_NONE)
+    let a_to_b: Vec<u64> = Vec.filled(after.blocks.len(), AG_REVIEW_NONE)
+    agr_match(before, after, mut a_to_b, mut b_to_a)
+    a_to_b
+}
+
+priv fn folio_review(before: Document, after: Document, source: bool) -> FolioReview {
+    let out = FolioReview {}
+    let any = false
+    for block in after.blocks { if block.lang == FR_LANG { any = true; break } }
+    if !any { return out }
+    let origin = fr_match(before, after)
+    let old = fr_names(before)
+    let new = fr_names(after)
+    let pages: u64 = 0
+    let bytes: u64 = 0
+    let skipped: Vec<str> = []
+    for j in 0..after.blocks.len() {
+        let block = after.blocks[j]
+        if block.lang != FR_LANG { continue }
+        let i = origin[j]
+        // A block that was another language had no page to compare with.
+        let had_page = i != AG_REVIEW_NONE && before.blocks[i].lang == FR_LANG
+        let causes: Vec<str> = []
+        if had_page {
+            causes = fr_causes(mut old, mut new, before, after, i, j)
+            let partial = old.full || new.full
+            old.full = false
+            new.full = false
+            if causes.is_empty() && fr_same_input(before.blocks[i], block) {
+                if partial { skipped.push(fr_title(block, j)) }
+                continue
+            }
+        }
+        let size = block.text.len() + if had_page { before.blocks[i].text.len() } else { 0 }
+        if pages >= FR_MAX_PAGES || bytes + size > FR_MAX_SOURCE { skipped.push(fr_title(block, j)); continue }
+        pages += 1
+        bytes += size
+        let was = if had_page { folio_page(before, i) } else { FolioPage {} }
+        let now = folio_page(after, j)
+        let lines = fr_lines(was, now, if had_page { before.blocks[i].text } else { "" }, block.text, source)
+        if lines.is_empty() { continue }
+        out.changed += 1
+        let card = AgrCard { title: "Page result · ${fr_title(block, j)} · Block ${j + 1}" }
+        if !had_page { card.details.push("New Folio page.") }
+        if !causes.is_empty() {
+            let shown = std.num.min(4u64, causes.len())
+            let text = std.text.join(causes.slice(0, shown), ", ")
+            card.details.push(if causes.len() > shown { "Because $text and ${causes.len() - shown} more." } else { "Because $text." })
+        }
+        let count = lines.len()
+        for k in 0..std.num.min(count, FR_MAX_LINES) { card.lines.push(lines[k].clone()) }
+        if count > FR_MAX_LINES { card.lines.push(AgrLine { kind: 4, text: "${count - FR_MAX_LINES} more lines of this page result are not shown." }) }
+        out.cards.push(move card)
+    }
+    if !skipped.is_empty() {
+        out.unchecked = skipped.len()
+        let card = AgrCard { title: "Page results not checked", tone: 3 }
+        card.details.push("${skipped.len()} more Folio ${agr_plural(skipped.len(), "page", "pages")} may change. This is too much to preview at once.")
+        for k in 0..std.num.min(20u64, skipped.len()) { card.details.push(skipped[k].clone()) }
+        if skipped.len() > 20 { card.details.push("… and ${skipped.len() - 20} more") }
+        out.cards.push(move card)
+    }
+    out
+}
+
+priv fn fr_summary(review: FolioReview) -> str {
+    let parts: Vec<str> = []
+    if review.changed > 0 { parts.push("${review.changed} Folio page ${agr_plural(review.changed, "result", "results")} changed") }
+    if review.unchecked > 0 { parts.push("${review.unchecked} not checked") }
+    std.text.join(parts, " · ")
+}
+
+priv fn fr_short(text: str) -> str {
+    let line = text.trim()
+    if line.len() <= FR_TEXT_LINE { return line.clone() }
+    "${line[0..line.floor_char_boundary(FR_TEXT_LINE)]}…"
+}
+
+/// A short plain-text account of what changes on the buffer's Folio pages.
+priv fn folio_impact(before: Document, after: Document) -> str {
+    let review = folio_review(before, after, false)
+    if review.cards.is_empty() { return "No Folio pages change." }
+    let out: Vec<str> = []
+    let hidden: u64 = 0
+    for card in review.cards {
+        if out.len() >= FR_TEXT_LINES { hidden += 1; continue }
+        if !out.is_empty() { out.push("") }
+        out.push(card.title.clone())
+        for line in card.details { out.push(line.clone()) }
+        let rows: Vec<str> = []
+        let i: u64 = 0
+        while i < card.lines.len() {
+            if card.lines[i].kind == 4 { rows.push(fr_short(card.lines[i].text)); i += 1; continue }
+            if card.lines[i].kind != 1 && card.lines[i].kind != 2 { i += 1; continue }
+            // Pair a run of removed lines with the added lines after it.
+            let gone = i
+            while i < card.lines.len() && card.lines[i].kind == 1 { i += 1 }
+            let came = i
+            while i < card.lines.len() && card.lines[i].kind == 2 { i += 1 }
+            let pairs = std.num.min(came - gone, i - came)
+            for k in 0..pairs { rows.push("${fr_short(card.lines[gone + k].text)} → ${fr_short(card.lines[came + k].text)}") }
+            for k in gone + pairs..came { rows.push("Removed: ${fr_short(card.lines[k].text)}") }
+            for k in came + pairs..i { rows.push("Added: ${fr_short(card.lines[k].text)}") }
+        }
+        let shown = std.num.min(10u64, rows.len())
+        for k in 0..shown { out.push(rows[k].clone()) }
+        if rows.len() > shown { out.push("… and ${rows.len() - shown} more") }
+    }
+    if hidden > 0 { out.push(""); out.push("… and $hidden more Folio ${agr_plural(hidden, "page", "pages")}") }
+    std.text.join(out, "\n")
+}

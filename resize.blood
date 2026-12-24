@@ -1,0 +1,157 @@
+namespace scratch
+
+/// The window server can run an entire drag inside sendEvent:. Bind the
+/// synchronous Blood callback only for the lifetime of that AppKit call.
+/// Only our own private observer method is changed, never an AppKit class.
+@c_fn("scratch_track")
+pub fn track(observer: u64, method: u64, root: u64, target: u64, action: u64, arg: u64,
+              resize: std.ffi.CFn<fn(u64, u64, u64) -> ()>) {
+    provide { Mac } {
+        let center = get(Mac.cls(c"NSNotificationCenter"), c"defaultCenter")
+        let name = ns("NSViewFrameDidChangeNotification")
+        let previous = Mac.swap_imp(method, resize)
+        defer { let _ = Mac.swap_imp(method, previous) }
+        Mac.observe(center, Mac.sel(c"addObserver:selector:name:object:"), observer, Mac.sel(c"scratchResized:"), name, root)
+        defer Mac.remove_observer(center, Mac.sel(c"removeObserver:name:object:"), observer, name, root)
+        Mac.set(target, action, arg)
+    }
+}
+
+priv fn track_resize(mut d: Desk, doc: Document, target: u64, action: u64, arg: u64) needs { Mac } {
+    track_frame(get(d.window,c"contentView"),target,action,arg) { _w,_h =>
+        resize_step(mut d, doc, true)
+    }
+}
+
+const HEAVY_UNITS: u64 = 32768
+
+priv fn heavy(p: Pane) -> bool needs { Mac } {
+    p.reader==0 && p.editor != 0 && get(get(p.editor, c"string"), c"length") > HEAVY_UNITS
+}
+
+/// Character whose line crosses `y` (editor coordinates).
+priv fn char_at_y(e: u64, y: f64) -> u64 needs { Mac } {
+    let lm = get(e, c"layoutManager")
+    let container = get(e, c"textContainer")
+    let origin = Mac.measure(e, Mac.sel(c"textContainerOrigin"))
+    let g = Mac.glyphs(lm, Mac.sel(c"glyphRangeForBoundingRect:inTextContainer:"),
+        0.0, std.num.max(0.0, y - origin.h), bounds(e).w, 1.0, container)
+    Mac.characters(lm, Mac.sel(c"characterRangeForGlyphRange:actualGlyphRange:"), g.start, g.length, 0).start
+}
+
+priv fn y_of_char(e: u64, pos: u64) -> f64 needs { Mac } {
+    let lm = get(e, c"layoutManager")
+    let size = get(get(e, c"string"), c"length")
+    if size == 0 { return 0.0 }
+    let glyph = Mac.one(lm, Mac.sel(c"glyphIndexForCharacterAtIndex:"), std.num.min(pos, size - 1))
+    Mac.line_rect(lm, Mac.sel(c"lineFragmentRectForGlyphAtIndex:effectiveRange:"), glyph, 0).y +
+        Mac.measure(e, Mac.sel(c"textContainerOrigin")).h
+}
+
+/// TextKit's interim height during a drag or incremental layout.
+priv fn estimated(p: Pane) -> f64 needs { Mac } {
+    let used = Mac.used(get(p.editor, c"layoutManager"), Mac.sel(c"usedRectForTextContainer:"), get(p.editor, c"textContainer"))
+    text_extent(p.editor, used.h)
+}
+
+priv fn resize_layout(mut d: Desk, doc: Document) needs { Mac } {
+    let live = d.outline.resizing || d.workspace.dragging || d.tiling.divider!=std.u64.MAX
+    resize_step(mut d, doc, live)
+}
+
+priv fn resize_step(mut d: Desk, doc: Document, live: bool) needs { Mac } {
+    let area = bounds(get(d.window, c"contentView"))
+    let invalidated = d.width == 0.0
+    let settle = d.unsettled && !live
+    if area.w == d.width && area.h == d.height && !settle { return }
+    let offset = scroll_offset(d)
+    // Divider events can already have resized the scroll view. The paper
+    // records the width actually applied to the mounted text containers.
+    let old_width = bounds(d.paper).w
+    chrome(mut d)
+    if d.panel.root != 0 { paint_search_panel(mut d.panel, d.results, d.night) }
+    if d.picture.active { picture_layout_modal(mut d) }
+    if d.palette.root != 0 { paint_palette(mut d.palette, d.width, d.height, d.night) }
+    let w = bounds(get(d.scroll, c"contentView")).w
+    if !d.tiling.tokens.is_empty() {
+        tile_draw(mut d,offset,live)
+        find_mark(d)
+        outline_update(mut d,doc)
+        return
+    }
+    let resized = false
+    if w != old_width || settle {
+        d.unsettled = false
+        // Pin the block at the top of the viewport. A retained editor or
+        // overscan row above it may gain or lose lines as the width changes.
+        let anchor = first_at(d.tops, offset)
+        let within = offset - d.tops[anchor]
+        // Blocks taller than the viewport pin a character, not a distance.
+        let header = 37.0
+        let top_editor = pane_responder(d.panes[anchor])
+        let pin = top_editor != 0 && !d.panes[anchor].folded && within > header + 8.0 && flag(top_editor, c"isEditable")
+        let pos = if pin { char_at_y(top_editor, within - header) } else { 0 }
+        let delta = if pin { within - header - y_of_char(top_editor, pos) } else { 0.0 }
+        for i in d.live {
+            let editor = d.panes[i].editor
+            Mac.size(editor, Mac.sel(c"setFrameSize:"), w, bounds(editor).h)
+            let large = !d.panes[i].folded && heavy(d.panes[i])
+            // Restart the idle cursor at the new wrap width. Do not block
+            // mouse-up on all the remaining paragraphs of a large document.
+            let defer_exact = large && doc.blocks[i].text.len() >= 131072
+            let quick = large && (live || defer_exact)
+            d.panes[i].layout_next = if defer_exact { 1 } else { 0 }
+            if defer_exact { d.measuring = true }
+            let pinned = 0.0
+            if pin && i == anchor {
+                if !quick { let _ = measured(editor) }
+                pinned = y_of_char(editor, pos)
+            }
+            let height = if quick { estimated(d.panes[i]) } else { pane_height(d.panes[i]) }
+            if quick && live { d.unsettled = true }
+            if pin && i == anchor { offset += header + pinned + delta - within }
+            if height != d.panes[i].height {
+                if i < anchor { offset += height - d.panes[i].height }
+                if i == anchor && !pin && within >= height { offset -= within - height + 1.0 }
+                let crossed = (height > 1800.0) != (d.panes[i].height > 1800.0)
+                d.panes[i].height = height
+                if crossed { surface_depth(d.panes[i], i == d.active) }
+                resized = true
+            }
+        }
+    }
+    // Resizing changes geometry only. Newly mounted rows still receive all
+    // content and styling in show_rows, as do explicit invalidations.
+    let end = d.panes.len() - 1
+    let total = if resized { remeasure_live(mut d) } else { d.tops[end] + d.panes[end].height }
+    layout_rows(d, offset, total, 0, invalidated)
+    let y = scroll_offset(d)
+    show_rows(mut d, doc, y)
+    find_mark(d)
+    outline_update(mut d, doc)
+}
+
+// A secondary window owns its event loop while open. AppKit can consume
+// the entire edge drag before sendEvent: returns. Observe this root only
+// during synchronous dispatch so the callback never escapes its UI state.
+priv fn track_frame(root:u64,target:u64,action:u64,arg:u64,layout:(f64,f64)->()) needs { Mac } {
+    // Keep the scoped callback linked even for tests without an app delegate.
+    assert !Mac.track_imp().is_null()
+    let observer=get(get(Mac.cls(c"NSApplication"),c"sharedApplication"),c"delegate")
+    let method=Mac.instance_method(get(observer,c"class"),Mac.sel(c"scratchResized:"))
+    if method==0 { Mac.set(target,action,arg); return }
+    set(root,c"setPostsFrameChangedNotifications:",1)
+    Mac.track(observer,method,root,target,action,arg) { _self,_cmd,_notification =>
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bounds(root)
+        layout(r.w,r.h)
+    }
+}
+
+priv fn auxiliary_send(window:u64,app:u64,event:u64,layout:(f64,f64)->()) needs { Mac } {
+    let kind=get(event,c"type")
+    if kind==1 || kind==6 {
+        track_frame(get(window,c"contentView"),app,Mac.sel(c"sendEvent:"),event) { w,h => layout(w,h) }
+    } else { set(app,c"sendEvent:",event) }
+}

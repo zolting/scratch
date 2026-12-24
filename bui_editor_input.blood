@@ -1,0 +1,387 @@
+namespace scratch
+
+/// Run one editor message. Input is applied in the order it arrived, even
+/// when undo must run elsewhere first or the field isn't on screen yet.
+priv fn bui_editor_on(mut b:Bui,mut w:ui.Scene<BMsg>,move m:BMsg) needs {Mac} {
+    // Something queued ahead, such as undo, has to happen before this.
+    if !b.pending.is_empty() { b.pending.push(move m); return }
+    if b.reset || b.editor.rows.len()!=b.s.doc.blocks.len() { bui_editor_sync(mut b) }
+    let i=m.i
+    if m.op=="editor-focus" { b.editor.focused=true; return }
+    if m.op=="editor-blur" { b.editor.focused=false; b.editor.drag=0; b.editor.mark=""; return }
+    if m.op=="editor-up" { b.editor.drag=0; return }
+    if i>=b.editor.rows.len() || b.s.doc.blocks[i].lang=="Image" { return }
+    if !b.editor.held.is_empty() { b.editor.held.push(move m); return }
+    if b.editor.rows[i].behind && !bed_settle(mut b,mut w,i) { return }
+    let edits=match m.op {
+        "editor-text" | "editor-newline" | "editor-tab" | "editor-erase" | "editor-cut" | "editor-paste" | "editor-mark" => true
+        _ => false
+    }
+    // The framework only writes through a field that is on screen.
+    if edits && bui_editor_focus_id(b,w,i).is_none() {
+        b.active=i
+        b.editor.held.push(move m)
+        b.editor.reveal=true
+        b.editor.tries=0
+        return
+    }
+    if bui_many_input(mut b,mut w,m) { return }
+    match m.op {
+        "editor-down" => bed_down(mut b,i,std.num.parse_u64(m.value) ?? 0,m.j)
+        "editor-drag" => bed_drag(mut b,i,std.num.parse_u64(m.value) ?? 0,m.j)
+        "editor-text" => bed_type(mut b,mut w,i,m.text)
+        "editor-lines" => bui_line_edit(mut b,mut w,i,m.j)
+        "editor-newline" => bed_newline(mut b,mut w,i)
+        "editor-tab" => bed_indent(mut b,mut w,i,m.j==1)
+        "editor-move" => bed_move(mut b,mut w,i,m.value,m.j%2==1,m.j>=2)
+        "editor-erase" => bed_erase(mut b,mut w,i,m.value,m.j==1)
+        "editor-all" => {
+            let n=b.editor.rows[i].book.doc.text.len()
+            let _=bed_place(mut b,i,0,n,false)
+        }
+        "editor-copy" => bed_copy(b,i)
+        "editor-cut" => {
+            bed_copy(b,i)
+            let (lo,hi)=bed_clip(b,i)
+            let _=bed_replace(mut b,mut w,i,lo,hi,"",0)
+        }
+        "editor-paste" => {
+            let text=bed_clean(bed_board_read(b))
+            if text.is_empty() { return }
+            let sel=bed_sel(b.editor.rows[i])
+            let _=bed_replace(mut b,mut w,i,bed_low(sel),bed_high(sel),text,0)
+        }
+        "editor-mark" => bed_compose(mut b,mut w,i,m.text,m.j)
+        "editor-undo" => { bed_unmark(mut b); b.pending.push(BMsg {op:"undo"}) }
+        "editor-redo" => { bed_unmark(mut b); b.pending.push(BMsg {op:"redo"}) }
+        _ => ()
+    }
+}
+
+/// Text as the note stores it: line feeds only, and no picture placeholders,
+/// which must match the block's list of pictures.
+priv fn bed_clean(text:str)->str {
+    if !text.contains("\r") && !text.contains("\u{FFFC}") && !text.contains("\0") { return text.clone() }
+    text.replace("\r\n","\n").replace("\r","\n").replace("\u{FFFC}","").replace("\0","")
+}
+
+priv fn bed_closer(c:str)->str {
+    match c { "(" => ")", "[" => "]", "{" => "}", "\"" => "\"", "'" => "'", "`" => "`", _ => "" }
+}
+
+priv fn bed_type(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,raw:str) needs {Mac} {
+    b.editor.mark=""
+    let text=bed_clean(raw)
+    if text.is_empty() { return }
+    let sel=bed_sel(b.editor.rows[i])
+    let lo=bed_low(sel)
+    let hi=bed_high(sel)
+    if b.prefs.auto_pair && text.len()==1 {
+        let n=b.editor.rows[i].book.doc.text.len()
+        let next:u8=if hi<n { b.editor.rows[i].book.doc.text.byte(hi) } else { 0 }
+        let prev:u8=if lo>0 { b.editor.rows[i].book.doc.text.byte(lo-1) } else { 0 }
+        let c=text.byte(0)
+        // Typing a closer that is already there steps over it.
+        if lo==hi && next==c && (c==')' || c==']' || c=='}' || c=='"' || c=='\'' || c=='`') {
+            let _=bed_place(mut b,i,hi+1,hi+1,false)
+            return
+        }
+        let close=bed_closer(text)
+        if !close.is_empty() {
+            if lo<hi {
+                let inside=b.editor.rows[i].book.doc.text[lo..hi].clone()
+                if bed_replace(mut b,mut w,i,lo,hi,"$text$inside$close",0) { let _=bed_place(mut b,i,lo+1,lo+1+inside.len(),false) }
+                return
+            }
+            let quote=text==close
+            let word=prev>127 || std.text.is_ascii_alnum(prev)
+            let clear=next<=32 || next==')' || next==']' || next=='}' || next==',' || next==';'
+            if clear && !(quote && (word || prev==c)) {
+                if bed_replace(mut b,mut w,i,lo,hi,"$text$close",0) { let _=bed_place(mut b,i,lo+1,lo+1,false) }
+                return
+            }
+        }
+    }
+    let _=bed_replace(mut b,mut w,i,lo,hi,text,1)
+}
+
+/// Start and end of the paragraph around `at`, without its line break.
+priv fn bed_para(row:BEdRow,at:u64)->(u64,u64) {
+    let a=bed_line_at(row.lines,at,false)
+    let e=a
+    while a>0 && !row.lines[a-1].hard { a-=1 }
+    while e+1<row.lines.len() && !row.lines[e].hard { e+=1 }
+    (row.lines[a].at,row.lines[e].end)
+}
+
+priv fn bed_newline(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64) needs {Mac} {
+    b.editor.mark=""
+    let sel=bed_sel(b.editor.rows[i])
+    let lo=bed_low(sel)
+    let (a,_)=bed_para(b.editor.rows[i],lo)
+    let e=a
+    while e<lo && (b.editor.rows[i].book.doc.text.byte(e)==32 || b.editor.rows[i].book.doc.text.byte(e)==9) { e+=1 }
+    let indent=b.editor.rows[i].book.doc.text[a..e].clone()
+    let _=bed_replace(mut b,mut w,i,lo,bed_high(sel),"\n$indent",0)
+}
+
+priv fn bed_tab_text(b:Bui)->str {
+    if b.prefs.indent!="spaces" { return "\t" }
+    " ".repeat(std.num.clamp(b.prefs.tab_width,1,16))
+}
+
+/// Tab goes to the next tab stop. Over several lines, or with Shift, it moves
+/// whole lines and keeps them selected.
+priv fn bed_indent(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,back:bool) needs {Mac} {
+    let sel=bed_sel(b.editor.rows[i])
+    let lo=bed_low(sel)
+    let hi=bed_high(sel)
+    let size=std.num.clamp(b.prefs.tab_width,1,16)
+    let (a,_)=bed_para(b.editor.rows[i],lo)
+    if !back && !b.editor.rows[i].book.doc.text[lo..hi].contains("\n") {
+        let text=bed_tab_text(b)
+        if text!="\t" {
+            let col:u64=0
+            let at=a
+            while at<lo {
+                let next=std.text.next_grapheme(b.editor.rows[i].book.doc.text,at)
+                col+=if b.editor.rows[i].book.doc.text.byte(at)==9 { size-col%size } else { std.text.grapheme_width(b.editor.rows[i].book.doc.text[at..next]) }
+                at=next
+            }
+            text=" ".repeat(size-col%size)
+        }
+        let _=bed_replace(mut b,mut w,i,lo,hi,text,1)
+        return
+    }
+    // A selection that ends at the start of a line doesn't include that line.
+    let last=if hi>lo && b.editor.rows[i].book.doc.text.byte(hi-1)==10 { hi-1 } else { hi }
+    let (_,e)=bed_para(b.editor.rows[i],last)
+    let old=b.editor.rows[i].book.doc.text[a..e].clone()
+    let step=bed_tab_text(b)
+    let out=""
+    let first:i64=0
+    let at:u64=0
+    let head=true
+    while at<=old.len() {
+        let end=at
+        while end<old.len() && old.byte(end)!=10 { end+=1 }
+        let from=at
+        if back {
+            if from<end && old.byte(from)==9 { from+=1 }
+            else { while from<end && from-at<size && old.byte(from)==32 { from+=1 } }
+            if head { first=0-(from-at).to_i64() }
+        } else if end>at {
+            out.push(step)
+            if head { first=step.len().to_i64() }
+        }
+        out.push(old[from..end])
+        if end==old.len() { break }
+        out.push("\n")
+        at=end+1
+        head=false
+    }
+    if out==old { return }
+    let tail=e-std.num.min(e,hi)
+    if !bed_replace(mut b,mut w,i,a,e,out,0) { return }
+    let stop=a+out.len()-std.num.min(tail,out.len())
+    if lo==hi {
+        let to=std.num.max(a.to_i64(),lo.to_i64()+first).to_u64()
+        let _=bed_place(mut b,i,to,to,false)
+    } else { let _=bed_place(mut b,i,a,stop,false) }
+}
+
+/// One step from `at` by character, word, or line edge.
+priv fn bed_step(row:BEdRow,at:u64,unit:str,right:bool)->u64 {
+    let text=row.book.doc.text
+    if unit=="g" {
+        if right { return if at<text.len() { std.text.next_grapheme(text,at) } else { at } }
+        return if at>0 { std.text.prev_grapheme(text,at) } else { 0 }
+    }
+    if unit=="w" {
+        let from=at
+        let (a,e)=bed_para(row,from)
+        // At a paragraph's edge, go on with the next one.
+        if right && from==e && e<text.len() { from=std.text.next_grapheme(text,e) }
+        if !right && from==a && a>0 { from=std.text.prev_grapheme(text,a) }
+        let (s,t)=bed_para(row,from)
+        let bytes:[u8]=text
+        return s+ui.edit_step(bytes,s,t-s,from-s,right,.Word)
+    }
+    let l=bed_line_at(row.lines,at,row.trail)
+    if right { row.lines[l].end } else { row.lines[l].at }
+}
+
+priv fn bed_erase(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,unit:str,right:bool) needs {Mac} {
+    b.editor.mark=""
+    let sel=bed_sel(b.editor.rows[i])
+    let lo=bed_low(sel)
+    let hi=bed_high(sel)
+    if lo<hi { let _=bed_replace(mut b,mut w,i,lo,hi,"",0); return }
+    let n=b.editor.rows[i].book.doc.text.len()
+    if n==0 && !right && b.s.doc.blocks.len()>1 { b.pending.push(BMsg {op:"drop",i}); return }
+    let to=bed_step(b.editor.rows[i],lo,unit,right)
+    // At a line's edge, deleting the line takes the break.
+    if to==lo && unit=="l" { to=bed_step(b.editor.rows[i],lo,"g",right) }
+    if to==lo { return }
+    let from=std.num.min(lo,to)
+    let end=std.num.max(lo,to)
+    if b.prefs.auto_pair && !right && unit=="g" && end<n
+        && b.editor.rows[i].book.doc.text[end..std.text.next_grapheme(b.editor.rows[i].book.doc.text,end)]==bed_closer(b.editor.rows[i].book.doc.text[from..end]) { end+=1 }
+    let _=bed_replace(mut b,mut w,i,from,end,"",if unit!="g" || end-from>4 && end!=std.num.max(lo,to) { 0 } else if right { 3 } else { 2 })
+}
+
+priv fn bed_move(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,unit:str,right:bool,extend:bool) {
+    bed_unmark(mut b)
+    let sel=bed_sel(b.editor.rows[i])
+    let goal=b.editor.goal
+    b.editor.goal=.None
+    let n=b.editor.rows[i].book.doc.text.len()
+    let to=sel.caret
+    let trail=false
+    if unit=="v" || unit=="p" {
+        let from=if extend { sel.caret } else if right { bed_high(sel) } else { bed_low(sel) }
+        let count=b.editor.rows[i].lines.len()
+        let l=bed_line_at(b.editor.rows[i].lines,from,b.editor.rows[i].trail)
+        let x=goal ?? bed_x(b.editor.rows[i].lines[l],from,b.editor.rows[i].font)
+
+        if (right && l+1==count) || (!right && l==0) {
+            // Past the edge: into the neighboring block, or to the text's end.
+            if !extend && unit=="v" && bed_cross(mut b,mut w,i,right,x) { return }
+            to=if right { n } else { 0 }
+        } else {
+            let t=if right { l+1 } else { l-1 }
+            if unit=="p" {
+                let dest=bed_y(b.editor.rows[i],l)+w.vp().h*(if right { 0.75 } else { -0.75 })
+                let page=bed_line_y(b.editor.rows[i],dest)
+                t=if right { std.num.max(t,page) } else { std.num.min(t,page) }
+            }
+            to=bed_at_x(b.editor.rows[i].lines[t],x,b.editor.rows[i].font)
+            trail=!b.editor.rows[i].lines[t].hard && to==b.editor.rows[i].lines[t].end
+        }
+        b.editor.goal=.Some(x)
+    } else if unit=="d" { to=if right { n } else { 0 } }
+    else if unit=="a" {
+        let (a,e)=bed_para(b.editor.rows[i],sel.caret)
+        to=if right { e } else { a }
+        if to==sel.caret {
+            let over=bed_step(b.editor.rows[i],to,"g",right)
+            let (s,t)=bed_para(b.editor.rows[i],over)
+            to=if right { t } else { s }
+        }
+    } else if unit=="g" && !extend && sel.anchor!=sel.caret { to=if right { bed_high(sel) } else { bed_low(sel) } }
+    else {
+        to=bed_step(b.editor.rows[i],sel.caret,unit,right)
+        if unit=="l" && right { trail=!b.editor.rows[i].lines[bed_line_at(b.editor.rows[i].lines,sel.caret,b.editor.rows[i].trail)].hard }
+    }
+    let kept=b.editor.goal
+    let _=bed_place(mut b,i,if extend { sel.anchor } else { to },to,trail)
+    b.editor.goal=kept
+}
+
+/// Up from the first line or down from the last goes to the next block that
+/// can be edited in place.
+priv fn bed_cross(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,right:bool,x:f32)->bool {
+    let j=i
+    loop {
+        if (right && j+1>=b.editor.rows.len()) || (!right && j==0) { return false }
+        j=if right { j+1 } else { j-1 }
+        let k=b.s.doc.blocks[j]
+        if k.lang!="Image" && !(k.folded ?? false) && !((k.preview ?? false) && (reader_language(k.lang) || k.lang=="Mermaid")) { break }
+    }
+    if b.editor.rows[j].behind && !bed_settle(mut b,mut w,j) { return false }
+    let l=if right { 0 } else { b.editor.rows[j].lines.len()-1 }
+    let at=bed_at_x(b.editor.rows[j].lines[l],x,b.editor.rows[j].font)
+    let trail=!b.editor.rows[j].lines[l].hard && at==b.editor.rows[j].lines[l].end
+    b.active=j
+    b.editor.block=b.editor.rows[j].key.clone()
+    let _=bed_place(mut b,j,at,at,trail)
+    b.editor.goal=.Some(x)
+    bui_editor_focus(mut b)
+    let _=bed_grab(mut b,mut w)
+    true
+}
+
+/// The word or line around `at`, for double and triple clicks.
+priv fn bed_around(row:BEdRow,at:u64,by:u64)->(u64,u64) {
+    let (a,e)=bed_para(row,at)
+    if by==3 { return (a,if e<row.book.doc.text.len() { std.text.next_grapheme(row.book.doc.text,e) } else { e }) }
+    if by==1 { return (at,at) }
+    let bytes:[u8]=row.book.doc.text
+    let (s,t)=ui.edit_run(bytes,a,e-a,at-a)
+    (a+s,a+t)
+}
+
+priv fn bed_down(mut b:Bui,i:u64,at:u64,bits:u64) {
+    let by=std.num.clamp(bits/4,1,3)
+    let extend=bits%2==1 && i==b.active
+    let sel=bed_sel(b.editor.rows[i])
+    b.active=i
+    b.editor.block=b.editor.rows[i].key.clone()
+    bed_unmark(mut b)
+    b.editor.goal=.None
+    b.editor.focused=true
+    b.editor.want=false
+    b.editor.drag=by
+    if extend {
+        b.editor.drag=1
+        b.editor.drag_a=sel.anchor
+        b.editor.drag_b=sel.anchor
+        let _=bed_place(mut b,i,sel.anchor,at,bits/2%2==1)
+        return
+    }
+    let (a,e)=bed_around(b.editor.rows[i],at,by)
+    b.editor.drag_a=a
+    b.editor.drag_b=e
+    let _=bed_place(mut b,i,a,e,by==1 && bits/2%2==1)
+}
+
+priv fn bed_drag(mut b:Bui,i:u64,at:u64,bits:u64) {
+    if b.editor.drag==0 || i!=b.active { return }
+    let (a,e)=bed_around(b.editor.rows[i],std.num.min(at,b.editor.rows[i].book.doc.text.len()),b.editor.drag)
+    if a<b.editor.drag_a { let from=b.editor.drag_b; let _=bed_place(mut b,i,from,a,false) }
+    else { let from=b.editor.drag_a; let _=bed_place(mut b,i,from,std.num.max(e,b.editor.drag_b),bits/2%2==1) }
+}
+
+/// Text from an input method, before it is committed. It replaces the
+/// selection when it starts, and never enters the note until then.
+priv fn bed_compose(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,text:str,caret:u64) needs {Mac} {
+    let sel=bed_sel(b.editor.rows[i])
+    if !text.is_empty() && b.editor.mark.is_empty() && sel.anchor!=sel.caret {
+        let _=bed_replace(mut b,mut w,i,bed_low(sel),bed_high(sel),"",0)
+    }
+    b.active=i
+    b.editor.mark=text.clone()
+    b.editor.mark_caret=text.floor_char_boundary(std.num.min(caret,text.len()))
+    b.editor.mark_w=std.text.str_width(text).to_f32()*b.editor.rows[i].font.adv
+    b.editor.reveal=true
+}
+
+/// What copy and cut take: the selection, or the whole line without one.
+priv fn bed_clip(b:Bui,i:u64)->(u64,u64) {
+    let sel=bed_sel(b.editor.rows[i])
+    if sel.anchor!=sel.caret { return (bed_low(sel),bed_high(sel)) }
+    bed_around(b.editor.rows[i],sel.caret,3)
+}
+
+priv fn bed_board(b:Bui)->u64 needs {Mac} {
+    if b.editor.board!=0 { b.editor.board } else { get(Mac.cls(c"NSPasteboard"),c"generalPasteboard") }
+}
+priv fn bed_copy(b:Bui,i:u64) needs {Mac} {
+    let (lo,hi)=bed_clip(b,i)
+    let text=b.editor.rows[i].book.doc.text[lo..hi].clone().replace("\u{FFFC}","")
+    bed_board_write(b,text)
+}
+priv fn bed_board_write(b:Bui,text:str) needs {Mac} {
+    if text.is_empty() { return }
+    let board=bed_board(b)
+    if board==0 { return }
+    let _=get(board,c"clearContents")
+    let _=Mac.pair(board,Mac.sel(c"setString:forType:"),ns(text),ns("public.utf8-plain-text"))
+}
+priv fn bed_board_read(b:Bui)->str needs {Mac} {
+    let board=bed_board(b)
+    if board==0 { return "" }
+    let value=Mac.one(board,Mac.sel(c"stringForType:"),ns("public.utf8-plain-text"))
+    if value==0 || get(value,c"length")==0 { return "" }
+    read_string(value)
+}

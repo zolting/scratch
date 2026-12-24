@@ -1,0 +1,472 @@
+namespace scratch
+
+// Querypad: a bounded, read-only SELECT scratchpad over a JSON array of objects
+// stored in another block of the current buffer. No database or network access.
+
+const QUERYPAD_MAX_JSON_BYTES: u64 = 524288
+const QUERYPAD_MAX_ROWS: u64 = 5000
+const QUERYPAD_MAX_COLUMNS: u64 = 128
+const QUERYPAD_MAX_QUERY_BYTES: u64 = 16384
+const QUERYPAD_MAX_PARAMS: u64 = 32
+const QUERYPAD_MAX_PARAM_BYTES: u64 = 4096
+const QUERYPAD_MAX_PARAM_VALUE_BYTES: u64 = 1024
+const QUERYPAD_MAX_TOKENS: u64 = 2048
+const QUERYPAD_MAX_EXPR_DEPTH: u64 = 48
+const QUERYPAD_MAX_SELECT_ITEMS: u64 = 64
+const QUERYPAD_MAX_ORDER_ITEMS: u64 = 16
+const QUERYPAD_MAX_IN_ITEMS: u64 = 64
+const QUERYPAD_MAX_CALL_ARGS: u64 = 8
+const QUERYPAD_PREVIEW_ROWS: u64 = 100
+const QUERYPAD_PREVIEW_BYTES: u64 = 262144
+const QUERYPAD_PREVIEW_CELL_CHARS: u64 = 32
+const QUERYPAD_TSV_MAX_BYTES: u64 = 4194304
+const QUERYPAD_MAX_RESULT_BYTES: u64 = 4194304
+const QUERYPAD_MAX_VALUE_BYTES: u64 = 1048576
+const QUERYPAD_SCAN_MAX_BLOCKS: u64 = 64
+const QUERYPAD_SCAN_MAX_BYTES: u64 = 2097152
+
+priv struct QuerypadError {
+    message: str
+}
+
+priv enum QCell {
+    Null
+    Bool { value: bool }
+    Num { value: f64, text: str }
+    Str { value: str }
+}
+
+priv struct QParam {
+    name: str
+    value: QCell
+}
+
+priv struct QTable {
+    columns: Vec<str> = []
+    rows: Vec<Vec<QCell>> = []
+}
+
+priv struct QuerypadOutcome {
+    ok: bool = false
+    error: str = ""
+    table: QTable = QTable {}
+}
+
+@derive(Copy)
+priv struct QuerypadSource {
+    block: u64
+    rows: u64
+    columns: u64
+}
+
+priv fn querypad_err(message: str) -> QuerypadError {
+    QuerypadError { message: message.clone() }
+}
+
+priv fn querypad_error_at(pos: u64, message: str) -> QuerypadError {
+    QuerypadError { message: "SQL error at byte ${pos}: ${message}" }
+}
+
+priv fn querypad_utf8_step(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let b = text.byte(at)
+    let width: u64 = if b < 0x80 { 1 }
+        else if b < 0xE0 { 2 }
+        else if b < 0xF0 { 3 }
+        else { 4 }
+    std.num.min(text.len(), at + width)
+}
+
+priv fn querypad_ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let ly = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+priv fn querypad_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn querypad_is_ident_part(b: u8) -> bool {
+    querypad_is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv fn querypad_valid_ident(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    if !querypad_is_ident_start(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !querypad_is_ident_part(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn querypad_format_number(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let whole = std.f64.trunc(x)
+    if x == whole && std.f64.abs(x) <= 9007199254740992.0 {
+        return "${whole.to_i64()}"
+    }
+    "$x"
+}
+
+priv fn querypad_num(x: f64) -> QCell {
+    QCell.Num { value: x, text: querypad_format_number(x) }
+}
+
+priv fn querypad_cell_value_text(cell: QCell) -> str {
+    match cell {
+        .Null => "",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Num { text, .. } => text.clone(),
+        .Str { value } => value.clone(),
+    }
+}
+
+priv fn querypad_cell_from_value(v: std.json.Value) -> QCell fails { QuerypadError } {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Str { value } => .Str { value: value.clone() },
+        .Number { value } => {
+            let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => Option.None }
+            let .Some(number) = parsed else {
+                fail querypad_err("JSON number is out of range")
+            }
+            if !std.f64.is_finite(number) {
+                fail querypad_err("JSON number is out of range")
+            }
+            .Num { value: number, text: value.text.clone() }
+        },
+        .List { .. } | .Object { .. } => .Str { value: std.json.Value.encode(v) },
+    }
+}
+
+/// Parse a JSON array of objects into a dense table. Column order follows the
+/// first appearance of each key. Missing keys and JSON null become NULL.
+priv fn querypad_load_table(raw: str) -> QTable fails { QuerypadError } {
+    if raw.len() > QUERYPAD_MAX_JSON_BYTES {
+        fail querypad_err("source block is larger than 512 KiB")
+    }
+    if raw.trim().is_empty() {
+        fail querypad_err("source block is empty")
+    }
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail querypad_err("source block is not valid JSON"),
+    }
+    let items = match root {
+        .List { items } => items,
+        _ => fail querypad_err("source must be a JSON array of objects"),
+    }
+    let list = std.buf.view_of(items)
+    let count = list.len()
+    if count > QUERYPAD_MAX_ROWS {
+        fail querypad_err("source has ${count} rows; limit is ${QUERYPAD_MAX_ROWS} rows")
+    }
+    let columns: Vec<str> = Vec.new()
+    let rows: Vec<Vec<QCell>> = Vec.new()
+    for r in 0..count {
+        let item = list[r]
+        match item {
+            .Object { keys, values } => {
+                let key_list = std.buf.view_of(keys)
+                let value_list = std.buf.view_of(values)
+                let member_count = std.num.min(key_list.len(), value_list.len())
+                if member_count > QUERYPAD_MAX_COLUMNS {
+                    fail querypad_err("row ${r + 1} has more than ${QUERYPAD_MAX_COLUMNS} columns")
+                }
+                let cells: Vec<QCell> = Vec.new()
+                for _ in 0..columns.len() { cells.push(QCell.Null) }
+                let seen: Set<str> = Set.new()
+                for k in 0..member_count {
+                    let key = key_list[k]
+                    if !seen.insert(key.clone()) { continue }
+                    let width = columns.len()
+                    let found = querypad_col_index(columns, key)
+                    let col = if found is .Some(index) { index } else {
+                        if width >= QUERYPAD_MAX_COLUMNS {
+                            fail querypad_err("source has more than ${QUERYPAD_MAX_COLUMNS} columns")
+                        }
+                        for previous in mut rows { previous.push(QCell.Null) }
+                        columns.push(key.clone())
+                        cells.push(QCell.Null)
+                        width
+                    }
+                    let cell = querypad_cell_from_value(value_list[k])?
+                    cells[col] = move cell
+                }
+                rows.push(move cells)
+            },
+            _ => fail querypad_err("row ${r + 1} is not a JSON object"),
+        }
+    }
+    QTable { columns, rows }
+}
+
+priv fn querypad_col_index(columns: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn querypad_find_param(params: Vec<QParam>, name: str) -> Option<QCell> {
+    for p in params {
+        if p.name == name { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+/// Parse parameters as `name = value` lines. Values are SQL literals: quoted
+/// strings, numbers, true/false or null. Bare words are strings.
+priv fn querypad_parse_params(text: str) -> Vec<QParam> fails { QuerypadError } {
+    let out: Vec<QParam> = Vec.new()
+    if text.trim().is_empty() { return out }
+    if text.len() > QUERYPAD_MAX_PARAM_BYTES {
+        fail querypad_err("parameters exceed ${QUERYPAD_MAX_PARAM_BYTES} bytes")
+    }
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("--") { continue }
+        let eq = trimmed.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX {
+            fail querypad_err("parameter line needs name = value")
+        }
+        let name = trimmed[0..eq].trim()
+        if !querypad_valid_ident(name) {
+            fail querypad_err("invalid parameter name: ${name}")
+        }
+        for p in out {
+            if p.name == name {
+                fail querypad_err("duplicate parameter: ${name}")
+            }
+        }
+        if out.len() >= QUERYPAD_MAX_PARAMS {
+            fail querypad_err("too many parameters; limit is ${QUERYPAD_MAX_PARAMS}")
+        }
+        let raw = trimmed[eq + 1..].trim()
+        if raw.is_empty() {
+            fail querypad_err("parameter :${name} has no value")
+        }
+        if raw.len() > QUERYPAD_MAX_PARAM_VALUE_BYTES {
+            fail querypad_err("parameter :${name} is larger than ${QUERYPAD_MAX_PARAM_VALUE_BYTES} bytes")
+        }
+        let value = querypad_parse_param_value(name, raw)?
+        out.push(QParam { name: name.clone(), value: move value })
+    }
+    out
+}
+
+priv fn querypad_parse_param_value(name: str, raw: str) -> QCell fails { QuerypadError } {
+    let first = raw.byte(0)
+    if first == 39 || first == 34 {
+        if raw.len() < 2 || raw.byte(raw.len() - 1) != first {
+            fail querypad_err("parameter :${name} has an unterminated string")
+        }
+        let out = std.text.with_capacity(raw.len())
+        let at: u64 = 1
+        let stop = raw.len() - 1
+        while at < stop {
+            let b = raw.byte(at)
+            if b == first {
+                if at + 1 < stop && raw.byte(at + 1) == first {
+                    out.push(raw[at..at + 1])
+                    at += 2
+                    continue
+                }
+                fail querypad_err("parameter :${name} has a stray quote")
+            }
+            let step = std.num.min(querypad_utf8_step(raw, at), stop)
+            out.push(raw[at..step])
+            at = step
+        }
+        return QCell.Str { value: out }
+    }
+    if querypad_ascii_eq_ci(raw, "true") { return QCell.Bool { value: true } }
+    if querypad_ascii_eq_ci(raw, "false") { return QCell.Bool { value: false } }
+    if querypad_ascii_eq_ci(raw, "null") { return QCell.Null }
+    let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(raw)?) } catch { std.Malformed { .. } => Option.None }
+    if parsed is .Some(number) {
+        if std.f64.is_finite(number) {
+            return QCell.Num { value: number, text: raw.clone() }
+        }
+    }
+    QCell.Str { value: raw.clone() }
+}
+
+/// Find candidate source blocks (JSON arrays of objects) in this buffer.
+/// Scanning is bounded and invalid JSON blocks are simply skipped.
+priv fn querypad_scan_sources(doc: Document) -> Vec<QuerypadSource> {
+    let out: Vec<QuerypadSource> = Vec.new()
+    let attempts: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..doc.blocks.len() {
+        if attempts >= QUERYPAD_SCAN_MAX_BLOCKS || bytes >= QUERYPAD_SCAN_MAX_BYTES { break }
+        let block = doc.blocks[i]
+        if block.lang == "Image" { continue }
+        if block.text.len() > QUERYPAD_MAX_JSON_BYTES { continue }
+        if !block.text.trim().starts_with("[") { continue }
+        attempts += 1
+        bytes += block.text.len()
+        let loaded: Option<QTable> = try { Option.Some(querypad_load_table(block.text)?) } catch { QuerypadError { .. } => Option.None }
+        if loaded is .Some(table) {
+            out.push(QuerypadSource { block: i, rows: table.rows.len(), columns: table.columns.len() })
+        }
+    }
+    out
+}
+
+priv fn querypad_tsv_field(text: str) -> str {
+    let quoted = for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 9 || b == 10 || b == 13 || b == 34 { break true }
+    } else { false }
+    if !quoted { return text.clone() }
+    let out = "\""
+    let at: u64 = 0
+    while at < text.len() {
+        let step = querypad_utf8_step(text, at)
+        out.push(text[at..step])
+        if text.byte(at) == 34 { out.push("\"") }
+        at = step
+    }
+    out.push("\"")
+    out
+}
+
+/// Copy-ready TSV. NULL is an empty field. Fields with tabs, line breaks or
+/// quotes are quoted with doubled quotes; the last row ends with a newline.
+priv fn querypad_to_tsv(table: QTable) -> str fails { QuerypadError } {
+    let out = ""
+    if table.columns.is_empty() { return out }
+    for c in 0..table.columns.len() {
+        if c > 0 { out.push("\t") }
+        out.push(querypad_tsv_field(table.columns[c]))
+    }
+    out.push("\n")
+    if out.len() > QUERYPAD_TSV_MAX_BYTES {
+        fail querypad_err("TSV output exceeds 4 MiB")
+    }
+    for r in 0..table.rows.len() {
+        let row = table.rows[r]
+        for c in 0..table.columns.len() {
+            if c > 0 { out.push("\t") }
+            let cell = if c < row.len() { row[c].clone() } else { QCell.Null }
+            let field = querypad_tsv_field(querypad_cell_value_text(cell))
+            out.push(field)
+        }
+        out.push("\n")
+        if out.len() > QUERYPAD_TSV_MAX_BYTES {
+            fail querypad_err("TSV output exceeds 4 MiB; add LIMIT or select fewer columns")
+        }
+    }
+    out
+}
+
+priv fn querypad_preview_sanitize(text: str, limit: u64) -> str {
+    let out = std.text.with_capacity(std.num.min(text.len(), limit * 4 + 4))
+    let chars: u64 = 0
+    let truncated = false
+    let at: u64 = 0
+    while at < text.len() {
+        if chars >= limit {
+            truncated = true
+            break
+        }
+        let b = text.byte(at)
+        if b == 10 {
+            out.push("\\n")
+            at += 1
+        } else if b == 13 {
+            out.push("\\r")
+            at += 1
+        } else if b == 9 {
+            out.push("\\t")
+            at += 1
+        } else if b < 32 {
+            out.push(" ")
+            at += 1
+        } else {
+            let step = querypad_utf8_step(text, at)
+            out.push(text[at..step])
+            at = step
+        }
+        chars += 1
+    }
+    if truncated { out.push("…") }
+    out
+}
+
+priv fn querypad_preview_cell(cell: QCell) -> str {
+    match cell {
+        .Null => "NULL",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Num { text, .. } => querypad_preview_sanitize(text, QUERYPAD_PREVIEW_CELL_CHARS),
+        .Str { value } => querypad_preview_sanitize(value, QUERYPAD_PREVIEW_CELL_CHARS),
+    }
+}
+
+priv fn querypad_pad(text: str, width: u64) -> str {
+    let out = text.clone()
+    let count = std.text.char_count(text)
+    if count < width {
+        for _ in count..width { out.push(" ") }
+    }
+    out
+}
+
+/// Monospaced text table preview. Width and row count are bounded so large
+/// results stay cheap to paint while Copy TSV still receives the full result.
+priv fn querypad_preview(table: QTable) -> str {
+    if table.columns.is_empty() { return "(no columns)" }
+    let cols = table.columns.len()
+    let widths: Vec<u64> = Vec.new()
+    for c in 0..cols {
+        let head = querypad_preview_sanitize(table.columns[c], QUERYPAD_PREVIEW_CELL_CHARS)
+        widths.push(std.num.min(QUERYPAD_PREVIEW_CELL_CHARS, std.num.max(1u64, std.text.char_count(head))))
+    }
+    let shown = std.num.min(table.rows.len(), QUERYPAD_PREVIEW_ROWS)
+    let rendered: Vec<Vec<str>> = Vec.new()
+    for r in 0..shown {
+        let row = table.rows[r]
+        let cells: Vec<str> = Vec.new()
+        for c in 0..cols {
+            let cell = if c < row.len() { row[c].clone() } else { QCell.Null }
+            let text = querypad_preview_cell(cell)
+            widths[c] = std.num.max(widths[c], std.text.char_count(text))
+            cells.push(move text)
+        }
+        rendered.push(move cells)
+    }
+    let out = ""
+    for c in 0..cols {
+        if c > 0 { out.push("  ") }
+        let head = querypad_preview_sanitize(table.columns[c], QUERYPAD_PREVIEW_CELL_CHARS)
+        out.push(querypad_pad(head, widths[c]))
+    }
+    out.push("\n")
+    for c in 0..cols {
+        if c > 0 { out.push("  ") }
+        for _ in 0..widths[c] { out.push("-") }
+    }
+    for r in 0..shown {
+        out.push("\n")
+        for c in 0..cols {
+            if c > 0 { out.push("  ") }
+            out.push(querypad_pad(rendered[r][c], widths[c]))
+        }
+        if out.len() > QUERYPAD_PREVIEW_BYTES {
+            out.push("\n… preview truncated at 256 KiB (Copy TSV copies the full result)")
+            return out
+        }
+    }
+    if table.rows.len() > shown {
+        out.push("\n… ${table.rows.len() - shown} more rows (Copy TSV copies all)")
+    }
+    out
+}

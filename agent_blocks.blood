@@ -1,0 +1,316 @@
+namespace scratch
+
+/// Mutating block operations available to agent transactions.
+/// Each entry is one flat step; undo, validation, events and stable IDs are
+/// committed by the parent after the staged document succeeds.
+priv fn ag_block_methods() -> Vec<AgentMethod> {
+    [
+        ag_method("block.new", "lang text alias after", "Create a block and return its stable ID.", "write"),
+        ag_method("block.replace", "id! text!", "Replace all text in a block.", "write"),
+        ag_method("block.append", "id! text!", "Append text to a block.", "write"),
+        ag_method("block.patch", "id! start! length! text! expected", "Replace a UTF-8 byte range in a block. With expected, refuse unless the range still holds that text.", "write"),
+        ag_method("block.move", "id! after before", "Move a block after or before another block.", "write"),
+        ag_method("block.delete", "id!", "Delete a block.", "destructive"),
+        ag_method("block.split", "id! offset!", "Split a block at a UTF-8 byte offset.", "write"),
+        ag_method("block.merge", "id!", "Merge a block into the block before it.", "write"),
+        ag_method("block.duplicate", "id!", "Duplicate a block below itself.", "write"),
+        ag_method("block.language", "id! lang language", "Set the language of a block.", "write"),
+        ag_method("block.fold", "id! folded fold", "Fold or unfold a block.", "write"),
+        ag_method("block.name", "id! name alias", "Name or clear the name of a block.", "write"),
+        ag_method("block.format", "id!", "Format a block in its current language.", "write"),
+        ag_method("block.transform", "id! steps!", "Apply a bounded transformation pipeline to a block.", "write"),
+        ag_method("block.replace_all", "id! find! replace replacement text regex words whole_word case case_sensitive match_case", "Replace all matches in a block.", "write")
+    ]
+}
+
+priv fn agb_has(a: std.json.Value, key: str) -> bool {
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return true }
+        }
+    }
+    false
+}
+
+priv fn agb_opt_str(a: std.json.Value, key: str) -> Option<str> {
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if values[i] is .Str { value } { return .Some(value.clone()) }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn agb_opt_u64(a: std.json.Value, key: str) -> Option<u64> {
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if values[i] is .Number { value } {
+                    let parsed = std.num.parse_u64(value.text) ?? return .None
+                    return .Some(parsed)
+                }
+                if values[i] is .Str { value } {
+                    let parsed = std.num.parse_u64(value) ?? return .None
+                    return .Some(parsed)
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn agb_bool_text(raw: str) -> Option<bool> {
+    let text = std.text.ascii_lower_str(raw.trim())
+    if text == "true" || text == "1" || text == "yes" || text == "on" { return .Some(true) }
+    if text == "false" || text == "0" || text == "no" || text == "off" || text == "" { return .Some(false) }
+    .None
+}
+
+priv fn agb_flag(a: std.json.Value, key: str, fallback: bool) -> Option<bool> {
+    if !agb_has(a, key) { return .Some(fallback) }
+    if ag_get(a, key) is .Null { return .Some(fallback) }
+    let .Some(raw) = agb_opt_str(a, key) else { return .None }
+    agb_bool_text(raw)
+}
+
+priv fn agb_flag_alias(a: std.json.Value, primary: str, alias: str, fallback: bool) -> Option<bool> {
+    if agb_has(a, primary) && !(ag_get(a, primary) is .Null) { return agb_flag(a, primary, fallback) }
+    agb_flag(a, alias, fallback)
+}
+
+priv fn agb_str_alias(a: std.json.Value, primary: str, alias: str) -> Option<str> {
+    if agb_has(a, primary) && !(ag_get(a, primary) is .Null) { return agb_opt_str(a, primary) }
+    agb_opt_str(a, alias)
+}
+
+priv fn agb_target(doc: Document, a: std.json.Value) -> Option<u64> {
+    let id = agb_opt_str(a, "id") ?? return .None
+    if id.is_empty() { return .None }
+    ag_index(doc, id)
+}
+
+priv fn agb_steps(a: std.json.Value) -> Option<Vec<str>> {
+    let value = ag_get(a, "steps")
+    let .List { items } = value else { return .None }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if item is .Str { value } { out.push(value.clone()) } else { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn agb_fold_value(a: std.json.Value) -> Option<bool> {
+    if agb_has(a, "folded") && !(ag_get(a, "folded") is .Null) {
+        return agb_flag(a, "folded", true)
+    }
+    if agb_has(a, "fold") && !(ag_get(a, "fold") is .Null) {
+        return agb_flag(a, "fold", true)
+    }
+    .Some(true)
+}
+
+/// Apply one block mutation to the staged document. The caller owns the
+/// surrounding transaction, history, event and ID assignment.
+priv fn ag_step(mut doc: Document, method: str, a: std.json.Value) -> Reply needs { Mac } {
+    if method == "block.new" {
+        let raw_lang = agb_opt_str(a, "lang") ?? ""
+        let lang = if raw_lang.is_empty() { "Text" } else { raw_lang.clone() }
+        if !known_lang(lang) {
+            let message = "unsupported language: $lang"
+            return reject(message)
+        }
+        let text = agb_opt_str(a, "text") ?? ""
+        if lang == "Image" && !attach_safe_leaf(text) { return reject("Invalid image name") }
+        let alias: Option<str> = .None
+        if agb_has(a, "alias") {
+            let raw_alias = agb_opt_str(a, "alias") ?? ""
+            if !raw_alias.trim().is_empty() {
+                let name = linked_sanitize_alias(raw_alias)
+                if name.is_empty() || !linked_valid_alias(name) {
+                    return reject("invalid name: use letters, digits and _ (max 64 bytes)")
+                }
+                if linked_alias_owner(doc, name, doc.blocks.len()) is .Some(other) {
+                    return reject("name @$name is already used by block ${other + 1}")
+                }
+                alias = .Some(move name)
+            }
+        }
+        let pos = doc.blocks.len()
+        let after = agb_opt_str(a, "after") ?? ""
+        if !after.is_empty() {
+            let .Some(at) = ag_index(doc, after) else { return reject("Unknown block id") }
+            pos = at + 1
+        }
+        let block = Block {
+            lang: lang.clone(),
+            text: text.clone(),
+            alias: alias.clone(),
+            created: .Some(creation_time())
+        }
+        doc.blocks.insert(pos, move block) ?? return reject("Cannot insert block")
+        return Reply { ok: true, error: "", index: pos }
+    }
+
+    if method == "block.replace" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(text) = agb_opt_str(a, "text") else { return reject("text is required") }
+        return apply(mut doc, req("edit", index, text, "", ""))
+    }
+
+    if method == "block.append" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(text) = agb_opt_str(a, "text") else { return reject("text is required") }
+        if doc.blocks[index].lang == "Image" { return reject("Choose Edit Inline from the Image menu to edit as text") }
+        let combined = doc.blocks[index].text.clone()
+        combined.push(text)
+        return apply(mut doc, req("edit", index, combined, "", ""))
+    }
+
+    if method == "block.patch" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(start) = agb_opt_u64(a, "start") else { return reject("start is required") }
+        let .Some(length) = agb_opt_u64(a, "length") else { return reject("length is required") }
+        let .Some(piece) = agb_opt_str(a, "text") else { return reject("text is required") }
+        if doc.blocks[index].lang == "Image" { return reject("Choose Edit Inline from the Image menu to edit as text") }
+        let old = doc.blocks[index].text.clone()
+        if start > old.len() { return reject("Patch range is out of bounds") }
+        if length > old.len() - start { return reject("Patch range is out of bounds") }
+        let end = start + length
+        if !old.is_char_boundary(start) || !old.is_char_boundary(end) {
+            return reject("Patch range must align to UTF-8 boundaries")
+        }
+        if agb_opt_str(a, "expected") is .Some(expected) && old[start..end] != expected {
+            return reject("The text at this range is not the expected text. Read the block again.")
+        }
+        let next = old[0..start].clone()
+        next.push(piece)
+        next.push(old[end..])
+        return apply(mut doc, req("edit", index, next, "", ""))
+    }
+
+    if method == "block.move" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let after = agb_opt_str(a, "after") ?? ""
+        let before = agb_opt_str(a, "before") ?? ""
+        if !after.is_empty() && !before.is_empty() {
+            return reject("Specify after or before, not both")
+        }
+        if after.is_empty() && before.is_empty() { return reject("Specify an after or before block") }
+        let to: u64 = 0
+        if !after.is_empty() {
+            let .Some(other) = ag_index(doc, after) else { return reject("Unknown block id") }
+            if other == index { return reject("Cannot move a block relative to itself") }
+            to = if index < other { other } else { other + 1 }
+        } else {
+            let .Some(other) = ag_index(doc, before) else { return reject("Unknown block id") }
+            if other == index { return reject("Cannot move a block relative to itself") }
+            to = if index < other { other - 1 } else { other }
+        }
+        if to != index {
+            if !move_document_block(mut doc, index, to) { return reject("Cannot move block") }
+        }
+        return Reply { ok: true, error: "", index: to }
+    }
+
+    if method == "block.delete" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        return apply(mut doc, req("delete", index, "", "", ""))
+    }
+
+    if method == "block.split" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(offset) = agb_opt_u64(a, "offset") else { return reject("offset is required") }
+        if doc.blocks[index].lang == "Image" { return reject("Choose Edit Inline from the Image menu to edit as text") }
+        let text = doc.blocks[index].text.clone()
+        if offset > text.len() { return reject("Split offset is out of bounds") }
+        if !text.is_char_boundary(offset) { return reject("Split offset must align to a UTF-8 boundary") }
+        let left = text[0..offset].clone()
+        let tail = text[offset..].clone()
+        let request = req("split", index, left, "", tail)
+        request.created = .Some(creation_time())
+        return apply(mut doc, request)
+    }
+
+    if method == "block.merge" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        return apply(mut doc, req("merge", index, "", "", ""))
+    }
+
+    if method == "block.duplicate" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let request = req("duplicate", index, "", "", "")
+        request.created = .Some(creation_time())
+        return apply(mut doc, request)
+    }
+
+    if method == "block.language" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(lang) = agb_str_alias(a, "lang", "language") else { return reject("lang is required") }
+        return apply(mut doc, req("language", index, "", lang, ""))
+    }
+
+    if method == "block.fold" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(folded) = agb_fold_value(a) else { return reject("folded must be true or false") }
+        doc.blocks[index].folded = if folded { .Some(true) } else { .None }
+        return Reply { ok: true, error: "", index }
+    }
+
+    if method == "block.name" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(name) = agb_str_alias(a, "name", "alias") else { return reject("name is required") }
+        return linked_set_alias(mut doc, index, name)
+    }
+
+    if method == "block.format" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        return apply(mut doc, req("format", index, "", "", ""))
+    }
+
+    if method == "block.transform" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(steps) = agb_steps(a) else { return reject("steps must be an array of operation names") }
+        if steps.is_empty() || steps.len() > 12 { return reject("Use 1-12 transformation steps") }
+        if doc.blocks[index].lang == "Image" || doc.blocks[index].images.is_some() {
+            return reject("Cannot transform an image or a block with embedded images")
+        }
+        let source = doc.blocks[index].text.clone()
+        let .Some(output) = transform_run(steps, source) else {
+            return reject("This transformation cannot process the block")
+        }
+        if doc.blocks[index].text == output { return Reply { ok: true, error: "", index } }
+        return apply(mut doc, req("edit", index, output, "", ""))
+    }
+
+    if method == "block.replace_all" {
+        let .Some(index) = agb_target(doc, a) else { return reject("Unknown block id") }
+        let .Some(find) = agb_opt_str(a, "find") else { return reject("find is required") }
+        let replace: Option<str> = agb_str_alias(a, "replace", "replacement")
+        let .Some(replace) = if replace is .None { agb_opt_str(a, "text") } else { replace } else {
+            return reject("replace is required")
+        }
+        let .Some(regex) = agb_flag(a, "regex", false) else { return reject("regex must be true or false") }
+        let .Some(words) = agb_flag_alias(a, "words", "whole_word", false) else {
+            return reject("words must be true or false")
+        }
+        let cs: Option<bool> = if agb_has(a, "case_sensitive") && !(ag_get(a, "case_sensitive") is .Null) {
+            agb_flag(a, "case_sensitive", false)
+        } else if agb_has(a, "case") && !(ag_get(a, "case") is .Null) {
+            agb_flag(a, "case", false)
+        } else {
+            agb_flag(a, "match_case", false)
+        }
+        let .Some(case_sensitive) = cs else { return reject("case_sensitive must be true or false") }
+        let tmp = History {}
+        let summary = replace_all(mut tmp, mut doc, index, false, find, replace, regex, words, case_sensitive)
+        if !summary.ok { return reject(summary.error.clone()) }
+        return Reply { ok: true, error: "", index }
+    }
+
+    reject("unknown block method: $method")
+}

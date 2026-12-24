@@ -1,0 +1,424 @@
+namespace scratch
+
+// Where Quick Capture appends. Projects are in project_capture.blood.
+// Choosing only repaints the panel. The main
+// editor, the library and the draft stay as they are until Return. The chosen
+// name travels on the panel with enough identity to notice a different file.
+
+const CAPTURE_CONTROL_DESTINATION: u64 = 1103
+const CAPTURE_RECENT_LIMIT: u64 = 5
+const CAPTURE_PEEK_BYTES: u64 = 4194304
+const CAPTURE_HINT: str = "⌘D  Destination     ⇧↩  New line     esc  Cancel"
+
+@derive(std.Json)
+priv struct CaptureTarget {
+    name: str = ""
+    state: u64 = 0          // One of INBOX_*, set by proj_inbox_look.
+    follows: bool = false   // The default: whatever the main editor shows.
+    daily: bool = false
+    uid: str = ""
+    stamp: str = ""         // Empty while the file doesn't exist.
+    unread: bool = false    // The ID wasn't looked up, so an empty `uid` says nothing.
+    inbox: bool = false     // A project's Inbox, found through `project`, never by name.
+    project: str = ""       // The project that owns the note, so a rename can be followed.
+    folder: str = ""
+    label: str = ""
+    consent: u64 = 0        // The Inbox problem that the next Return accepts.
+}
+
+priv fn capture_target(panel: u64) -> CaptureTarget needs { Mac } {
+    let raw = Mac.assoc_get(panel,Mac.sel(c"scratchCaptureTarget"))
+    if raw == 0 { return CaptureTarget {} }
+    std.json.decode(read_string(raw)) ?? CaptureTarget {}
+}
+
+priv fn capture_keep_target(panel: u64, target: CaptureTarget) needs { Mac } {
+    Mac.assoc_set(panel,Mac.sel(c"scratchCaptureTarget"),ns(std.json.encode(target)),1)
+}
+
+/// Current buffer first, then Scratchpad, today's note, project Inboxes and
+/// recent buffers. Inside a project, its own Inbox leads.
+priv fn capture_choices(d: Desk) -> Vec<CaptureTarget> needs { Mac } {
+    let out: Vec<CaptureTarget> = []
+    let seen: Vec<str> = [d.name.clone()]
+    let home = proj_capture_home(d) ?? std.u64.MAX
+    if home != std.u64.MAX { out.push(proj_inbox_target(d,home)) }
+    let current = CaptureTarget { name: d.name.clone(), follows: true }
+    if out.is_empty() || out[0].name != d.name { out.push(move current) }
+    if d.base.is_empty() { return out }
+    let today = capture_daily_name()
+    for name in ["Scratchpad",today.clone()] {
+        if seen.contains(name) { continue }
+        seen.push(name.clone())
+        out.push(CaptureTarget { name: name.clone(), daily: name == today })
+    }
+    for i in 0..d.projects.book.items.len() {
+        if d.projects.book.items[i].archived { continue }
+        let inbox = proj_inbox_target(d,i)
+        // An open Inbox is already listed as the current buffer.
+        let listed = i == home || inbox.name == d.name
+        seen.push(inbox.name.clone())
+        if !listed { out.push(move inbox) }
+    }
+    let recent: u64 = 0
+    for name in d.outline.recent {
+        if recent == CAPTURE_RECENT_LIMIT { break }
+        if seen.contains(name) || !d.names.contains(name) { continue }
+        seen.push(name.clone())
+        out.push(CaptureTarget { name: name.clone() })
+        recent += 1
+    }
+    out
+}
+
+/// Two entries for the same place. An Inbox is known by its project.
+priv fn capture_same(a: CaptureTarget, b: CaptureTarget) -> bool {
+    if a.inbox || b.inbox { a.inbox == b.inbox && a.project == b.project } else { a.name == b.name }
+}
+
+/// Includes the inode, since a file can be replaced by one of the same length
+/// and modification time.
+priv fn capture_stamp(stat: Option<std.sys.Stat>) -> str {
+    let .Some(at) = stat else { return "" }
+    "${at.dev} ${at.inode} ${at.inode_hi} ${at.len} ${at.modified.ns} ${at.changed.ns}"
+}
+
+/// What is in the file now. Large files are recognized by their stamp alone.
+priv fn capture_look(base: str, name: str) -> CaptureTarget needs { std.sys.Fs } {
+    let out = CaptureTarget { name: name.clone() }
+    let path = buffer_path(base,name)
+    if path.is_empty() { return out }
+    let stat = std.sys.Fs.lstat(path) ?? return out
+    out.stamp = capture_stamp(.Some(stat))
+    out.unread = true
+    if stat.len > CAPTURE_PEEK_BYTES { return out }
+    let file = Session { path, doc: blank() }
+    if read_snapshot(mut file).ok { out.uid = file.doc.uid.clone() ?? ""; out.unread = false }
+    out
+}
+
+priv fn capture_title(target: CaptureTarget) -> str {
+    if target.inbox { target.label.clone() } else if target.daily && !target.follows { "Today’s Note" } else { target.name.clone() }
+}
+
+/// Whether another document has taken the destination's place. A known ID has
+/// to match, whatever the stamp says. The stamp decides when neither document
+/// has an ID, or when the destination's ID was never read.
+priv fn capture_replaced(target: CaptureTarget, uid: str, stamp: str) -> bool {
+    if target.unread || (target.uid.is_empty() && uid.is_empty()) { target.stamp != stamp } else { target.uid != uid }
+}
+
+/// Aim the panel at a buffer and remember which one it was.
+priv fn capture_aim(d: Desk, mut s: Session, panel: u64, choice: CaptureTarget) needs { Mac, std.sys.Fs } {
+    let target = choice.clone()
+    if !target.inbox {
+        target.project = proj_owner(d,target.name)
+        target.folder = if proj_index(d,target.project) is .Some(at) { d.projects.book.items[at].folder.clone() } else { "" }
+    } else if proj_index(d,target.project) is .Some(at) {
+        target.name = proj_inbox_look(d,s,at,false).name.clone()
+    }
+    if target.name == d.name {
+        // An open buffer without an ID gets one in memory. It survives typing
+        // and autosave, but not a reload that swaps in another document. It is
+        // written with the next ordinary save.
+        if s.doc.uid.is_none() { s.doc.uid = .Some("d_${ag_uuid()}") }
+        target.uid = s.doc.uid.clone() ?? ""
+        target.stamp = capture_stamp(s.disk)
+        target.unread = false
+    } else {
+        let seen = capture_look(d.base,target.name)
+        target.uid = seen.uid.clone()
+        target.stamp = seen.stamp.clone()
+        target.unread = seen.unread
+    }
+    capture_keep_target(panel,target)
+    capture_menu(d,panel,target)
+    capture_show_target(panel,target)
+}
+
+priv fn capture_menu(d: Desk, panel: u64, target: CaptureTarget) needs { Mac } {
+    let picker = Mac.assoc_get(panel,Mac.sel(c"scratchCapturePicker"))
+    if picker == 0 { return }
+    let menu = get(picker,c"menu")
+    call(menu,c"removeAllItems")
+    let choices = capture_choices(d)
+    let listed = for item in choices { if capture_same(item,target) { break true } } else { false }
+    if !listed { choices.push(target.clone()) }
+    let heading = "-"
+    let chosen: u64 = 0
+    for item in choices {
+        let group = if item.follows { "Current" }
+            else if item.inbox { if item.project == d.projects.book.active { "This Project" } else { "Projects" } }
+            else if item.daily || item.name == "Scratchpad" { "" } else { "Recent" }
+        if group != heading {
+            set(menu,c"addItem:",if group.is_empty() { get(Mac.cls(c"NSMenuItem"),c"separatorItem") } else { workspace_menu_heading(group) })
+            heading = group.clone()
+        }
+        let entry = make(c"NSMenuItem")
+        set(entry,c"setTitle:",ns(capture_title(item)))
+        set(entry,c"setImage:",symbol(if item.daily && !item.follows { "calendar" } else if item.inbox { "tray" } else if item.name == "Scratchpad" { "square.and.pencil" } else { "doc.text" },""))
+        set(entry,c"setRepresentedObject:",ns(if item.inbox { item.project.clone() } else { item.name.clone() }))
+        set(entry,c"setTag:",if item.inbox { 2 } else if item.daily { 1 } else { 0 })
+        if capture_same(item,target) { chosen = get(menu,c"numberOfItems") }
+        set(menu,c"addItem:",entry)
+    }
+    set(picker,c"selectItemAtIndex:",chosen)
+}
+
+priv fn capture_show_target(panel: u64, target: CaptureTarget) needs { Mac } {
+    let title = capture_title(target)
+    let name = Mac.assoc_get(panel,Mac.sel(c"scratchCaptureDestination"))
+    set(name,c"setStringValue:",ns(title))
+    let what = if (target.daily || target.inbox) && target.stamp.is_empty() && !target.follows { "Append to ${target.name}, which is created when you append" }
+        else { "Append to ${target.name}" }
+    let picker = Mac.assoc_get(panel,Mac.sel(c"scratchCapturePicker"))
+    set(picker,c"setToolTip:",ns("$what\nNext destination  ⌘D     Previous  ⇧⌘D"))
+    set(picker,c"setAccessibilityHelp:",ns("$what. Press Command D for the next destination or Shift Command D for the previous one."))
+    set(Mac.assoc_get(panel,Mac.sel(c"scratchCaptureAppend")),c"setToolTip:",ns("Append to $title  Return"))
+    set(Mac.assoc_get(panel,Mac.sel(c"scratchCaptureEditor")),c"setAccessibilityLabel:",ns("Note for $title"))
+    // The chip hugs a short name and truncates a long one.
+    let text = Mac.measure(name,Mac.sel(c"intrinsicContentSize"))
+    let w = std.num.clamp(text.w + 40.0,84.0,200.0)
+    frame(Mac.assoc_get(panel,Mac.sel(c"scratchCaptureChip")),172.0,188.0,w,24.0)
+    frame(picker,172.0,188.0,w,24.0)
+    frame(name,182.0,191.0,w - 36.0,17.0)
+    frame(Mac.assoc_get(panel,Mac.sel(c"scratchCaptureChevron")),172.0 + w - 21.0,193.0,12.0,14.0)
+}
+
+/// The chip is drawn to match the panel. A transparent native popup on top
+/// supplies the menu, keyboard focus and accessibility.
+priv fn capture_selector(panel: u64, root: u64, night: bool) needs { Mac } {
+    let chip = flat_box(root)
+    Mac.scalar(chip,Mac.sel(c"setCornerRadius:"),8.0)
+    Mac.scalar(chip,Mac.sel(c"setBorderWidth:"),0.5)
+    set(chip,c"setFillColor:",ins_card_bg(night))
+    set(chip,c"setBorderColor:",ins_stroke(night))
+    let name = label(root,"")
+    set(name,c"setFont:",font(12.0,0.12))
+    set(name,c"setTextColor:",ins_text(night))
+    set(name,c"setLineBreakMode:",5)
+    set(name,c"setAccessibilityElement:",0)
+    let chevron = icon(root,"chevron.up.chevron.down","")
+    set(chevron,c"setContentTintColor:",ins_muted(night))
+    set(chevron,c"setAccessibilityElement:",0)
+    let picker = make(c"NSPopUpButton")
+    bind_control(picker)
+    set(picker,c"setTag:",CAPTURE_CONTROL_DESTINATION)
+    set(picker,c"setTransparent:",1)
+    set(picker,c"setAutoenablesItems:",0)
+    set(picker,c"setAccessibilityLabel:",ns("Destination"))
+    attach(root,picker)
+    Mac.assoc_set(panel,Mac.sel(c"scratchCaptureChip"),chip,0)
+    Mac.assoc_set(panel,Mac.sel(c"scratchCaptureDestination"),name,0)
+    Mac.assoc_set(panel,Mac.sel(c"scratchCaptureChevron"),chevron,0)
+    Mac.assoc_set(panel,Mac.sel(c"scratchCapturePicker"),picker,0)
+}
+
+/// Say why the capture is still open. The next key restores the usual text.
+priv fn capture_notice(panel: u64, short: str, detail: str) needs { Mac } {
+    let badge = Mac.assoc_get(panel,Mac.sel(c"scratchCaptureBadge"))
+    set(badge,c"setStringValue:",ns(short))
+    set(badge,c"setTextColor:",accent(dark()))
+    let hint = Mac.assoc_get(panel,Mac.sel(c"scratchCaptureHint"))
+    set(hint,c"setStringValue:",ns(if detail.is_empty() { CAPTURE_HINT } else { detail }))
+    set(hint,c"setToolTip:",ns(detail))
+}
+
+/// Command D and Shift Command D.
+priv fn capture_cycle(d: Desk, mut s: Session, panel: u64, back: bool) needs { Mac, std.sys.Fs } {
+    let choices = capture_choices(d)
+    let now = capture_target(panel)
+    let at = for i in 0..choices.len() { if capture_same(choices[i],now) { break i } } else { std.u64.MAX }
+    // A target that left the list, such as a buffer the main editor has since
+    // moved away from, starts again at the current buffer.
+    let next = if at == std.u64.MAX { 0 } else if back { (at + choices.len() - 1) % choices.len() } else { (at + 1) % choices.len() }
+    capture_aim(d,mut s,panel,choices[next])
+    capture_refresh_quick(panel)
+}
+
+/// Apply a choice made in the popup.
+priv fn capture_choose(d: Desk, mut s: Session, panel: u64) needs { Mac, std.sys.Fs } {
+    let entry = get(Mac.assoc_get(panel,Mac.sel(c"scratchCapturePicker")),c"selectedItem")
+    if entry == 0 || get(entry,c"representedObject") == 0 { return }
+    let name = read_string(get(entry,c"representedObject"))
+    if get(entry,c"tag") == 2 {
+        let .Some(at) = proj_index(d,name) else { return }
+        capture_aim(d,mut s,panel,proj_inbox_target(d,at))
+    } else { capture_aim(d,mut s,panel,CaptureTarget { follows: name == d.name, daily: get(entry,c"tag") == 1, name }) }
+    capture_refresh_quick(panel)
+    let _ = Mac.one(panel,Mac.sel(c"makeFirstResponder:"),Mac.assoc_get(panel,Mac.sel(c"scratchCaptureEditor")))
+}
+
+/// Bring the main editor to the destination. False leaves the panel open with
+/// its draft and an explanation. Anything unexpected needs a second Return.
+priv fn capture_arrive(mut d: Desk, mut s: Session, panel: u64) -> bool needs { Mac, std.sys.Fs } {
+    let target = capture_target(panel)
+    if target.follows && target.name != d.name {
+        capture_aim(d,mut s,panel,CaptureTarget { name: d.name.clone(), follows: true })
+        capture_notice(panel,"Changed · Return to confirm","")
+        return false
+    }
+    if target.daily && !target.follows {
+        let today = capture_daily_name()
+        if today != target.name {
+            capture_aim(d,mut s,panel,CaptureTarget { name: today, daily: true })
+            capture_notice(panel,"New day · Return to confirm","")
+            return false
+        }
+    }
+    if target.name != d.name { return capture_go(mut d,mut s,panel,target) }
+    // The open copy is kept when its file goes away. Saving would bring the
+    // file back or ask about a conflict, so leave both to the user.
+    if s.disk.is_some() && !(std.sys.Fs.exists(s.path) ?? true) {
+        capture_notice(panel,"File not found","Moved or deleted. Press ⌘D to choose another.")
+        return false
+    }
+    // Take in a newer file first, so the note joins it instead of clashing.
+    sync_edit(mut d,mut s)
+    if s.dirty && disk_changed(s) && !flush(mut d,mut s) && s.dirty {
+        capture_notice(panel,"Not captured",capture_reason(d))
+        return false
+    }
+    if d.name != target.name { return capture_arrive(mut d,mut s,panel) }
+    check_external(mut d,mut s)
+    if disk_changed(s) { capture_notice(panel,"Not captured",capture_reason(d)); return false }
+    capture_confirmed(d,mut s,panel,target)
+}
+
+/// Check a destination other than the current buffer and make today's note.
+/// `quiet` leaves the current buffer alone, unsaved edits included.
+priv fn capture_ready(mut d: Desk, mut s: Session, panel: u64, target: CaptureTarget, quiet: bool) -> Option<CaptureTarget> needs { Mac, std.sys.Fs } {
+    let seen = capture_look(d.base,target.name)
+    if seen.stamp.is_empty() {
+        // Today's note may be made here. Scratchpad has no file until its
+        // first save. Neither is brought back after a removal unasked.
+        if !target.daily && target.name != "Scratchpad" {
+            capture_notice(panel,"Buffer not found","Moved or deleted. Press ⌘D to choose another.")
+            return .None
+        }
+        if !target.stamp.is_empty() {
+            capture_aim(d,mut s,panel,target)
+            capture_notice(panel,"Removed · Return to confirm","This starts a new, empty note. ⌘D to choose another.")
+            return .None
+        }
+        if target.daily {
+            if !quiet && !flush(mut d,mut s) { capture_notice(panel,"Not captured",capture_reason(d)); return .None }
+            let error = create_buffer(d.base,target.name,blank())
+            // Another program may have made the note in the meantime.
+            if !error.is_empty() && capture_look(d.base,target.name).stamp.is_empty() {
+                capture_notice(panel,"Not captured",error)
+                return .None
+            }
+        }
+    } else if !target.stamp.is_empty() && capture_replaced(target,seen.uid,seen.stamp) {
+        capture_aim(d,mut s,panel,target)
+        capture_notice(panel,"Replaced · Return to confirm","")
+        return .None
+    }
+    .Some(move seen)
+}
+
+/// Open a destination other than the current buffer.
+priv fn capture_go(mut d: Desk, mut s: Session, panel: u64, target: CaptureTarget) -> bool needs { Mac, std.sys.Fs } {
+    let .Some(seen) = capture_ready(mut d,mut s,panel,target,false) else { return false }
+    if !d.names.contains(target.name) { reload_buffers(mut d) }
+    if !switch_to(mut d,mut s,target.name) { capture_notice(panel,"Not captured",capture_reason(d)); return false }
+    // The file could still have changed between that look and opening it.
+    if seen.stamp.is_empty() { return true }
+    capture_confirmed(d,mut s,panel,seen)
+}
+
+/// The open document must be the one that was chosen.
+priv fn capture_confirmed(d: Desk, mut s: Session, panel: u64, target: CaptureTarget) -> bool needs { Mac, std.sys.Fs } {
+    if !capture_replaced(target,s.doc.uid.clone() ?? "",capture_stamp(s.disk)) { return true }
+    let next = CaptureTarget { name: d.name.clone(), follows: true }
+    let chosen = capture_target(panel)
+    if chosen.inbox { next = move chosen; next.consent = INBOX_REUSED }
+    capture_aim(d,mut s,panel,next)
+    capture_notice(panel,"Replaced · Return to confirm","")
+    false
+}
+
+priv fn capture_reason(d: Desk) -> str needs { Mac } { read_string(get(d.status,c"stringValue")) }
+
+/// Undo entries the append is about to push out. They are moved, never copied,
+/// so holding them costs nothing even next to a full history.
+priv struct CaptureHeld {
+    redo: Vec<Change> = []
+    oldest: Vec<Change> = []
+    bytes: u64 = 0
+}
+
+/// Make the room that recording an entry of `size` bytes would make for itself.
+priv fn capture_hold(mut h: History, size: u64) -> CaptureHeld {
+    let held = CaptureHeld { bytes: h.bytes }
+    held.redo = std.mem.replace(mut h.redo,[])
+    for c in held.redo { h.bytes -= c.bytes }
+    if size > HISTORY_MAX_BYTES {
+        held.oldest = std.mem.replace(mut h.undo,[])
+        h.bytes = 0
+        return held
+    }
+    while h.undo.len() + 1 > HISTORY_MAX_CHANGES || h.bytes + size > HISTORY_MAX_BYTES {
+        let .Some(c) = h.undo.try_remove(0) else { break }
+        h.bytes -= c.bytes
+        held.oldest.push(move c)
+    }
+    held
+}
+
+/// Drop the append's own entry and put everything else back in order.
+priv fn capture_restore(mut h: History, move held: CaptureHeld, size: u64) {
+    if size <= HISTORY_MAX_BYTES { let _ = h.undo.try_pop() }
+    while held.oldest.try_pop() is .Some(c) { h.undo.insert(0,move c) ?? () }
+    h.redo = std.mem.replace(mut held.redo,[])
+    h.bytes = held.bytes
+    // The buffer did change for a moment, so nothing may reuse older results.
+    h.generation += 1
+}
+
+/// Append through the normal save and undo path. If the note can't be saved it
+/// is taken out again along with every trace in the history, so the draft in
+/// the panel is the only copy.
+priv fn capture_deliver(mut d: Desk, mut s: Session, panel: u64, move block: Block) -> bool needs { Mac, std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    if block.origin.is_none() { block.origin = capture_origin(get(get(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"frontmostApplication")) }
+    if s.doc.uid.is_none() { s.doc.uid = .Some("d_${ag_uuid()}") }
+    let copy = block.clone()
+    let dirty = s.dirty
+    let blocked = s.save_blocked
+    let mark = s.history.generation
+    let authored = s.agent_generation == .Some(mark)
+    let count = s.doc.blocks.len()
+    let index = d.active
+    let editor = if index < d.panes.len() { d.panes[index].editor } else { 0 }
+    let range = if editor != 0 { selected(editor) } else { Range { start: 0, length: 0 } }
+    let offset = scroll_offset(d)
+    let places = tile_capture(d)
+    let size = HISTORY_ENTRY_OVERHEAD + block_size(block)
+    let held = capture_hold(mut s.history,size)
+    // Resolving a conflict saves the note, although the command reports false.
+    if capture_append_and_show(mut d,mut s,move block) || !s.dirty {
+        if copy.uid.is_some() { capture_note_undo(s.doc.uid.clone() ?? "",d.name,d.name,copy) }
+        return true
+    }
+    let reason = capture_reason(d)
+    if s.history.generation == mark + 1 && s.doc.blocks.len() == count + 1 {
+        let _ = s.doc.blocks.try_pop()
+        capture_restore(mut s.history,move held,size)
+        if authored { s.agent_generation = .Some(s.history.generation) }
+        s.dirty = dirty
+        s.save_blocked = blocked
+        reset_views(mut d,s.doc,std.num.min(index,count - 1),range.start)
+        if d.tiling.tokens.is_empty() { show_rows(mut d,s.doc,offset) } else { tile_restore(d,s.doc,places) }
+        if range.length > 0 && d.panes[d.active].editor != 0 && !d.panes[d.active].folded { select_range(d.panes[d.active].editor,range.start,range.length) }
+        position(d)
+        status(d,reason)
+        capture_notice(panel,"Not captured",reason)
+        return false
+    }
+    // A merge changed the buffer too. The note stays there, unsaved.
+    capture_dismiss_panel(mut d,true)
+    status(d,reason)
+    false
+}

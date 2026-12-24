@@ -1,0 +1,358 @@
+namespace scratch
+
+// Automatic resume. Each project, and the home outside every project, keeps
+// one remembered view in the project book. It uses the workspace format but
+// never touches the named workspaces or which of them was used last.
+//
+// Only the visible note, its reference and items that were missing before are
+// read. Other tabs cost one file stamp and load when first selected. The rest
+// of the library is never scanned.
+
+priv fn resume_layout(d: Desk, id: str) -> Option<NamedLayout> {
+    if id.is_empty() { return .Some(d.projects.book.home.clone()) }
+    let .Some(i) = proj_index(d,id) else { return .None }
+    .Some(d.projects.book.items[i].layout.clone())
+}
+
+priv fn resume_store(mut d: Desk, id: str, move layout: NamedLayout) {
+    if id.is_empty() { d.projects.book.home = move layout; return }
+    let .Some(i) = proj_index(d,id) else { return }
+    d.projects.book.items[i].layout = move layout
+}
+
+/// A tab whose place is already known in full, and whose file has not changed
+/// since. A tab that was never selected keeps the place it was given.
+priv fn resume_tab_known(d: Desk, i: u64) -> bool needs { std.sys.Fs } {
+    let tab = d.tabs[i]
+    if tab.uid.is_empty() { return false }
+    if tab.view_pending { return tab.view.is_some() }
+    let named = if tab.view is .Some(view) { !view.block.is_empty() } else { false }
+    named && tab.disk.is_some() && tab.disk == workspace_stamp(d,tab.name)
+}
+
+priv fn resume_capture_tab(mut d: Desk, i: u64) -> WorkspaceBuffer needs { Mac, std.sys.Fs } {
+    if resume_tab_known(d,i) {
+        return WorkspaceBuffer { name: d.tabs[i].name.clone(), id: d.tabs[i].uid.clone(), view: d.tabs[i].view.clone() ?? WorkspaceView {} }
+    }
+    let item = workspace_capture_tab(mut d,i)
+    // A tab from the last session has no stamp. Keep what was just read, so
+    // the next save doesn't read it again.
+    if d.tabs[i].disk.is_none() && d.tabs[i].history.bytes == 0 && !d.tabs[i].view_pending && !item.id.is_empty() {
+        d.tabs[i].disk = workspace_stamp(d,d.tabs[i].name)
+        d.tabs[i].uid = item.id.clone()
+        d.tabs[i].view = .Some(item.view.clone())
+    }
+    item
+}
+
+/// Whether the active note's file is still exactly the one whose IDs were last
+/// checked. While a tab is active its saved place is unused, so holding one
+/// marks that check. Selecting or restoring a tab clears it, and saving or
+/// reloading the note changes the stamp.
+priv fn resume_verified(d: Desk, s: Session) -> bool needs { std.sys.Fs } {
+    if s.dirty || s.disk.is_none() { return false }
+    let .Some(i) = tab_index(d,d.name) else { return false }
+    let tab = d.tabs[i]
+    if tab.view.is_none() || tab.view_pending || tab.uid.is_empty() { return false }
+    if s.doc.uid != .Some(tab.uid.clone()) || tab.disk != s.disk { return false }
+    !workspace_plain(s.doc) && workspace_stamp(d,d.name) == s.disk
+}
+
+/// The visible note. Its file is read and decoded once per saved version.
+/// After that, moving around the note only costs a file stamp.
+priv fn resume_capture_active(mut d: Desk, mut s: Session) -> WorkspaceBuffer needs { Mac, std.sys.Fs } {
+    if resume_verified(d,s) {
+        return WorkspaceBuffer { name: d.name.clone(), id: s.doc.uid.clone() ?? "", view: workspace_capture_view(d,s.doc) }
+    }
+    let item = workspace_capture_active(mut d,mut s)
+    let .Some(i) = tab_index(d,d.name) else { return item }
+    let sound = !s.dirty && s.disk.is_some() && !item.id.is_empty() && workspace_stamp(d,d.name) == s.disk
+    d.tabs[i].view = if sound { .Some(item.view.clone()) } else { .None }
+    if sound {
+        d.tabs[i].view_pending = false
+        d.tabs[i].uid = item.id.clone()
+        d.tabs[i].disk = s.disk
+    }
+    item
+}
+
+/// A reference that shows the note being edited needs no second read of it.
+priv fn resume_entry(d: Desk, s: Session, id: str, move buffers: Vec<WorkspaceBuffer>, prior: NamedLayout) -> NamedLayout needs { Mac, std.sys.Fs } {
+    let mirrored = d.workspace.mode != WS_NONE && !d.workspace.side_missing &&
+        (d.workspace.secondary.is_empty() || d.workspace.secondary == d.name) && workspace_pinned_doc(d,s.doc)
+    if !mirrored || !resume_verified(d,s) { return workspace_entry(d,s,id,move buffers,prior) }
+    let (block,at) = reference_place(d.workspace.side_text,d.workspace.side_scroll)
+    NamedLayout {
+        name: id.clone(), version: WS_VERSION, active: d.name.clone(), buffers: move buffers,
+        mode: d.workspace.mode, ratio: d.workspace.ratio, secondary: d.workspace.secondary.clone(),
+        secondary_id: s.doc.uid.clone() ?? "", reference_block: workspace_uid(s.doc,block), reference_index: block, reference_at: at
+    }
+}
+
+/// Pinned tabs stay open everywhere. One that lives elsewhere belongs to this
+/// view only once it is used here.
+priv fn resume_passing(d: Desk, id: str, name: str, prior: NamedLayout) -> bool {
+    if name == d.name || !workspace_tab_pinned(d,name) || proj_owner(d,name) == id { return false }
+    for item in prior.buffers { if item.name == name { return false } }
+    true
+}
+
+priv fn resume_listed(items: Vec<WorkspaceBuffer>, item: WorkspaceBuffer) -> bool {
+    for other in items {
+        if if item.id.is_empty() { other.name == item.name } else { other.id == item.id } { return true }
+    }
+    false
+}
+
+priv fn resume_snapshot(mut d: Desk, mut s: Session, id: str, prior: NamedLayout) -> NamedLayout needs { Mac, std.sys.Fs } {
+    let buffers: Vec<WorkspaceBuffer> = []
+    for i in 0..d.tabs.len() {
+        let name = d.tabs[i].name.clone()
+        if resume_passing(d,id,name,prior) { continue }
+        buffers.push(if name == d.name { resume_capture_active(mut d,mut s) } else { resume_capture_tab(mut d,i) })
+    }
+    // Leaving a project must not make it forget a note that was unavailable.
+    for i in 0..prior.buffers.len() {
+        let item = prior.buffers[i]
+        if !item.absent || resume_listed(buffers,item) { continue }
+        buffers.insert(std.num.min(i,buffers.len()),item.clone()) ?? ()
+    }
+    let entry = resume_entry(d,s,id,move buffers,prior)
+    if entry.mode == WS_NONE { entry.secondary = "" }
+    move entry
+}
+
+/// Remember the current view for the active project or home. False means the
+/// place could not be stored for the next launch. This session still has it.
+priv fn proj_save_view(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    if d.projects.busy || d.projects.book.items.is_empty() { return true }
+    // Write even when this view is unchanged. The book may hold a rename or a
+    // missing item of any project that only exists in memory so far.
+    if !resume_keep_view(mut d,mut s) || !proj_write(mut d) { return false }
+    d.projects.dirty = false
+    true
+}
+
+/// Remember the current view in memory only.
+priv fn resume_keep_view(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    // While switching, the screen still shows the place being left.
+    if d.projects.busy || d.projects.book.items.is_empty() { return true }
+    let id = d.projects.book.active.clone()
+    let .Some(prior) = resume_layout(d,id) else { return false }
+    if d.name.is_empty() || d.active >= d.panes.len() || d.panes.len() != s.doc.blocks.len() { return false }
+    workspace_ensure_loaded(mut d)
+    sync_edit(mut d,mut s)
+    let here = d.name.clone()
+    let _ = ensure_tab(mut d,here)
+    let entry = resume_snapshot(mut d,mut s,id,prior)
+    resume_store(mut d,id,move entry)
+    true
+}
+
+/// Decide what opens before anything on screen changes.
+priv fn resume_plan(d: Desk, s: Session, entry: NamedLayout) -> WorkspacePlan needs { Mac, std.sys.Fs } {
+    let plan = WorkspacePlan {}
+    // Marked ready while empty: a moved file is reported, never searched for.
+    let catalog = WorkspaceCatalog { ready: true }
+    let checked: Vec<bool> = []
+    for item in entry.buffers {
+        let read = item.absent || item.name == entry.active || item.name == d.name
+        let problem = "“${item.name}” is missing"
+        let found = false
+        if read {
+            let hit = workspace_match(d,s,item.name,item.id,item.view,mut catalog)
+            found = !hit.name.is_empty()
+            if !hit.problem.is_empty() { problem = hit.problem.clone() }
+        } else { found = workspace_stamp(d,item.name).is_some() }
+        if plan.names.contains(item.name) { found = false }
+        if found && item.name == entry.active { plan.active = plan.names.len() }
+        if !found { plan.missing.push(move problem) }
+        plan.names.push(if found { item.name.clone() } else { "" })
+        checked.push(read)
+    }
+    // The first note that is really there stands in for a missing active one.
+    for i in 0..entry.buffers.len() {
+        if plan.active != std.u64.MAX { break }
+        if plan.names[i].is_empty() { continue }
+        let item = entry.buffers[i]
+        let hit = if checked[i] { WorkspaceMatch { name: item.name.clone() } } else { workspace_match(d,s,item.name,item.id,item.view,mut catalog) }
+        if hit.name.is_empty() {
+            plan.missing.push(hit.problem.clone())
+            plan.names[i] = ""
+        } else { plan.active = i }
+    }
+    if (entry.mode == WS_RIGHT || entry.mode == WS_BELOW) && !entry.secondary.is_empty() {
+        let hit = workspace_match(d,s,entry.secondary,entry.secondary_id,WorkspaceView { block: entry.reference_block.clone() },mut catalog)
+        plan.reference = entry.secondary.clone()
+        plan.reference_id = if hit.name.is_empty() { entry.secondary_id.clone() } else { hit.id.clone() }
+        if !hit.problem.is_empty() { plan.missing.push("Reference ${hit.problem}") }
+    }
+    plan
+}
+
+/// Record what was unavailable. Returns how many notes are newly missing, so
+/// the same absence isn't announced on every switch.
+priv fn resume_mark(mut d: Desk, id: str, entry: NamedLayout, plan: WorkspacePlan) -> u64 {
+    let next = entry.clone()
+    let fresh: u64 = 0
+    let changed = false
+    for i in 0..next.buffers.len() {
+        let gone = plan.names[i].is_empty()
+        if gone == next.buffers[i].absent { continue }
+        next.buffers[i].absent = gone
+        changed = true
+        if gone { fresh += 1 }
+    }
+    d.workspace.missing = plan.missing.clone()
+    if changed {
+        resume_store(mut d,id,move next)
+        d.projects.dirty = true
+    }
+    fresh
+}
+
+/// A waiting tab turned out to hold a different note. Keep the original in the
+/// remembered view as missing.
+priv fn resume_replaced(mut d: Desk, uid: str) needs { Mac } {
+    if uid.is_empty() || !d.projects.loaded { return }
+    let id = d.projects.book.active.clone()
+    let .Some(entry) = resume_layout(d,id) else { return }
+    let name = ""
+    for item in mut entry.buffers {
+        if item.id == uid && !item.absent { item.absent = true; name = item.name.clone() }
+    }
+    if name.is_empty() { return }
+    resume_store(mut d,id,move entry)
+    d.projects.dirty = true
+    let problem = "“$name” is now a different buffer"
+    status(d,problem)
+    d.workspace.missing.push(problem)
+}
+
+/// Give tabs of this view the undo history they had when it was last left.
+/// Runs before other tabs close, because closing pushes old entries out.
+priv fn resume_undo(mut d: Desk, mut s: Session, plan: WorkspacePlan) needs { Mac } {
+    let i = d.tab_state.closed.len()
+    while i > 0 {
+        i -= 1
+        let name = d.tab_state.closed[i].name.clone()
+        if !plan.names.contains(name) { continue }
+        let .Some(entry) = d.tab_state.closed.try_remove(i) else { continue }
+        if entry.history.bytes == 0 || entry.disk.is_none() { continue }
+        if name == d.name {
+            if s.history.bytes == 0 && entry.disk == s.disk { s.history = entry.history }
+            continue
+        }
+        let tab = ensure_tab(mut d,name)
+        if d.tabs[tab].history.bytes > 0 { continue }
+        d.tabs[tab].disk = entry.disk
+        d.tabs[tab].history = entry.history
+    }
+}
+
+/// Everything outside the view closes, however many tabs there are. Leaving
+/// some open would make them part of the wrong project. Only tabs with undo
+/// history go to Reopen Closed Tab. The rest return with their own project.
+priv fn resume_close_extras(mut d: Desk, keep: Vec<str>) needs { Mac } {
+    let i = d.tabs.len()
+    while i > 0 {
+        i -= 1
+        let name = d.tabs[i].name.clone()
+        if name == d.name || keep.contains(name) || workspace_tab_pinned(d,name) { continue }
+        let undo = d.tabs[i].history.bytes > 0
+        let _ = remove_tab(mut d,i,undo)
+    }
+}
+
+/// Whether `name` may stand in when nothing remembered can open. A name the
+/// project knows by ID only counts while it still holds that note, so a
+/// replacement never passes for the original.
+priv fn resume_stand_in(d: Desk, s: Session, p: Project, entry: NamedLayout, name: str) -> bool needs { Mac, std.sys.Fs } {
+    let ids: Vec<str> = []
+    if name == "${p.folder}/Brief" && !p.brief.is_empty() { ids.push(p.brief.clone()) }
+    if name == "${p.folder}/Inbox" && !p.inbox.is_empty() { ids.push(p.inbox.clone()) }
+    for item in entry.buffers { if item.name == name { ids.push(item.id.clone()) } }
+    for item in p.refs { if item.note == name && !item.uid.is_empty() { ids.push(item.uid.clone()) } }
+    let catalog = WorkspaceCatalog { ready: true }
+    for id in ids { if !id.is_empty() && !workspace_match(d,s,name,id,WorkspaceView {},mut catalog).name.is_empty() { return true } }
+    ids.is_empty() && workspace_stamp(d,name).is_some()
+}
+
+/// Nothing remembered can open. A project goes to its original brief. Only a
+/// new project gets one made. Home keeps the loose tabs already open and falls
+/// back to Scratchpad. False means there is nothing safe to show.
+priv fn resume_default(mut d: Desk, mut s: Session, id: str, entry: NamedLayout) -> bool needs { Mac, std.sys.Fs } {
+    if id.is_empty() {
+        if !proj_owner(d,d.name).is_empty() && !switch_to(mut d,mut s,"Scratchpad") { return false }
+        let keep: Vec<str> = []
+        for tab in d.tabs { if proj_owner(d,tab.name).is_empty() { keep.push(tab.name.clone()) } }
+        resume_close_extras(mut d,keep)
+        workspace_relayout(mut d,s)
+        remember_tabs(d)
+        return true
+    }
+    let .Some(at) = proj_index(d,id) else { return false }
+    let project = d.projects.book.items[at].clone()
+    let original = "${project.folder}/Brief"
+    let ready = if project.brief.is_empty() { entry.buffers.is_empty() || d.projects.fresh == id }
+        else { resume_stand_in(d,s,Project { folder: project.folder.clone(), brief: project.brief.clone() },NamedLayout {},original) }
+    let opened = ready && proj_brief(mut d,mut s,id) && proj_owner(d,d.name) == id
+    if !opened {
+        // Any other note of the project will do, unless it took a known name.
+        let note = ""
+        for name in d.names {
+            if proj_contains(project.folder,name) && resume_stand_in(d,s,project,entry,name) { note = name.clone(); break }
+        }
+        if note.is_empty() || !switch_to(mut d,mut s,note) { return false }
+    }
+    resume_close_extras(mut d,[])
+    resume_without_reference(mut d)
+    let _ = workspace_write(d)
+    workspace_relayout(mut d,s)
+    remember_tabs(d)
+    true
+}
+
+priv fn resume_without_reference(mut d: Desk) {
+    d.workspace.mode = WS_NONE
+    d.workspace.secondary = ""
+    d.workspace.secondary_id = ""
+}
+
+/// Return to the remembered view of a project, or of home for "". The caller
+/// has saved the old view, set `busy` and made `id` active. False means the
+/// current note could not be left and nothing on screen changed.
+priv fn proj_restore_view(mut d: Desk, mut s: Session, id: str) -> bool needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    let .Some(entry) = resume_layout(d,id) else { return false }
+    // Notes can't be told apart from a folder that isn't there.
+    if proj_index(d,id) is .Some(i) && !proj_present(d,d.projects.book.items[i].folder) { return false }
+    sync_edit(mut d,mut s)
+    if entry.buffers.is_empty() {
+        if !resume_default(mut d,mut s,id,entry) { return false }
+        d.workspace.missing = []
+        return true
+    }
+    let plan = resume_plan(d,s,entry)
+    if plan.active == std.u64.MAX {
+        if !resume_default(mut d,mut s,id,entry) { return false }
+        let _ = resume_mark(mut d,id,entry,plan)
+        status(d,"Your last notes here are unavailable · Workspace → Show Missing Items")
+        return true
+    }
+    let target = plan.names[plan.active].clone()
+    if !d.names.contains(target) { reload_buffers(mut d) }
+    if target != d.name && !switch_to(mut d,mut s,target) { return false }
+    let fresh = resume_mark(mut d,id,entry,plan)
+    resume_undo(mut d,mut s,plan)
+    workspace_open_tabs(mut d,entry,plan,true)
+    workspace_show_entry(mut d,mut s,entry,plan)
+    if d.workspace.mode == WS_NONE { resume_without_reference(mut d) }
+    let _ = workspace_write(d)
+    remember_tabs(d)
+    if fresh > 0 {
+        status(d,if fresh == 1 { "1 item is unavailable · Workspace → Show Missing Items" }
+            else { "$fresh items are unavailable · Workspace → Show Missing Items" })
+    }
+    true
+}

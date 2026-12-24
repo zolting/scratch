@@ -1,0 +1,254 @@
+namespace scratch
+
+priv fn bui_changed(mut b:Bui,i:u64) {
+    b.active=std.num.min(i,b.s.doc.blocks.len()-1)
+    b.generation+=1
+    b.s.dirty=true
+    b.reset=true
+    b.pending.push(BMsg {op:"block",i:b.active})
+}
+
+priv fn bui_undo(mut b:Bui,redo:bool) needs {std.sys.Fs,Mac} {
+    // An interrupted move may need recovery even if the local stack is empty.
+    if bui_store_history(mut b,redo) { return }
+    if undo_change(mut b.s.history,mut b.s.doc,redo) is .Some(index) { bui_changed(mut b,index) }
+}
+
+priv fn bui_new_block(mut b:Bui,i:u64,language:str,text:str) needs {Mac} {
+    let lang=if language.is_empty() {"Text"} else {language.clone()}
+    if !known_lang(lang) || i>b.s.doc.blocks.len() { b.error="Invalid block"; return }
+    let block=Block {lang:move lang,text:text.clone(),uid:.Some("b_${ag_uuid()}"),created:.Some(creation_time())}
+    b.s.doc.blocks.insert(i,move block) ?? return
+    record_owned_blocks(mut b.s.history,i,[],b.s.doc.blocks.slice(i,i+1))
+    bui_changed(mut b,i)
+}
+
+priv fn bui_edit_action(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Clock,std.sys.Fs} {
+    let i=m.i
+    let n=b.s.doc.blocks.len()
+    if m.op=="undo" || m.op=="redo" { bui_undo(mut b,m.op=="redo"); return }
+    if m.op=="seam" { bui_seam(mut b,i,m.j==112); return }
+    if m.op=="add" { bui_new_block(mut b,i,m.text,m.value); return }
+    if m.op=="restore-doc" {
+        let restored=std.json.decode<Document>(m.text) ?? { b.error="Could not read the version"; return }
+        if !valid(restored) || (restored.uid.is_some() && restored.uid!=b.s.doc.uid) { b.error="This version cannot be applied to this note"; return }
+        restored.uid=b.s.doc.uid.clone()
+        let _=record_document(mut b.s.history,b.s.doc,restored)
+        b.s.doc=move restored
+        b.panel=""
+        bui_changed(mut b,0)
+        return
+    }
+    if i>=n { b.error="That block is no longer available"; return }
+    if m.op=="block" {
+        b.active=i
+        if m.j>0 && b.s.doc.blocks[i].lang!="Image" {
+            let raw=b.s.doc.blocks[i].text
+            let line=1u64
+            let pos=0u64
+            while line<m.j && pos<raw.len() {
+                if raw.byte(pos)==10 { line+=1 }
+                pos+=1
+            }
+            bui_editor_select(mut b,i,pos,pos)
+        } else {
+            bui_editor_focus(mut b)
+            // Stay at the reader's scroll position, even if the last edit
+            // was at the beginning of a long document.
+            if m.value=="keep-view" { b.editor.reveal=false }
+        }
+        return
+    }
+    if m.op=="move" {
+        if !move_document_block(mut b.s.doc,i,m.j) { return }
+        discard_redo(mut b.s.history)
+        push_change(mut b.s.history,Change {index:i,destination:m.j,kind:3,prefix:0,suffix:0,removed:"",inserted:"",before:[],after:[],bytes:HISTORY_ENTRY_OVERHEAD})
+        bui_changed(mut b,m.j)
+        return
+    }
+    if m.op=="split" || m.op=="stack" {
+        let tiles=b.s.doc.tiles.clone()
+        let reverse=m.text=="left" || m.text=="above"
+        if reverse { m.text=if m.text=="left" {"right"} else {"below"} }
+        bui_blocks_on(mut b,move m)
+        if n+1==b.s.doc.blocks.len() && b.s.doc.tiles.is_some() {
+            if reverse {
+                let ids=tile_ids(b.s.doc)
+                let tokens=tile_tokens(b.s.doc,ids)
+                for j in 1..tokens.len() {
+                    if tokens[j]==ids[i+1] && tokens[j-1]==ids[i] { tokens.swap(j-1,j); break }
+                }
+                b.s.doc.tiles=.Some(move tokens)
+            }
+            let layout=SplitHistory {before:move tiles,after:b.s.doc.tiles.clone() ?? []}
+            record_block_change(mut b.s.history,i+1,[],b.s.doc.blocks.slice(i+1,i+2),.Some(move layout))
+            bui_changed(mut b,i+1)
+        } else if tiles!=b.s.doc.tiles {
+            let active=b.active
+            bui_changed(mut b,active)
+        }
+        return
+    }
+    if m.op=="replace" {
+        let old=b.s.doc.blocks[i].text.clone()
+        if m.text==old { return }
+        let result=apply(mut b.s.doc,req("edit",i,m.text,"",""))
+        if !result.ok { b.error=result.error.clone(); return }
+        record_edit(mut b.s.history,i,old,m.text)
+        bui_changed(mut b,i)
+        return
+    }
+    let old=b.s.doc.blocks.slice(i,i+1)
+    if m.op=="drop" {
+        let result=apply(mut b.s.doc,req("delete",i,"","",""))
+        if !result.ok { b.error=result.error.clone(); return }
+        if n==1 { b.s.doc.blocks[0].uid=.Some("b_${ag_uuid()}") }
+        record_owned_blocks(mut b.s.history,i,move old,if n==1 { b.s.doc.blocks.slice(0,1) } else { [] })
+        bui_changed(mut b,result.index)
+        return
+    }
+    if m.op=="duplicate" {
+        let result=apply(mut b.s.doc,Request {op:"duplicate",index:i,created:.Some(creation_time()),text:"",tail:"",lang:""})
+        if !result.ok { b.error=result.error.clone(); return }
+        b.s.doc.blocks[i+1].uid=.Some("b_${ag_uuid()}")
+        record_owned_blocks(mut b.s.history,i+1,[],b.s.doc.blocks.slice(i+1,i+2))
+        bui_changed(mut b,i+1)
+        return
+    }
+    if m.op=="lang" {
+        let result=apply(mut b.s.doc,req("language",i,"",m.text,""))
+        if !result.ok { b.error=result.error.clone(); return }
+        b.panel=""
+    } else if m.op=="fold" {
+        b.s.doc.blocks[i].folded=if old[0].folded ?? false {.None} else {.Some(true)}
+    } else if m.op=="preview" {
+        if !reader_language(old[0].lang) && old[0].lang!="Mermaid" { return }
+        b.s.doc.blocks[i].preview=.Some(!(old[0].preview ?? false))
+        b.s.doc.blocks[i].folded=.None
+    } else if m.op=="resize" {
+        let result=apply(mut b.s.doc,req("resize",i,"","",""))
+        if !result.ok { b.error=result.error.clone(); return }
+    } else { b.error="Unknown block command"; return }
+    if m.op=="fold" || m.op=="preview" {
+        bui_changed(mut b,i)
+        if m.op=="preview" && old[0].lang=="Markdown" {
+            b.pending[b.pending.len()-1].value="keep-view"
+        }
+    } else if !same_block(old[0],b.s.doc.blocks[i]) {
+        record_owned_blocks(mut b.s.history,i,move old,b.s.doc.blocks.slice(i,i+1))
+        bui_changed(mut b,i)
+    }
+}
+
+priv fn bui_panel(mut b:Bui,panel:str) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if b.panel=="sketch" && panel!="sketch" {
+        if bui_sketch_hold(mut b) { return }
+        bui_sketch_reset(mut b.sketch)
+    }
+    b.panel=panel.clone()
+    b.query=""
+    b.selected=0
+    b.focus=ui.Id.none()
+    match panel {
+        "sketch" => bui_sketch_begin(mut b)
+        "data" => bui_data_begin(mut b)
+        "references" => bui_reference_begin(mut b)
+        "projects" => b.focus=bui_library_focus(b)
+        "organize" => bui_organize_begin(mut b)
+        "history" | "activity" | "tools" => bui_tools_begin(mut b)
+        "commands" | "goto" | "find" | "language" | "new" | "rename" | "capture" => {
+            bui_search_begin(mut b)
+            b.focus=bui_search_focus(b)
+        }
+        _ => ()
+    }
+}
+
+priv fn bui_handle(mut b:Bui,move m:BMsg) needs {ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock} {
+    if m.op.starts_with("blocks-") { bui_blocks_on(mut b,move m); return }
+    if m.op.starts_with("agent-") { bui_agent_on(mut b,move m); return }
+    if m.op=="sketch-result" {
+        bui_commit_picture(mut b,m.i,m.text)
+        return
+    }
+    if m.op.starts_with("sketch-") { bui_sketch_on(mut b,move m); return }
+    if m.op.starts_with("data-") { bui_data_on(mut b,move m); return }
+    if m.op.starts_with("reference-") { bui_reference_on(mut b,move m); return }
+    if m.op.starts_with("organize-") { bui_organize_on(mut b,move m); return }
+    if m.op.starts_with("library-") { bui_library_on(mut b,move m); return }
+    if m.op.starts_with("search-") { bui_search_on(mut b,move m); return }
+    if m.op.starts_with("tools-") { bui_tools_on(mut b,move m); return }
+    if m.op.starts_with("folio-") { bui_folio_on(mut b,move m); return }
+    if m.op.starts_with("media-") { bui_media_on(mut b,move m); return }
+    if m.op.starts_with("settings-") { bui_settings_on(mut b,move m); return }
+    match m.op {
+        "import" | "export" | "insert-image" => {
+            bui_file(mut b,m.op)
+        }
+        "reveal" => {
+            if !m.value.is_empty() && m.value!=b.name { return }
+            if bui_search_span(b.s.doc,m) is .Some(s) {
+                if (b.s.doc.blocks[s.block].folded ?? false) || (b.s.doc.blocks[s.block].preview ?? false) {
+                    b.s.doc.blocks[s.block].folded=.None
+                    b.s.doc.blocks[s.block].preview=.Some(false)
+                    bui_changed(mut b,s.block)
+                }
+                bui_editor_select(mut b,s.block,s.from,s.to)
+            }
+        }
+        "format" => {
+            if m.i>=b.s.doc.blocks.len() { return }
+            let block=b.s.doc.blocks[m.i]
+            if block.images.is_some() { b.error="Cannot format across embedded images"; return }
+            if format_source(block.lang,block.text) is .Some(text) {
+                b.pending.push(BMsg {op:"replace",i:m.i,text:move text})
+            } else { b.notice="No formatter available for this content" }
+        }
+        "quit" => b.closing=true
+        "discard-capture" => {
+            b.confirm_capture=false
+            b.search.draft=BSearchDraft {}
+            b.closing=true
+        }
+        "review-capture" => {
+            b.confirm_capture=false
+            if b.panel!="capture" { bui_panel(mut b,"capture") }
+        }
+        "panel" => {
+            if m.text=="find" {
+                if m.value=="all" { b.search.seed_all=true }
+                if b.search.seed.is_empty() && b.editor.focused && b.active<b.editor.rows.len() && !b.reset {
+                    let row=b.editor.rows[b.active]
+                    let sel=bed_sel(row)
+                    if bed_high(sel)-bed_low(sel)<=4096 { b.search.seed=row.book.doc.text[bed_low(sel)..bed_high(sel)].clone() }
+                }
+            }
+            bui_panel(mut b,m.text)
+        }
+        "notice" => b.notice=m.text.clone()
+        "error" => b.error=m.text.clone()
+        "dismiss" => { b.error=""; b.notice="" }
+        "sidebar" => {
+            if b.width<720.0 { bui_panel(mut b,"projects") }
+            else { b.sidebar=!b.sidebar }
+        }
+        "prefs" => {
+            bui_store_on(mut b,move m)
+            b.t=bui_theme(b.prefs,b.system_dark)
+            b.syntax=bui_syntax(b.prefs,b.system_dark)
+            b.reset=true
+        }
+        "open" | "close-tab" | "new-note" | "project" => {
+            let name=b.name.clone()
+            let uid=b.s.doc.uid.clone() ?? ""
+            let block=b.s.doc.blocks[b.active].uid.clone() ?? ""
+            bui_store_on(mut b,move m)
+            if b.name!=name {
+                b.blocks=BBlocks {}
+                bui_reference_record(mut b,name,uid,block)
+            }
+        }
+        "rename-note" | "refresh" | "save" => bui_store_on(mut b,move m)
+        _ => bui_edit_action(mut b,move m)
+    }
+}

@@ -1,0 +1,248 @@
+namespace scratch
+
+// packet: fields over rows of bits. A label too long for its field moves to a
+// numbered list below the drawing, so narrow flags lose nothing.
+
+const FSD_MAX_BIT:u64 = 1000000
+const FSD_MAX_PIECES:u64 = 160
+
+priv struct FsdBits { from:u64 = 0, to:u64 = 0, label:str = "", ref:u64 = 0 }
+/// Part of a field on one row.
+@derive(Copy)
+priv struct FsdPiece { field:u64 = 0, from:u64 = 0, to:u64 = 0 }
+/// `skip` full rows of one field stand in for this one.
+priv struct FsdWord { pieces:Vec<FsdPiece> = [], skip:u64 = 0, y:f64 = 0.0, h:f64 = 0.0 }
+
+priv fn fsd_number(s:str,mut at:u64)->Option<u64> {
+    let from=at
+    while at<s.len() && fsd_digit(s.byte(at)) { at+=1 }
+    if at==from || at-from>9 || at-from>1 && s.byte(from)=='0' { return .None }
+    .Some(std.num.parse_u64(s[from..at]) ?? return .None)
+}
+/// A label in either quote. A backslash keeps the next letter, or escapes it.
+priv fn fsd_label(s:str,mut at:u64)->Option<str> {
+    let quote=s.byte(at)
+    let out=""
+    at+=1
+    let run=at
+    while at<s.len() {
+        let c=s.byte(at)
+        if c==quote { out.push(s[run..at]); at+=1; return .Some(out) }
+        if c!=92 { at+=1; continue }
+        out.push(s[run..at])
+        at+=1
+        if at>=s.len() { return .None }
+        let e=s.byte(at)
+        run=at+1
+        if e=='n' { out.push("\n") } else if e=='t' { out.push(" ") } else if e!='r' { run=at }
+        at+=1
+        while at<s.len() && !s.is_char_boundary(at) { at+=1 }
+    }
+    .None
+}
+
+priv fn fsd_packet(doc:FsdDoc)->FmResult {
+    let text=std.text.join(doc.rows,"\n")
+    let title=""
+    let fields:Vec<FsdBits>=[]
+    let at=0u64
+    let no=doc.no
+    let seen=0u64
+    while true {
+        while at<text.len() && text.byte(at)<=32 { at+=1 }
+        while seen<at { if text.byte(seen)==10 { no+=1 }; seen+=1 }
+        if at>=text.len() { break }
+        let end=text.find_from("\n",at) ?? text.len()
+        let row=text[at..end].clone()
+        if mer_at(text,at,"%%{") { at=(text.find_from("}%%",at) ?? return fm_fail("Line $no: Directive needs a closing '}%%'."))+3; continue }
+        if row.starts_with("%%") { at=end; continue }
+        if row.trim()=="---" { at=(text.find_from("\n---",end) ?? return fm_fail("Line $no: This '---' block is never closed."))+4; continue }
+        if fsd_starts(row,"title") { title=fsd_words(fmb_unquote(row[5..row.find("%%") ?? row.len()].trim()),true); at=end; continue }
+        if fsd_field(row,"accTitle").is_some() || fsd_field(row,"accDescr").is_some() { at=end; continue }
+        if fsd_block(row) { at=(text.find_from("}",at) ?? return fm_fail("Line $no: accDescr needs a closing '}'."))+1; continue }
+
+        let next=if fields.is_empty() { 0 } else { fields[fields.len()-1].to+1 }
+        let f=FsdBits { from:next }
+        if text.byte(at)=='+' {
+            at+=1
+            fsd_skip(text,mut at)
+            let bits=fsd_number(text,mut at) ?? return fm_fail("Line $no: Expected a number of bits after '+'.")
+            if bits==0 { return fm_fail("Line $no: A field needs at least one bit.") }
+            f.to=next+bits-1
+        } else {
+            f.from=fsd_number(text,mut at) ?? return fm_fail("Line $no: Expected a field such as 0-15: \"Source Port\" or +16: \"Length\".")
+            f.to=f.from
+            fsd_skip(text,mut at)
+            if at<text.len() && text.byte(at)=='-' {
+                at+=1
+                fsd_skip(text,mut at)
+                f.to=fsd_number(text,mut at) ?? return fm_fail("Line $no: Expected the last bit after '-'.")
+            }
+            if f.to<f.from { return fm_fail("Line $no: Bits ${f.from}-${f.to} end before they start.") }
+            if f.from!=next { return fm_fail("Line $no: Bits ${f.from}-${f.to} should start at bit $next.") }
+        }
+        if f.to>=FSD_MAX_BIT { return fm_fail("Line $no: Packet has more than $FSD_MAX_BIT bits.") }
+        fsd_skip(text,mut at)
+        if at>=text.len() || text.byte(at)!=':' { return fm_fail("Line $no: Expected ':' after the bits.") }
+        at+=1
+        fsd_skip(text,mut at)
+        if at>=text.len() || text.byte(at)!=34 && text.byte(at)!=39 { return fm_fail("Line $no: Put the label in quotes.") }
+        let label=fsd_label(text,mut at) ?? return fm_fail("Line $no: Label needs a closing quote.")
+        f.label=fsd_words(label,true)
+        if f.label.len()>FMB_MAX_LABEL { return fm_fail("Line $no: Label is longer than $FMB_MAX_LABEL bytes.") }
+        if !fsd_quiet(text[at..text.find_from("\n",at) ?? text.len()]) { return fm_fail("Line $no: Start each field on its own line.") }
+        at=text.find_from("\n",at) ?? text.len()
+        if fields.len()>=FSD_MAX_PIECES { return fm_fail("Packet has more than $FSD_MAX_PIECES fields. Split it into smaller diagrams.") }
+        fields.push(move f)
+    }
+    if fields.is_empty() { return fm_fail("Empty packet. Add a field such as 0-15: \"Source Port\".") }
+    let wide=32u64
+    let given=fmb_setting(doc.setup,"bitsPerRow")
+    if !given.is_empty() {
+        wide=std.num.parse_u64(given) ?? 0
+        if wide==0 || wide>64 { return fm_fail("bitsPerRow is a whole number from 1 to 64.") }
+    }
+    let words=fsd_split(fields,wide)
+    let pieces=0u64
+    for w in words { pieces+=w.pieces.len() }
+    if pieces>FSD_MAX_PIECES { return fm_fail("Packet is too complex. Split it into smaller diagrams.") }
+    let ui=fsd_packet_draw(mut fields,mut words,wide,fmb_setting(doc.setup,"bitOrder")=="descending",fmb_setting(doc.setup,"showBits")!="false")
+    if fg_spec("canvas",ui.nodes[1].style).view[3]>FSD_TALL { return fm_fail("Packet is too tall. Split it into smaller diagrams.") }
+    FmResult { ui:ui,title:title }
+}
+
+/// Rows of the packet. A field over many full rows keeps its first and last.
+priv fn fsd_split(fields:Vec<FsdBits>,wide:u64)->Vec<FsdWord> {
+    let out:Vec<FsdWord>=[]
+    let now=FsdWord {}
+    for i in 0..fields.len() {
+        let from=fields[i].from
+        while from<=fields[i].to {
+            let to=std.num.min(fields[i].to,(from/wide+1)*wide-1)
+            now.pieces.push(FsdPiece { field:i,from:from,to:to })
+            from=to+1
+            if from%wide!=0 { continue }
+            out.push(std.mem.replace(mut now,FsdWord {}))
+            let full=(fields[i].to+1-from)/wide
+            if full>3 {
+                out.push(FsdWord { skip:full-1 })
+                from+=(full-1)*wide
+            }
+        }
+    }
+    if !now.pieces.is_empty() { out.push(move now) }
+    out
+}
+
+/// Wrap at spaces only. Zero size when some word is too long for its field.
+priv fn fsd_whole(text:str,limit:f64)->(FmbText,f64) {
+    for option in [(12.0f64,3u64),(11.0,4),(10.0,4)] {
+        let size=option.0
+        let fits=true
+        for word in text.replace("\n"," ").split(" ") { if fmb_width(word,size)>limit { fits=false } }
+        if !fits { continue }
+        let out=fmb_wrap(text,size,limit)
+        if out.text.split("\n").len()<=option.1 { return (out,size) }
+    }
+    // Flags such as SYN read down their single bit.
+    let letters:Vec<str>=[]
+    for c in text.chars() { let one=""; std.text.push_scalar(mut one,c); letters.push(one) }
+    if letters.len()<=4 && !text.contains(" ") && !text.contains("\n") && limit>=8.0 { return (FmbText { text:std.text.join(letters,"\n"),w:10.0,h:13.0*letters.len().to_f64() },10.0) }
+    (FmbText {},0.0)
+}
+/// Bits kept for later, or that carry nothing.
+priv fn fsd_spare(label:str)->bool {
+    let s=std.text.ascii_lower_str(label)
+    s.is_empty() || s.starts_with("reserved") || s.starts_with("unused") || s.starts_with("padding") || s=="rsv" || s=="rsvd" || s=="pad"
+}
+
+priv fn fsd_packet_draw(mut fields:Vec<FsdBits>,mut words:Vec<FsdWord>,wide:u64,down:bool,numbers:bool)->FolioComponent {
+    let unit=std.num.min(56.0,(FSD_WIDE-56.0)/wide.to_f64())
+    let grid=unit*wide.to_f64()
+    let w=std.num.max(FSD_NARROW,grid+56.0).ceil()
+    let left=(w-grid)*0.5
+    // One number for a field, wherever its label does not fit.
+    let refs:Vec<u64>=[]
+    for i in 0..fields.len() {
+        let best=0u64
+        for word in words { for p in word.pieces { if p.field==i { best=std.num.max(best,p.to-p.from+1) } } }
+        if fields[i].label.is_empty() { continue }
+        let (_,size)=fsd_whole(fields[i].label,best.to_f64()*unit-6.0)
+        if size==0.0 { refs.push(i); fields[i].ref=refs.len() }
+    }
+    let head=if numbers { 16.0 } else { 0.0 }
+    let y=22.0
+    for k in 0..words.len() {
+        words[k].y=y+head
+        words[k].h=36.0
+        if words[k].skip>0 { words[k].y=y; words[k].h=22.0 }
+        for p in words[k].pieces {
+            if fields[p.field].ref>0 { continue }
+            let (t,_)=fsd_whole(fields[p.field].label,(p.to-p.from+1).to_f64()*unit-6.0)
+            words[k].h=std.num.max(words[k].h,t.h+12.0)
+        }
+        y=words[k].y+words[k].h+(if numbers { 5.0 } else { 0.0 })
+    }
+    // The list below, in two columns.
+    let list=y+17.0
+    let half=(w-56.0)*0.5
+    let notes:Vec<FmbText>=[]
+    let tops:Vec<f64>=[]
+    for k in 0..refs.len() {
+        let t=fsd_wrap(fields[refs[k]].label,12.0,half-44.0,4)
+        if k%2==0 { if k>0 { y+=4.0+std.num.max(notes[k-1].h,notes[k-2].h) } else { y=list } }
+        tops.push(y)
+        notes.push(move t)
+    }
+    if !refs.is_empty() {
+        let n=refs.len()
+        y+=std.num.max(notes[n-1].h,if n%2==0 { notes[n-2].h } else { 0.0 })
+    }
+    let ui=fm_canvas(w,(y+22.0).ceil())
+    let hues=["accent","teal","violet","orange"]
+    let turn=0u64
+    let tones:Vec<str>=[]
+    for f in fields {
+        // Single bits share one quiet color, so flags do not flicker.
+        if fsd_spare(f.label) { tones.push("") } else if f.from==f.to { tones.push("muted") } else { tones.push(hues[turn%4].clone()); turn+=1 }
+    }
+    for word in words {
+        if word.skip>0 {
+            fsd_mid(mut ui,w*0.5,word.y+word.h*0.5,"⋮  ${fsd_count(word.skip,"more row")}  ⋮","size=11 weight=500 color=muted")
+            continue
+        }
+        for p in word.pieces {
+            let f=fields[p.field]
+            let bits=p.to-p.from+1
+            let first=p.from%wide
+            let x=left+(if down { wide-first-bits } else { first }).to_f64()*unit
+            let room=bits.to_f64()*unit
+            let tone=tones[p.field].clone()
+            fmb_box(mut ui,x+1.0,word.y,room-2.0,word.h,if tone.is_empty() { "radius=4 stroke=muted/50 thick=1 dash=3,3" } else { "radius=4 fill=$tone/12 stroke=$tone/55 thick=1" })
+            let cx=x+room*0.5
+            let cy=word.y+word.h*0.5
+            if f.ref>0 { fsd_mid(mut ui,cx,cy,"${f.ref}","size=11 weight=700 color=accent") } else {
+                let (t,size)=fsd_whole(f.label,room-6.0)
+                // A split field may leave a sliver too small for its label.
+                if size>0.0 { fsd_mid(mut ui,cx,cy,t.text,"size=$size weight=600 color=${if tone.is_empty() { "muted" } else { "text" }}") }
+            }
+            if !numbers { continue }
+            let (a,b)=if down { ("${p.to}","${p.from}") } else { ("${p.from}","${p.to}") }
+            let style="size=10 weight=500 color=muted"
+            let need=fmb_width(a,10.0)
+            if bits==1 { if need<=unit+2.0 { fsd_mid(mut ui,cx,word.y-8.0,a,style) } }
+            else {
+                if need<=room-4.0 { fsd_left(mut ui,x+2.0,word.y-8.0,a,style) }
+                if need+fmb_width(b,10.0)+8.0<=room { fmb_words_at(mut ui,x+room-2.0,word.y-8.0,b,"anchor=right $style") }
+            }
+        }
+    }
+    for k in 0..refs.len() {
+        let x=28.0+(k%2).to_f64()*half
+        let cy=tops[k]+notes[k].h*0.5
+        fsd_left(mut ui,x,cy,"${k+1}","size=11 weight=700 color=accent")
+        fsd_left(mut ui,x+22.0,cy,notes[k].text,"size=12 weight=500 color=text")
+    }
+    ui
+}
+priv fn fsd_mid(mut ui:FolioComponent,x:f64,y:f64,text:str,style:str) { if !text.trim().is_empty() { fmb_words_at(mut ui,x,y,text,style) } }

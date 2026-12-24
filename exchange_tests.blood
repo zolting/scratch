@@ -1,0 +1,230 @@
+namespace scratch
+
+priv fn exchange_reject(body: str) -> bool {
+    try {
+        let _ = exchange_parse_payload(body)?
+        false
+    } catch {
+        ExchangeError { .. } => true,
+    }
+}
+
+test "exchange parses USD fixture and calculates conversions" {
+    let body = "{\"base\":\"USD\",\"timestamp\":1700000000,\"rates\":{\"EUR\":0.9,\"GBP\":0.8,\"JPY\":150}}"
+    let parsed = exchange_parse_payload(body)?
+    assert parsed.base == "USD"
+    assert parsed.timestamp == 1700000000
+    assert parsed.rates == "EUR = 0.9\nGBP = 0.8\nJPY = 150.0"
+    assert calculate_with_rates("100 USD to EUR", parsed.rates) == "= 90 EUR"
+    assert calculate_with_rates("100 USD to GBP", parsed.rates) == "= 80 GBP"
+}
+
+test "exchange normalizes a EUR-based HeyNote-style fixture to units per USD" {
+    let body = "{\"success\":true,\"timestamp\":1797974229,\"base\":\"EUR\",\"date\":\"2026-12-22\",\"rates\":{\"EUR\":1,\"USD\":1.070149,\"GBP\":0.836481}}"
+    let parsed = exchange_parse_payload(body)?
+    assert parsed.base == "EUR"
+    assert parsed.timestamp == 1797974229
+    assert !parsed.rates.contains("USD")
+    assert parsed.rates.lines().len() == 2
+    let lines = parsed.rates.lines()
+    assert lines[0].starts_with("EUR = 0.934")
+    assert lines[1].starts_with("GBP = 0.781")
+    assert calculate_with_rates("100 USD to GBP", parsed.rates).starts_with("= 78.16")
+}
+
+test "exchange rejects malformed, unsuccessful and dangerous rate payloads" {
+    assert exchange_reject("")
+    assert exchange_reject("not json")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{}}")
+    assert exchange_reject("{\"base\":\"US\",\"rates\":{\"EUR\":0.9}}")
+    assert exchange_reject("{\"base\":\"USD\",\"success\":false,\"rates\":{\"EUR\":0.9}}")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{\"eur\":0.9}}")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{\"EURO\":0.9}}")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{\"EUR\":0}}")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{\"EUR\":-0.9}}")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{\"USD\":2}}")
+    assert exchange_reject("{\"base\":\"EUR\",\"rates\":{\"EUR\":1,\"GBP\":0.8}}")
+    assert exchange_reject("{\"base\":\"EUR\",\"rates\":{\"EUR\":2,\"USD\":1.1}}")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{\"EUR\":\"0.9\"}}")
+    assert exchange_reject("{\"base\":\"USD\",\"rates\":{\"EUR\":1e999}}")
+}
+
+test "exchange merge lets manual Settings.rates win without losing live rates" {
+    let live = "EUR = 0.9\nGBP = 0.8"
+    assert exchange_merge_rates(live, "") == live
+    assert exchange_merge_rates("", "EUR = 1") == "EUR = 1"
+    let merged = exchange_merge_rates(live, "EUR = 0.95\nJPY = 150")
+    assert merged == "GBP = 0.8\nEUR = 0.95\nJPY = 150"
+    assert calculate_with_rates("100 USD to EUR", merged) == "= 95 EUR"
+    assert calculate_with_rates("100 USD to GBP", merged) == "= 80 GBP"
+    // Invalid manual text is returned unchanged so the evaluator reports it.
+    assert exchange_merge_rates(live, "EUR = nope") == "EUR = nope"
+}
+
+test "exchange persists last-good rates separately and keeps manual settings intact" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        d.base = "pad"
+        d.settings.rates = "EUR = 0.99"
+        let settings_raw = "{\"appearance\":\"Dark\",\"rates\":\"EUR = 0.99\",\"spelling\":false,\"toggle\":false}"
+        std.sys.write_text("pad.settings", settings_raw)?
+
+        let body = "{\"base\":\"USD\",\"timestamp\":1700000000,\"rates\":{\"EUR\":0.9,\"GBP\":0.8}}"
+        assert exchange_commit(mut d, mut s, body)
+        assert d.settings.rates == "EUR = 0.99"
+        assert std.sys.Fs.read_text("pad.settings")? == settings_raw
+        assert std.sys.Fs.exists("pad.exchange")?
+        let effective = exchange_effective_rates(d.settings)
+        assert effective == "GBP = 0.8\nEUR = 0.99"
+        assert calculate_with_rates("100 USD to GBP", effective) == "= 80 GBP"
+        assert calculate_with_rates("100 USD to EUR", effective) == "= 99 EUR"
+
+        // A bad update leaves the cached last-good table untouched.
+        let saved = std.sys.Fs.read_text("pad.exchange")?
+        assert !exchange_commit(mut d, mut s, "{\"base\":\"USD\",\"rates\":{\"EUR\":0}}")
+        assert std.sys.Fs.read_text("pad.exchange")? == saved
+        assert exchange_effective_rates(d.settings) == effective
+
+        // Restore from disk after clearing in-memory state.
+        d.base = "missing"
+        assert !exchange_restore(d)
+        assert exchange_effective_rates(d.settings) == "EUR = 0.99"
+        d.base = "pad"
+        assert exchange_restore(d)
+        assert exchange_effective_rates(d.settings) == effective
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "exchange ignores malformed cache files and never replaces manual rates" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "broken"
+        d.settings.rates = "EUR = 1.0"
+        std.sys.write_text("broken.exchange", "{\"base\":\"USD\",\"rates\":\"EUR = nope\"}")?
+        assert !exchange_restore(d)
+        assert exchange_effective_rates(d.settings) == "EUR = 1.0"
+        // A valid but malformed-in-bond cache file is validated before use.
+        std.sys.write_text("broken.exchange", "{\"base\":\"USD\",\"rates\":\"EUR = 0.9\\nUSD = 0\"}")?
+        assert !exchange_restore(d)
+        assert exchange_effective_rates(d.settings) == "EUR = 1.0"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "exchange_event delivers only custom subtype 321 and handles success and failure states" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        d.base = "pad"
+        d.settings.rates = "EUR = 1.0"
+        let wrong = Mac.wake(Mac.cls(c"NSEvent"),
+            Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+            15, 0.0, 0.0, 0, 0.0, 0, 0, 317, 0, 0)
+        assert !exchange_event(mut d, mut s, wrong)
+        assert !exchange_event(mut d, mut s, 0)
+        let event = Mac.wake(Mac.cls(c"NSEvent"),
+            Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+            15, 0.0, 0.0, 0, 0.0, 0, 0, 321, 0, 0)
+        // No request is pending: the event is ours but harmless.
+        assert exchange_event(mut d, mut s, event)
+        assert !std.sys.Fs.exists("pad.exchange")?
+
+        // Inject a completed success state exactly as the callback leaves it.
+        let state = exchange_window_state(d.window)
+        assert state != 0
+        let body = "{\"base\":\"USD\",\"timestamp\":1700000000,\"rates\":{\"EUR\":0.9,\"GBP\":0.8}}"
+        let ns_data = Mac.one(ns(body), Mac.sel(c"dataUsingEncoding:"), 4)
+        let data = Mac.get(ns_data, Mac.sel(c"mutableCopy"))
+        assert data != 0
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), data, ns("data"))
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("1"), ns("done"))
+        assert exchange_event(mut d, mut s, event)
+        assert std.sys.Fs.exists("pad.exchange")?
+        assert exchange_effective_rates(d.settings) == "GBP = 0.8\nEUR = 1.0"
+        assert Mac.one(state, Mac.sel(c"objectForKey:"), ns("done")) == 0
+
+        // Inject a failed completion: last-good cache and manual rates stay untouched.
+        let saved = std.sys.Fs.read_text("pad.exchange")?
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("Network error"), ns("error"))
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("1"), ns("done"))
+        assert exchange_event(mut d, mut s, event)
+        assert std.sys.Fs.read_text("pad.exchange")? == saved
+        assert exchange_effective_rates(d.settings) == "GBP = 0.8\nEUR = 1.0"
+        assert Mac.one(state, Mac.sel(c"objectForKey:"), ns("done")) == 0
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "exchange_event redecorates mounted Math blocks with merged live and manual rates" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "display"
+        let s = Session { path: "pad.json", doc: Document { blocks: [Block { lang: "Math", text: "100 USD to EUR" }] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        assert read_string(get(d.panes[0].result, c"stringValue")).contains("missing exchange rate")
+        let event = Mac.wake(Mac.cls(c"NSEvent"),
+            Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+            15, 0.0, 0.0, 0, 0.0, 0, 0, 321, 0, 0)
+        // A successful cached update drives decorate() through exchange_effective_rates.
+        let state = exchange_window_state(d.window)
+        let body = "{\"base\":\"USD\",\"timestamp\":1700000000,\"rates\":{\"EUR\":0.9,\"GBP\":0.8}}"
+        let data = Mac.get(Mac.one(ns(body), Mac.sel(c"dataUsingEncoding:"), 4), Mac.sel(c"mutableCopy"))
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), data, ns("data"))
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("1"), ns("done"))
+        assert exchange_event(mut d, mut s, event)
+        assert read_string(get(d.panes[0].result, c"stringValue")) == "= 90 EUR"
+        d.settings.rates = "EUR = 0.95"
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), data, ns("data"))
+        Mac.two(state, Mac.sel(c"setObject:forKey:"), ns("1"), ns("done"))
+        assert exchange_event(mut d, mut s, event)
+        assert read_string(get(d.panes[0].result, c"stringValue")) == "= 95 EUR"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+priv fn exchange_priority() -> Vec<str> {
+    [
+        "EUR", "GBP", "JPY", "CNY", "CNH", "CAD", "AUD", "CHF", "HKD", "SGD",
+        "NZD", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "BGN", "TRY",
+        "RUB", "UAH", "ILS", "SAR", "AED", "INR", "KRW", "TWD", "THB", "MYR",
+        "IDR", "PHP", "VND", "BRL", "MXN", "ARS", "CLP", "COP", "PEN", "ZAR",
+        "EGP", "NGN", "KES", "MAD", "PKR", "BDT", "LKR", "QAR", "KWD", "BHD",
+        "OMR", "JOD", "ISK", "HRK", "RSD", "BAM", "MKD", "ALL", "MDL", "GEL",
+        "AMD", "AZN", "KZT"
+    ]
+}
+
+test "exchange keeps secondary currencies beyond 64 and combines manual rates" {
+    let items = ""
+    for code in exchange_priority() {
+        if !items.is_empty() { items.push(",") }
+        items.push("\"$code\":2")
+    }
+    items.push(",\"YYY\":3,\"ZZZ\":4")
+    let body = "{\"base\":\"USD\",\"rates\":{$items}}"
+    let parsed = exchange_parse_payload(body)?
+    let lines = parsed.rates.lines()
+    assert lines.len() > 64
+    assert calculate_with_rates("100 USD to ZZZ", exchange_merge_rates(parsed.rates, "YYY = 9")) == "= 400 ZZZ"
+    assert parsed.rates.contains("EUR = 2.0")
+    assert calculate_with_rates("100 USD to EUR", parsed.rates) == "= 200 EUR"
+    assert calculate_with_rates("100 USD to GBP", parsed.rates) == "= 200 GBP"
+}

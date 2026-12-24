@@ -1,0 +1,182 @@
+namespace scratch
+
+@derive(Copy)
+priv struct Swatch {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+priv fn swatch_number(value: str, scale: f64) -> Option<f64> {
+    if value.is_empty() { return .None }
+    let percent = value.ends_with("%")
+    let n = if percent { value.len() - 1 } else { value.len() }
+    let v = std.num.parse_f64(value[0..n]) ?? return .None
+    if !std.f64.is_finite(v) { return .None }
+    .Some(std.num.clamp(v / if percent { 100.0 } else { scale }, 0.0, 1.0))
+}
+
+priv fn hue_channel(hue: f64, a: f64, light: f64) -> f64 {
+    let k = hue - 12.0 * std.f64.floor(hue / 12.0)
+    light - a * std.num.clamp(std.num.min(k - 3.0, 9.0 - k), -1.0, 1.0)
+}
+
+priv fn parse_swatch(color: str) -> Option<Swatch> {
+    if color.starts_with("#") {
+        let n = color.len() - 1
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+        let short = n <= 4
+        let v = [0u64, 0u64, 0u64, 0u64]
+        for i in 0..n {
+            let b = lower_ascii(color.byte(i + 1))
+            let digit = if b >= '0' && b <= '9' { b - '0' }
+                else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+            let j = if short { i } else { i / 2 }
+            v[j] = if short { digit.to_u64() * 17 } else { 16 * v[j] + digit.to_u64() }
+        }
+        if n == 3 || n == 6 { v[3] = 255 }
+        return .Some(Swatch { r: v[0].to_f64() / 255.0, g: v[1].to_f64() / 255.0, b: v[2].to_f64() / 255.0, a: v[3].to_f64() / 255.0 })
+    }
+    if !color.ends_with(")") { return .None }
+    let pos = color.find("(") ?? return .None
+    let name = std.text.ascii_lower_str(color[0..pos].clone())
+    let hsl = name == "hsl" || name == "hsla"
+    if !hsl && name != "rgb" && name != "rgba" { return .None }
+    let args = color[pos + 1..color.len() - 1].clone()
+    let parts: Vec<str> = []
+    if args.contains(",") {
+        for part in args.split(",") { parts.push(part.trim()) }
+    } else {
+        let space = args.replace("\t", " ").replace("/", " / ")
+        for part in space.split(" ") { if !part.is_empty() { parts.push(part.clone()) } }
+        if parts.len() == 5 && parts[3] == "/" { let _ = parts.try_remove(3) }
+        else if parts.len() != 3 { return .None }
+    }
+    if parts.len() != 3 && parts.len() != 4 { return .None }
+    let alpha = if parts.len() == 4 { swatch_number(parts[3], 1.0) ?? return .None } else { 1.0 }
+    if hsl {
+        if !parts[1].ends_with("%") || !parts[2].ends_with("%") { return .None }
+        let hue = parts[0]
+        let scale = if hue.ends_with("turn") { 360.0 } else if hue.ends_with("rad") { 180.0 / std.f64.PI } else { 1.0 }
+        let trim: u64 = if hue.ends_with("turn") { 4 } else if hue.ends_with("rad") || hue.ends_with("deg") { 3 } else { 0 }
+        let value = std.num.parse_f64(hue[0..hue.len() - trim]) ?? return .None
+        if !std.f64.is_finite(value) || std.f64.abs(value) > 1.0e12 { return .None }
+        let h = value * scale / 30.0
+        let s = swatch_number(parts[1], 1.0) ?? return .None
+        let l = swatch_number(parts[2], 1.0) ?? return .None
+        let a = s * std.num.min(l, 1.0 - l)
+        return .Some(Swatch { r: hue_channel(h, a, l), g: hue_channel(h + 8.0, a, l), b: hue_channel(h + 4.0, a, l), a: alpha })
+    }
+    let r = swatch_number(parts[0], 255.0) ?? return .None
+    let g = swatch_number(parts[1], 255.0) ?? return .None
+    let b = swatch_number(parts[2], 255.0) ?? return .None
+    .Some(Swatch { r, g, b, a: alpha })
+}
+
+/// A colored rule is a temporary TextKit attribute. No inserted characters,
+/// hit-test overlays or altered line widths. Recycled panes clear old rules.
+priv fn paint_swatches(mut p: Pane, on: bool, from: u64, to: u64) needs { Mac } {
+    if !on && !p.swatches { return }
+    let lm = get(p.editor, c"layoutManager")
+    let text = get(p.editor, c"string")
+    let length = get(text, c"length")
+    let line = ns("NSUnderline")
+    let ink_key = ns("NSUnderlineColor")
+    if p.swatches {
+        let remove = Mac.sel(c"removeTemporaryAttribute:forCharacterRange:")
+        let start = std.num.min(length,p.swatch_from)
+        let stop = std.num.min(length,p.swatch_to)
+        if stop > start {
+            Mac.color(lm, remove, line, start, stop - start)
+            Mac.color(lm, remove, ink_key, start, stop - start)
+        }
+        p.swatches = false
+    }
+    if !on || from >= to { return }
+    p.swatch_from = from
+    p.swatch_to = to
+    let owner = Mac.cls(c"NSRegularExpression")
+    let key = Mac.sel(c"scratchSwatchRegex")
+    let regex = Mac.assoc_get(owner,key)
+    if regex == 0 {
+        let pattern = ns(r"(?<![\w#])(?:#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([^()\n]{1,100}\))(?!\w)")
+        regex = Mac.three(Mac.cls(c"NSRegularExpression"), Mac.sel(c"regularExpressionWithPattern:options:error:"), pattern, 1, 0)
+        Mac.assoc_set(owner,key,regex,1)
+    }
+    let style = Mac.one(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithInteger:"), 2)
+    let add = Mac.sel(c"addTemporaryAttribute:value:forCharacterRange:")
+    // TextKit exposes a mutable string proxy. A match-at-a-time search
+    // repeatedly materializes it. Submit the whole visible range once.
+    let hits = Mac.matches(regex, Mac.sel(c"matchesInString:options:range:"), text, 8, from, to - from)
+    for i in 0..std.num.min(1024u64, get(hits, c"count")) {
+        let hit = Mac.one(hits, Mac.sel(c"objectAtIndex:"), i)
+        let range = Mac.range(hit, Mac.sel(c"range"))
+        let .Some(v) = parse_swatch(text_slice(text, range.start, range.length)) else { continue }
+        let c = Mac.rgba(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"), v.r, v.g, v.b, v.a)
+        Mac.attribute(lm, add, ink_key, c, range.start, range.length)
+        Mac.attribute(lm, add, line, style, range.start, range.length)
+        p.swatches = true
+    }
+}
+
+test "CSS color previews validate channels, shorthand, alpha and hue wrapping" {
+    let .Some(red) = parse_swatch("#F008") else { assert false; return }
+    assert red.r == 1.0 && red.g == 0.0 && red.a == 136.0 / 255.0
+    let .Some(green) = parse_swatch("hsl(-240deg 100% 50% / 25%)") else { assert false; return }
+    assert green.r == 0.0 && green.g == 1.0 && green.b == 0.0 && green.a == 0.25
+    let .Some(blue) = parse_swatch("rgba(0, 0, 255, 0.5)") else { assert false; return }
+    assert blue.b == 1.0 && blue.a == 0.5
+    for bad in ["#hello", "#13", "#00000", "rgb(1,2)", "rgb(1 2 3 4)", "hsl(0 10 10)", "rgba(,,,)"] {
+        assert parse_swatch(bad).is_none()
+    }
+}
+
+test "native previews follow the language and preference across recycled panes" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: raw_document("🍎 #abc rgba(0, 255, 0, 0.5)"), loaded: true }
+        s.doc.blocks[0].lang = "CSS"
+        reset_views(mut d, s.doc, 0, 0)
+        assert d.panes[0].swatches
+        let lm = get(d.panes[0].editor, c"layoutManager")
+        let key = ns("NSUnderlineColor")
+        let sel = Mac.sel(c"temporaryAttribute:atCharacterIndex:effectiveRange:")
+        assert Mac.three(lm, sel, key, 3, 0) != 0
+        assert Mac.three(lm, sel, key, 10, 0) != 0
+        menu_action(mut d, mut s, 166)
+        assert Mac.three(lm, sel, key, 3, 0) == 0
+        menu_action(mut d, mut s, 166)
+        assert d.panes[0].swatches
+        s.doc.blocks[0].lang = "Python"
+        reset_views(mut d, s.doc, 0, 0)
+        assert !d.panes[0].swatches
+        assert Mac.three(lm, sel, key, 3, 0) == 0
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "color rules follow scrolling past the first thousand declarations" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let row = ".title { color: #abc; }\n"
+        let doc = Document { blocks: [Block { lang: "CSS", text: std.text.repeat(row, 4000) }] }
+        reset_views(mut d, doc, 0, 0)
+        let lm = get(d.panes[0].editor, c"layoutManager")
+        let sel = Mac.sel(c"temporaryAttribute:atCharacterIndex:effectiveRange:")
+        let key = ns("NSUnderlineColor")
+        assert Mac.three(lm, sel, key, 16, 0) != 0
+        show_rows(mut d, doc, d.panes[0].height - 650.0)
+        assert Mac.three(lm, sel, key, row.len() * 3995 + 16, 0) != 0
+        assert Mac.three(lm, sel, key, 16, 0) == 0
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

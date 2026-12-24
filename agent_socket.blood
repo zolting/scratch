@@ -1,0 +1,178 @@
+namespace scratch
+
+const AG_MAX:u64 = 4194304
+const AG_WAKE:i16 = 335
+
+@c_fn("scratch_agent_ready")
+pub fn scratch_agent_ready(_descriptor:u64,_types:u64,_context:u64) {
+    provide { Mac } {
+        let app = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let event = Mac.wake(Mac.cls(c"NSEvent"),
+            Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+            15,0.0,0.0,0,0.0,0,0,AG_WAKE,0,0)
+        Mac.two(app,Mac.sel(c"postEvent:atStart:"),event,0)
+    }
+}
+
+priv struct AgPeer {
+    fd:i32
+    until:f64
+    incoming:std.bytes.Bytes = std.bytes.Bytes.new()
+    outgoing:str = ""
+    sent:u64 = 0
+    stream:str = ""
+    since:u64 = 0
+}
+priv struct AgServer {
+    fd:i32 = -1
+    watch:u64 = 0
+    path:str = ""
+    clients:Vec<AgPeer> = []
+    progressing:bool = false
+    scratch:std.bytes.Bytes = std.bytes.Bytes.new()
+}
+priv fn ag_now()->f64 needs { Mac } {
+    Mac.float_value(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),Mac.sel(c"systemUptime"))
+}
+priv fn ag_path(base:str)->str needs { Mac } {
+    let env = get(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+    let home = read_string(Mac.one(env,Mac.sel(c"objectForKey:"),ns("HOME")))
+    if !home.starts_with("/") { return "" }
+    "$home/.scratch-${revision_hash_text(base)}.sock"
+}
+priv fn ag_addr(path:str)->std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if path.is_empty() || path.len()>103 || has_nul(path) { return move out }
+    out.push_byte((path.len()+3).to_u8())
+    out.push_byte(1)
+    out.push_str(path)
+    out.push_byte(0)
+    move out
+}
+priv fn ag_remove_socket(path:str) needs { Mac } {
+    let attrs = Mac.pair(get(Mac.cls(c"NSFileManager"),c"defaultManager"),Mac.sel(c"attributesOfItemAtPath:error:"),ns(path),0)
+    if read_string(get(attrs,c"fileType")) != "NSFileTypeSocket" { return }
+    let name = std.bytes.of_str(path)
+    name.push(0)
+    let _ = Mac.ag_unlink(name)
+}
+// Darwin's small default stream buffers turn an image or a long block
+// into many main-loop turns. Apply a bounded hint to both ends. These are
+// throughput hints only. The framing layer still accepts short reads.
+priv fn ag_buffers(fd:i32) needs { Mac } {
+    let size:Vec<u8> = [0,0,8,0]
+    let _=Mac.ag_option(fd,65535,0x1001,size,4)
+    let _=Mac.ag_option(fd,65535,0x1002,size,4)
+}
+priv fn ag_local(fd:i32)->bool needs { Mac } {
+    let uid:Vec<u32> = [0]
+    let gid:Vec<u32> = [0]
+    if Mac.ag_peer(fd,mut uid.items.slice_mut(0,1),mut gid.items.slice_mut(0,1)) != 0 || uid[0] != Mac.ag_uid() { return false }
+    ag_buffers(fd)
+    let one:Vec<u8> = [1,0,0,0]
+    Mac.ag_option(fd,65535,0x1022,one,4) == 0
+}
+priv fn ag_listen(base:str)->AgServer needs { Mac } {
+    let path = ag_path(base)
+    let addr = ag_addr(path)
+    if addr.is_empty() { return AgServer {} }
+    let fd = Mac.ag_socket(1,1,0)
+    if fd < 0 { return AgServer {} }
+    ag_buffers(fd)
+    // The library lock is held. Remove only stale socket nodes in our home.
+    ag_remove_socket(path)
+    let one:Vec<i32> = [1]
+    // Darwin arm64 puts variadic arguments on the stack after x0 through x7.
+    if Mac.ag_nonblock(fd,0x8004667e,0,0,0,0,0,0,one) != 0 ||
+       Mac.ag_bind(fd,addr,addr.len().to_u32()) != 0 || Mac.ag_listen(fd,16) != 0 {
+        let _ = Mac.ag_close(fd)
+        return AgServer {}
+    }
+    let watch = Mac.ag_watch(0,fd,0,Mac.ag_callback(),0)
+    if watch != 0 {
+        let source = Mac.ag_source(0,watch,0)
+        if source != 0 {
+            Mac.ag_attach(Mac.ag_runloop(),source,ns("kCFRunLoopDefaultMode"))
+            Mac.ag_release(source)
+            Mac.ag_enable(watch,1)
+        } else { Mac.ag_invalidate(watch); Mac.ag_release(watch); watch = 0 }
+    }
+    AgServer { fd, path:move path,watch,scratch:std.bytes.Bytes.zeroed(65536) }
+}
+priv fn ag_stop(mut server:AgServer) needs { Mac } {
+    if server.fd < 0 { return }
+    if server.watch != 0 { Mac.ag_invalidate(server.watch); Mac.ag_release(server.watch) }
+    for c in server.clients { let _ = Mac.ag_close(c.fd) }
+    let _ = Mac.ag_close(server.fd)
+    ag_remove_socket(server.path)
+    server = AgServer {}
+}
+priv fn ag_accept(mut server:AgServer,now:f64) needs { Mac } {
+    for _ in 0..8 {
+        let fd = Mac.ag_accept(server.fd,0,0)
+        if fd < 0 { break }
+        if server.clients.len() >= 24 || !ag_local(fd) { let _ = Mac.ag_close(fd); continue }
+        server.clients.push(AgPeer { fd,until:now+8.0 })
+    }
+    if server.watch != 0 { Mac.ag_enable(server.watch,1) }
+}
+
+priv fn ag_dial(base:str,long_wait:bool)->i32 needs { Mac } {
+    let addr = ag_addr(ag_path(base))
+    if addr.is_empty() { return -1 }
+    let fd = Mac.ag_socket(1,1,0)
+    if fd < 0 { return -1 }
+    ag_buffers(fd)
+    let interval = std.bytes.Bytes.new()
+    interval.push_u64_le(if long_wait { 120 } else { 12 })
+    interval.push_u64_le(0)
+    if Mac.ag_option(fd,65535,0x1006,interval,16) != 0 ||
+       Mac.ag_option(fd,65535,0x1005,interval,16) != 0 ||
+       Mac.ag_connect(fd,addr,addr.len().to_u32()) != 0 || !ag_local(fd) {
+        let _ = Mac.ag_close(fd)
+        return -1
+    }
+    fd
+}
+priv fn ag_send_all(fd:i32,payload:str)->bool needs { Mac } {
+    let bytes:[u8] = payload
+    let at = 0u64
+    while at < bytes.len() {
+        let n = Mac.ag_send(fd,bytes[at..bytes.len()],0)
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+priv fn ag_receive(fd:i32)->str needs { Mac } {
+    let data = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    while data.len() <= AG_MAX {
+        let n = Mac.ag_recv(fd,mut scratch.slice_mut(0,65536),0)
+        if n <= 0 { break }
+        data.push_bytes(scratch.view_of()[0..n.to_u64()])
+        if data.view_of()[data.len()-1] == 10 {
+            data.truncate(data.len()-1)
+            return data.to_str() ?? ag_err("Invalid reply encoding")
+        }
+    }
+    ag_err("Connection closed or timed out. Check the buffer before retrying an edit.")
+}
+
+test "agent local socket frames and peer check" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let base = ag_uuid()
+        let server = ag_listen(base)
+        defer ag_stop(mut server)
+        assert server.fd >= 0
+        let fd = ag_dial(base,false)
+        assert fd >= 0
+        defer { let _ = Mac.ag_close(fd) }
+        ag_accept(mut server,ag_now())
+        assert server.clients.len() == 1
+        assert ag_send_all(server.clients[0].fd,"hello\n")
+        assert ag_receive(fd) == "hello"
+    }
+}

@@ -1,0 +1,389 @@
+namespace scratch
+
+priv fn agft_json(reply:str)->std.json.Value { ag_get(std.json.Value.parse(reply) ?? .Null,"result") }
+priv fn agft_doc()->Document {
+    Document {uid:.Some("d_test"),blocks:[
+        Block {uid:.Some("b_a"),lang:"Folio",text:"é\r\n::let owner \"Who? = \\\"x\\\"\" = ?\r\n::let price = 12"},
+        Block {uid:.Some("b_b"),alias:.Some("data"),lang:"Text",text:"- [ ] one"}
+    ]}
+}
+
+test "folio actions become exact patches and stale origins do not" {
+    provide { Mac } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let doc=agft_doc()
+        let act=FolioAction {row:3,kind:"replace",block:0,line:3,before:"::let price = 12",after:"::let price = 14"}
+        let raw=ag_folio_step(doc,act)
+        let step=std.json.Value.parse(raw)?
+        let next=doc.clone()
+        assert ag_step(mut next,"block.patch",step).ok
+        assert next.blocks[0].text.ends_with("\r\n::let price = 14")
+        assert next.blocks[0].text.starts_with("é\r\n::let owner")
+        // The same precondition now refuses to run twice.
+        assert !ag_step(mut next,"block.patch",step).ok
+        assert ag_folio_step(next,act)=="null"
+        // The unanswered value is found past punctuation in the prompt.
+        let line="::let owner \"Who? = \\\"x\\\"\" = ?"
+        let slot=ag_folio_slot(line) ?? 0
+        assert slot==line.len()-1
+        let ask=ag_folio_step(doc,FolioAction {row:2,kind:"input",block:0,line:2,before:line.clone()})
+        assert ask.contains("\"expected\":\"?\",\"text\":null")
+        assert ag_folio_step(doc,FolioAction {row:1,kind:"jump",block:1,line:1})=="null"
+        assert ag_folio_step(doc,FolioAction {row:1,kind:"replace",block:9,line:1})=="null"
+        assert ag_folio_step(doc,FolioAction {row:1,kind:"replace",block:0,line:9})=="null"
+    }
+}
+
+test "folio pages report rows, checks and hidden answers within budgets" {
+    let doc=agft_doc()
+    let page=FolioPage {text:"one\ntwo\nthree",diagnostics:["missing @x"],actions:[
+        FolioAction {row:1,kind:"jump",label:"one",block:1,line:1},
+        FolioAction {row:2,kind:"reveal",label:"Reveal",block:0,line:1,detail:"SECRET"},
+        FolioAction {row:3,kind:"check",block:0,line:3,after:"failed",detail:"price == 14"}
+    ]}
+    let first=std.json.Value.parse(ag_folio_page(doc,page,0,1))?
+    assert ag_str(first,"text")=="one" && ag_num(first,"next",0)==1 && ag_num(first,"rows",0)==3
+    let checks=ag_get(first,"checks")
+    assert ag_num(checks,"failed",9)==1 && ag_num(checks,"passed",9)==0
+    assert std.json.Value.encode(ag_get(first,"actions")).contains("\"alias\":\"data\"")
+    let rest=ag_folio_page(doc,page,1,10)
+    assert rest.contains("\"hidden\":true") && !rest.contains("SECRET") && rest.contains("two\\nthree")
+    let long=FolioPage {text:std.text.repeat("é",AG_FOLIO_BYTES)}
+    let cut=std.json.Value.parse(ag_folio_page(doc,long,0,5))?
+    assert ag_str(cut,"text").len()<=AG_FOLIO_BYTES && ag_get(cut,"clipped") is .Bool {value:true}
+    let other=FolioPage {text:"one\n2\nthree"}
+    let delta=std.json.Value.parse(ag_folio_deltas(page,other))?
+    assert ag_num(delta,"added",0)==1 && ag_num(delta,"removed",0)==1
+    assert std.json.Value.encode(ag_get(delta,"diagnostics")).contains("\"resolved\":[\"missing @x\"]")
+}
+
+test "folio trials respect grants and leave the document for proposals to change" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s=Session {path:"pad.json",loaded:true,doc:Document {blocks:[
+            Block {lang:"Folio",text:"Sold {{n}}.\n\n::let n = 12"},Block {lang:"Text",text:"plain"}
+        ]}}
+        d.base=s.path.clone()
+        ag_ensure(mut s.doc)
+        reset_views(mut d,s.doc,0,0)
+        agct_join(mut d,s,"Reader","propose")
+        let id=agct_uid(s,0)
+        let plain=agct_uid(s,1)
+        let rev=ag_revision(s.doc)
+        let start=s.doc.blocks[0].text.find("12")?
+        let patch="{\"method\":\"block.patch\",\"id\":\"$id\",\"start\":$start,\"length\":2,\"expected\":\"12\",\"text\":\"14\"}"
+        let read=agct_call(mut d,mut s,"Reader","folio.read","{\"id\":\"$id\"}")
+        assert ag_good(read) && ag_str(agft_json(read),"revision")==rev
+        assert !ag_good(agct_call(mut d,mut s,"Reader","folio.read","{\"id\":\"$plain\"}"))
+        assert !ag_good(agct_call(mut d,mut s,"Reader","folio.read","{\"id\":\"$id\",\"target\":\"Private\"}"))
+        assert !ag_good(agct_call(mut d,mut s,"Stranger","folio.read","{\"id\":\"$id\"}"))
+        let run="{\"id\":\"$id\",\"revision\":\"$rev\",\"steps\":[$patch]}"
+        let tried=agct_call(mut d,mut s,"Reader","folio.try",run)
+        assert ag_good(tried) && tried.contains("\"saved\":false") && tried.contains("\"change\":\"edited\"")
+        assert ag_str(ag_get(agft_json(tried),"page"),"text").is_empty()
+        let full=agct_call(mut d,mut s,"Reader","folio.try",run.replace("{\"id\":","{\"detail\":\"full\",\"id\":"))
+        assert ag_good(full)
+        let shown=ag_str(ag_get(agft_json(full),"page"),"text")
+        assert !shown.is_empty() && shown!=ag_str(ag_get(agft_json(read),"page"),"text")
+        for bad in [
+            "{\"id\":\"$id\",\"steps\":[$patch]}",
+            "{\"id\":\"$id\",\"revision\":\"old\",\"steps\":[$patch]}",
+            "{\"id\":\"$id\",\"revision\":\"$rev\",\"steps\":[$patch,$patch]}",
+            "{\"id\":\"$id\",\"revision\":\"$rev\",\"steps\":[{\"method\":\"block.delete\",\"id\":\"$id\"}]}",
+            "{\"id\":\"$id\",\"revision\":\"$rev\",\"steps\":[{\"method\":\"buffer.rm\",\"id\":\"$id\"}]}"
+        ] { assert !ag_good(agct_call(mut d,mut s,"Reader","folio.try",bad)) }
+        assert ag_revision(s.doc)==rev && s.history.undo.is_empty() && d.agents.pending.is_empty()
+        // A propose grant still cannot write, but the tried steps can be sent.
+        assert !ag_good(agct_call(mut d,mut s,"Reader","transaction","{\"revision\":\"$rev\",\"steps\":[$patch]}"))
+        assert ag_good(agct_call(mut d,mut s,"Reader","proposal.new","{\"title\":\"Price\",\"revision\":\"$rev\",\"steps\":[$patch]}"))
+        assert d.agents.pending.len()==1 && ag_revision(s.doc)==rev
+        d.agents.grants[0].scope="library"
+        let shown=agct_call(mut d,mut s,"Reader","editor.preview","{\"id\":\"$id\",\"on\":\"true\"}")
+        assert ag_good(shown) && shown.contains("\"preview\":true") && (s.doc.blocks[0].preview ?? false)
+        assert ag_good(agct_call(mut d,mut s,"Reader","editor.preview","{\"id\":\"$id\",\"on\":\"false\"}"))
+    }
+}
+
+test "folio brief lists choices once, inputs first, and continues long pages" {
+    let price="::let price = 12"
+    let page=FolioPage {actions:[
+        FolioAction {row:1,kind:"replace",label:"14",block:0,line:3,before:price.clone(),after:"::let price = 14"},
+        FolioAction {row:9,kind:"replace",label:"14",block:0,line:3,before:price.clone(),after:"::let price = 14"},
+        FolioAction {row:1,kind:"trace",block:0,line:3},
+        FolioAction {row:2,kind:"input",block:0,line:2,before:"b"}
+    ]}
+    let open=ag_folio_open(page)
+    assert open.len()==2 && open[0].kind=="input" && open[1].label=="14"
+    let many=Document {uid:.Some("d_many"),blocks:[]}
+    for i in 0..45 {
+        many.blocks.push(Block {uid:.Some("b_$i"),lang:"Folio",text:"# Page $i\n\nBODY"})
+        many.blocks.push(Block {uid:.Some("t_$i"),lang:"Text",text:"other"})
+    }
+    let none=std.json.Value.parse("{}")?
+    let raw=ag_folio_brief(many,"Pad",none)
+    let first=agft_json(raw)
+    assert !raw.contains("BODY") && raw.contains("Page 19") && !raw.contains("Page 20") && !raw.contains("t_0")
+    assert ag_num(first,"total",0)==45 && ag_num(first,"next",0)==20
+    assert ag_str(first,"revision")==ag_revision(many)
+    let last=agft_json(ag_folio_brief(many,"Pad",std.json.Value.parse("{\"offset\":40}")?))
+    assert ag_get(last,"next") is .Null
+    assert !ag_good(ag_folio_brief(many,"Pad",std.json.Value.parse("{\"offset\":46}")?))
+    assert ag_good(ag_folio_brief(many,"Pad",std.json.Value.parse("{\"id\":\"b_3\"}")?))
+    assert !ag_good(ag_folio_brief(many,"Pad",std.json.Value.parse("{\"id\":\"t_3\"}")?))
+}
+
+test "folio tasks go from brief to trial to proposal and page through long lists" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let text="# Plan\n\n::let owner \"Who has the key?\" = ?\n\n"
+        for i in 0..40 { text.push("- [ ] item $i\n") }
+        let s=Session {path:"pad.json",loaded:true,doc:Document {blocks:[Block {lang:"Folio",text:move text}]}}
+        d.base=s.path.clone()
+        ag_ensure(mut s.doc)
+        reset_views(mut d,s.doc,0,0)
+        agct_join(mut d,s,"Reader","propose")
+        let id=agct_uid(s,0)
+        let brief=agft_json(agct_call(mut d,mut s,"Reader","folio.brief","{}"))
+        let rev=ag_str(brief,"revision")
+        let .List {items:pages}=ag_get(brief,"pages") else { assert false; return }
+        assert pages.len()==1 && ag_str(pages[0],"id")==id && ag_str(pages[0],"title")=="Plan"
+        assert ag_num(pages[0],"unanswered",0)==1 && ag_num(pages[0],"open",0)==41 && ag_num(pages[0],"next_action",0)==24
+        let .List {items:actions}=ag_get(pages[0],"actions") else { assert false; return }
+        assert actions.len()==24 && ag_str(actions[0],"kind")=="input"
+        let step=std.json.Value.encode(ag_get(actions[1],"step"))
+        let tried=agct_call(mut d,mut s,"Reader","folio.try","{\"id\":\"$id\",\"revision\":\"$rev\",\"steps\":[$step]}")
+        assert ag_good(tried) && ag_num(ag_get(agft_json(tried),"deltas"),"added",0)>0
+        assert ag_good(agct_call(mut d,mut s,"Reader","proposal.new","{\"title\":\"Check item\",\"revision\":\"$rev\",\"steps\":[$step]}"))
+        assert ag_revision(s.doc)==rev && d.agents.pending.len()==1
+        let rest=agft_json(agct_call(mut d,mut s,"Reader","folio.brief","{\"id\":\"$id\",\"offset\":24}"))
+        let .List {items:more}=ag_get(rest,"pages") else { assert false; return }
+        assert ag_get(more[0],"next_action") is .Null
+        assert !ag_good(agct_call(mut d,mut s,"Reader","folio.brief","{\"target\":\"Private\"}"))
+    }
+}
+
+test "folio methods are discoverable from the CLI and MCP" {
+    provide { Mac,std.sys.Env.Test,std.sys.MemFs,std.sys.Stdio.Capture } {
+        let methods=ag_methods()
+        assert agc_test_name(agc_resolve(methods,["folio"]))=="folio.brief"
+        assert agc_test_name(agc_resolve(methods,["folio","brief"]))=="folio.brief"
+        assert agc_test_name(agc_resolve(methods,["folio","read","b_1"]))=="folio.read"
+        assert agc_test_name(agc_resolve(methods,["folio","try","b_1"]))=="folio.try"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert agc_api_list(agc_scan(["api","list","folio"]),"folio",true)==0
+        let listed=std.sys.Stdio.Capture.stdout_text()?
+        let tools=ag_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        for name in ["folio.brief","folio.read","folio.try"] {
+            assert listed.contains("\"$name\"") && tools.contains("\"$name\"")
+            assert ag_mcp_method_exists(name)
+            let .Some(m)=ag_lookup(methods,name) else { assert false; return }
+            assert m.access=="read"
+        }
+        let .Some(brief)=ag_lookup(methods,"folio.brief") else { assert false; return }
+        assert !brief.args.contains("!")
+    }
+}
+
+test "folio checks come from claims and not from lookalike prose" {
+    let source="::let n = 12\n\n::claim Priced.\n  = n == 12\n  = n == 14\n  = nope == 1\n\n- **✓ Passed** · {{n}}"
+    let doc=Document {uid:.Some("d_check"),blocks:[Block {uid:.Some("b_check"),lang:"Folio",text:move source}]}
+    let read=agft_json(ag_folio_read(doc,"Pad",std.json.Value.parse("{\"id\":\"b_check\"}")?))
+    let checks=ag_get(ag_get(read,"page"),"checks")
+    assert ag_num(checks,"passed",9)==1 && ag_num(checks,"failed",9)==1 && ag_num(checks,"unavailable",9)==1
+    let brief=ag_folio_brief(doc,"Pad",std.json.Value.parse("{}")?)
+    assert brief.contains("n == 14") && !brief.contains("n == 12")
+}
+
+priv fn agft_args(raw:str)->std.json.Value { std.json.Value.parse(raw) ?? .Null }
+priv fn agft_shop()->Document {
+    Document {uid:.Some("d_shop"),blocks:[
+        Block {uid:.Some("b_shop"),lang:"Folio",text:"# Shop\r\n\r\n::let price = 12\r\n::let copies = 80 from 20..200\r\n::pick paper \"Paper\" = [\"plain\"] | \"laid\"\r\n::let owner \"Owner?\" = ?\r\n::let sales = price * copies\r\n::let profit = sales - 700\r\n::let spare = 3\r\n\r\nMakes {{profit}}.\r\n\r\n::claim It pays.\r\n  = profit > 300\r\n"},
+        Block {uid:.Some("b_text"),lang:"Text",text:"plain"}
+    ]}
+}
+
+test "folio inspect and explain report dependencies in both directions" {
+    let doc=agft_shop()
+    let raw=ag_folio_query(doc,"Pad","folio.inspect",agft_args("{\"id\":\"b_shop\"}"))
+    let page=agft_json(raw)
+    assert ag_num(page,"total",0)==7 && ag_get(page,"next") is .Null
+    let .List {items:values}=ag_get(page,"values") else { assert false; return }
+    assert ag_str(values[0],"name")=="price" && ag_num(values[0],"value",0)==12 && ag_str(values[0],"control")=="constant"
+    assert std.json.Value.encode(ag_get(values[0],"feeds"))=="[\"sales\"]"
+    assert ag_num(values[1],"min",0)==20 && ag_num(values[1],"max",0)==200
+    assert std.json.Value.encode(ag_get(values[2],"choices"))=="[\"plain\",\"laid\"]"
+    assert ag_str(values[3],"control")=="unanswered" && ag_get(values[3],"value") is .Null
+    assert ag_str(values[4],"formula")=="price * copies" && ag_get(values[4],"settable") is .Bool {value:false}
+    let some=agft_json(ag_folio_query(doc,"Pad","folio.inspect",agft_args("{\"id\":\"b_shop\",\"limit\":2}")))
+    assert ag_num(some,"next",0)==2
+    let up=agft_json(ag_folio_query(doc,"Pad","folio.explain",agft_args("{\"id\":\"b_shop\",\"name\":\"profit\"}")))
+    assert std.json.Value.encode(ag_get(up,"inputs"))=="[\"price\",\"copies\"]"
+    let down=ag_get(agft_json(ag_folio_query(doc,"Pad","folio.explain",agft_args("{\"id\":\"b_shop\",\"name\":\"price\"}"))),"affects")
+    assert std.json.Value.encode(ag_get(down,"values"))=="[\"sales\",\"profit\"]"
+    assert std.json.Value.encode(ag_get(down,"lines"))=="[11]"
+    assert std.json.Value.encode(ag_get(down,"checks")).contains("\"line\":14,\"expr\":\"profit > 300\",\"status\":\"failed\"")
+    let expr=agft_json(ag_folio_query(doc,"Pad","folio.explain",agft_args("{\"id\":\"b_shop\",\"expr\":\"profit > 200\"}")))
+    assert ag_get(expr,"value") is .Bool {value:true}
+    for bad in ["{\"id\":\"b_shop\"}","{\"id\":\"b_shop\",\"name\":\"price\",\"expr\":\"1\"}","{\"id\":\"b_shop\",\"name\":\"nope\"}","{\"id\":\"b_text\",\"name\":\"price\"}"] {
+        assert !ag_good(ag_folio_query(doc,"Pad","folio.explain",agft_args(bad)))
+    }
+    // A source table is reported even when it is several values away.
+    let linked=Document {uid:.Some("d_l"),blocks:[Block {uid:.Some("b_l"),lang:"Folio",text:"::let total = sum(@costs.amount)\n::let half = total / 2"}]}
+    assert ag_folio_query(linked,"Pad","folio.explain",agft_args("{\"id\":\"b_l\",\"name\":\"half\"}")).contains("\"all_sources\":[\"@costs\"]")
+}
+
+test "folio simulate returns only what changes and steps that reproduce it" {
+    provide { Mac } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let doc=agft_shop()
+        let raw=ag_folio_query(doc,"Pad","folio.simulate",agft_args("{\"id\":\"b_shop\",\"set\":{\"price\":14,\"paper\":\"laid\",\"owner\":\"Ada \\\"A\\\"\"}}"))
+        assert ag_good(raw) && raw.contains("\"saved\":false") && !raw.contains("spare") && !raw.contains("deltas")
+        assert raw.contains("{\"name\":\"profit\",\"before\":260,\"after\":420}")
+        assert raw.contains("\"before\":\"failed\",\"after\":\"passed\"")
+        let steps=std.json.Value.encode(ag_get(agft_json(raw),"steps"))
+        let next=doc.clone()
+        assert ag_stage(mut next,"proposal.new",agft_args("{\"steps\":$steps}")).ok
+        assert next.blocks[0].text==doc.blocks[0].text.replace("price = 12","price = 14").replace("[\"plain\"] | \"laid\"","\"plain\" | [\"laid\"]").replace("= ?","= \"Ada \\\"A\\\"\"")
+        // Setting what is already there changes nothing.
+        let same=ag_folio_query(doc,"Pad","folio.simulate",agft_args("{\"id\":\"b_shop\",\"set\":{\"price\":12}}"))
+        assert same.contains("\"changes\":[]") && same.contains("\"steps\":[]")
+        for bad in ["{\"profit\":1}","{\"copies\":500}","{\"copies\":20.5}","{\"paper\":\"foil\"}","{\"price\":\"cheap\"}","{\"price\":[1]}","{\"nope\":1}","{}"] {
+            assert !ag_good(ag_folio_query(doc,"Pad","folio.simulate",agft_args("{\"id\":\"b_shop\",\"set\":$bad}")))
+        }
+        assert ag_folio_query(doc,"Pad","folio.simulate",agft_args("{\"id\":\"b_shop\",\"set\":{\"profit\":1}}")).contains("calculated from sales")
+        assert ag_folio_query(doc,"Pad","folio.simulate",agft_args("{\"id\":\"b_shop\",\"detail\":\"full\",\"set\":{\"price\":14}}")).contains("\"deltas\"")
+    }
+}
+
+test "folio compare ranks cases by goal and reads plan actions" {
+    let doc=agft_shop()
+    let raw=ag_folio_query(doc,"Pad","folio.compare",agft_args("{\"id\":\"b_shop\",\"goal\":\"min profit\",\"names\":\"profit\",\"cases\":[{\"label\":\"Low\",\"set\":{\"price\":9}},{\"label\":\"Mid\",\"set\":{\"price\":14}},{\"set\":{\"price\":20}},{\"set\":{\"copies\":1}}]}"))
+    let got=agft_json(raw)
+    let .List {items:cases}=ag_get(got,"cases") else { assert false; return }
+    // Low has the smallest profit but fails the page's check.
+    assert cases.len()==4 && ag_num(got,"best",9)==1 && ag_num(ag_get(got,"current"),"goal",0)==260
+    assert ag_str(cases[2],"label")=="Case 3" && ag_num(cases[2],"goal",0)==900 && !raw.contains("\"name\":\"sales\"")
+    assert ag_str(cases[3],"error").contains("20 to 200")
+    for bad in ["\"goal\":\"profit\"","\"goal\":\"max nope\"","\"cases\":[]","\"names\":\"nope\"","\"offset\":9"] {
+        assert !ag_good(ag_folio_query(doc,"Pad","folio.compare",agft_args("{\"id\":\"b_shop\",$bad}")))
+    }
+    // Plans become the same guarded steps, lower lines first.
+    let edits:Vec<FolioAction> = [
+        FolioAction {row:1,kind:"replace",block:0,line:3,before:"::let price = 12",after:"::let price = 114"},
+        FolioAction {row:1,kind:"replace",block:0,line:4,before:"::let copies = 80 from 20..200",after:"::let copies = 90 from 20..200"}
+    ]
+    let plan=FolioAction {row:2,kind:"plan",label:"Big",block:0,line:3,detail:std.json.encode(edits)}
+    let steps=ag_folio_plan_steps(doc,plan)
+    assert (steps.find("copies") ?? 0)<(steps.find("price") ?? 0)
+    let shown=ag_folio_action(doc,plan)
+    assert shown.contains("\"steps\":[{") && ag_str(agft_args(shown),"detail").is_empty() && ag_get(agft_args(shown),"step") is .Null
+    assert ag_folio_plans(FolioPage {actions:[plan.clone(),plan.clone()]}).len()==1
+    let stale=doc.clone()
+    stale.blocks[0].text=stale.blocks[0].text.replace("price = 12","price = 13")
+    assert ag_folio_plan_steps(stale,plan)=="[]"
+}
+
+test "folio validate finds hidden errors, missing answers and draft problems" {
+    let doc=agft_shop()
+    let raw=ag_folio_query(doc,"Pad","folio.validate",agft_args("{}"))
+    assert ag_get(agft_json(raw),"valid") is .Bool {value:false} && ag_num(agft_json(raw),"total",0)==1
+    assert raw.contains("\"kind\":\"unanswered\"") && raw.contains("\"status\":\"failed\"")
+    // Nothing on the page draws this value, so rendering alone stays quiet.
+    let quiet=ag_folio_query(doc,"Pad","folio.validate",agft_args("{\"text\":\"::let a = nope + 1\\n\\nText\"}"))
+    assert quiet.contains("\"kind\":\"value\",\"name\":\"a\",\"line\":1") && quiet.contains("\"id\":null")
+    let good=ag_folio_query(doc,"Pad","folio.validate",agft_args("{\"id\":\"b_shop\",\"text\":\"::let a = 1\\n\\n{{a}}\"}"))
+    assert ag_get(agft_json(good),"valid") is .Bool {value:true} && good.contains("\"draft\":true")
+    assert !ag_good(ag_folio_query(doc,"Pad","folio.validate",agft_args("{\"id\":\"b_text\"}")))
+}
+
+test "folio set follows grants and revisions and works inside proposals" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s=Session {path:"pad.json",loaded:true,doc:agft_shop()}
+        d.base=s.path.clone()
+        ag_ensure(mut s.doc)
+        reset_views(mut d,s.doc,0,0)
+        agct_join(mut d,s,"Reader","propose")
+        agct_join(mut d,s,"Writer","edit")
+        let id=agct_uid(s,0)
+        let rev=ag_revision(s.doc)
+        let set="{\"id\":\"$id\",\"name\":\"price\",\"value\":14,\"revision\":\"$rev\"}"
+        for method in ["folio.inspect","folio.validate","folio.compare"] { assert ag_good(agct_call(mut d,mut s,"Reader",method,"{\"id\":\"$id\"}")) }
+        assert ag_good(agct_call(mut d,mut s,"Reader","folio.simulate","{\"id\":\"$id\",\"set\":{\"price\":14}}"))
+        assert !ag_good(agct_call(mut d,mut s,"Reader","folio.simulate","{\"id\":\"$id\",\"revision\":\"old\",\"set\":{\"price\":14}}"))
+        assert !ag_good(agct_call(mut d,mut s,"Stranger","folio.inspect","{\"id\":\"$id\"}"))
+        // A propose grant cannot write directly, but can suggest by name.
+        assert !ag_good(agct_call(mut d,mut s,"Reader","folio.set",set))
+        let step="{\"method\":\"folio.set\",\"id\":\"$id\",\"name\":\"price\",\"value\":14}"
+        assert ag_good(agct_call(mut d,mut s,"Reader","folio.try","{\"id\":\"$id\",\"revision\":\"$rev\",\"steps\":[$step]}"))
+        assert ag_good(agct_call(mut d,mut s,"Reader","proposal.new","{\"title\":\"Price\",\"revision\":\"$rev\",\"steps\":[$step]}"))
+        assert ag_revision(s.doc)==rev && d.agents.pending.len()==1 && s.history.undo.is_empty()
+        for bad in ["\"value\":14","\"value\":14,\"revision\":\"old\"","\"value\":[1],\"revision\":\"$rev\"","\"value\":\"x\",\"revision\":\"$rev\""] {
+            assert !ag_good(agct_call(mut d,mut s,"Writer","folio.set","{\"id\":\"$id\",\"name\":\"price\",$bad}"))
+        }
+        assert ag_revision(s.doc)==rev
+        let done=agct_call(mut d,mut s,"Writer","folio.set",set)
+        assert ag_good(done) && done.contains("{\"name\":\"profit\",\"before\":260,\"after\":420}")
+        assert s.doc.blocks[0].text.contains("::let price = 14\r\n") && s.history.undo.len()==1
+        assert !ag_good(agct_call(mut d,mut s,"Writer","folio.set",set))
+    }
+}
+
+test "named folio methods have typed schemas and CLI arguments" {
+    let methods=ag_methods()
+    for m in ag_folio_semantic_methods() {
+        assert ag_lookup(methods,m.name).is_some()
+        assert (m.access=="read")==ag_folio_semantic(m.name)
+    }
+    let .Some(set)=ag_lookup(methods,"folio.set") else { assert false; return }
+    assert set.args.ends_with("revision!") && set.access=="write"
+    let schema=std.json.Value.encode(ag_mcp_tool_value(set))
+    assert schema.contains("\"value\":{\"type\":[\"string\",\"number\",\"boolean\"]}")
+    assert agc_test_name(agc_resolve(methods,["folio","set","b_1","price","14"]))=="folio.set"
+    assert agc_test_name(agc_resolve(methods,["folio","inspect","b_1"]))=="folio.inspect"
+    let .Some(simulate)=ag_lookup(methods,"folio.simulate") else { assert false; return }
+    let built=agc_value_for("set","{\"price\":14}",false)
+    assert built is .Ok { .. } && agc_value_for("set","{",false) is .Err { .. }
+    assert std.json.Value.encode(ag_mcp_tool_value(simulate)).contains("\"set\":{\"type\":\"object\"")
+    assert !ag_check_args(simulate,agft_args("{\"id\":\"b\",\"set\":\"price\"}"),false).is_empty()
+}
+
+test "folio compare uses scenario and solve results from the page" {
+    provide { Mac } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let source="::let price = 12\n::let copies = 80 from 20..200\n::let profit = price * copies - 700\n\n::scenario dear \"Dearer\"\nprice = 15\n::end\n\n::solve best \"Best run\"\nvary copies from 20..100 step 20\nmaximize profit\n::end\n\n::claim It pays.\n  = profit > 100\n"
+        let doc=Document {uid:.Some("d_plan"),blocks:[Block {uid:.Some("b_plan"),lang:"Folio",text:move source}]}
+        let raw=ag_folio_query(doc,"Pad","folio.compare",agft_args("{\"id\":\"b_plan\",\"goal\":\"max profit\"}"))
+        let got=agft_json(raw)
+        let .List {items:cases}=ag_get(got,"cases") else { assert false; return }
+        assert cases.len()==2 && ag_num(got,"best",9)==0
+        assert ag_str(cases[0],"source")=="scenario" && ag_num(cases[0],"goal",0)==500
+        assert ag_str(cases[1],"source")=="solve" && ag_num(cases[1],"goal",0)==500
+        for item in [cases[0].clone(),cases[1].clone()] {
+            let next=doc.clone()
+            assert ag_stage(mut next,"proposal.new",agft_args("{\"steps\":${std.json.Value.encode(ag_get(item,"steps"))}}")).ok
+            assert next.blocks[0].text!=doc.blocks[0].text
+        }
+        // Blank plan sections keep every line where it was.
+        let calm=ag_folio_calm(doc,0)
+        assert !calm.blocks[0].text.contains("::solve") && std.text.lines(calm.blocks[0].text).len()==std.text.lines(doc.blocks[0].text).len()
+        let brief=ag_folio_brief(doc,"Pad",agft_args("{}"))
+        assert brief.contains("\"plans\":2")
+        assert ag_folio_read(doc,"Pad",agft_args("{\"id\":\"b_plan\"}")).contains("\"kind\":\"plan\"")
+    }
+}

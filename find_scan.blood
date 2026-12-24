@@ -1,0 +1,422 @@
+namespace scratch
+
+// Counting, ordinals and navigation for the find bar. The scan keeps one
+// tally per block, keyed by the compiled pattern and History.generation, so
+// events that change neither never read the document again.
+
+const FIND_SLICE: u64 = 524288
+const FIND_BLOCK_COST: u64 = 256
+/// Stepping over one match costs about as much as counting 16 bytes.
+const FIND_STEP_COST: u64 = 16
+/// Longer queries search backwards from the start. They have few matches, and
+/// a window cut inside a long run of one letter would compare it repeatedly.
+const FIND_WINDOW_QUERY: u64 = 256
+
+@derive(Copy)
+priv struct FindTally {
+    known: bool = false
+    /// Matches with text in them, which can be selected and stepped through.
+    hits: u64 = 0
+    /// Every match Replace All will expand, including empty ones such as ^.
+    edits: u64 = 0
+}
+
+@derive(Copy)
+priv struct FindHit {
+    block: u64
+    start: u64
+    length: u64
+    /// One-based position within its block.
+    ordinal: u64
+}
+
+/// Foundation treats composed and decomposed letters as equal in a plain
+/// search. Spell out both forms so counting, stepping and replacing agree.
+priv fn literal_pattern(find: str) -> str needs { Mac } {
+    let exact = regex_escape(find)
+    let ascii = true
+    for i in 0..find.len() { if find.byte(i) >= 128 { ascii = false; break } }
+    if ascii { return exact }
+    let forms: Vec<str> = [exact.clone()]
+    let source = ns(find)
+    for text in [read_string(get(source, c"precomposedStringWithCanonicalMapping")), read_string(get(source, c"decomposedStringWithCanonicalMapping"))] {
+        let form = regex_escape(text)
+        if !forms.contains(form) { forms.push(move form) }
+    }
+    if forms.len() == 1 { return exact }
+    "(?:${std.text.join(forms, "|")})"
+}
+
+/// The one place a query becomes an expression. Returns 0 when it is invalid.
+priv fn compile_find(find: str, regex: bool, whole_word: bool, case_sensitive: bool) -> u64 needs { Mac } {
+    let base = if regex { find.clone() } else { literal_pattern(find) }
+    Mac.three(Mac.cls(c"NSRegularExpression"), Mac.sel(c"regularExpressionWithPattern:options:error:"),
+        ns(replace_pattern(base, true, whole_word)), if case_sensitive { 0 } else { 1 }, 0)
+}
+
+/// Conservative: only patterns that plainly cannot match nothing are exempt
+/// from separating empty matches from the ones a person can select.
+priv fn may_match_empty(pattern: str) -> bool {
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c == '*' || c == '?' || c == '{' || c == '^' || c == '$' || c == '|' || c == '(' { return true }
+        if c == '\\' && i + 1 < pattern.len() {
+            let next = pattern.byte(i + 1)
+            if next == 'b' || next == 'B' || next == 'A' || next == 'z' || next == 'Z' || next == 'G' || next == 'Q' { return true }
+        }
+    }
+    false
+}
+
+/// Matches of these queries never overlap each other, so the previous match
+/// can be found in a window before the cursor instead of from the beginning.
+priv fn find_windowed(query: str, options: FindOptions) -> bool {
+    if options.regex || query.is_empty() { return false }
+    if options.words && simple_word(query) { return true }
+    let n = query.len()
+    if n > FIND_WINDOW_QUERY { return false }
+    for i in 0..n { if query.byte(i) >= 128 { return false } }
+    let text = if options.match_case { query.clone() } else { std.text.ascii_lower_str(query) }
+    // A prefix that is also a suffix would let two matches overlap.
+    for border in 1..n { if text[0..border] == text[n - border..n] { return false } }
+    true
+}
+
+priv fn count_matches(pattern: u64, text: u64, to: u64) -> u64 needs { Mac } {
+    Mac.matches(pattern, Mac.sel(c"numberOfMatchesInString:options:range:"), text, 24, 0, to)
+}
+
+/// Matches with text in them, counted by the same steps Next takes. Holds one
+/// position and one total, however many matches there are.
+@derive(Copy)
+priv struct FindWalk {
+    block: u64 = 0
+    /// Retained copy of the block, or 0 when idle.
+    text: u64 = 0
+    size: u64 = 0
+    edits: u64 = 0
+    at: u64 = 0
+    hits: u64 = 0
+}
+
+/// Take up to `steps` more steps and return how many were used. The walk is
+/// finished once `at` reaches the end.
+priv fn walk_matches(pattern: u64, mut w: FindWalk, steps: u64) -> u64 needs { Mac } {
+    let first = Mac.sel(c"firstMatchInString:options:range:")
+    let range = Mac.sel(c"range")
+    let used: u64 = 0
+    while w.at < w.size && used < steps {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        for _ in 0..MATCH_BATCH {
+            if w.at >= w.size { break }
+            let found = Mac.matches(pattern, first, w.text, 24, w.at, w.size - w.at)
+            used += 1
+            if found == 0 { w.at = w.size; break }
+            let hit = Mac.range(found, range)
+            if hit.length > 0 { w.hits += 1; w.at = hit.start + hit.length }
+            else { w.at = after_empty(w.text, hit.start, w.size) }
+        }
+    }
+    used
+}
+
+/// Matches a person can step through before `to`.
+priv fn count_hits(pattern: u64, text: u64, to: u64, empties: bool) -> u64 needs { Mac } {
+    if !empties { return count_matches(pattern, text, to) }
+    let w = FindWalk { text, size: to }
+    let _ = walk_matches(pattern, mut w, std.u64.MAX)
+    w.hits
+}
+
+priv fn find_drop_walk(mut f: FindBar) needs { Mac } {
+    if f.walk.text != 0 { call(f.walk.text, c"release") }
+    f.walk = FindWalk {}
+}
+
+/// Count one block, or as much of it as the budget allows. False means the
+/// next pass continues where this one stopped.
+priv fn find_tally(mut f: FindBar, i: u64, block: Block, mut spent: u64, budget: u64) -> bool needs { Mac } {
+    if f.walk.text == 0 || f.walk.block != i {
+        find_drop_walk(mut f)
+        spent += FIND_BLOCK_COST + block.text.len()
+        if block.lang == "Image" || !might_contain(block.text, f.probe) { find_set_tally(mut f, i, FindTally { known: true }); return true }
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let text = ns(block.text)
+        let size = get(text, c"length")
+        // Foundation's own total is what Replace All will report.
+        let edits = count_matches(f.pattern, text, size)
+        if !f.empties || edits == 0 { find_set_tally(mut f, i, FindTally { known: true, hits: edits, edits }); return true }
+        call(text, c"retain")
+        f.walk = FindWalk { block: i, text, size, edits }
+    }
+    let room = if budget > spent { (budget - spent) / FIND_STEP_COST } else { 0 }
+    let w = f.walk
+    let used = walk_matches(f.pattern, mut w, std.num.max(room, MATCH_BATCH))
+    f.walk = w
+    spent += used * FIND_STEP_COST
+    if w.at < w.size { return false }
+    find_set_tally(mut f, i, FindTally { known: true, hits: w.hits, edits: w.edits })
+    find_drop_walk(mut f)
+    true
+}
+
+priv fn find_set_tally(mut f: FindBar, i: u64, next: FindTally) {
+    let old = f.tallies[i]
+    if old.known {
+        f.known -= 1
+        f.hits -= old.hits
+        f.edits -= old.edits
+        if old.edits > 0 { f.spread -= 1 }
+    }
+    if next.known {
+        f.known += 1
+        f.hits += next.hits
+        f.edits += next.edits
+        if next.edits > 0 { f.spread += 1 }
+    }
+    f.tallies[i] = next
+}
+
+priv fn find_forget(mut f: FindBar, blocks: u64) needs { Mac } {
+    find_drop_walk(mut f)
+    f.tallies = Vec.filled(blocks, FindTally {})
+    f.known = 0
+    f.hits = 0
+    f.edits = 0
+    f.spread = 0
+}
+
+priv fn find_rescan(mut f: FindBar) {
+    f.scanning = true
+    f.cursor = 0
+    f.dirty = true
+}
+
+/// Blocks a single history entry can have rewritten. False means that rows
+/// moved, so block numbers cannot be trusted.
+priv fn find_touched(c: Change, mut out: Vec<u64>) -> bool {
+    if c.kind == 0 { out.push(c.index); return true }
+    if c.kind == 2 {
+        for item in c.replacements { out.push(item.index) }
+        return true
+    }
+    if c.kind != 1 || c.before.len() != c.after.len() { return false }
+    for i in 0..c.after.len() { out.push(c.index + i) }
+    true
+}
+
+/// Recount only what the last edit touched. Undo and redo leave an entry on
+/// each stack, so consider both. Anything structural starts over.
+priv fn find_follow(mut d: Desk, s: Session) -> bool needs { Mac } {
+    let n = s.doc.blocks.len()
+    // Replacements made in another buffer are not this one's to undo.
+    if d.find.source != s.path { d.find.steps = 0; d.find.undone = 0 }
+    let same = d.find.source == s.path && d.find.tallies.len() == n
+    if same && d.find.generation == s.history.generation { return false }
+    let touched: Vec<u64> = []
+    let near = same && d.find.generation + 1 == s.history.generation && (!s.history.undo.is_empty() || !s.history.redo.is_empty())
+    if near && !s.history.undo.is_empty() { near = find_touched(s.history.undo[s.history.undo.len() - 1], mut touched) }
+    if near && !s.history.redo.is_empty() { near = find_touched(s.history.redo[s.history.redo.len() - 1], mut touched) }
+    if near {
+        find_drop_walk(mut d.find)
+        for i in touched { if i < n { find_set_tally(mut d.find, i, FindTally {}) } }
+    } else { find_forget(mut d.find, n) }
+    d.find.source = s.path.clone()
+    d.find.generation = s.history.generation
+    d.find.hit = .None
+    d.find.seen = FindHit { block: std.u64.MAX, start: 0, length: 0, ordinal: 0 }
+    find_rescan(mut d.find)
+    true
+}
+
+/// Bring the compiled pattern and tallies up to date with the field and the
+/// document. True when the query itself changed.
+priv fn find_prepare(mut d: Desk, s: Session) -> bool needs { Mac } {
+    let _ = find_follow(mut d, s)
+    let query = read_string(get(d.search, c"stringValue"))
+    let now = d.find_options
+    let was = d.find.options
+    let changed = query != d.find.query || now.regex != was.regex || now.words != was.words || now.match_case != was.match_case
+    if changed || (d.find.pattern == 0 && !d.find.invalid && !query.is_empty()) {
+        if d.find.pattern != 0 { call(d.find.pattern, c"release") }
+        let pattern = if query.is_empty() { 0 } else { compile_find(query, now.regex, now.words, now.match_case) }
+        if pattern != 0 { call(pattern, c"retain") }
+        d.find.pattern = pattern
+        d.find.invalid = pattern == 0 && !query.is_empty()
+        d.find.empties = now.regex && may_match_empty(query)
+        d.find.windowed = find_windowed(query, now)
+        d.find.back = false
+        d.find.probe = if now.regex { "" } else { literal_probe(query) }
+        d.find.query = move query
+        d.find.hit = .None
+        d.find.message = ""
+        d.find.seen = FindHit { block: std.u64.MAX, start: 0, length: 0, ordinal: 0 }
+        find_forget(mut d.find, s.doc.blocks.len())
+        find_rescan(mut d.find)
+    }
+    if now.in_block != was.in_block { find_rescan(mut d.find) }
+    d.find.options = now
+    d.find.typed = ""
+    d.find.due = 0
+    if d.find.pattern == 0 { d.find.scanning = false; d.find.jump = false }
+    changed
+}
+
+priv fn find_ordinal(d: Desk, doc: Document, block: u64, start: u64) -> u64 needs { Mac } {
+    if start == 0 { return 1 }
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    count_hits(d.find.pattern, ns(doc.blocks[block].text), start, d.find.empties) + 1
+}
+
+/// Tally unknown blocks until the byte budget is spent. The pass begins at
+/// the block being edited, so the first match it meets is also the one an
+/// incremental search should show.
+priv fn find_scan(mut d: Desk, mut s: Session, budget: u64) needs { Mac } {
+    if !d.find.scanning { return }
+    if d.find.pattern == 0 { d.find.scanning = false; return }
+    let n = s.doc.blocks.len()
+    // The document was replaced. The next pass starts over with the new one.
+    if d.find.tallies.len() != n { return }
+    let spent: u64 = 0
+    let origin = std.num.min(d.find.anchor.block, n - 1)
+    let only = d.find_options.in_block
+    let limit = if only { 1u64 } else { n }
+    if only { origin = d.active }
+    while d.find.cursor < limit {
+        if spent >= budget { return }
+        let i = (origin + d.find.cursor) % n
+        if !d.find.tallies[i].known {
+            if !find_tally(mut d.find, i, s.doc.blocks[i], mut spent, budget) { return }
+            d.find.visits += 1
+            d.find.dirty = true
+        }
+        if d.find.jump && d.find.tallies[i].hits > 0 {
+            let from = if d.find.cursor == 0 && i == d.find.anchor.block { d.find.anchor.start } else { 0 }
+            let hit = block_match(d.find.pattern, i, s.doc.blocks[i], "", false, from, std.u64.MAX)
+            if hit.found { find_land(mut d, mut s, i, hit.start, hit.length, find_ordinal(d, s.doc, i, hit.start)) }
+        }
+        d.find.cursor += 1
+    }
+    // Moving to another match mid-scan also moves where the pass began. Go
+    // around once more for anything that skipped.
+    if !only && d.find.known < n { d.find.cursor = 0; return }
+    if d.find.jump && d.find.tallies[origin].hits > 0 {
+        let hit = block_match(d.find.pattern, origin, s.doc.blocks[origin], "", false, 0, std.u64.MAX)
+        if hit.found { find_land(mut d, mut s, origin, hit.start, hit.length, 1) }
+    }
+    d.find.jump = false
+    d.find.scanning = false
+    d.find.dirty = true
+}
+
+priv fn find_seek(d: Desk, doc: Document, block: u64, from: u64, to: u64, backwards: bool) -> MatchHit needs { Mac } {
+    let n = doc.blocks.len()
+    let limit = if d.find_options.in_block { 1u64 } else { n }
+    let tallied = d.find.tallies.len() == n
+    for step in 0..=limit {
+        let i = if d.find_options.in_block { block } else if backwards { (block + n - step % n) % n } else { (block + step) % n }
+        if tallied && d.find.tallies[i].known && d.find.tallies[i].hits == 0 { continue }
+        if doc.blocks[i].lang == "Image" || !might_contain(doc.blocks[i].text, d.find.probe) { continue }
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let text = ns(doc.blocks[i].text)
+        let size = get(text, c"length")
+        let start = if step == 0 && !backwards { std.num.min(to, size) } else { 0 }
+        let end = if step == 0 && backwards { std.num.min(from, size) } else { size }
+        let hit = if backwards && d.find.windowed { previous_word_hit(d.find.pattern, text, start, end) }
+            else { find_pattern_hit(d.find.pattern, text, start, end, backwards) }
+        if hit.length > 0 { return MatchHit { found: true, block: i, start: hit.start, length: hit.length } }
+    }
+    MatchHit { found: false, block: 0, start: 0, length: 0 }
+}
+
+/// Continue from the selection, or from where the search began if the query
+/// was typed too recently to have moved yet.
+priv fn find_next(mut d: Desk, mut s: Session, backwards: bool) needs { Mac } {
+    sync_edit(mut d, mut s)
+    if get(get(d.search, c"stringValue"), c"length") == 0 {
+        show_find(mut d, true)
+        return
+    }
+    let waiting = d.find.jump
+    let fresh = find_prepare(mut d, s) || waiting
+    d.find.back = false
+    find_step(mut d, mut s, fresh, backwards)
+}
+
+priv fn find_step(mut d: Desk, mut s: Session, fresh: bool, backwards: bool) needs { Mac } {
+    d.find.jump = false
+    if d.find.invalid { status(d, "Invalid regular expression"); find_paint(mut d, s.doc); return }
+    if d.finding || d.find.empties { find_scan(mut d, mut s, FIND_SLICE) }
+    let block = d.active
+    let sel = selected(d.panes[block].editor)
+    let prior = d.find.hit
+    if fresh && d.finding && d.find.anchor.block < s.doc.blocks.len() && (!d.find_options.in_block || d.find.anchor.block == block) {
+        block = d.find.anchor.block
+        sel = Range { start: d.find.anchor.start, length: 0 }
+        prior = .None
+    }
+    if d.find.empties && d.find.scanning {
+        // Uncounted blocks may hold nothing but empty matches. Let the scan
+        // reach the answer in slices, in a bar that shows it is working.
+        if !d.finding { find_open(mut d, false) }
+        d.find.anchor = FindHit { block, start: sel.start + if backwards { 0 } else { sel.length }, length: 0, ordinal: 0 }
+        d.find.cursor = 0
+        d.find.jump = !backwards
+        d.find.back = backwards
+        status(d, "Searching…")
+        return
+    }
+    let hit = find_seek(d, s.doc, block, sel.start, sel.start + sel.length, backwards)
+    if !hit.found {
+        d.find.hit = .None
+        d.find.dirty = true
+        status(d, "No matches")
+        find_paint(mut d, s.doc)
+        return
+    }
+    let ordinal: u64 = 0
+    if prior is .Some(old) && old.block == block && old.start == sel.start && old.length == sel.length {
+        if hit.block == block && !backwards && hit.start >= old.start + old.length { ordinal = old.ordinal + 1 }
+        if hit.block == block && backwards && hit.start < old.start && old.ordinal > 1 { ordinal = old.ordinal - 1 }
+    }
+    if ordinal == 0 && !backwards && hit.block != block { ordinal = 1 }
+    if ordinal == 0 && backwards && hit.block != block && hit.block < d.find.tallies.len() && d.find.tallies[hit.block].known {
+        ordinal = d.find.tallies[hit.block].hits
+    }
+    if ordinal == 0 && d.finding { ordinal = find_ordinal(d, s.doc, hit.block, hit.start) }
+    find_land(mut d, mut s, hit.block, hit.start, hit.length, ordinal)
+    d.find.anchor = FindHit { block: hit.block, start: hit.start, length: 0, ordinal: 0 }
+    status(d, "Match in block ${hit.block + 1}")
+    find_paint(mut d, s.doc)
+}
+
+/// A selection the person makes themselves counts as the current match when
+/// it covers one exactly. Anything else leaves the total without a position.
+priv fn find_adopt(mut d: Desk) needs { Mac } {
+    if d.pending.is_some() || d.find.pattern == 0 { return }
+    let editor = d.panes[d.active].editor
+    if editor == 0 { return }
+    let sel = selected(editor)
+    let seen = d.find.seen
+    if seen.block == d.active && seen.start == sel.start && seen.length == sel.length { return }
+    d.find.seen = FindHit { block: d.active, start: sel.start, length: sel.length, ordinal: 0 }
+    d.find.hit = .None
+    d.find.message = ""
+    d.find.dirty = true
+    // A new query clears `seen`. Only a caret that moved restarts the search there.
+    if seen.block != std.u64.MAX { d.find.anchor = FindHit { block: d.active, start: sel.start, length: 0, ordinal: 0 } }
+    if sel.length == 0 || !flag(editor, c"isEditable") { return }
+    if d.active < d.find.tallies.len() && d.find.tallies[d.active].known && d.find.tallies[d.active].hits == 0 { return }
+    let text = get(editor, c"string")
+    // Anchored at the selection, so dragging across a large block stays cheap.
+    let found = Mac.matches(d.find.pattern, Mac.sel(c"firstMatchInString:options:range:"), text, 28, sel.start, get(text, c"length") - sel.start)
+    if found == 0 { return }
+    let hit = Mac.range(found, Mac.sel(c"range"))
+    if hit.start != sel.start || hit.length != sel.length { return }
+    let before = count_hits(d.find.pattern, text, sel.start, d.find.empties)
+    d.find.hit = .Some(FindHit { block: d.active, start: hit.start, length: hit.length, ordinal: before + 1 })
+}

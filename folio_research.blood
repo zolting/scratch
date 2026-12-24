@@ -1,0 +1,643 @@
+namespace scratch
+
+// Evidence model behind `::evidence`. Sources, excerpts and claims are literal
+// tables in the page. This file locates excerpts, follows every calculation back
+// to the rows it reads and compares those rows with the last recorded review.
+// It reads document text only. A fingerprint detects change and proves nothing
+// about who reviewed a claim or whether the claim is true.
+
+const FX_MAX_ROWS:u64 = 128
+const FX_MAX_DEPS:u64 = 256
+const FX_MAX_SCAN:u64 = 4194304
+const FX_MAX_DEPTH:u64 = 24
+
+// ---- What a calculation reads --------------------------------------------
+
+priv struct FxDeps {
+    items:Vec<(str,str)> = []   // Name of an input, fingerprint of its content.
+    full:bool = false
+}
+priv fn fx_has(deps:FxDeps,key:str)->bool {
+    for (old,_) in deps.items { if old==key { return true } }
+    false
+}
+/// Keys share one ledger cell, so their spaces become non-breaking.
+priv fn fx_dep(mut deps:FxDeps,key:str,print:str) {
+    let name=fp_clean(key).replace(" ","\u{a0}")
+    if fx_has(deps,name) { return }
+    if deps.items.len()>=FX_MAX_DEPS { deps.full=true; return }
+    deps.items.push((move name,print.clone()))
+}
+priv fn fx_merge(mut deps:FxDeps,more:FxDeps) {
+    for (key,print) in more.items { fx_dep(mut deps,key,print) }
+    if more.full { deps.full=true }
+}
+priv fn fx_basis(deps:FxDeps)->str {
+    let parts:Vec<str> = []
+    for (key,print) in deps.items { parts.push("$key=$print") }
+    std.text.join(parts," ")
+}
+
+priv fn fx_parse(expr:str)->Option<FeNode> {
+    try { Option<FeNode>.Some(fe_parse(expr)?) } catch { FeFail { .. } => Option<FeNode>.None }
+}
+priv fn fx_bound(scope:FolioScope,name:str)->Option<FeNode> {
+    let .Some(at)=scope.names.lookup(name) else { return .None }
+    fx_parse(scope.defs[at].expr)
+}
+/// True for a selection of literal rows, including one reached through a name.
+priv fn fx_chain(scope:FolioScope,n:FeNode,depth:u64)->bool {
+    if depth>FX_MAX_DEPTH { return false }
+    if n.kind==.Source { return true }
+    if n.kind==.Field || n.kind==.Filter { return fx_chain(scope,n.kids[0],depth+1) }
+    if n.kind==.Name && fx_bound(scope,n.text) is .Some(inner) { return fx_chain(scope,inner,depth+1) }
+    false
+}
+priv fn fx_column(name:str)->str {
+    if !name.is_empty() && fp_name(name,0)==name.len() { name.clone() } else { std.json.encode(name) }
+}
+/// Source text for a node. Names standing for rows are written out in full.
+priv fn fx_show(scope:FolioScope,n:FeNode,depth:u64)->str {
+    if depth>64 { return "?" }
+    let kids:Vec<str> = []
+    for kid in n.kids { kids.push(fx_show(scope,kid,depth+1)) }
+    match n.kind {
+        .Number => fe_dec_text(n.num),
+        .Text => std.json.encode(n.text),
+        .Flag => n.text.clone(),
+        .Unknown => "?",
+        .Name => {
+            if fx_chain(scope,n,0) && fx_bound(scope,n.text) is .Some(inner) { return fx_show(scope,inner,depth+1) }
+            n.text.clone()
+        },
+        .Source => {
+            let out=if n.text.is_empty() { "" } else { "@${n.text}" }
+            if !n.slug.is_empty() { out.push("#"); out.push(n.slug) }
+            out
+        },
+        .Field => "${kids[0]}.${fx_column(n.text)}",
+        .Filter => {
+            let to=if kids.len()>2 { "..${kids[2]}" } else { "" }
+            "${kids[0]}[${fx_column(n.text)}=${kids[1]}$to]"
+        },
+        .Negate => "(-${kids[0]})",
+        .Math | .Compare => "(${kids[0]} ${n.text} ${kids[1]})",
+        .Call => "${n.text}(${std.text.join(kids,", ")})",
+        .Usd => kids[0].clone(),
+        .With => {
+            let sets:Vec<str> = []
+            for i in 0..n.names.len() { sets.push("${n.names[i]}=${kids[i+1]}") }
+            "(${kids[0]} with ${std.text.join(sets,", ")})"
+        },
+    }
+}
+priv fn fx_value_print(v:FolioValue)->str {
+    if v.kind=="rows" || v.kind=="row" { return fw_print("${std.json.encode(v.fields)}${std.json.encode(v.rows)}") }
+    if v.kind=="column" { return fw_print(std.json.encode(v.values)) }
+    fw_print("${v.kind}:${v.text}")
+}
+priv fn fx_content(doc:Document,scope:FolioScope,n:FeNode,mut d:FolioDraft,mut deps:FxDeps) {
+    let text=fx_show(scope,n,0)
+    let v=fp_eval(doc,scope,text,mut d)
+    fx_dep(mut deps,text,fx_value_print(v))
+}
+/// Names and filter bounds inside a selection. Its rows are recorded separately,
+/// already narrowed to the columns the calculation uses.
+priv fn fx_bounds(doc:Document,scope:FolioScope,n:FeNode,mut d:FolioDraft,mut deps:FxDeps) {
+    if n.kind==.Name {
+        let .Some(at)=scope.names.lookup(n.text) else { return }
+        fx_dep(mut deps,n.text,fw_print(scope.defs[at].expr))
+        if fx_bound(scope,n.text) is .Some(inner) { fx_bounds(doc,scope,inner,mut d,mut deps) }
+    } else if n.kind==.Field || n.kind==.Filter {
+        for i in 1..n.kids.len() { fx_walk(doc,scope,n.kids[i],mut d,mut deps) }
+        fx_bounds(doc,scope,n.kids[0],mut d,mut deps)
+    }
+}
+/// Record everything an expression reads. The whole comparison window counts,
+/// not only the row that currently wins a min or max.
+priv fn fx_walk(doc:Document,scope:FolioScope,n:FeNode,mut d:FolioDraft,mut deps:FxDeps) {
+    if deps.full { return }
+    if fx_chain(scope,n,0) {
+        fx_content(doc,scope,n,mut d,mut deps)
+        fx_bounds(doc,scope,n,mut d,mut deps)
+        return
+    }
+    if n.kind==.Name {
+        let .Some(at)=scope.names.lookup(n.text) else { return }
+        if fx_has(deps,n.text) { return }
+        fx_dep(mut deps,n.text,fw_print(scope.defs[at].expr))
+        if fx_bound(scope,n.text) is .Some(inner) { fx_walk(doc,scope,inner,mut d,mut deps) }
+        return
+    }
+    if n.kind==.Field { fx_content(doc,scope,n,mut d,mut deps) }
+    for kid in n.kids { fx_walk(doc,scope,kid,mut d,mut deps) }
+}
+priv fn fx_reads(doc:Document,scope:FolioScope,expr:str,mut d:FolioDraft,mut deps:FxDeps) {
+    if fx_parse(expr) is .Some(n) { fx_walk(doc,scope,n,mut d,mut deps) }
+}
+/// Calculations substituted into a sentence.
+priv fn fx_prose_reads(doc:Document,scope:FolioScope,text:str,mut d:FolioDraft,mut deps:FxDeps) {
+    let from=0u64
+    loop {
+        let open=text.find_from("{{",from) ?? return
+        let end=fp_close(text,open+2)
+        if end==std.u64.MAX { return }
+        fx_reads(doc,scope,text[open+2..end].trim(),mut d,mut deps)
+        from=end+2
+    }
+}
+
+// ---- Exact excerpts ------------------------------------------------------
+
+/// Text with line wraps, repeated spaces and quote markers reduced to single
+/// spaces. Words, capitals and punctuation are untouched. The second result
+/// holds how much had been written when each line began.
+priv fn fx_flat(text:str)->(str,Vec<u64>) {
+    let out=std.bytes.Bytes.with_capacity(text.len())
+    let starts:Vec<u64> = [0]
+    let fresh=true
+    let gap=false
+    for i in 0..text.len() {
+        let b=text.byte(i)
+        if b=='\n' { starts.push(out.len()); fresh=true; gap=true; continue }
+        if b==' ' || b=='\t' || b=='\r' { gap=true; continue }
+        if fresh && b=='>' { continue }
+        fresh=false
+        if gap && !out.is_empty() { out.push_byte(32) }
+        gap=false
+        out.push_byte(b)
+    }
+    (out.to_str() ?? "",move starts)
+}
+/// Zero-based line holding a position in the flattened text.
+priv fn fx_line(starts:Vec<u64>,at:u64)->u64 {
+    let low=0u64
+    let high=starts.len()-1
+    while low<high {
+        let mid=(low+high+1)/2
+        if starts[mid]<at || starts[mid]==0 { low=mid } else { high=mid-1 }
+    }
+    low
+}
+
+priv struct FxMatch {
+    count:u64 = 0
+    first:u64 = 0     // Zero-based lines in the searched text.
+    last:u64 = 0
+    kept:str = ""     // Longest opening that does match, when none does in full.
+}
+priv fn fx_match(flat:str,starts:Vec<u64>,excerpt:str)->FxMatch {
+    let out=FxMatch {}
+    let (want,_)=fx_flat(excerpt)
+    if want.is_empty() { return out }
+    let from=0u64
+    while out.count<9 {
+        let at=flat.find_from(want,from) ?? break
+        if out.count==0 {
+            out.first=fx_line(starts,at)
+            out.last=fx_line(starts,at+want.len()-1)
+        }
+        out.count+=1
+        from=at+want.len()
+    }
+    if out.count>0 { return out }
+    // Whole words only. A longer opening can only match where a shorter one does.
+    let ends:Vec<u64> = []
+    for i in 0..want.len() { if want.byte(i)==' ' { ends.push(i) } }
+    let low=0u64
+    let high=ends.len()
+    while low<high {
+        let mid=(low+high+1)/2
+        if flat.contains(want[0..ends[mid-1]+1]) { low=mid } else { high=mid-1 }
+    }
+    if low>0 { out.kept=want[0..ends[low-1]].clone() }
+    out
+}
+/// The paragraph around a match, so edited context reopens a quote.
+priv fn fx_passage(lines:Vec<str>,first:u64,last:u64)->str {
+    if first>=lines.len() || last>=lines.len() { return "" }
+    let from=first
+    while from>0 && !lines[from-1].trim().is_empty() { from-=1 }
+    let to=last+1
+    while to<lines.len() && !lines[to].trim().is_empty() { to+=1 }
+    let part:Vec<str> = []
+    for i in from..to { part.push(lines[i].clone()) }
+    let (flat,_)=fx_flat(std.text.join(part,"\n"))
+    flat
+}
+
+// ---- Records -------------------------------------------------------------
+
+priv struct FxSource {
+    id:str
+    line:u64
+    title:str
+    author:str
+    date:str
+    retrieved:str
+    url:str
+    origin:str
+    status:str
+    place:str
+    block:u64 = 0
+    first:u64 = 1       // One-based line where the local copy starts.
+    rows:Vec<str> = []
+    flat:str = ""
+    starts:Vec<u64> = []
+    print:str = ""
+    trouble:str = ""    // Why there is no usable local copy.
+}
+priv struct FxEvidence {
+    id:str
+    line:u64
+    source:u64 = std.u64.MAX
+    kind:str
+    text:str
+    error:str
+    note:str
+    value:str = ""
+    spread:str = ""
+    block:u64 = 0
+    first:u64 = 1
+    last:u64 = 1
+    need:u64 = std.u64.MAX
+    trouble:str = ""
+    deps:FxDeps = FxDeps {}
+}
+@derive(Copy)
+priv struct FxLink { claim:bool, at:u64 }
+priv struct FxClaim {
+    id:str
+    line:u64
+    text:str
+    check:str
+    refute:str
+    pro:Vec<FxLink> = []
+    con:Vec<FxLink> = []
+    wrong:Vec<str> = []
+    why:Vec<str> = []
+    changes:Vec<str> = []
+    result:str = ""     // Empty without a check.
+    need:u64 = std.u64.MAX
+    entry:Option<u64> = .None
+    sources:Vec<u64> = []
+    origins:Vec<str> = []
+    deps:FxDeps = FxDeps {}
+    state:str = ""
+}
+priv struct FxModel {
+    sources:Vec<FxSource> = []
+    evidence:Vec<FxEvidence> = []
+    claims:Vec<FxClaim> = []
+    ledger:FwTable = FwTable {}
+    started:bool = false
+    sound:bool = true       // False when a table could not be read at all.
+    found:Vec<str> = []
+}
+
+priv fn fx_source_at(m:FxModel,id:str)->Option<u64> {
+    for i in 0..m.sources.len() { if m.sources[i].id==id { return .Some(i) } }
+    .None
+}
+priv fn fx_link(m:FxModel,id:str)->Option<FxLink> {
+    for i in 0..m.evidence.len() { if m.evidence[i].id==id { return .Some(FxLink {claim:false,at:i}) } }
+    for i in 0..m.claims.len() { if m.claims[i].id==id { return .Some(FxLink {claim:true,at:i}) } }
+    .None
+}
+priv fn fx_withdrawn(s:FxSource)->bool {
+    let state=std.text.ascii_lower_str(s.status)
+    state=="withdrawn" || state=="retracted"
+}
+/// Sources sharing an origin repeat one set of observations.
+priv fn fx_origin(m:FxModel,at:u64)->str {
+    let i=at
+    for _ in 0..8 {
+        if m.sources[i].origin.is_empty() { return m.sources[i].id.clone() }
+        let .Some(next)=fx_source_at(m,m.sources[i].origin) else { return m.sources[i].origin.clone() }
+        if next==i { break }
+        i=next
+    }
+    m.sources[i].id.clone()
+}
+
+/// A named table, or an unusable one with its reason. `.None` when absent.
+priv fn fx_table(doc:Document,scope:FolioScope,fenced:Vec<bool>,slug:str,required:Vec<str>,mut m:FxModel,mut d:FolioDraft)->Option<FwTable> {
+    let span=fw_section(scope.lines,fenced,slug)
+    if span.matches==0 { return .None }
+    let table=if span.matches>1 { FwTable {error:"appears more than once"} } else { fw_table(scope.lines,fenced,span,required) }
+    if table.error.is_empty() && table.rows.len()>FX_MAX_ROWS { table.error="holds more than $FX_MAX_ROWS rows" }
+    if !table.error.is_empty() {
+        fp_note(doc,mut d,scope.index,span.start+1,"The #$slug section ${table.error}")
+        m.sound=false
+        return .None
+    }
+    m.found.push(slug.clone())
+    .Some(move table)
+}
+
+priv fn fx_open_source(doc:Document,scope:FolioScope,fenced:Vec<bool>,mut s:FxSource,mut scanned:u64,mut d:FolioDraft) {
+    if s.place.is_empty() { s.trouble="No local copy"; return }
+    let t=fp_target_body(s.place,0)
+    let bad=t.error.clone()
+    if bad.is_empty() && (t.end!=s.place.len() || !t.field.is_empty() || s.place.contains("(")) { bad="Use a block or heading, such as @report#method" }
+    let block=scope.index
+    if bad.is_empty() && !t.name.is_empty() { let (at,why)=fp_find_block(doc,t.name); block=at; bad=why }
+    if bad.is_empty() && t.slug.is_empty() && block==scope.index { bad="Name the section of this page that holds the copy" }
+    if bad.is_empty() && doc.blocks[block].lang=="Image" { bad="An image holds no text to check" }
+    if !bad.is_empty() {
+        s.trouble=bad.clone()
+        fp_note(doc,mut d,scope.index,s.line,"${s.id}: $bad")
+        return
+    }
+    let text=if block==scope.index { std.text.join(scope.lines,"\n") } else { doc.blocks[block].text.clone() }
+    s.block=block
+    if !t.slug.is_empty() {
+        let lines=if block==scope.index { scope.lines.clone() } else { fw_lines(text) }
+        let marks=if block==scope.index { fenced.clone() } else { fw_fenced(lines) }
+        let span=fw_section(lines,marks,t.slug)
+        if span.matches!=1 { bad=if span.matches==0 { "No heading matches #${t.slug}" } else { "More than one heading matches #${t.slug}" } }
+        // A copy is prose. Declarations and tables placed after it are not part of it.
+        for i in span.start..span.end { if !marks[i] && lines[i].starts_with("::") { span.end=i; break } }
+        if bad.is_empty() && block==scope.index {
+            // A review edits the ledger, so a source around it could never settle.
+            for i in span.start..span.end { if fw_heading(lines[i])>0 && fw_slug(lines[i][fw_heading(lines[i])..])=="evidence-ledger" { bad="This section contains the evidence ledger. Move the ledger above it" } }
+        }
+        if bad.is_empty() {
+            let part:Vec<str> = []
+            for i in span.start..span.end { part.push(lines[i].clone()) }
+            text=std.text.join(part,"\n")
+            s.first=span.start+1
+        }
+    }
+    scanned+=text.len()
+    if bad.is_empty() && (text.len()>FOLIO_MAX_SOURCE || scanned>FX_MAX_SCAN) { bad="The local copy is too large to check" }
+    if !bad.is_empty() {
+        s.trouble=bad.clone()
+        fp_note(doc,mut d,scope.index,s.line,"${s.id}: $bad")
+        return
+    }
+    let (flat,starts)=fx_flat(text)
+    s.print=fw_print(flat)
+    s.flat=move flat
+    s.starts=move starts
+    s.rows=fw_lines(text)
+}
+
+priv fn fx_open_evidence(doc:Document,scope:FolioScope,sources:Vec<FxSource>,mut e:FxEvidence,mut d:FolioDraft) {
+    if e.source==std.u64.MAX { return }
+    let s=sources[e.source]
+    e.block=s.block
+    e.first=s.first
+    e.last=s.first
+    if e.kind=="quote" || e.kind=="paraphrase" {
+        if !s.trouble.is_empty() { e.trouble=if s.place.is_empty() { "${s.title} has no local copy to check against" } else { s.trouble.clone() }; return }
+        if e.kind=="paraphrase" { fx_dep(mut e.deps,"text:${s.id}",s.print) }
+        else {
+            let hit=fx_match(s.flat,s.starts,e.text)
+            if hit.count==0 {
+                e.trouble=if hit.kept.is_empty() { "This wording is not in ${s.title}" } else { "The wording differs from ${s.title} after “${hit.kept}”" }
+                fx_dep(mut e.deps,"passage:${e.id}","missing")
+                return
+            }
+            if hit.count>1 { e.trouble="This wording appears more than once in ${s.title}. Quote a longer passage" }
+            e.first=s.first+hit.first
+            e.last=s.first+hit.last
+            fx_dep(mut e.deps,"passage:${e.id}",fw_print(fx_passage(s.rows,hit.first,hit.last)))
+        }
+    } else {
+        for expr in [e.text.clone(),e.error.clone()] {
+            if expr.is_empty() { continue }
+            if fp_need(scope,expr) is .Some(at) { e.need=at; e.trouble="Needs answer: ${fp_prompt(scope.defs[at])}" }
+            fx_reads(doc,scope,expr,mut d,mut e.deps)
+        }
+        if e.need==std.u64.MAX {
+            let v=fp_eval(doc,scope,e.text,mut d)
+            if fp_scalar(v) { e.value=fp_clean(v.text) }
+            else { e.trouble=if v.text.is_empty() { "A measurement needs one value, not a ${v.kind}" } else { v.text.clone() } }
+            if e.trouble.is_empty() && !e.error.is_empty() {
+                let spread=fp_eval(doc,scope,e.error,mut d)
+                if spread.kind=="number" { e.spread=spread.text.clone() }
+                else { e.trouble=if spread.text.is_empty() || spread.kind!="error" { "The error needs to be a number" } else { spread.text.clone() } }
+            }
+        }
+    }
+    if fx_withdrawn(s) { e.trouble="${s.title} was ${std.text.ascii_lower_str(s.status)}" }
+}
+
+priv fn fx_links(m:FxModel,list:str,mut wrong:Vec<str>)->Vec<FxLink> {
+    let out:Vec<FxLink> = []
+    for id in fw_list(list) {
+        if fx_link(m,id) is .Some(link) { out.push(link) }
+        else if fx_source_at(m,id).is_some() { fw_add(mut wrong,"“$id” is a source. Link an excerpt from it") }
+        else { fw_add(mut wrong,"Nothing in the evidence or claims is called “$id”") }
+    }
+    out
+}
+
+/// Read every table on the page. Problems are noted once and stay visible.
+priv fn fx_model(doc:Document,scope:FolioScope,mut d:FolioDraft)->FxModel {
+    let m=FxModel {}
+    let fenced=fw_fenced(scope.lines)
+    let ids=Set.new<str>()
+    let scanned=0u64
+    if fx_table(doc,scope,fenced,"source-records",["id","title","at"],mut m,mut d) is .Some(table) {
+        for row in table.rows {
+            let s=FxSource {
+                id:fw_get(table,row,"id"),line:row.line,title:fp_clean(fw_get(table,row,"title")),author:fp_clean(fw_get(table,row,"author")),
+                date:fp_clean(fw_get(table,row,"date")),retrieved:fp_clean(fw_get(table,row,"retrieved")),url:fp_clean(fw_get(table,row,"url")),
+                origin:fw_get(table,row,"origin"),status:fp_clean(fw_get(table,row,"status")),place:fw_get(table,row,"at"),
+            }
+            if !fw_id(s.id) || !ids.insert(s.id.clone()) { fp_note(doc,mut d,scope.index,row.line,"Give each source its own ID of letters, digits, hyphens or underscores"); continue }
+            if s.title.is_empty() { s.title=s.id.clone() }
+            fx_open_source(doc,scope,fenced,mut s,mut scanned,mut d)
+            m.sources.push(move s)
+        }
+    }
+    if fx_table(doc,scope,fenced,"evidence-records",["id","source","kind","excerpt"],mut m,mut d) is .Some(table) {
+        for row in table.rows {
+            let e=FxEvidence {
+                id:fw_get(table,row,"id"),line:row.line,kind:std.text.ascii_lower_str(fw_get(table,row,"kind")),
+                text:fw_get(table,row,"excerpt"),error:fw_get(table,row,"error"),note:fp_clean(fw_get(table,row,"note")),
+            }
+            if !fw_id(e.id) || !ids.insert(e.id.clone()) { fp_note(doc,mut d,scope.index,row.line,"Give each piece of evidence its own ID of letters, digits, hyphens or underscores"); continue }
+            let name=fw_get(table,row,"source")
+            if fx_source_at(m,name) is .Some(at) { e.source=at } else { e.trouble="No source is called “$name”" }
+            if e.kind!="quote" && e.kind!="paraphrase" && e.kind!="measurement" { e.trouble="The kind must be quote, paraphrase or measurement"; e.source=std.u64.MAX }
+            else if e.text.is_empty() { e.trouble="The excerpt is empty"; e.source=std.u64.MAX }
+            fx_open_evidence(doc,scope,m.sources,mut e,mut d)
+            if e.deps.full { e.trouble="This reads too many values to track. Split it into named tables" }
+            if !e.trouble.is_empty() && e.need==std.u64.MAX { fp_note(doc,mut d,scope.index,row.line,"${e.id}: ${e.trouble}") }
+            m.evidence.push(move e)
+        }
+    }
+    if fx_table(doc,scope,fenced,"claim-records",["id","claim","for"],mut m,mut d) is .Some(table) {
+        let lists:Vec<(str,str)> = []
+        for row in table.rows {
+            let c=FxClaim {id:fw_get(table,row,"id"),line:row.line,text:fw_get(table,row,"claim"),check:fw_get(table,row,"check"),refute:fw_get(table,row,"refute")}
+            if !fw_id(c.id) || !ids.insert(c.id.clone()) { fp_note(doc,mut d,scope.index,row.line,"Give each claim its own ID of letters, digits, hyphens or underscores"); continue }
+            if c.text.trim().is_empty() { c.wrong.push("A claim needs a sentence") }
+            lists.push((fw_get(table,row,"for"),fw_get(table,row,"against")))
+            m.claims.push(move c)
+        }
+        for i in 0..m.claims.len() {
+            let (pro,con)=lists[i].clone()
+            let wrong=m.claims[i].wrong.clone()
+            let yes=fx_links(m,pro,mut wrong)
+            let no=fx_links(m,con,mut wrong)
+            for a in yes { for b in no { if a.claim==b.claim && a.at==b.at { fw_add(mut wrong,"The same evidence is listed for and against") } } }
+            m.claims[i].pro=move yes
+            m.claims[i].con=move no
+            m.claims[i].wrong=move wrong
+        }
+    }
+    if fx_table(doc,scope,fenced,"evidence-ledger",["claim","basis"],mut m,mut d) is .Some(table) {
+        for i in 0..table.rows.len() {
+            let id=fw_get(table,table.rows[i],"claim")
+            let known=false
+            for c in 0..m.claims.len() {
+                if m.claims[c].id!=id { continue }
+                known=true
+                if m.claims[c].entry.is_some() { fw_add(mut m.claims[c].wrong,"The ledger lists this claim twice") }
+                else { m.claims[c].entry=.Some(i) }
+            }
+            if !known { fp_note(doc,mut d,scope.index,table.rows[i].line,"The evidence ledger keeps “$id”, which is no longer a claim") }
+        }
+        m.ledger=move table
+        m.started=true
+    }
+    let seen:Vec<u8> = []
+    for _ in m.claims { seen.push(0) }
+    for i in 0..m.claims.len() { fx_visit(doc,scope,mut m,i,mut seen,mut d) }
+    for c in m.claims { for text in c.wrong { fp_note(doc,mut d,scope.index,c.line,"${c.id}: $text") } }
+    m
+}
+
+// ---- Standing ------------------------------------------------------------
+
+priv fn fx_settled(state:str)->bool { state=="supported" || state=="contested" }
+
+/// Judge the claims a claim rests on first.
+priv fn fx_visit(doc:Document,scope:FolioScope,mut m:FxModel,at:u64,mut seen:Vec<u8>,mut d:FolioDraft) {
+    if seen[at]!=0 { return }
+    seen[at]=1
+    let links=m.claims[at].pro.clone()
+    for link in m.claims[at].con { links.push(link) }
+    for link in links {
+        if !link.claim { continue }
+        if seen[link.at]==1 { fw_add(mut m.claims[at].wrong,"This claim and ${m.claims[link.at].id} rest on each other"); continue }
+        fx_visit(doc,scope,mut m,link.at,mut seen,mut d)
+    }
+    let c=m.claims[at].clone()
+    fx_judge(doc,scope,m,mut c,mut d)
+    m.claims[at]=move c
+    seen[at]=2
+}
+
+priv fn fx_judge(doc:Document,scope:FolioScope,m:FxModel,mut c:FxClaim,mut d:FolioDraft) {
+    let deps=FxDeps {}
+    fx_dep(mut deps,":claim",fw_print("${c.text}\n${c.refute}"))
+    fx_prose_reads(doc,scope,c.text,mut d,mut deps)
+    let broken:Vec<str> = []
+    let resting:Vec<str> = []
+    for side in [true,false] {
+        for link in if side { c.pro } else { c.con } {
+            if link.claim {
+                let other=m.claims[link.at]
+                // Any change further up reaches every claim below it.
+                fx_dep(mut deps,"claim:${other.id}",fw_print("$side ${fx_basis(other.deps)}"))
+                if side && !fx_settled(other.state) { resting.push("${other.id} (${std.text.ascii_lower_str(fx_state_name(other.state))})") }
+                if side {
+                    for s in other.sources { if !c.sources.contains(s) { c.sources.push(s) } }
+                    for o in other.origins { if !c.origins.contains(o) { c.origins.push(o.clone()) } }
+                }
+                continue
+            }
+            let e=m.evidence[link.at]
+            let source=if e.source==std.u64.MAX { "" } else { m.sources[e.source].id.clone() }
+            let record:Vec<str> = ["$side",source,e.kind.clone(),e.text.clone(),e.error.clone()]
+            fx_dep(mut deps,"evidence:${e.id}",fw_print(std.json.encode(record)))
+            if !e.trouble.is_empty() { broken.push("${e.id}: ${e.trouble}") }
+            if e.need!=std.u64.MAX { c.need=e.need }
+            if e.source!=std.u64.MAX {
+                let s=m.sources[e.source]
+                let details:Vec<str> = [s.title.clone(),s.author.clone(),s.date.clone(),s.origin.clone(),s.status.clone()]
+                fx_dep(mut deps,"source:${s.id}",fw_print(std.json.encode(details)))
+                if side {
+                    if !c.sources.contains(e.source) { c.sources.push(e.source) }
+                    let origin=fx_origin(m,e.source)
+                    if !c.origins.contains(origin) { c.origins.push(origin) }
+                }
+            }
+            fx_merge(mut deps,e.deps)
+        }
+    }
+    if !c.check.is_empty() {
+        fx_dep(mut deps,":check",fw_print(c.check))
+        fx_reads(doc,scope,c.check,mut d,mut deps)
+        let v=fp_eval(doc,scope,c.check,mut d)
+        if v.kind=="bool" { c.result=if v.text=="true" { "passed" } else { "failed" } }
+        else {
+            c.result="unavailable"
+            if fp_need(scope,c.check) is .Some(at) { c.need=at }
+            else { broken.push(if v.kind=="error" { v.text.clone() } else { "The check needs a true or false answer" }) }
+        }
+    }
+    if deps.full { fw_add(mut c.wrong,"This claim reads too many values to track. Split it") }
+    c.deps=move deps
+    let was:str=if c.entry is .Some(row) { fw_get(m.ledger,m.ledger.rows[row],"basis") } else { "" }
+    if !was.is_empty() { c.changes=fx_changes(scope,fw_pairs(was),fw_pairs(fx_basis(c.deps))) }
+    c.why=if c.need!=std.u64.MAX { [] } else { move broken }
+    let hurt=!c.why.is_empty()
+    for text in resting { c.why.push("Rests on $text") }
+    c.state=if !c.wrong.is_empty() { "invalid" }
+        else if c.need!=std.u64.MAX { "waiting" }
+        else if hurt { "broken" }
+        else if c.result=="failed" { "failed" }
+        else if c.pro.is_empty() { "unsupported" }
+        else if !resting.is_empty() { "resting" }
+        else if was.is_empty() { "unreviewed" }
+        else if !c.changes.is_empty() { "review" }
+        else if !c.con.is_empty() { "contested" }
+        else { "supported" }
+}
+
+priv fn fx_key_name(scope:FolioScope,key:str)->str {
+    let name=key.replace("\u{a0}"," ")
+    if name==":claim" { return "The wording of this claim" }
+    if name==":check" { return "The check" }
+    if name.starts_with("evidence:") { return "The record of ${name[9..]}" }
+    if name.starts_with("passage:") { return "The passage behind ${name[8..]}" }
+    if name.starts_with("text:") { return "The text of ${name[5..]}" }
+    if name.starts_with("source:") { return "The details of ${name[7..]}" }
+    if name.starts_with("claim:") { return "The claim ${name[6..]}" }
+    if scope.names.lookup(name) is .Some(at) { return fp_prompt(scope.defs[at]) }
+    name
+}
+priv fn fx_changes(scope:FolioScope,was:Vec<(str,str)>,now:Vec<(str,str)>)->Vec<str> {
+    let out:Vec<str> = []
+    let old=Map.new<str,str>()
+    let kept=Set.new<str>()
+    for (key,print) in was { old.insert(key.clone(),print.clone()) }
+    for (key,print) in now {
+        let _=kept.insert(key.clone())
+        if old.lookup(key) is .Some(before) { if before!=print { out.push("${fx_key_name(scope,key)} changed") } }
+        else { out.push("${fx_key_name(scope,key)} is new") }
+    }
+    for (key,_) in was { if !kept.contains(key) { out.push("${fx_key_name(scope,key)} is no longer used") } }
+    out
+}
+priv fn fx_state_name(state:str)->str {
+    match state {
+        "supported" => "Supported", "contested" => "Contested", "unreviewed" => "Not reviewed",
+        "review" => "Needs review", "failed" => "Check failed", "broken" => "Evidence missing",
+        "unsupported" => "No evidence", "resting" => "Waiting on another claim", "waiting" => "Needs an answer",
+        _ => "Needs correction",
+    }
+}
+priv fn fx_outcome(state:str)->str {
+    match state {
+        "supported" | "contested" => "passed",
+        "review" | "failed" | "broken" | "invalid" => "failed",
+        _ => "unavailable",
+    }
+}

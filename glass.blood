@@ -1,0 +1,225 @@
+namespace scratch
+
+/// One material per navigation surface, independent of the number of rows
+/// or mounted text views. Older systems never receive a glass selector.
+priv fn glass_available() -> bool needs { Mac } {
+    Mac.cls(c"NSGlassEffectView") != 0 && !reduced_transparency()
+}
+
+/// The content belongs to exactly one parent. Keep it alive while switching
+/// between a plain host and AppKit's managed contentView.
+priv fn set_material(host: u64, content: u64, glass: u64, enabled: bool, radius: f64) -> u64 needs { Mac } {
+    if enabled == (glass != 0) { return glass }
+    call(content, c"retain")
+    defer call(content, c"release")
+    if enabled {
+        let effect = make(c"NSGlassEffectView")
+        if effect == 0 { return 0 }
+        Mac.scalar(effect, Mac.sel(c"setCornerRadius:"), radius)
+        call(content, c"removeFromSuperview")
+        set(effect, c"setContentView:", content)
+        attach(host, effect)
+        return effect
+    }
+    set(glass, c"setContentView:", 0)
+    call(glass, c"removeFromSuperview")
+    attach(host, content)
+    0
+}
+
+priv fn material_color(content: u64, glass: u64, color: u64, radius: f64) needs { Mac } {
+    if glass == 0 {
+        background(content, color, radius)
+        return
+    }
+    set(glass, c"setTintColor:", Mac.number(color, Mac.sel(c"colorWithAlphaComponent:"), 0.28))
+    // Preserve the theme's contrast when the content behind a palette is busy.
+    background(content, Mac.number(color, Mac.sel(c"colorWithAlphaComponent:"), 0.52), radius)
+}
+
+priv fn refresh_materials(mut d: Desk) needs { Mac } {
+    let enabled = d.settings.liquid_glass && glass_available()
+    if enabled == (d.outline.glass != 0) && (d.palette.root == 0 || enabled == (d.palette.glass != 0)) { return }
+    d.outline.laid_width = 0.0
+    // The window provides the outer corners. Bound the sidebar's native
+    // material mask so it cannot clear the adjoining title bar.
+    d.outline.glass = set_material(d.outline.panel, d.outline.content, d.outline.glass, enabled, 0.0)
+    if d.outline.glass != 0 { set(d.outline.glass, c"setClipsToBounds:", 1) }
+    if d.palette.root != 0 {
+        d.palette.glass = set_material(d.palette.root, d.palette.content, d.palette.glass, enabled, 16.0)
+        theme_palette(d.palette, d.night)
+        let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.palette.input)
+    }
+    update_backdrop(mut d, true)
+    d.width = 0.0
+}
+
+const TRANSPARENCY_SLIDER: u64 = 810
+const TRANSPARENCY_BLUR: u64 = 811
+const TRANSPARENCY_VALUE: u64 = 812
+const TRANSPARENCY_RESET: u64 = 813
+const MAX_TRANSPARENCY: u64 = 85
+
+priv fn reduced_transparency() -> bool needs { Mac } {
+    flag(get(Mac.cls(c"NSWorkspace"), c"sharedWorkspace"), c"accessibilityDisplayShouldReduceTransparency")
+}
+
+const TOP_SLIDER: u64 = 814
+const SIDE_SLIDER: u64 = 815
+const TOP_VALUE: u64 = 816
+const SIDE_VALUE: u64 = 817
+
+@derive(Copy)
+priv struct TintLevels {
+    editor: u64 = 0
+    toolbar: u64 = 0
+    sidebar: u64 = 0
+}
+
+priv fn tint_levels(prefs: Settings, paused: bool) -> TintLevels {
+    if paused { return TintLevels {} }
+    let editor = std.num.min(prefs.transparency, MAX_TRANSPARENCY)
+    TintLevels {
+        editor, toolbar: std.num.min(prefs.toolbar_transparency ?? editor, MAX_TRANSPARENCY),
+        sidebar: std.num.min(prefs.sidebar_transparency ?? editor, MAX_TRANSPARENCY)
+    }
+}
+
+/// The editor is drawn over the canvas. Resolve their combined alpha once
+/// so a 25% setting leaves 25% of the backdrop visible through the paper.
+/// Text, selections, images and pointer feedback never inherit a window alpha.
+priv fn paper_color(night: bool, percent: u64) -> u64 needs { Mac } {
+    let paper = themed(T_PAPER, if night { 0x191A1F } else { 0xFEFDFB })
+    if percent == 0 { return paper }
+    let opacity = 1.0 - percent.to_f64() / 100.0
+    let base = opacity * 0.85
+    Mac.number(paper, Mac.sel(c"colorWithAlphaComponent:"), (opacity - base) / (1.0 - base))
+}
+
+priv fn paint_backdrop(window: u64, scroll: u64, effect: u64, canvas: u64, night: bool, percent: u64, blur: bool) needs { Mac } {
+    let color = themed(T_CANVAS, if night { 0x222329 } else { 0xF3F3F6 })
+    let clear = percent > 0
+    set(window, c"setOpaque:", if clear { 0 } else { 1 })
+    set(window, c"setBackgroundColor:", if clear { ink(c"clearColor") } else { color })
+    if clear && blur && flag(effect, c"isHidden") {
+        let r = Mac.rect(canvas, Mac.sel(c"frame"))
+        frame(effect, r.x, r.y, r.w, r.h)
+    }
+    set(effect, c"setHidden:", if clear && blur { 0 } else { 1 })
+    let alpha = if clear { (1.0 - percent.to_f64() / 100.0) * 0.85 } else { 1.0 }
+    set(canvas, c"setFillColor:", Mac.number(color, Mac.sel(c"colorWithAlphaComponent:"), alpha))
+    set(scroll, c"setBackgroundColor:", color)
+    set(scroll, c"setDrawsBackground:", if clear { 0 } else { 1 })
+    set(get(window, c"contentView"), c"setNeedsDisplay:", 1)
+}
+
+/// One continuous backdrop under all three regions. Each region adds
+/// only the tint needed to reach its target opacity over the common base.
+priv fn region_alpha(base: f64, percent: u64) -> f64 {
+    if base >= 1.0 { return 0.0 }
+    let target = if percent == 0 { 1.0 } else { (1.0 - percent.to_f64() / 100.0) * 0.85 }
+    std.num.clamp((target - base) / (1.0 - base), 0.0, 1.0)
+}
+
+@derive(Copy)
+priv struct Backdrop {
+    window: u64, scroll: u64, effect: u64, canvas: u64, editor: u64, toolbar: u64, side: u64, glass: u64
+}
+
+priv fn regions(d: Desk) -> Backdrop {
+    Backdrop { window: d.window, scroll: d.scroll, effect: d.effect, canvas: d.canvas, editor: d.editor_tint,
+        toolbar: d.toolbar_tint, side: d.outline.content, glass: d.outline.glass }
+}
+
+priv fn paint_regions(v: Backdrop, night: bool, levels: TintLevels, blur: bool) needs { Mac } {
+    let max_clear = std.num.max(levels.editor, std.num.max(levels.toolbar, levels.sidebar))
+    paint_backdrop(v.window, v.scroll, v.effect, v.canvas, night, max_clear, blur)
+    let base = Mac.float_value(get(v.canvas, c"fillColor"), Mac.sel(c"alphaComponent"))
+    let color = themed(T_CANVAS, if night { 0x222329 } else { 0xF3F3F6 })
+    set(v.editor, c"setFillColor:", tint(color, region_alpha(base, levels.editor)))
+    let top = if levels.toolbar == 0 { 1.0 } else { 1.0 - levels.toolbar.to_f64() / 100.0 }
+    set(v.toolbar, c"setFillColor:", tint(color, if base == 1.0 { 0.0 } else { std.num.clamp((top - base) / (1.0 - base), 0.0, 1.0) }))
+    let side = themed(T_SIDE, if night { 0x1F2026 } else { 0xF5F5F7 })
+    if v.glass != 0 { set(v.glass, c"setTintColor:", tint(side, 0.25)) }
+    let alpha = if levels.sidebar == 0 { 1.0 } else { 1.0 - levels.sidebar.to_f64() / 100.0 / (1.0 - base) }
+    background(v.side, tint(side, std.num.clamp(alpha, 0.0, 1.0) * if v.glass == 0 { 1.0 } else { 0.55 }), 0.0)
+}
+
+priv fn update_backdrop(mut d: Desk, force: bool) needs { Mac } {
+    let paused = reduced_transparency() || (d.settings.opaque_inactive && !flag(d.window, c"isKeyWindow"))
+    let levels = tint_levels(d.settings, paused)
+    if !force && d.transparency == levels.editor && d.top_clear == levels.toolbar && d.side_clear == levels.sidebar { return }
+    d.transparency = levels.editor
+    d.top_clear = levels.toolbar
+    d.side_clear = levels.sidebar
+    paint_regions(regions(d), d.night, levels, d.settings.background_blur)
+    mark(d)
+}
+
+priv fn tint_slider(parent: u64, title: str, value: u64, tag: u64, field: u64, y: f64) -> u64 needs { Mac } {
+    let slider = make(c"NSSlider")
+    Mac.scalar(slider, Mac.sel(c"setMaxValue:"), MAX_TRANSPARENCY.to_f64())
+    set(slider, c"setIntegerValue:", value)
+    set(slider, c"setContinuous:", 1)
+    set(slider, c"setTag:", tag)
+    frame(slider, 156.0, y, 218.0, 24.0)
+    attach(parent, slider)
+    preference_label(parent, title, y, slider)
+    let percent = label(parent, "$value%")
+    set(percent, c"setTag:", field)
+    set(percent, c"setAlignment:", 2)
+    frame(percent, 378.0, y + 4.0, 48.0, 18.0)
+    bind_control(slider)
+    slider
+}
+
+/// AppKit tracks a slider in a nested modal run loop. Capture only the
+/// mounted views, never a borrowed Desk pointer, for the preview callback.
+priv fn transparency_controls(parent: u64, d: Desk, prefs: Settings) -> (u64, u64) needs { Mac } {
+    let levels = tint_levels(prefs, false)
+    let slider = tint_slider(parent, "Editor", levels.editor, TRANSPARENCY_SLIDER, TRANSPARENCY_VALUE, 158.0)
+    let _ = tint_slider(parent, "Toolbar", levels.toolbar, TOP_SLIDER, TOP_VALUE, 122.0)
+    let _ = tint_slider(parent, "Sidebar", levels.sidebar, SIDE_SLIDER, SIDE_VALUE, 86.0)
+    let blur = settings_toggle(parent, "Blur behind window", prefs.background_blur, 20.0, 48.0, 250.0)
+    set(blur, c"setTag:", TRANSPARENCY_BLUR)
+    let reset = button(parent, "Reset", "Restore an opaque background")
+    set(reset, c"setTag:", TRANSPARENCY_RESET)
+    frame(reset, 348.0, 44.0, 86.0, 30.0)
+    let targets = make(c"NSMutableArray")
+    let v = regions(d)
+    for view in [v.window, v.scroll, v.effect, v.canvas, v.editor, v.toolbar, v.side, v.glass] {
+        set(targets, c"addObject:", if view == 0 { get(Mac.cls(c"NSNull"), c"null") } else { view })
+    }
+    for i in d.live { set(targets, c"addObject:", d.panes[i].surface) }
+    Mac.assoc_set(parent, Mac.sel(c"scratchPreviewTargets"), targets, 1)
+    for control in [slider, blur, reset] { bind_control(control) }
+    (slider, blur)
+}
+
+priv fn preview_transparency(sender: u64) needs { Mac } {
+    let host = get(sender, c"superview")
+    let targets = Mac.assoc_get(host, Mac.sel(c"scratchPreviewTargets"))
+    if get(targets, c"count") < 8 { return }
+    let lookup = Mac.sel(c"viewWithTag:")
+    let tags = [TRANSPARENCY_SLIDER, TOP_SLIDER, SIDE_SLIDER]
+    let fields = [TRANSPARENCY_VALUE, TOP_VALUE, SIDE_VALUE]
+    let values = [0u64, 0, 0]
+    for i in 0..3 {
+        let slider = Mac.one(host, lookup, tags[i])
+        if get(sender, c"tag") == TRANSPARENCY_RESET { set(slider, c"setIntegerValue:", 0) }
+        values[i] = std.num.min(MAX_TRANSPARENCY, get(slider, c"integerValue"))
+        set(Mac.one(host, lookup, fields[i]), c"setStringValue:", ns("${values[i]}%"))
+    }
+    let levels = if reduced_transparency() { TintLevels {} } else { TintLevels { editor: values[0], toolbar: values[1], sidebar: values[2] } }
+    let blur = get(Mac.one(host, lookup, TRANSPARENCY_BLUR), c"state") == 1
+    let at = Mac.sel(c"objectAtIndex:")
+    let effect = Mac.one(targets, at, 7)
+    let v = Backdrop {
+        window: Mac.one(targets, at, 0), scroll: Mac.one(targets, at, 1), effect: Mac.one(targets, at, 2), canvas: Mac.one(targets, at, 3),
+        editor: Mac.one(targets, at, 4), toolbar: Mac.one(targets, at, 5), side: Mac.one(targets, at, 6),
+        glass: if effect == get(Mac.cls(c"NSNull"), c"null") { 0 } else { effect }
+    }
+    paint_regions(v, dark(), levels, blur)
+    let fill = paper_color(dark(), levels.editor)
+    for i in 8..get(targets, c"count") { set(Mac.one(targets, at, i), c"setFillColor:", fill) }
+}

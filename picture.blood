@@ -1,0 +1,1134 @@
+namespace scratch
+
+// Freehand annotation, interactive image width resizing and local image
+// drag-and-drop for the separate Image block model. Original attachments are
+// never overwritten: drawing saves a new PNG copy and resizing only records a
+// display width, both through the per-tab undo history.
+
+const PICTURE_WAKE_SUBTYPE: i16 = 319
+const PICTURE_HANDLE_TAG: u64 = 0x50494354
+
+const PICTURE_COLORS: u64 = 6
+const PICTURE_BRUSHES: u64 = 4
+
+priv struct PictureStroke {
+    color: u64
+    width: f64
+    points: Vec<f64>
+}
+
+pub struct PictureState {
+    drop: u64 = 0
+    grip: u64 = 0
+    grip_pos: u64 = 0
+    inline_resize: bool = false
+    resizing: bool = false
+    resize_index: u64 = 0
+    resize_x: f64 = 0.0
+    resize_y: f64 = 0.0
+    resize_width: f64 = 0.0
+    resize_height: f64 = 0.0
+    resize_aspect: f64 = 1.0
+    resize_available: f64 = 1.0
+    resize_natural: f64 = 1.0
+    resize_original: f64 = 0.0
+    active: bool = false
+    index: u64 = 0
+    inline_pos: Option<u64> = .None
+    leaf: str = ""
+    image_width: f64 = 1.0
+    image_height: f64 = 1.0
+    root: u64 = 0
+    panel: u64 = 0
+    base_view: u64 = 0
+    canvas: u64 = 0
+    title: u64 = 0
+    hint: u64 = 0
+    cancel: u64 = 0
+    save: u64 = 0
+    undo_button: u64 = 0
+    redo_button: u64 = 0
+    swatches: Vec<u64> = []
+    brushes: Vec<u64> = []
+    color: u64 = 0xF42525
+    brush: u64 = 1
+    strokes: Vec<PictureStroke> = []
+    redo_strokes: Vec<PictureStroke> = []
+    drawing: bool = false
+    current_color: u64 = 0xF42525
+    current_width: f64 = 1.0
+    current_points: Vec<f64> = []
+    total_points: u64 = 0
+    canvas_width: f64 = 1.0
+    canvas_height: f64 = 1.0
+}
+
+// The only new native symbol is the dragging-destination callback. All other
+// AppKit entry points go through the existing objc_msgSend service in Mac.
+extern service PictureDrag {
+    @c_symbol("scratch_picture_drag")
+    fn drag_imp() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>;
+}
+
+priv fn picture_abs(value: f64) -> f64 {
+    if value < 0.0 { -value } else { value }
+}
+
+priv fn picture_brush_points(index: u64) -> f64 {
+    match index {
+        0 => 2.0,
+        1 => 4.0,
+        2 => 8.0,
+        _ => 14.0,
+    }
+}
+
+priv fn picture_color_at(index: u64) -> u64 {
+    match index {
+        0 => 0xF42525,
+        1 => 0x111111,
+        2 => 0x1E6FD9,
+        3 => 0x1F9D55,
+        4 => 0xF5C518,
+        _ => 0xFFFFFF,
+    }
+}
+
+/// Install the drag-and-drop receiving view once per Desk. Call this from
+/// startup while the PictureDrag service is in scope.
+pub fn picture_setup(mut d: Desk) needs { Mac, PictureDrag } {
+    if d.window == 0 || d.picture.drop != 0 { return }
+    let old_content = get(d.window, c"contentView")
+    if old_content == 0 { return }
+    let name = c"ScratchPictureDrop"
+    let existing = Mac.cls(name)
+    let cls = if existing != 0 { existing } else {
+        let created = Mac.allocate(Mac.cls(c"NSView"), name, 0)
+        if created == 0 { return }
+        let imp = PictureDrag.drag_imp()
+        if imp.is_null() { return }
+        let _ = Mac.add_method(created, Mac.sel(c"draggingEntered:"), imp, c"Q@:@")
+        let _ = Mac.add_method(created, Mac.sel(c"draggingUpdated:"), imp, c"Q@:@")
+        let _ = Mac.add_method(created, Mac.sel(c"prepareForDragOperation:"), imp, c"B@:@")
+        let _ = Mac.add_method(created, Mac.sel(c"performDragOperation:"), imp, c"B@:@")
+        let _ = Mac.add_method(created, Mac.sel(c"draggingExited:"), imp, c"v@:@")
+        let _ = Mac.add_method(created, Mac.sel(c"concludeDragOperation:"), imp, c"v@:@")
+        Mac.register(created)
+        created
+    }
+    if cls == 0 { return }
+    let area = bounds(old_content)
+    let alloc = Mac.get(cls, Mac.sel(c"alloc"))
+    let drop = Mac.rgba(alloc, Mac.sel(c"initWithFrame:"), area.x, area.y, area.w, area.h)
+    if drop == 0 { return }
+    call(drop, c"autorelease")
+    set(drop, c"setAutoresizingMask:", 18)
+    set(drop, c"setPostsFrameChangedNotifications:", 1)
+    let types = make(c"NSMutableArray")
+    set(types, c"addObject:", ns("public.file-url"))
+    set(types, c"addObject:", ns("NSFilenamesPboardType"))
+    set(drop, c"registerForDraggedTypes:", types)
+    // Wrap the existing content view in the dragging destination. Keeping it
+    // as the ancestor of every control preserves normal hit testing and mouse
+    // dispatch, and gives AppKit's drag destination lookup a registered view
+    // on the responder chain.
+    let _ = get(old_content, c"retain")
+    set(d.window, c"setContentView:", drop)
+    attach(drop, old_content)
+    frame(old_content, 0.0, 0.0, area.w, area.h)
+    set(old_content, c"setAutoresizingMask:", 18)
+    call(old_content, c"release")
+    d.picture.drop = drop
+}
+
+priv fn picture_local_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 || has_nul(path) { return false }
+    path.starts_with("/")
+}
+
+priv fn picture_add_path(paths: u64, path: str) needs { Mac } {
+    if !picture_local_path(path) { return }
+    let text = ns(path)
+    if (Mac.one(paths, Mac.sel(c"containsObject:"), text) & 1) != 0 { return }
+    set(paths, c"addObject:", text)
+}
+
+/// Collect only local file paths from a pasteboard. Remote URLs, bare image
+/// data and non-file types are ignored. The returned NSMutableArray is
+/// retained (+1) and must be released by the caller.
+priv fn picture_collect_paths(pasteboard: u64) -> u64 needs { Mac } {
+    if pasteboard == 0 { return 0 }
+    let alloc = Mac.get(Mac.cls(c"NSMutableArray"), Mac.sel(c"alloc"))
+    if alloc == 0 { return 0 }
+    let paths = Mac.get(alloc, Mac.sel(c"init"))
+    if paths == 0 {
+        call(alloc, c"release")
+        return 0
+    }
+    let had_urls = false
+    let classes = make(c"NSMutableArray")
+    set(classes, c"addObject:", Mac.cls(c"NSURL"))
+    let options = make(c"NSMutableDictionary")
+    let urls = Mac.pair(pasteboard, Mac.sel(c"readObjectsForClasses:options:"), classes, options)
+    if urls != 0 && (Mac.one(urls, Mac.sel(c"respondsToSelector:"), Mac.sel(c"objectAtIndex:")) & 1) != 0 {
+        let count = get(urls, c"count")
+        if count > 0 { had_urls = true }
+        for i in 0..count {
+            let url = Mac.one(urls, Mac.sel(c"objectAtIndex:"), i)
+            if url == 0 || !flag(url, c"isFileURL") { continue }
+            let host = get(url, c"host")
+            if host != 0 && !read_string(host).is_empty() { continue }
+            let absolute = get(url, c"absoluteString")
+            if absolute == 0 || !read_string(absolute).starts_with("file:///") { continue }
+            let value = get(url, c"path")
+            if value == 0 { continue }
+            let path = read_string(value)
+            picture_add_path(paths, path)
+        }
+    }
+    // Only use the legacy filename list when no modern file URL list was
+    // present. macOS synthesizes a legacy path for file URLs with a host,
+    // which must not bypass the local-only URL check above.
+    if !had_urls {
+        let legacy = Mac.one(pasteboard, Mac.sel(c"propertyListForType:"), ns("NSFilenamesPboardType"))
+        if legacy != 0 && (Mac.one(legacy, Mac.sel(c"respondsToSelector:"), Mac.sel(c"objectAtIndex:")) & 1) != 0 {
+            let count = get(legacy, c"count")
+            for i in 0..count {
+                let item = Mac.one(legacy, Mac.sel(c"objectAtIndex:"), i)
+                if item == 0 || (Mac.one(item, Mac.sel(c"respondsToSelector:"), Mac.sel(c"UTF8String")) & 1) == 0 { continue }
+                let path = read_string(item)
+                picture_add_path(paths, path)
+            }
+        }
+    }
+    paths
+}
+
+priv fn picture_pasteboard_paths(pasteboard: u64) -> u64 needs { Mac } {
+    let paths = picture_collect_paths(pasteboard)
+    if paths == 0 { return 0 }
+    if get(paths, c"count") == 0 {
+        call(paths, c"release")
+        return 0
+    }
+    paths
+}
+
+/// AppKit dragging destination IMP. Shared by all drag methods; the selector
+/// identifies the requested operation. performDragOperation: hands retained
+/// local paths to the main loop as a wake event with subtype 319.
+@c_fn("scratch_picture_drag")
+pub fn scratch_picture_drag(view: u64, cmd: u64, arg: u64) -> u64 {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        if cmd == Mac.sel(c"draggingEntered:") || cmd == Mac.sel(c"draggingUpdated:") {
+            if arg == 0 { return 0 }
+            let pasteboard = get(arg, c"draggingPasteboard")
+            let paths = picture_pasteboard_paths(pasteboard)
+            if paths == 0 { return 0 }
+            call(paths, c"release")
+            return 1
+        }
+        if cmd == Mac.sel(c"prepareForDragOperation:") { return 1 }
+        if cmd == Mac.sel(c"performDragOperation:") {
+            if arg == 0 { return 0 }
+            let pasteboard = get(arg, c"draggingPasteboard")
+            let paths = picture_pasteboard_paths(pasteboard)
+            if paths == 0 { return 0 }
+            let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+            let event = Mac.wake(Mac.cls(c"NSEvent"),
+                Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+                15, 0.0, 0.0, 0, 0.0, 0, 0, if Mac.assoc_get(view,Mac.sel(c"scratchDropCapture")) != 0 { 326 } else { PICTURE_WAKE_SUBTYPE }, paths, get(view,c"window"))
+            if event == 0 || app == 0 {
+                call(paths, c"release")
+                return 0
+            }
+            Mac.two(app, Mac.sel(c"postEvent:atStart:"), event, 1)
+            return 1
+        }
+        0
+    }
+}
+
+/// True when the mouse point lies in the view's bounds. Coordinates are in
+/// window space and converted through AppKit so scroll offsets are respected.
+priv fn picture_hit(view: u64, wx: f64, wy: f64) -> bool needs { Mac } {
+    if view == 0 { return false }
+    let size = bounds(view)
+    if size.w <= 0.0 || size.h <= 0.0 { return false }
+    let local = Mac.local(view, Mac.sel(c"convertRect:fromView:"), wx, wy, 0.0, 0.0, 0)
+    local.x >= 0.0 && local.x <= size.w && local.y >= 0.0 && local.y <= size.h
+}
+
+/// Convert a window point to normalized image coordinates (0..1, y up).
+priv fn picture_normalized(view: u64, wx: f64, wy: f64) -> Size needs { Mac } {
+    let size = bounds(view)
+    let local = Mac.local(view, Mac.sel(c"convertRect:fromView:"), wx, wy, 0.0, 0.0, 0)
+    let width = std.num.max(1.0, size.w)
+    let height = std.num.max(1.0, size.h)
+    Size { w: std.num.clamp(local.x / width, 0.0, 1.0), h: std.num.clamp(local.y / height, 0.0, 1.0) }
+}
+
+priv fn picture_scale(d: Desk) -> f64 needs { Mac } {
+    if d.window != 0 {
+        let scale = Mac.measure(d.window, Mac.sel(c"backingScaleFactor")).w
+        if scale >= 0.5 && scale <= 4.0 { return scale }
+    }
+    let screen = get(Mac.cls(c"NSScreen"), c"mainScreen")
+    if screen != 0 {
+        let scale = Mac.measure(screen, Mac.sel(c"backingScaleFactor")).w
+        if scale >= 0.5 && scale <= 4.0 { return scale }
+    }
+    1.0
+}
+
+priv fn picture_stroke_draw(color_hex: u64, width: f64, points: Vec<f64>, canvas_w: f64, canvas_h: f64, image_w: f64) needs { Mac } {
+    let count = points.len() / 2
+    if count == 0 { return }
+    let path = get(Mac.cls(c"NSBezierPath"), c"bezierPath")
+    if path == 0 { return }
+    let scale = canvas_w / std.num.max(1.0, image_w)
+    let line_width = std.num.max(0.5, width * scale)
+    Mac.scalar(path, Mac.sel(c"setLineWidth:"), line_width)
+    set(path, c"setLineCapStyle:", 1)
+    set(path, c"setLineJoinStyle:", 1)
+    let color = rgb(color_hex)
+    Mac.set(color, Mac.sel(c"setStroke"), 0)
+    Mac.size(path, Mac.sel(c"moveToPoint:"), points[0] * canvas_w, points[1] * canvas_h)
+    if count == 1 {
+        Mac.size(path, Mac.sel(c"lineToPoint:"), points[0] * canvas_w + 0.05, points[1] * canvas_h)
+    } else {
+        for i in 1..count {
+            Mac.size(path, Mac.sel(c"lineToPoint:"), points[i * 2] * canvas_w, points[i * 2 + 1] * canvas_h)
+        }
+    }
+    call(path, c"stroke")
+}
+
+priv fn picture_redraw_overlay(d: Desk) needs { Mac } {
+    if !d.picture.active || d.picture.canvas == 0 { return }
+    let cw = std.num.max(1.0, d.picture.canvas_width)
+    let ch = std.num.max(1.0, d.picture.canvas_height)
+    let alloc = Mac.get(Mac.cls(c"NSImage"), Mac.sel(c"alloc"))
+    let image = Mac.rgba(alloc, Mac.sel(c"initWithSize:"), cw, ch, 0.0, 0.0)
+    if image == 0 { return }
+    call(image, c"lockFocus")
+    for stroke in d.picture.strokes {
+        picture_stroke_draw(stroke.color, stroke.width, stroke.points, cw, ch, d.picture.image_width)
+    }
+    if d.picture.drawing && d.picture.current_points.len() >= 2 {
+        picture_stroke_draw(d.picture.current_color, d.picture.current_width, d.picture.current_points, cw, ch, d.picture.image_width)
+    }
+    call(image, c"unlockFocus")
+    set(d.picture.canvas, c"setImage:", image)
+    call(image, c"release")
+}
+
+priv fn picture_style_controls(d: Desk) needs { Mac } {
+    if !d.picture.active { return }
+    let count = d.picture.swatches.len()
+    for i in 0..count {
+        let view = d.picture.swatches[i]
+        if view == 0 { continue }
+        let layer = get(view, c"layer")
+        if layer == 0 { continue }
+        let selected = i == d.picture.color
+        Mac.scalar(layer, Mac.sel(c"setBorderWidth:"), if selected { 2.0 } else { 0.0 })
+        if selected { set(layer, c"setBorderColor:", get(accent(d.night), c"CGColor")) }
+    }
+    let brushes = d.picture.brushes.len()
+    for i in 0..brushes {
+        let view = d.picture.brushes[i]
+        if view != 0 { set(view, c"setState:", if i == d.picture.brush { 1 } else { 0 }) }
+    }
+    if d.picture.undo_button != 0 {
+        set(d.picture.undo_button, c"setEnabled:", if !d.picture.strokes.is_empty() { 1 } else { 0 })
+    }
+    if d.picture.redo_button != 0 {
+        set(d.picture.redo_button, c"setEnabled:", if !d.picture.redo_strokes.is_empty() { 1 } else { 0 })
+    }
+}
+
+/// Position the modal panel, toolbar and fitted image preview.
+priv fn picture_layout_modal(mut d: Desk) needs { Mac } {
+    if !d.picture.active || d.picture.root == 0 || d.picture.panel == 0 { return }
+    let content = get(d.window, c"contentView")
+    if content == 0 { return }
+    let area = bounds(content)
+    frame(d.picture.root, 0.0, 0.0, area.w, area.h)
+    let panel_w = std.num.min(940.0, std.num.max(300.0, area.w - 32.0))
+    let panel_h = std.num.min(700.0, std.num.max(240.0, area.h - 32.0))
+    let panel_x = (area.w - panel_w) * 0.5
+    let panel_y = (area.h - panel_h) * 0.5
+    frame(d.picture.panel, panel_x, panel_y, panel_w, panel_h)
+    let header = 46.0
+    let footer = 52.0
+    // Header toolbar.
+    let swatch_n = d.picture.swatches.len()
+    for i in 0..swatch_n {
+        let view = d.picture.swatches[i]
+        frame(view, 18.0 + i.to_f64() * 30.0, panel_h - header + 11.0, 22.0, 22.0)
+    }
+    let brush_n = d.picture.brushes.len()
+    let brush_x = 18.0 + swatch_n.to_f64() * 30.0 + 14.0
+    for i in 0..brush_n {
+        let view = d.picture.brushes[i]
+        frame(view, brush_x + i.to_f64() * 40.0, panel_h - header + 8.0, 34.0, 28.0)
+    }
+    if d.picture.title != 0 {
+        frame(d.picture.title, 18.0, panel_h - header + 13.0, 0.0, 0.0)
+    }
+    let action_w = 74.0
+    if d.picture.undo_button != 0 {
+        frame(d.picture.undo_button, panel_w - 18.0 - action_w * 2.0 - 8.0, panel_h - header + 9.0, action_w, 28.0)
+    }
+    if d.picture.redo_button != 0 {
+        frame(d.picture.redo_button, panel_w - 18.0 - action_w, panel_h - header + 9.0, action_w, 28.0)
+    }
+    if d.picture.save != 0 {
+        frame(d.picture.save, panel_w - 18.0 - 112.0, 11.0, 112.0, 30.0)
+    }
+    if d.picture.cancel != 0 {
+        frame(d.picture.cancel, panel_w - 18.0 - 112.0 - 10.0 - 86.0, 11.0, 86.0, 30.0)
+    }
+    if d.picture.hint != 0 {
+        frame(d.picture.hint, 18.0, 16.0, std.num.max(60.0, panel_w - 18.0 - 112.0 - 10.0 - 86.0 - 28.0), 20.0)
+    }
+    let aspect = d.picture.image_width / std.num.max(1.0, d.picture.image_height)
+    let available_w = std.num.max(1.0, panel_w - 32.0)
+    let available_h = std.num.max(1.0, panel_h - header - footer - 12.0)
+    let mut_fit_w = std.num.min(available_w, available_h * aspect)
+    let mut_fit_h = mut_fit_w / std.num.max(0.0001, aspect)
+    if mut_fit_h > available_h {
+        mut_fit_h = available_h
+        mut_fit_w = mut_fit_h * aspect
+    }
+    let stage_w = std.num.max(1.0, mut_fit_w)
+    let stage_h = std.num.max(1.0, mut_fit_h)
+    let stage_x = (panel_w - stage_w) * 0.5
+    let stage_y = footer + (panel_h - header - footer - stage_h) * 0.5
+    frame(d.picture.base_view, stage_x, stage_y, stage_w, stage_h)
+    frame(d.picture.canvas, stage_x, stage_y, stage_w, stage_h)
+    let changed = picture_abs(stage_w - d.picture.canvas_width) > 0.01 || picture_abs(stage_h - d.picture.canvas_height) > 0.01
+    d.picture.canvas_width = stage_w
+    d.picture.canvas_height = stage_h
+    if changed { picture_redraw_overlay(d) }
+    picture_style_controls(d)
+}
+
+/// The actual drawn image rectangle inside the pane's NSImageView. The
+/// separate image model uses a centred, aspect-fit image view.
+priv fn picture_drawn_rect(p: Pane) -> Rect needs { Mac } {
+    let view = bounds(p.image)
+    let image = get(p.image, c"image")
+    if image == 0 || view.w <= 0.0 || view.h <= 0.0 {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let natural = Mac.measure(image, Mac.sel(c"size"))
+    if natural.w <= 0.0 || natural.h <= 0.0 {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let by_w = view.w / natural.w
+    let by_h = view.h / natural.h
+    let scale = if by_w < by_h { by_w } else { by_h }
+    let width = natural.w * scale
+    let height = natural.h * scale
+    Rect { x: (view.w - width) * 0.5, y: (view.h - height) * 0.5, w: width, h: height }
+}
+
+/// Refresh the image resize grips on mounted Image panes and keep the modal
+/// positioned after window resizes.
+priv fn picture_sync(mut d: Desk, s: Session) needs { Mac } {
+    if d.picture.active {
+        picture_layout_modal(mut d)
+        return
+    }
+    for i in d.live {
+        if i >= d.panes.len() || i >= s.doc.blocks.len() { continue }
+        let p = d.panes[i]
+        if p.image == 0 || s.doc.blocks[i].lang != "Image" { continue }
+        picture_grip(p)
+    }
+}
+
+priv fn picture_grip(p: Pane) needs { Mac } {
+    let subviews = get(p.image, c"subviews")
+    let count = get(subviews, c"count")
+    let handle: u64 = 0
+    for j in 0..count {
+        let view = Mac.one(subviews, Mac.sel(c"objectAtIndex:"), j)
+        if get(view, c"tag") == PICTURE_HANDLE_TAG { handle = view }
+    }
+    let visible = !p.folded && get(p.image, c"image") != 0
+    set(p.image, c"setImageScaling:", 3)
+    set(p.image, c"setImageAlignment:", 0)
+    if visible {
+        let target = if handle != 0 { handle } else {
+            let created = make(c"NSButton")
+            set(created, c"setBordered:", 0)
+            set(created, c"setImage:", symbol("arrow.up.left.and.arrow.down.right", "Resize image"))
+            set(created, c"setImagePosition:", 1)
+            set(created, c"setContentTintColor:", role(T_MUTED, ink(c"secondaryLabelColor")))
+            set(created, c"setToolTip:", ns("Drag to resize image"))
+            set(created, c"setTag:", PICTURE_HANDLE_TAG)
+            attach(p.image, created)
+            created
+        }
+        let drawn = picture_drawn_rect(p)
+        let handle_w = std.num.min(20.0, std.num.max(8.0, drawn.w))
+        let handle_h = std.num.min(20.0, std.num.max(8.0, drawn.h))
+        frame(target, std.num.max(drawn.x, drawn.x + drawn.w - handle_w), drawn.y + 2.0, handle_w, handle_h)
+        set(target, c"setHidden:", 0)
+    } else if handle != 0 {
+        set(handle, c"setHidden:", 1)
+    }
+}
+
+/// Find an Image pane whose resize grip contains the window point.
+priv fn picture_handle_at(d: Desk, s: Session, wx: f64, wy: f64) -> u64 needs { Mac } {
+    for i in d.live {
+        if i >= d.panes.len() || i >= s.doc.blocks.len() { continue }
+        if s.doc.blocks[i].lang != "Image" { continue }
+        let p = d.panes[i]
+        if p.folded || p.image == 0 || get(p.image, c"image") == 0 { continue }
+        let drawn = picture_drawn_rect(p)
+        if drawn.w <= 0.0 || drawn.h <= 0.0 { continue }
+        let local = Mac.local(p.image, Mac.sel(c"convertRect:fromView:"), wx, wy, 0.0, 0.0, 0)
+        if p.tile_scroll!=0 {
+            let v=Mac.rect(p.image,Mac.sel(c"visibleRect"))
+            if local.x<v.x || local.x>=v.x+v.w || local.y<v.y || local.y>=v.y+v.h { continue }
+        }
+        if local.x >= drawn.x + drawn.w - 28.0 && local.x <= drawn.x + drawn.w + 4.0
+            && local.y >= drawn.y - 4.0 && local.y <= drawn.y + 28.0 {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn picture_resize_begin(mut d: Desk, s: Session, index: u64, wx: f64, wy: f64) needs { Mac } {
+    if index >= d.panes.len() || index >= s.doc.blocks.len() { return }
+    let p = d.panes[index]
+    if p.image == 0 { return }
+    let ns_image = get(p.image, c"image")
+    if ns_image == 0 { return }
+    let natural = Mac.measure(ns_image, Mac.sel(c"size"))
+    if natural.w <= 0.0 || natural.h <= 0.0 { return }
+    let editor_w = bounds(p.editor).w
+    if editor_w <= 0.0 { return }
+    let aspect = natural.w / std.num.max(1.0, natural.h)
+    let drawn = picture_drawn_rect(p)
+    let displayed = if drawn.w > 0.0 { drawn.w } else { image_width(p, editor_w) }
+    let displayed_h = if drawn.h > 0.0 { drawn.h } else { displayed / std.num.max(0.0001, aspect) }
+    if displayed <= 0.0 { return }
+    let available = std.num.max(40.0, editor_w - 48.0)
+    d.picture.resizing = true
+    d.picture.resize_index = index
+    d.picture.resize_x = wx
+    d.picture.resize_y = wy
+    d.picture.resize_width = displayed
+    d.picture.resize_height = displayed_h
+    d.picture.resize_aspect = aspect
+    d.picture.resize_available = available
+    d.picture.resize_natural = natural.w
+    d.picture.resize_original = (s.doc.blocks[index].width ?? 0).to_f64()
+    focus(mut d, index, 0, 0)
+    position(d)
+}
+
+/// Returns 0.0 for automatic full width, otherwise an explicit width.
+priv fn picture_resize_target(d: Desk, wx: f64, wy: f64) -> f64 {
+    let dx = wx - d.picture.resize_x
+    let height_delta = d.picture.resize_y - wy
+    let from_width = d.picture.resize_width + dx
+    let from_height = (d.picture.resize_height + height_delta) * d.picture.resize_aspect
+    let width = if from_width < from_height { from_width } else { from_height }
+    let mut_w = std.num.clamp(width, 40.0, 16384.0)
+    if picture_abs(mut_w - d.picture.resize_natural) <= 10.0 {
+        mut_w = std.num.clamp(d.picture.resize_natural, 40.0, 16384.0)
+    }
+    if mut_w >= d.picture.resize_available - 2.0 { return 0.0 }
+    mut_w
+}
+
+priv fn picture_resize_preview(mut d: Desk, target: f64) needs { Mac } {
+    let index = d.picture.resize_index
+    if index >= d.panes.len() { return }
+    let offset = scroll_offset(d)
+    d.panes[index].picture_width = target
+    d.panes[index].height = pane_height(d.panes[index])
+    reflow(mut d, offset)
+    d.last_y = -1.0
+}
+
+priv fn picture_resize_drag(mut d: Desk, wx: f64, wy: f64) needs { Mac } {
+    if !d.picture.resizing { return }
+    if d.picture.inline_resize { inline_preview(mut d, inline_target(d, wx, wy)); return }
+    let target = picture_resize_target(d, wx, wy)
+    picture_resize_preview(mut d, target)
+}
+
+priv fn picture_apply_width(mut d: Desk, mut s: Session, index: u64, target: f64) needs { Mac } {
+    if index >= d.panes.len() || index >= s.doc.blocks.len() { return }
+    if s.doc.blocks[index].lang != "Image" { return }
+    let width: Option<u64> = if target <= 0.0 {
+        .None
+    } else {
+        let rounded = (std.num.clamp(target, 40.0, 16384.0) + 0.5).to_u64()
+        .Some(std.num.clamp(rounded, 40u64, 16384u64))
+    }
+    let changed = s.doc.blocks[index].width != width
+    if changed {
+        let before: Vec<Block> = [s.doc.blocks[index].clone()]
+        s.doc.blocks[index].width = width
+        let after: Vec<Block> = [s.doc.blocks[index].clone()]
+        record_blocks(mut s.history, index, before, after)
+        s.dirty = true
+    }
+    let offset = scroll_offset(d)
+    d.panes[index].picture_width = (s.doc.blocks[index].width ?? 0).to_f64()
+    d.panes[index].height = pane_height(d.panes[index])
+    reflow(mut d, offset)
+    d.last_y = -1.0
+    position(d)
+    if changed { status(d, "Unsaved changes") }
+}
+
+priv fn picture_resize_end(mut d: Desk, mut s: Session, wx: f64, wy: f64) needs { Mac } {
+    if !d.picture.resizing { return }
+    if d.picture.inline_resize { inline_drag_end(mut d, mut s, wx, wy); return }
+    let target = picture_resize_target(d, wx, wy)
+    let index = d.picture.resize_index
+    d.picture.resizing = false
+    picture_apply_width(mut d, mut s, index, target)
+}
+
+priv fn picture_resize_cancel(mut d: Desk) needs { Mac } {
+    if !d.picture.resizing { return }
+    let index = d.picture.resize_index
+    d.picture.resizing = false
+    if d.picture.inline_resize {
+        d.picture.inline_resize = false
+        inline_preview(mut d, d.picture.resize_width)
+        return
+    }
+    picture_resize_preview(mut d, d.picture.resize_original)
+    let _ = index
+}
+
+priv fn picture_draw_stroke_path(color: u64, width: f64, points: Vec<f64>, cw: f64, ch: f64, image_w: f64) needs { Mac } {
+    picture_stroke_draw(color, width, points, cw, ch, image_w)
+}
+
+/// Compose the original pixels plus strokes into a new image at exact pixel
+/// dimensions. lockFocus uses the display backing scale, so the logical image
+/// size is divided by that scale and verified by the caller.
+priv fn picture_compose(d: Desk, scale: f64) -> u64 needs { Mac, std.sys.Fs } {
+    let path = attach_read_path(d.base, d.picture.leaf)
+    if path.is_empty() { return 0 }
+    let png = read_picture(path)
+    if png == 0 { return 0 }
+    let rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), png)
+    if rep == 0 { return 0 }
+    let points_w = d.picture.image_width / scale
+    let points_h = d.picture.image_height / scale
+    if points_w <= 0.0 || points_h <= 0.0 { return 0 }
+    let alloc = Mac.get(Mac.cls(c"NSImage"), Mac.sel(c"alloc"))
+    let image = Mac.rgba(alloc, Mac.sel(c"initWithSize:"), points_w, points_h, 0.0, 0.0)
+    if image == 0 { return 0 }
+    call(image, c"lockFocus")
+    Mac.frame(rep, Mac.sel(c"drawInRect:"), 0.0, 0.0, points_w, points_h)
+    let iw = d.picture.image_width
+    let ih = d.picture.image_height
+    for stroke in d.picture.strokes {
+        picture_draw_stroke_path(stroke.color, stroke.width, stroke.points, iw, ih, iw)
+    }
+    call(image, c"unlockFocus")
+    let tiff = get(image, c"TIFFRepresentation")
+    call(image, c"release")
+    tiff
+}
+
+priv fn picture_render_annotation(d: Desk) -> u64 needs { Mac, std.sys.Fs } {
+    let wanted_w = d.picture.image_width
+    let wanted_h = d.picture.image_height
+    if wanted_w <= 0.0 || wanted_h <= 0.0 { return 0 }
+    let scale = picture_scale(d)
+    let first = picture_compose(d, scale)
+    if first == 0 { return 0 }
+    let rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), first)
+    if rep == 0 { return 0 }
+    let got_w = get(rep, c"pixelsWide")
+    let got_h = get(rep, c"pixelsHigh")
+    if got_w.to_f64() == wanted_w && got_h.to_f64() == wanted_h {
+        return attachment_png_data(first)
+    }
+    let points_w = wanted_w / scale
+    if got_w == 0 || points_w <= 0.0 { return 0 }
+    let actual_scale = got_w.to_f64() / points_w
+    if actual_scale <= 0.0 { return 0 }
+    let second = picture_compose(d, actual_scale)
+    if second == 0 { return 0 }
+    let rep2 = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), second)
+    if rep2 == 0 { return 0 }
+    if get(rep2, c"pixelsWide").to_f64() != wanted_w || get(rep2, c"pixelsHigh").to_f64() != wanted_h { return 0 }
+    attachment_png_data(second)
+}
+
+priv fn picture_close_modal(mut d: Desk) needs { Mac } {
+    if d.picture.root != 0 {
+        let root = d.picture.root
+        call(root, c"removeFromSuperview")
+    }
+    d.picture.active = false
+    d.picture.index = 0
+    d.picture.leaf = ""
+    d.picture.root = 0
+    d.picture.panel = 0
+    d.picture.base_view = 0
+    d.picture.canvas = 0
+    d.picture.title = 0
+    d.picture.hint = 0
+    d.picture.cancel = 0
+    d.picture.save = 0
+    d.picture.undo_button = 0
+    d.picture.redo_button = 0
+    d.picture.swatches.clear()
+    d.picture.brushes.clear()
+    d.picture.strokes.clear()
+    d.picture.redo_strokes.clear()
+    d.picture.current_points.clear()
+    d.picture.total_points = 0
+    d.picture.drawing = false
+    d.picture.canvas_width = 1.0
+    d.picture.canvas_height = 1.0
+}
+
+priv fn picture_build_modal(mut d: Desk) needs { Mac } {
+    let content = get(d.window, c"contentView")
+    if content == 0 { return }
+    let root = make(c"NSView")
+    attach(content, root)
+    let dim = Mac.rgba(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"), 0.0, 0.0, 0.0, 0.45)
+    background(root, dim, 0.0)
+    let panel = make(c"NSView")
+    attach(root, panel)
+    background(panel, themed(T_RAISED, if d.night { 0x2B2C32 } else { 0xFFFFFF }), 10.0)
+    let base = make(c"NSImageView")
+    set(base, c"setImageScaling:", 1)
+    set(base, c"setImageAlignment:", 0)
+    attach(panel, base)
+    let canvas = make(c"NSImageView")
+    set(canvas, c"setImageScaling:", 1)
+    set(canvas, c"setImageAlignment:", 0)
+    set(canvas, c"setAccessibilityLabel:", ns("Drawing canvas"))
+    attach(panel, canvas)
+    d.picture.root = root
+    d.picture.panel = panel
+    d.picture.base_view = base
+    d.picture.canvas = canvas
+    d.picture.title = label(panel, "")
+    set(d.picture.title, c"setHidden:", 1)
+    d.picture.hint = label(panel, "Drag to draw. Save makes a new copy; the original is kept.")
+    let cancel = button(panel, "Cancel", "Discard drawing  Esc")
+    let save = button(panel, "Save Copy", "Save annotated copy  ⌘↩")
+    let undo_button = button(panel, "Undo", "Undo stroke  ⌘Z")
+    let redo_button = button(panel, "Redo", "Redo stroke  ⇧⌘Z")
+    d.picture.cancel = cancel
+    d.picture.save = save
+    d.picture.undo_button = undo_button
+    d.picture.redo_button = redo_button
+    for i in 0..PICTURE_COLORS {
+        let swatch = make(c"NSView")
+        background(swatch, rgb(picture_color_at(i)), 6.0)
+        attach(panel, swatch)
+        d.picture.swatches.push(swatch)
+    }
+    let labels = ["S", "M", "L", "XL"]
+    for i in 0..PICTURE_BRUSHES {
+        let brush = button(panel, labels[i], "Brush size ${picture_brush_points(i).to_u64()} px")
+        attach(panel, brush)
+        d.picture.brushes.push(brush)
+    }
+}
+
+priv fn picture_open_annotation(mut d: Desk, s: Session) -> bool needs { Mac, std.sys.Fs } {
+    if d.window == 0 || d.picture.active { return false }
+    let index = d.active
+    if index >= s.doc.blocks.len() || index >= d.panes.len() { return false }
+    d.picture.inline_pos = .None
+    let leaf = if s.doc.blocks[index].lang == "Image" { s.doc.blocks[index].text.clone() }
+        else {
+            if s.doc.blocks[index].images.is_none() { return false }
+            let e = d.panes[index].editor
+            let r = selected(e)
+            let pos = r.start
+            if r.length == 0 && pos > 0 && inline_at(e, pos).is_empty() { pos -= 1 }
+            d.picture.inline_pos = .Some(pos)
+            inline_at(e, pos)
+        }
+    if !attach_safe_leaf(leaf) { return false }
+    if d.base.is_empty() || has_nul(d.base) { return false }
+    let path = attach_read_path(d.base, leaf)
+    if path.is_empty() { return false }
+    let png = read_picture(path)
+    if png == 0 { return false }
+    let rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), png)
+    if rep == 0 { return false }
+    let width = get(rep, c"pixelsWide")
+    let height = get(rep, c"pixelsHigh")
+    if width == 0 || height == 0 { return false }
+    let image = attachment_image(d.base, leaf)
+    if image == 0 { return false }
+    d.picture.active = true
+    d.picture.index = index
+    d.picture.leaf = leaf
+    d.picture.image_width = width.to_f64()
+    d.picture.image_height = height.to_f64()
+    d.picture.color = 0xF42525
+    d.picture.brush = 1
+    d.picture.strokes.clear()
+    d.picture.redo_strokes.clear()
+    d.picture.current_points.clear()
+    d.picture.total_points = 0
+    d.picture.drawing = false
+    d.picture.canvas_width = 1.0
+    d.picture.canvas_height = 1.0
+    picture_build_modal(mut d)
+    if d.picture.root == 0 {
+        picture_close_modal(mut d)
+        return false
+    }
+    set(d.picture.base_view, c"setImage:", image)
+    picture_layout_modal(mut d)
+    picture_redraw_overlay(d)
+    picture_style_controls(d)
+    true
+}
+
+priv fn picture_save_annotation(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    if !d.picture.active { return false }
+    let index = d.picture.index
+    let old_leaf = d.picture.leaf.clone()
+    if d.picture.strokes.is_empty() {
+        picture_close_modal(mut d)
+        status(d, "Image unchanged")
+        return true
+    }
+    let embedded = d.picture.inline_pos
+    let available = index < s.doc.blocks.len() && index < d.panes.len()
+    let valid = if !available { false }
+        else if embedded is .Some(pos) { inline_at(d.panes[index].editor, pos) == old_leaf }
+        else { s.doc.blocks[index].lang == "Image" && s.doc.blocks[index].text == old_leaf }
+    if !valid {
+        if d.picture.hint != 0 { set(d.picture.hint,c"setStringValue:",ns("The source image changed. Your drawing is still open.")) }
+        return false
+    }
+    let png = picture_render_annotation(d)
+    if png == 0 {
+        if d.picture.hint != 0 { set(d.picture.hint, c"setStringValue:", ns("Could not save annotated copy.")) }
+        return false
+    }
+    let leaf = attachment_save_png(d.base, png)
+    if leaf.is_empty() {
+        if d.picture.hint != 0 { set(d.picture.hint, c"setStringValue:", ns("Could not save annotated copy.")) }
+        return false
+    }
+    if embedded is .Some(pos) {
+        picture_close_modal(mut d)
+        let editor = d.panes[index].editor
+        let width = inline_width(inline_ref_at(editor, pos))
+        set_inline_at(editor, pos, d.base, inline_ref(leaf, width))
+        call(editor, c"didChangeText")
+        changed(mut d, mut s)
+        sync_edit(mut d, mut s)
+        focus(mut d, index, pos + 1, 0)
+        return true
+    }
+    let before: Vec<Block> = [s.doc.blocks[index].clone()]
+    s.doc.blocks[index].text = leaf.clone()
+    let after: Vec<Block> = [s.doc.blocks[index].clone()]
+    record_blocks(mut s.history, index, before, after)
+    s.dirty = true
+    picture_close_modal(mut d)
+    let offset = scroll_offset(d)
+    if index < d.panes.len() && d.panes[index].root != 0 {
+        let image = attachment_image(d.base, leaf)
+        set(d.panes[index].image, c"setImage:", image)
+        d.panes[index].picture_width = (s.doc.blocks[index].width ?? 0).to_f64()
+        d.panes[index].height = pane_height(d.panes[index])
+        decorate(mut d.panes[index], s.doc,index, d.settings,d.base)
+    }
+    reflow(mut d, offset)
+    d.last_y = -1.0
+    outline_update(mut d, s.doc)
+    position(d)
+    status(d, "Unsaved changes")
+    true
+}
+
+/// Menu action: open the freehand annotation modal for the active Image
+/// block. If the modal is already open, just refresh its layout.
+pub fn draw_picture(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    if d.window == 0 { return }
+    if d.picture.active {
+        picture_layout_modal(mut d)
+        return
+    }
+    sync_edit(mut d, mut s)
+    if d.active >= s.doc.blocks.len() || (s.doc.blocks[d.active].lang != "Image" && s.doc.blocks[d.active].images.is_none()) {
+        status(d, "Select an image to draw on")
+        return
+    }
+    if !picture_open_annotation(mut d, s) {
+        status(d, "Cannot open image for drawing")
+    }
+}
+
+priv fn picture_annotation_click(mut d: Desk, mut s: Session, wx: f64, wy: f64) -> bool needs { Mac, std.sys.Fs } {
+    if !d.picture.active { return false }
+    if picture_hit(d.picture.cancel, wx, wy) {
+        picture_close_modal(mut d)
+        status(d, "Drawing cancelled")
+        return true
+    }
+    if picture_hit(d.picture.save, wx, wy) {
+        let _ = picture_save_annotation(mut d, mut s)
+        return true
+    }
+    if picture_hit(d.picture.undo_button, wx, wy) {
+        picture_annotation_undo(mut d)
+        return true
+    }
+    if picture_hit(d.picture.redo_button, wx, wy) {
+        picture_annotation_redo(mut d)
+        return true
+    }
+    let colors = d.picture.swatches.len()
+    for i in 0..colors {
+        let view = d.picture.swatches[i]
+        if picture_hit(view, wx, wy) {
+            d.picture.color = picture_color_at(i)
+            picture_style_controls(d)
+            return true
+        }
+    }
+    let brushes = d.picture.brushes.len()
+    for i in 0..brushes {
+        let view = d.picture.brushes[i]
+        if picture_hit(view, wx, wy) {
+            d.picture.brush = i
+            picture_style_controls(d)
+            return true
+        }
+    }
+    if picture_hit(d.picture.canvas, wx, wy) {
+        if d.picture.total_points >= 32768 {
+            if d.picture.hint != 0 { set(d.picture.hint, c"setStringValue:", ns("Drawing limit reached. Save or undo first.")) }
+            return true
+        }
+        let point = picture_normalized(d.picture.canvas, wx, wy)
+        d.picture.drawing = true
+        d.picture.current_color = d.picture.color
+        let px_per_point = d.picture.image_width / std.num.max(1.0, d.picture.canvas_width)
+        d.picture.current_width = std.num.max(1.0, picture_brush_points(d.picture.brush) * px_per_point)
+        d.picture.current_points.clear()
+        d.picture.current_points.push(point.w)
+        d.picture.current_points.push(point.h)
+        picture_redraw_overlay(d)
+        return true
+    }
+    true
+}
+
+priv fn picture_annotation_undo(mut d: Desk) needs { Mac } {
+    if !d.picture.active || d.picture.strokes.is_empty() { return }
+    let item = d.picture.strokes.pop() catch {
+        std.NotFound { .. } => return,
+    }
+    d.picture.total_points -= item.points.len() / 2
+    d.picture.redo_strokes.push(move item)
+    picture_style_controls(d)
+    picture_redraw_overlay(d)
+}
+
+priv fn picture_annotation_redo(mut d: Desk) needs { Mac } {
+    if !d.picture.active || d.picture.redo_strokes.is_empty() { return }
+    let item = d.picture.redo_strokes.pop() catch {
+        std.NotFound { .. } => return,
+    }
+    d.picture.total_points += item.points.len() / 2
+    d.picture.strokes.push(move item)
+    picture_style_controls(d)
+    picture_redraw_overlay(d)
+}
+
+priv fn picture_annotation_drag(mut d: Desk, wx: f64, wy: f64) needs { Mac } {
+    if !d.picture.active || !d.picture.drawing { return }
+    if d.picture.current_points.len() >= 8192 { return }
+    if d.picture.total_points + d.picture.current_points.len() / 2 >= 32768 { return }
+    let point = picture_normalized(d.picture.canvas, wx, wy)
+    let count = d.picture.current_points.len()
+    if count >= 2 {
+        let dx = point.w - d.picture.current_points[count - 2]
+        let dy = point.h - d.picture.current_points[count - 1]
+        if dx * dx + dy * dy < 0.000002 { return }
+    }
+    d.picture.current_points.push(point.w)
+    d.picture.current_points.push(point.h)
+    picture_redraw_overlay(d)
+}
+
+priv fn picture_annotation_up(mut d: Desk) needs { Mac } {
+    if !d.picture.active || !d.picture.drawing { return }
+    d.picture.drawing = false
+    if d.picture.current_points.len() < 2 { d.picture.current_points.clear(); return }
+    if d.picture.strokes.len() >= 512 {
+        d.picture.current_points.clear()
+        if d.picture.hint != 0 { set(d.picture.hint, c"setStringValue:", ns("Drawing limit reached. Save or undo first.")) }
+        return
+    }
+    let points = std.mem.take(mut d.picture.current_points)
+    d.picture.total_points += points.len() / 2
+    d.picture.strokes.push(PictureStroke {
+        color: d.picture.current_color,
+        width: d.picture.current_width,
+        points: points,
+    })
+    d.picture.redo_strokes.clear()
+    picture_style_controls(d)
+    picture_redraw_overlay(d)
+}
+
+priv fn picture_annotation_key(mut d: Desk, mut s: Session, event: u64) needs { Mac, std.sys.Fs } {
+    let mods = get(event, c"modifierFlags")
+    let cmd = (mods & 0x100000) != 0
+    let shift = (mods & 0x20000) != 0
+    let code = get(event, c"keyCode") & 65535
+    if code == 53 {
+        picture_close_modal(mut d)
+        status(d, "Drawing cancelled")
+        return
+    }
+    if cmd && (code == 36 || code == 76) {
+        let _ = picture_save_annotation(mut d, mut s)
+        return
+    }
+    let key = if cmd { read_string(get(get(event, c"charactersIgnoringModifiers"), c"lowercaseString")) } else { "" }
+    if cmd && key == "z" {
+        if shift { picture_annotation_redo(mut d) } else { picture_annotation_undo(mut d) }
+        return
+    }
+    if cmd && key == "y" {
+        picture_annotation_redo(mut d)
+    }
+}
+
+priv fn picture_import_path(mut d: Desk, mut s: Session, path: str) -> bool needs { Mac, std.sys.Fs } {
+    if !picture_local_path(path) { return false }
+    if d.base.is_empty() || has_nul(d.base) { return false }
+    let png = read_picture(path)
+    if png == 0 { return false }
+    let leaf = attachment_save_png(d.base, png)
+    if leaf.is_empty() { return false }
+    if d.active >= s.doc.blocks.len() || d.active >= d.panes.len() { return false }
+    command(mut d, mut s, "image", d.active, leaf)
+    true
+}
+
+priv fn picture_import_dropped(mut d: Desk, mut s: Session, paths: u64) needs { Mac, std.sys.Fs } {
+    let count = get(paths, c"count")
+    let imported: u64 = 0
+    for i in 0..count {
+        let item = Mac.one(paths, Mac.sel(c"objectAtIndex:"), i)
+        if item == 0 { continue }
+        let path = read_string(item)
+        if picture_import_path(mut d, mut s, path) { imported += 1 }
+    }
+    call(paths, c"release")
+    if imported == 0 {
+        status(d, "No supported local images dropped")
+    } else {
+        status(d, "Imported $imported image(s)")
+    }
+}
+
+/// Route mouse and keyboard events for the annotation canvas, resize grips
+/// and drag-and-drop wake events. Return true when the event was consumed.
+pub fn picture_event(mut d: Desk, mut s: Session, ev: u64) -> bool needs { Mac, std.sys.Fs } {
+    if ev == 0 || d.window == 0 { return false }
+    let kind = get(ev, c"type")
+    if d.picture.active || kind == 1 { picture_sync(mut d, s) }
+    let subtype = if kind == 15 { get(ev, c"subtype") & 65535 } else { 0 }
+    if kind == 15 && subtype == PICTURE_WAKE_SUBTYPE.to_u64() && (d.picture.active || d.picture.resizing || d.palette.root != 0) {
+        call(get(ev, c"data1"), c"release")
+        return true
+    }
+    if d.picture.active {
+        if kind == 1 {
+            let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+            let _ = picture_annotation_click(mut d, mut s, point.w, point.h)
+            return true
+        }
+        if kind == 6 {
+            let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+            picture_annotation_drag(mut d, point.w, point.h)
+            return true
+        }
+        if kind == 2 {
+            picture_annotation_up(mut d)
+            return true
+        }
+        if kind == 10 {
+            picture_annotation_key(mut d, mut s, ev)
+            return true
+        }
+        if kind == 3 || kind == 4 || kind == 7 || kind == 15 { return true }
+        false
+    } else if d.picture.resizing {
+        if kind == 6 {
+            let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+            picture_resize_drag(mut d, point.w, point.h)
+            return true
+        }
+        if kind == 2 {
+            let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+            picture_resize_end(mut d, mut s, point.w, point.h)
+            return true
+        }
+        if kind == 10 {
+            if get(ev, c"keyCode") & 65535 == 53 { picture_resize_cancel(mut d) }
+            return true
+        }
+        if kind == 15 { return true }
+        false
+    } else if kind == 15 && subtype == PICTURE_WAKE_SUBTYPE.to_u64() {
+        let paths = get(ev, c"data1")
+        if paths != 0 { picture_import_dropped(mut d, mut s, paths) }
+        true
+    } else if kind == 1 {
+        let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+        if inline_drag_begin(mut d, mut s, point.w, point.h) { return true }
+        let hit = picture_handle_at(d, s, point.w, point.h)
+        if hit != std.u64.MAX {
+            sync_edit(mut d, mut s)
+            picture_resize_begin(mut d, s, hit, point.w, point.h)
+            return true
+        }
+        if get(ev, c"window") == d.window && picture_hit(d.scroll, point.w, point.h) {
+            let i = ms_pane_at(d, point.w, point.h)
+            if i < s.doc.blocks.len() && s.doc.blocks[i].lang == "Image" {
+                sync_edit(mut d, mut s)
+                selection_reset(mut d)
+                focus(mut d, i, 0, 0)
+                position(d)
+                if get(ev, c"clickCount") == 2 { image_inline(mut d, mut s, "") }
+                return true
+            }
+        }
+        false
+    } else {
+        false
+    }
+}

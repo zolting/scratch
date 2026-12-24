@@ -1,0 +1,874 @@
+namespace scratch
+
+// Native library commands. Everything here operates only inside the app's
+// own buffer library and its sibling recovery folder. User-supplied names are
+// validated as safe relative components and every existing path segment is
+// checked with lstat so a symbolic link cannot redirect a command elsewhere.
+
+@derive(std.Json)
+priv struct LibraryTrashMeta {
+    name: str
+    // Owning project when deleted, and the path below its folder. Older records
+    // have neither.
+    project: str = ""
+    inside: str = ""
+}
+
+priv struct LibraryTrashEntry {
+    id: u64
+    name: str            // Where a restore puts it now.
+    dir: str
+    data: str
+    was: str = ""        // Where it was deleted from.
+    project: str = ""
+    inside: str = ""
+    problem: str = ""    // Why it cannot be restored yet.
+}
+
+priv fn library_base_ok(base: str) -> bool {
+    !base.is_empty() && !has_nul(base)
+}
+
+priv fn library_trash_dir(base: str) -> str {
+    let dir = base.clone()
+    dir.push(".trash")
+    dir
+}
+
+priv fn library_dir_status(path: str) -> u8 needs { std.sys.Fs } {
+    // 0 = missing/unreadable, 1 = directory, 2 = anything else (including links)
+    let st = std.sys.Fs.lstat(path) ?? return 0
+    if st.kind is .Dir { 1 } else { 2 }
+}
+
+priv fn library_file_status(path: str) -> u8 needs { std.sys.Fs } {
+    // 0 = missing/unreadable, 1 = regular file, 2 = anything else
+    let st = std.sys.Fs.lstat(path) ?? return 0
+    if st.kind is .File { 1 } else { 2 }
+}
+
+priv fn library_create_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.create_dir_mode(path, mode) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .Dir
+}
+
+priv fn library_remove_empty_dirs(created: Vec<str>) needs { std.sys.Fs } {
+    let i = created.len()
+    while i > 0 {
+        i -= 1
+        let _ = try {
+            std.sys.Fs.remove(created[i])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn library_remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn library_case_collision(parent: str, name: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(parent) catch { std.sys.IoError { .. } => return false }
+    for entry in entries {
+        if std.text.eq_ignore_ascii_case(entry.name, name) { return true }
+    }
+    false
+}
+
+priv fn library_valid_folder_path(folder: str) -> bool {
+    if folder.is_empty() || folder.len() > 750 { return false }
+    if !safe_name(folder) { return false }
+    for part in folder.split("/") {
+        if part.byte(0) == 46 || reserved_name(part) { return false }
+        if !safe_component(part) { return false }
+    }
+    true
+}
+
+priv fn library_ensure_buffers_root(base: str, mut created: Vec<str>) -> bool needs { std.sys.Fs } {
+    let root = buffers_dir(base)
+    let status = library_dir_status(root)
+    if status == 1 { return true }
+    if status == 2 { return false }
+    if !library_create_dir(root, 493) { return false }
+    created.push(root)
+    true
+}
+
+priv fn library_ensure_folder_chain(base: str, folder: str, mode: u32, mut created: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !safe_name(folder) { return false }
+    if !library_ensure_buffers_root(base, mut created) { return false }
+    let root = buffers_dir(base)
+    let parent = root.clone()
+    for part in folder.split("/") {
+        let path = parent.clone()
+        path.push("/")
+        path.push(part)
+        let status = library_dir_status(path)
+        if status == 1 {
+            parent = path.clone()
+            continue
+        }
+        if status == 2 { return false }
+        if library_case_collision(parent, part) { return false }
+        if !library_create_dir(path, mode) { return false }
+        created.push(path.clone())
+        parent = path.clone()
+    }
+    true
+}
+
+priv fn library_ensure_buffer_parent(base: str, name: str, mode: u32, mut created: Vec<str>) -> bool needs { std.sys.Fs } {
+    if reserved_name(name) || !safe_name(name) { return false }
+    if !library_ensure_buffers_root(base, mut created) { return false }
+    let parent = buffers_dir(base)
+    let parts = name.split("/")
+    for i in 0..(parts.len() - 1) {
+        let part = parts[i]
+        let path = parent.clone()
+        path.push("/")
+        path.push(part)
+        let status = library_dir_status(path)
+        if status == 1 {
+            parent = path.clone()
+            continue
+        }
+        if status == 2 { return false }
+        if library_case_collision(parent, part) { return false }
+        if !library_create_dir(path, mode) { return false }
+        created.push(path.clone())
+        parent = path.clone()
+    }
+    true
+}
+
+/// Validate a destination buffer name without creating anything. An empty
+/// result means the path is safe and unused.
+priv fn library_destination_problem(base: str, name: str) -> str needs { std.sys.Fs } {
+    if !library_base_ok(base) { return "Missing library path." }
+    if reserved_name(name) { return "Scratchpad is protected." }
+    if !safe_name(name) { return "Invalid buffer name." }
+    let root = buffers_dir(base)
+    let root_status = library_dir_status(root)
+    if root_status == 2 { return "The buffers folder is not a folder." }
+    if root_status == 0 { return "" }
+    let parent = root.clone()
+    let parts = name.split("/")
+    for i in 0..(parts.len() - 1) {
+        let part = parts[i]
+        let path = parent.clone()
+        path.push("/")
+        path.push(part)
+        let status = library_dir_status(path)
+        if status == 1 {
+            parent = path.clone()
+            continue
+        }
+        if status == 2 { return "A folder path is blocked." }
+        if library_case_collision(parent, part) { return "A folder with that name exists in a different case." }
+        // The parent folder is absent, so no leaf can exist below it.
+        return ""
+    }
+    let full = buffer_path(base, name)
+    if full.is_empty() { return "Invalid buffer name." }
+    let present = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => return "Cannot inspect destination." }
+    if present { return "Buffer already exists." }
+    let leaf = parts[parts.len() - 1].clone()
+    leaf.push(".json")
+    if library_case_collision(parent, leaf) { return "Buffer already exists." }
+    ""
+}
+
+priv fn library_buffer_path_occupied(base: str, name: str) -> bool needs { std.sys.Fs } {
+    let full = buffer_path(base, name)
+    if full.is_empty() { return true }
+    let present = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => return true }
+    if present { return true }
+    let parent = buffers_dir(base)
+    let parts = name.split("/")
+    for i in 0..(parts.len() - 1) {
+        parent.push("/")
+        parent.push(parts[i])
+    }
+    let leaf = parts[parts.len() - 1].clone()
+    leaf.push(".json")
+    library_case_collision(parent, leaf)
+}
+
+/// Resolve an existing named buffer to its regular JSON file. Returns None for
+/// Scratchpad, invalid names, missing files, special files and any path whose
+/// traversed components include a symbolic link.
+priv fn library_buffer_file_path(base: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !library_base_ok(base) { return .None }
+    if name == "Scratchpad" || reserved_name(name) { return .None }
+    if !safe_name(name) { return .None }
+    let root = buffers_dir(base)
+    if library_dir_status(root) != 1 { return .None }
+    let parts = name.split("/")
+    let parent = root.clone()
+    for i in 0..(parts.len() - 1) {
+        parent.push("/")
+        parent.push(parts[i])
+        if library_dir_status(parent) != 1 { return .None }
+    }
+    parent.push("/")
+    parent.push(parts[parts.len() - 1])
+    parent.push(".json")
+    if library_file_status(parent) != 1 { return .None }
+    .Some(parent)
+}
+
+// ---- Library folders and archive -----------------------------------------
+
+priv fn library_folder_occupied(base: str, folder: str) -> bool needs { std.sys.Fs } {
+    let root = buffers_dir(base)
+    let root_status = library_dir_status(root)
+    if root_status == 0 { return false }
+    if root_status == 2 { return true }
+    let parent = root.clone()
+    let parts = folder.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let path = parent.clone()
+        path.push("/")
+        path.push(part)
+        let status = library_dir_status(path)
+        if status == 1 {
+            parent = path.clone()
+            continue
+        }
+        if status == 2 { return true }
+        if library_case_collision(parent, part) { return true }
+        return false
+    }
+    true
+}
+
+priv fn library_create_folder(base: str, folder: str) -> str needs { std.sys.Fs } {
+    if !library_base_ok(base) { return "Missing library path." }
+    if !library_valid_folder_path(folder) { return "Enter a valid folder name inside the buffer library." }
+    if library_folder_occupied(base, folder) { return "A folder or file already exists with that name." }
+    let created: Vec<str> = Vec.new()
+    if !library_ensure_folder_chain(base, folder, 493, mut created) {
+        library_remove_empty_dirs(created)
+        return "A folder or file already exists with that name."
+    }
+    ""
+}
+
+priv fn library_delete_folder(base: str, folder: str) -> str needs { std.sys.Fs } {
+    if !library_base_ok(base) { return "Missing library path." }
+    if folder.is_empty() || !safe_name(folder) { return "Enter a valid folder path inside the buffer library." }
+    let root = buffers_dir(base)
+    if library_dir_status(root) != 1 { return "Folder does not exist." }
+    let path = root.clone()
+    for part in folder.split("/") {
+        path.push("/")
+        path.push(part)
+        if library_dir_status(path) != 1 { return "Folder does not exist or is not a folder." }
+    }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return "Cannot inspect folder." }
+    if !entries.is_empty() { return "Folder is not empty." }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return "Cannot delete folder." }
+    ""
+}
+
+/// Move Scratchpad content into a new buffer and leave a blank Scratchpad.
+/// The archive file is created exclusively first. Clearing the Scratchpad is
+/// recorded as one undoable change. A failed clear restores the in-memory
+/// Scratchpad document and leaves the archived copy intact.
+priv fn library_archive_document(base: str, mut s: Session, name: str) -> str needs { std.sys.Fs } {
+    if !library_base_ok(base) { return "Missing Scratchpad path." }
+    if s.path != base { return "Scratchpad is not active." }
+    if !s.loaded { return "Scratchpad is unavailable." }
+    if !valid(s.doc) { return "Invalid Scratchpad document." }
+    if !s.dirty && disk_changed(s) { return "Scratchpad changed on disk. Reload it before archiving." }
+    let problem = library_destination_problem(base, name)
+    if !problem.is_empty() { return problem }
+    let saved = save(mut s)
+    if !saved.ok { return saved.error }
+    let old_doc = s.doc.clone()
+    let error = create_buffer(base, name, old_doc)
+    if !error.is_empty() { return error }
+    let cleared = blank()
+    let was_dirty = s.dirty
+    let previous = s.history.clone()
+    let _ = record_document(mut s.history,old_doc,cleared)
+    s.doc = move cleared
+    s.dirty = true
+    let clear_result = save(mut s)
+    if !clear_result.ok {
+        s.doc = move old_doc
+        s.history = move previous
+        s.dirty = was_dirty
+        return "Archived the content, but could not clear Scratchpad. ${clear_result.error}"
+    }
+    ""
+}
+
+priv fn library_archive_folder(base: str) -> str needs { std.sys.Fs } {
+    let root = buffers_dir(base)
+    if library_dir_status(root) != 1 { return "archive" }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return "archive" }
+    for entry in entries {
+        if entry.kind is .Dir && std.text.eq_ignore_ascii_case(entry.name, "archive") {
+            let path = "$root/${entry.name}"
+            if library_dir_status(path) == 1 && safe_component(entry.name) {
+                return entry.name.clone()
+            }
+        }
+    }
+    "archive"
+}
+
+// ---- Deletion with recovery ----------------------------------------------
+
+priv fn library_trash_id(name: str) -> Option<u64> {
+    if !name.starts_with("entry-") { return .None }
+    let rest: str = name[6..].clone()
+    if rest.is_empty() || rest.len() > 9 { return .None }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 48 || b > 57 { return .None }
+        if i == 0 && b == 48 { return .None }
+    }
+    let id = std.num.parse_u64(rest) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(id)
+}
+
+priv fn library_read_trash_entry(root: str, id: u64, dir_name: str) -> Option<LibraryTrashEntry> needs { std.sys.Fs } {
+    let dir = "$root/$dir_name"
+    if library_dir_status(dir) != 1 { return .None }
+    let meta_path = "$dir/meta.json"
+    if library_file_status(meta_path) != 1 { return .None }
+    let raw = std.sys.Fs.read_text(meta_path) ?? return .None
+    let meta: LibraryTrashMeta = std.json.decode(raw) ?? return .None
+    if meta.name == "Scratchpad" || reserved_name(meta.name) || !safe_name(meta.name) { return .None }
+    let data = "$dir/data.json"
+    if library_file_status(data) != 1 { return .None }
+    .Some(LibraryTrashEntry { id, name: meta.name.clone(), dir, data, was: meta.name, project: meta.project, inside: meta.inside })
+}
+
+/// The project list as saved. Callers here have no desk. False means a list
+/// exists but cannot be trusted.
+priv fn library_project_book(base: str) -> (bool, ProjectBook) needs { std.sys.Fs } {
+    let none = ProjectBook {}
+    let path = "$base.projects"
+    if library_file_status(path) == 0 && !(std.sys.Fs.exists(path) ?? true) { return (true, move none) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? return (false, move none)
+    let raw = bytes.to_str() ?? return (false, move none)
+    let book: ProjectBook = std.json.decode(raw) ?? return (false, move none)
+    if !proj_valid(book) { return (false, move none) }
+    (true, move book)
+}
+
+/// Point an entry at its project's current folder. A missing folder is never
+/// recreated, because it may have been renamed outside Scratch.
+priv fn library_place_entry(base: str, readable: bool, book: ProjectBook, mut entry: LibraryTrashEntry) needs { std.sys.Fs } {
+    if entry.project.is_empty() || entry.inside.is_empty() { return }
+    // A removed project leaves an ordinary folder, so the old path still holds.
+    let folder = ""
+    for p in book.items { if p.id == entry.project { folder = p.folder.clone() } }
+    if folder.is_empty() {
+        if readable || !entry.was.ends_with("/${entry.inside}") { return }
+        folder = entry.was[0..entry.was.len() - entry.inside.len() - 1].clone()
+    }
+    let next = "$folder/${entry.inside}"
+    if reserved_name(next) || !safe_name(next) {
+        entry.problem = "Its path inside “$folder” is no longer valid."
+        return
+    }
+    entry.name = next
+    if !proj_directory(base, folder) {
+        entry.problem = "The project folder “$folder” is missing. Put it back, then restore this buffer."
+    }
+}
+
+/// Recoverable entries, newest first. Malformed entries, links and entries
+/// missing their data file are ignored.
+priv fn library_trash_entries(base: str) -> Vec<LibraryTrashEntry> needs { std.sys.Fs } {
+    let out: Vec<LibraryTrashEntry> = Vec.new()
+    if !library_base_ok(base) { return out }
+    let root = library_trash_dir(base)
+    if library_dir_status(root) != 1 { return out }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return out }
+    let owned = false
+    for entry in entries {
+        if library_trash_id(entry.name) is .Some(id) {
+            if library_read_trash_entry(root, id, entry.name) is .Some(item) {
+                if !item.project.is_empty() { owned = true }
+                out.push(item)
+            }
+        }
+    }
+    if owned {
+        let (readable, book) = library_project_book(base)
+        for item in mut out { library_place_entry(base, readable, book, mut item) }
+    }
+    out.sort_by(|a, b| {
+        if a.id > b.id { .Less }
+        else if a.id < b.id { .Greater }
+        else { .Equal }
+    })
+    out
+}
+
+/// One entry at its current destination.
+priv fn library_trash_entry(base: str, id: u64) -> Option<LibraryTrashEntry> needs { std.sys.Fs } {
+    let root = library_trash_dir(base)
+    if id == 0 || id > 999999999 || library_dir_status(root) != 1 { return .None }
+    let .Some(entry) = library_read_trash_entry(root, id, "entry-$id") else { return .None }
+    if !entry.project.is_empty() {
+        let (readable, book) = library_project_book(base)
+        library_place_entry(base, readable, book, mut entry)
+    }
+    .Some(entry)
+}
+
+/// Version history carries its buffer's name. Update it while it is still in
+/// recovery, so a failed restore can be tried again.
+priv fn library_rename_versions(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let path = "$dir/meta.json"
+    if library_file_status(path) != 1 { return true }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, REVISION_MAX_META_BYTES) ?? return true
+    let raw = bytes.to_str() ?? return true
+    let meta: RevisionMeta = std.json.decode(raw) ?? return true
+    if meta.name == name { return true }
+    meta.name = name.clone()
+    std.sys.Fs.write_atomic(path, std.json.encode(meta)) ?? return false
+    true
+}
+
+/// Move a named buffer's JSON file into the private recovery folder. The
+/// source is never overwritten or removed unless the metadata was written and
+/// the rename can complete.
+priv fn library_move_to_recovery(base: str, name: str) -> str needs { std.sys.Fs } {
+    if !library_base_ok(base) { return "Missing library path." }
+    if name == "Scratchpad" || reserved_name(name) { return "Scratchpad is protected." }
+    if !safe_name(name) { return "Invalid buffer name." }
+    let source_opt = library_buffer_file_path(base, name)
+    let .Some(source) = source_opt else { return "Buffer is not stored in the library." }
+    let root = library_trash_dir(base)
+    let root_status = library_dir_status(root)
+    if root_status == 0 {
+        if !library_create_dir(root, 448) { return "Cannot create recovery folder." }
+    } else if root_status != 1 {
+        return "Recovery folder is unavailable."
+    }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return "Cannot inspect recovery folder." }
+    let next_id: u64 = 1
+    for entry in entries {
+        if library_trash_id(entry.name) is .Some(id) {
+            if id >= next_id { next_id = id + 1 }
+        }
+    }
+    if next_id > 999999999 { return "Recovery folder is full." }
+    let entry_dir = "$root/entry-${next_id}"
+    if !library_create_dir(entry_dir, 448) { return "Cannot create recovery entry." }
+    let meta = LibraryTrashMeta { name: name.clone() }
+    if name.contains("/") {
+        let (_, book) = library_project_book(base)
+        for p in book.items {
+            if !proj_contains(p.folder, name) { continue }
+            meta.project = p.id.clone()
+            meta.inside = name[p.folder.len() + 1..name.len()].clone()
+        }
+    }
+    let encoded = std.json.encode(meta)
+    std.sys.Fs.write_atomic("$entry_dir/meta.json", encoded) catch {
+        std.sys.IoError { .. } => {
+            let _ = library_remove_tree_quiet(entry_dir)
+            return "Cannot write recovery metadata."
+        }
+    }
+    let data_path = "$entry_dir/data.json"
+    let versions = revision_buffer_dir(base,name)
+    let has_versions = revision_kind(revision_root(base)) == 1 && revision_kind(versions) == 1
+    if has_versions {
+        std.sys.Fs.rename(versions,"$entry_dir/versions") catch {
+            std.sys.IoError { .. } => {
+                let _ = library_remove_tree_quiet(entry_dir)
+                return "Cannot move versions to recovery."
+            }
+        }
+    }
+    std.sys.Fs.rename(source, data_path) catch {
+        std.sys.IoError { .. } => {
+            if has_versions { std.sys.Fs.rename("$entry_dir/versions",versions) ?? return "Versions kept in recovery. Buffer not moved." }
+            let _ = library_remove_tree_quiet(entry_dir)
+            return "Cannot move buffer to recovery."
+        }
+    }
+    ""
+}
+
+/// Restore one recovery entry to its original name, or to the same place in
+/// its project if that was renamed, refusing to overwrite any
+/// existing entry (including a case-only collision). The bytes are copied into
+/// an exclusively created destination file, then the recovery entry is cleared.
+priv fn library_restore_entry(base: str, id: u64) -> str needs { std.sys.Fs } {
+    if !library_base_ok(base) { return "Missing library path." }
+    let .Some(entry) = library_trash_entry(base, id) else { return "Deleted buffer not found." }
+    if !entry.problem.is_empty() { return entry.problem }
+    let name = entry.name
+    let entry_dir = entry.dir
+    let entry_data = entry.data
+    if name == "Scratchpad" || reserved_name(name) || !safe_name(name) { return "Invalid recovered buffer name." }
+    let problem = library_destination_problem(base, name)
+    if !problem.is_empty() { return problem }
+    let created: Vec<str> = Vec.new()
+    if !library_ensure_buffer_parent(base, name, 493, mut created) {
+        library_remove_empty_dirs(created)
+        return "Cannot prepare destination folder."
+    }
+    if library_buffer_path_occupied(base, name) {
+        library_remove_empty_dirs(created)
+        return "A buffer with that name already exists."
+    }
+    let full = buffer_path(base, name)
+    if full.is_empty() {
+        library_remove_empty_dirs(created)
+        return "Invalid buffer name."
+    }
+    let bytes = std.sys.Fs.read(entry_data) catch {
+        std.sys.IoError { .. } => {
+            library_remove_empty_dirs(created)
+            return "Cannot read recovered buffer."
+        }
+    }
+    let versions = revision_buffer_dir(base,name)
+    let restore_versions = revision_kind("$entry_dir/versions") == 1
+    if restore_versions && (!revision_make_dir(revision_root(base)) || revision_kind(versions) != 0) {
+        library_remove_empty_dirs(created)
+        return "Cannot restore versions without replacing existing history."
+    }
+    if restore_versions && !library_rename_versions("$entry_dir/versions", name) {
+        library_remove_empty_dirs(created)
+        return "Cannot update version history. The buffer is still in recovery."
+    }
+    let fd = std.sys.Fs.open(full, std.sys.OpenHow.CreateNew) catch {
+        std.sys.IoError { .. } => {
+            library_remove_empty_dirs(created)
+            return "Cannot restore buffer."
+        }
+    }
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let close_ok = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok || !close_ok {
+        let removed = try {
+            std.sys.Fs.remove(full)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        library_remove_empty_dirs(created)
+        if !removed { return "Cannot restore buffer or clean up partial file." }
+        return "Cannot restore buffer."
+    }
+    if restore_versions {
+        std.sys.Fs.rename("$entry_dir/versions",versions) ?? return "Buffer restored. Versions remain in recovery."
+    }
+    let _ = library_remove_tree_quiet(entry_dir)
+    ""
+}
+
+// ---- State orchestration (no dialogs, testable) ---------------------------
+
+priv fn perform_archive_scratch(mut d: Desk, mut s: Session, name: str) -> str needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { return "Missing Scratchpad path." }
+    let problem = library_destination_problem(d.base, name)
+    if !problem.is_empty() { return problem }
+    if d.name != "Scratchpad" {
+        if !switch_to(mut d, mut s, "Scratchpad") {
+            let detail = read_string(get(d.status, c"stringValue"))
+            if detail.is_empty() { return "Could not switch to Scratchpad." }
+            return detail
+        }
+    }
+    if !flush(mut d, mut s) {
+        let detail = read_string(get(d.status, c"stringValue"))
+        if detail.is_empty() { return "Scratchpad could not be saved. Your content is still open." }
+        return detail
+    }
+    let error = library_archive_document(d.base, mut s, name)
+    if !error.is_empty() {
+        let _ = reload_buffers(mut d)
+        return error
+    }
+    reload_buffers(mut d)
+    reset_views(mut d, s.doc, 0, 0)
+    position(d)
+    ""
+}
+
+priv fn perform_delete_buffer(mut d: Desk, mut s: Session) -> str needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { return "Missing library path." }
+    let name = d.name.clone()
+    if name == "Scratchpad" || reserved_name(name) { return "Scratchpad is protected." }
+    if !safe_name(name) { return "Invalid buffer name." }
+    if library_buffer_file_path(d.base, name) is .None { return "This buffer is not stored in the library." }
+    if disk_changed(s) { return "The buffer changed on disk. Check the new version before deleting it." }
+    if !flush(mut d, mut s) {
+        let detail = read_string(get(d.status, c"stringValue"))
+        if detail.is_empty() { return "The buffer could not be saved. Your changes are still open." }
+        return detail
+    }
+    let tab_index: u64 = std.u64.MAX
+    for i in 0..d.tabs.len() {
+        if d.tabs[i].name == name { tab_index = i }
+    }
+    let target = "Scratchpad"
+    if tab_index != std.u64.MAX && d.tabs.len() > 1 {
+        let next_index = if tab_index + 1 < d.tabs.len() { tab_index + 1 } else { tab_index - 1 }
+        target = d.tabs[next_index].name.clone()
+    }
+    if target != name {
+        if !switch_to(mut d, mut s, target) {
+            let detail = read_string(get(d.status, c"stringValue"))
+            if detail.is_empty() { return "Cannot switch to another buffer before deleting." }
+            return detail
+        }
+    }
+    let move_error = library_move_to_recovery(d.base, name)
+    if !move_error.is_empty() { return move_error }
+    change_bookmark(mut d.outline, name, "")
+    tree_save(d)
+    let remove_index: u64 = std.u64.MAX
+    for i in 0..d.tabs.len() {
+        if d.tabs[i].name == name { remove_index = i }
+    }
+    if remove_index != std.u64.MAX {
+        let .Some(tab) = d.tabs.try_remove(remove_index) else { return "" }
+        if d.tab_hover == tab.close { d.tab_hover = 0 }
+        call(tab.root, c"removeFromSuperview")
+        d.width = 0.0
+    }
+    reload_buffers(mut d)
+    ""
+}
+
+priv fn perform_new_folder(mut d: Desk, folder: str) -> str needs { Mac, std.sys.Fs } {
+    let error = library_create_folder(d.base, folder)
+    if error.is_empty() { reload_buffers(mut d) }
+    error
+}
+
+priv fn perform_delete_folder(mut d: Desk, folder: str) -> str needs { Mac, std.sys.Fs } {
+    for p in d.projects.book.items { if p.folder==folder { return "Remove project status before deleting this folder." } }
+    let error = library_delete_folder(d.base, folder)
+    if error.is_empty() { reload_buffers(mut d) }
+    error
+}
+
+priv fn perform_restore_buffer(mut d: Desk, mut s: Session, id: u64) -> str needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { return "Missing library path." }
+    let .Some(entry) = library_trash_entry(d.base, id) else { return "Deleted buffer not found." }
+    let name = entry.name
+    let error = library_restore_entry(d.base, id)
+    if !error.is_empty() { return error }
+    reload_buffers(mut d)
+    // An archived project stays closed. The note is back in its folder.
+    if d.names.contains(name) && !library_in_archive(d, name) {
+        if !proj_visit(mut d, mut s, name) {
+            let detail = read_string(get(d.status, c"stringValue"))
+            return "Restored ${name}, but it could not be opened. ${detail}"
+        }
+    }
+    ""
+}
+
+priv fn library_in_archive(d: Desk, name: str) -> bool {
+    let .Some(i) = proj_index(d, proj_owner(d, name)) else { return false }
+    d.projects.book.items[i].archived
+}
+
+// ---- Native dialogs and action dispatch -----------------------------------
+
+priv struct LibraryPromptSpec {
+    preserve: bool = false
+    multiline: bool = false
+    accessibility: str = ""
+    title: str
+    informative: str
+    placeholder: str
+    initial: str
+    button: str
+}
+
+/// Destructive confirmation defaults to Cancel: Cancel is the first button and
+/// the action only proceeds when the second button is chosen.
+priv fn library_confirm(title: str, informative: str, action_title: str) -> bool needs { Mac } {
+    let dialog = make(c"NSAlert")
+    set(dialog, c"setMessageText:", ns(title))
+    set(dialog, c"setInformativeText:", ns(informative))
+    let _ = Mac.one(dialog, Mac.sel(c"addButtonWithTitle:"), ns("Cancel"))
+    let _ = Mac.one(dialog, Mac.sel(c"addButtonWithTitle:"), ns(action_title))
+    get(dialog, c"runModal") == 1001
+}
+
+priv fn library_archive_date() -> str needs { Mac } {
+    let date = get(Mac.cls(c"NSDate"), c"date")
+    if date == 0 { return "Scratchpad archive" }
+    let formatter = make(c"NSDateFormatter")
+    set(formatter, c"setDateFormat:", ns("yyyy-MM-dd"))
+    let locale = Mac.one(Mac.cls(c"NSLocale"), Mac.sel(c"localeWithLocaleIdentifier:"), ns("en_US_POSIX"))
+    if locale != 0 { set(formatter, c"setLocale:", locale) }
+    let text = Mac.one(formatter, Mac.sel(c"stringFromDate:"), date)
+    if text == 0 { return "Scratchpad archive" }
+    read_string(text)
+}
+
+priv fn archive_scratch_action(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { alert("Cannot archive Scratchpad", "Missing scratchpad path."); return }
+    let suggested = "${library_archive_folder(d.base)}/Archived Scratch (${library_archive_date()})"
+    let .Some(name) = library_prompt(LibraryPromptSpec {
+        title: "Archive Scratchpad",
+        informative: "The Scratchpad content is copied into a new buffer. A fresh Scratchpad starts after the copy succeeds.",
+        placeholder: "Folder/Name",
+        initial: suggested,
+        button: "Archive",
+    }) else { return }
+    let error = perform_archive_scratch(mut d, mut s, name)
+    if !error.is_empty() {
+        if error.starts_with("Archived the content") { alert("Archive incomplete", error) }
+        else { alert("Cannot archive Scratchpad", error) }
+        status(d, "Archive failed")
+        return
+    }
+    status(d, "Archived Scratchpad to $name")
+}
+
+priv fn delete_buffer_action(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let name = d.name.clone()
+    if name == "Scratchpad" || reserved_name(name) {
+        alert("Cannot delete Scratchpad", "Scratchpad is the permanent home buffer.")
+        return
+    }
+    if !library_base_ok(d.base) { alert("Cannot delete buffer", "Missing library path."); return }
+    if library_buffer_file_path(d.base, name) is .None {
+        alert("Cannot delete buffer", "This buffer is not stored in the library.")
+        return
+    }
+    if !library_confirm(
+        "Delete “$name”?",
+        "The buffer is moved to Scratch’s private recovery folder so it can be restored with Restore Deleted Buffer.",
+        "Move to Recovery"
+    ) { return }
+    let error = perform_delete_buffer(mut d, mut s)
+    if !error.is_empty() {
+        alert("Cannot delete buffer", error)
+        status(d, "Cannot delete $name")
+        return
+    }
+    status(d, "Deleted $name to recovery")
+}
+
+priv fn new_folder_action(mut d: Desk) needs { Mac, std.sys.Fs } {
+    let .Some(folder) = library_prompt(LibraryPromptSpec {
+        title: "New folder",
+        informative: "Folders live inside the buffer library. Names can include Parent/Folder.",
+        placeholder: "Folder or Parent/Folder",
+        initial: "",
+        button: "Create",
+    }) else { return }
+    let error = perform_new_folder(mut d, folder)
+    if !error.is_empty() {
+        alert("Cannot create folder", error)
+        status(d, "Cannot create folder")
+        return
+    }
+    status(d, "Created folder $folder")
+}
+
+priv fn delete_folder_action(mut d: Desk) needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { alert("Cannot delete folder", "Missing library path."); return }
+    let suggested = ""
+    if d.name.contains("/") {
+        let parts = d.name.split("/")
+        let parent = parts[0].clone()
+        for i in 1..(parts.len() - 1) {
+            parent.push("/")
+            parent.push(parts[i])
+        }
+        suggested = parent
+    }
+    let .Some(folder) = library_prompt(LibraryPromptSpec {
+        title: "Delete empty folder",
+        informative: "Only empty folders inside the buffer library can be deleted.",
+        placeholder: "Folder or Parent/Folder",
+        initial: suggested,
+        button: "Delete",
+    }) else { return }
+    let error = perform_delete_folder(mut d, folder)
+    if !error.is_empty() {
+        alert("Cannot delete folder", error)
+        status(d, "Cannot delete folder")
+        return
+    }
+    status(d, "Deleted folder $folder")
+}
+
+priv fn restore_buffer_action(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    if !library_base_ok(d.base) { alert("Cannot restore buffer", "Missing library path."); return }
+    let entries = library_trash_entries(d.base)
+    if entries.is_empty() {
+        alert("No deleted buffers", "There are no deleted buffers in Scratch’s recovery folder.")
+        status(d, "No deleted buffers")
+        return
+    }
+    let chosen_id: u64 = 0
+    let chosen_name = ""
+    if entries.len() == 1 {
+        chosen_id = entries[0].id
+        chosen_name = entries[0].name.clone()
+    } else {
+        let titles: Vec<str> = []
+        for entry in entries {
+            titles.push(if entry.name == entry.was { entry.name.clone() } else { "${entry.name} (was ${entry.was})" })
+        }
+        let .Some(selected) = proj_pick(titles, 0, "Restore deleted buffer", "Choose a buffer to put back. Newest first.", "Restore") else { return }
+        chosen_id = entries[selected].id
+        chosen_name = entries[selected].name.clone()
+    }
+    let error = perform_restore_buffer(mut d, mut s, chosen_id)
+    if !error.is_empty() {
+        if error.starts_with("Restored ") {
+            alert("Buffer restored", error)
+            status(d, "Restored $chosen_name · Not opened")
+            return
+        }
+        alert("Cannot restore buffer", error)
+        status(d, "Cannot restore $chosen_name")
+        return
+    }
+    status(d, if library_in_archive(d, chosen_name) { "Restored $chosen_name · Its project is archived" } else { "Restored $chosen_name" })
+}
+
+pub fn library_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    if tag == 190 { archive_scratch_action(mut d, mut s); return }
+    if tag == 191 { delete_buffer_action(mut d, mut s); return }
+    if tag == 192 { new_folder_action(mut d); return }
+    if tag == 193 { delete_folder_action(mut d); return }
+    if tag == 194 { restore_buffer_action(mut d, mut s); return }
+}

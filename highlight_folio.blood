@@ -1,0 +1,223 @@
+namespace scratch
+
+// Folio source is Markdown with line directives and inline expressions. Inline
+// forms never cross a line. A lookahead stops after this many bytes, so a line
+// of unfinished openers stays linear.
+const FOLIO_SPAN: u64 = 4096
+
+priv fn folio_name(b: u8) -> bool { is_alpha(b) || is_digit(b) || b == '_' }
+
+priv fn folio_line_end(src: str, from: u64) -> u64 {
+    let k = from
+    while k < src.len() && src.byte(k) != '\n' && src.byte(k) != '\r' { k += 1 }
+    k
+}
+
+/// Emit everything up to a byte offset as one token.
+priv fn folio_take(src: str, mut c: Cursor, to: u64, kind: TokenKind, mut out: Vec<Highlight>) {
+    let from = c.u16
+    advance_to(mut c, src, to)
+    emit(mut out, from, c.u16, kind)
+}
+
+priv fn folio_directive(word: str) -> bool {
+    match word {
+        "let" | "pick" | "include" | "tasks" | "table" | "sum" | "plot" | "margin" | "claim" | "show" | "data" | "mermaid" | "ui" | "component" | "style" | "end" |
+        "use" | "solve" | "scenario" | "timeline" | "evidence" => true
+        _ => false
+    }
+}
+
+priv fn folio_keyword(word: str) -> bool {
+    match word {
+        "from" | "by" | "as" | "with" | "for" | "in" | "mark" | "true" | "false" => true
+        _ => false
+    }
+}
+
+/// End of a JSON string opened at `from`, or the limit when it is unfinished.
+priv fn folio_string_end(src: str, from: u64, limit: u64) -> u64 {
+    let k = from + 1
+    while k < limit {
+        let b = src.byte(k)
+        if b == '\\' { k += 2; continue }
+        if b == '"' { return k + 1 }
+        k += 1
+    }
+    limit
+}
+
+/// Offset of the closing pair for an inline form whose body starts at `from`.
+/// Quoted text and nested brackets, as in `[[@frames[frame=27]]]`, are skipped.
+priv fn folio_close(src: str, from: u64, line: u64, shut: u8) -> Option<u64> {
+    let limit = std.num.min(line, from + FOLIO_SPAN)
+    let depth: u64 = 0
+    let label = false
+    let k = from
+    while k < limit {
+        let b = src.byte(k)
+        if b == '"' && !label { k = folio_string_end(src, k, limit); continue }
+        if shut == ']' && b == '|' && depth == 0 { label = true }
+        if shut == ']' && b == '[' { depth += 1 }
+        else if b == shut {
+            if depth > 0 { depth -= 1 }
+            else if at(src, k + 1) == shut && k + 1 < limit { return .Some(k) }
+        }
+        k += 1
+    }
+    .None
+}
+
+/// Highlight an expression up to a byte limit. `defines` marks the first bare
+/// name as the one being declared.
+priv fn folio_expression(src: str, mut c: Cursor, limit: u64, defines: bool, mut out: Vec<Highlight>) {
+    let naming = defines
+    let previous: u8 = 0
+    while c.pos < limit {
+        let b = src.byte(c.pos)
+        if b == '"' {
+            folio_take(src, mut c, folio_string_end(src, c.pos, limit), .String, mut out)
+        } else if (b == '@' || b == '#') && c.pos + 1 < limit && folio_name(at(src, c.pos + 1)) {
+            let end = c.pos + 1
+            while end < limit && (folio_name(src.byte(end)) || (src.byte(end) == '-' && end + 1 < limit && folio_name(src.byte(end + 1)))) { end += 1 }
+            folio_take(src, mut c, end, .Key, mut out)
+        } else if is_digit(b) {
+            let end = c.pos + 1
+            while end < limit && (is_digit(src.byte(end)) ||
+                (src.byte(end) == '.' && end + 1 < limit && is_digit(src.byte(end + 1)))) { end += 1 }
+            folio_take(src, mut c, end, .Number, mut out)
+        } else if is_alpha(b) || b == '_' {
+            let end = c.pos + 1
+            while end < limit && folio_name(src.byte(end)) { end += 1 }
+            let word: view str = src[c.pos..end]
+            // Field and filter names can spell a keyword.
+            let member = previous == '.' || previous == '['
+            if naming { folio_take(src, mut c, end, .Key, mut out) }
+            else if !member && (folio_keyword(word) || (end < limit && src.byte(end) == '(')) {
+                folio_take(src, mut c, end, .Keyword, mut out)
+            } else { advance_to(mut c, src, end) }
+            naming = false
+        } else if b == '?' {
+            folio_take(src, mut c, c.pos + 1, .Keyword, mut out)
+        } else { jc_bump(mut c, src) }
+        if b != ' ' && b != '\t' { previous = b }
+    }
+}
+
+/// Prose up to the end of a line. A heading keeps its color around its links.
+priv fn folio_prose(src: str, mut c: Cursor, line: u64, heading: bool, mut out: Vec<Highlight>) {
+    let plain = c.u16
+    while c.pos < line {
+        let b = src.byte(c.pos)
+        let next = at(src, c.pos + 1)
+        if b == '\\' {
+            // An escaped opener is literal in full, not just its first byte.
+            let n: u64 = if (next == '{' || next == '[') && at(src, c.pos + 2) == next { 3 } else { 2 }
+            advance_to(mut c, src, std.num.min(line, c.pos + n))
+            continue
+        }
+        if b == '`' && !heading { markdown_inline_code(src, mut c, mut out); continue }
+        if b == ']' && next == '(' {
+            // A link or image destination is never an expression.
+            let end = c.pos + 2
+            let stop = std.num.min(line, end + FOLIO_SPAN)
+            while end < stop && src.byte(end) != ')' { end += 1 }
+            advance_to(mut c, src, if end < stop { end } else { c.pos + 2 })
+            continue
+        }
+        let first = at(src, c.pos + 2)
+        let opens = next == b && (b == '{' || (b == '[' && (first == '@' || first == '#')))
+        if opens {
+            if folio_close(src, c.pos + 2, line, if b == '{' { '}' } else { ']' }) is .Some(close) {
+                if heading { emit(mut out, plain, c.u16, .Heading) }
+                folio_take(src, mut c, c.pos + 2, .Keyword, mut out)
+                let body = close
+                if b == '[' {
+                    // The label after the bar is prose, never an expression.
+                    body = c.pos
+                    while body < close && src.byte(body) != '|' {
+                        body = if src.byte(body) == '"' { folio_string_end(src, body, close) } else { body + 1 }
+                    }
+                }
+                folio_expression(src, mut c, body, false, mut out)
+                if heading { folio_take(src, mut c, close, .Heading, mut out) }
+                else { advance_to(mut c, src, close) }
+                folio_take(src, mut c, close + 2, .Keyword, mut out)
+                plain = c.u16
+                continue
+            }
+            advance_to(mut c, src, c.pos + 2)
+            continue
+        }
+        jc_bump(mut c, src)
+    }
+    if heading { emit(mut out, plain, c.u16, .Heading) }
+}
+
+priv fn scan_folio(src: str, mut out: Vec<Highlight>) {
+    let c = Cursor { pos: 0, u16: 0 }
+    let claim = false
+    let component = false
+    let diagram = false
+    while c.pos < src.len() {
+        if markdown_fence(src, mut c, mut out) {
+            claim = false
+            markdown_consume_newline(src, mut c)
+            continue
+        }
+        let line = folio_line_end(src, c.pos)
+        if at(src, c.pos) == ':' && at(src, c.pos + 1) == ':' {
+            let end = c.pos + 2
+            while end < line && is_alpha(src.byte(end)) { end += 1 }
+            let word: view str = src[c.pos + 2..end]
+            let known = folio_directive(word) && (end == line || src.byte(end) == ' ' || src.byte(end) == '\t')
+            let defines = word == "let" || word == "pick"
+            claim = known && word == "claim"
+            let arg=src[end..line].trim()
+            diagram = known && word=="mermaid" && !arg.starts_with("@") && !arg.starts_with("from ") && !arg.starts_with("diff ")
+            component = known && (word == "ui" || word == "component")
+            // An unknown directive stays plain, as it does on the page.
+            if known {
+                folio_take(src, mut c, end, .Keyword, mut out)
+                if claim { folio_prose(src, mut c, line, false, mut out) }
+                else { folio_expression(src, mut c, line, defines, mut out) }
+            } else { advance_to(mut c, src, line) }
+        } else if diagram {
+            let offset=c.u16
+            let pos=c.pos
+            for token in highlights("Mermaid",src[pos..line]) {
+                let start=offset+token.start
+                emit(mut out,start,start+token.length,token.kind)
+            }
+            advance_to(mut c,src,line)
+        } else if component {
+            let first=fp_skip(src,c.pos)
+            let end=fp_name(src,first)
+            if end>first && end<=line {
+                advance_to(mut c,src,first)
+                folio_take(src,mut c,end,.Keyword,mut out)
+                let bar=end
+                while bar<line && src.byte(bar)!='|' { bar+=1 }
+                folio_expression(src,mut c,bar,false,mut out)
+            }
+            folio_prose(src,mut c,line,false,mut out)
+        } else {
+            let indented = at(src, c.pos) == ' ' && at(src, c.pos + 1) == ' '
+            if !indented { claim = false }
+            let sign = at(src, c.pos + 2)
+            if claim && c.pos + 2 < line && (sign == '=' || sign == '~' || sign == '!' || sign == '?') {
+                advance_to(mut c, src, c.pos + 2)
+                folio_take(src, mut c, c.pos + 1, .Keyword, mut out)
+                if sign == '=' { folio_expression(src, mut c, line, false, mut out) }
+                else { folio_prose(src, mut c, line, false, mut out) }
+            } else {
+                let probe = c
+                let ignored: Vec<Highlight> = []
+                let heading = markdown_heading(src, mut probe, mut ignored)
+                if heading { while src.byte(c.pos) == ' ' { jc_bump(mut c, src) } }
+                folio_prose(src, mut c, line, heading, mut out)
+            }
+        }
+        markdown_consume_newline(src, mut c)
+    }
+}

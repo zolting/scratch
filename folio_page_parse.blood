@@ -1,0 +1,529 @@
+namespace scratch
+
+// Folio line grammar. Everything here is pure and works on one physical line.
+
+const FOLIO_MAX_OPTIONS:u64 = 64
+const FOLIO_MAX_BINDINGS:u64 = 1024
+const FOLIO_MAX_SOURCE:u64 = 524288
+
+priv struct FolioLit {
+    end:u64 = 0
+    kind:u8 = 0 // 0 none, 1 number, 2 string, 3 bool
+}
+
+priv struct FolioOption {
+    start:u64
+    end:u64
+    raw:str
+    shown:str
+}
+
+priv struct FolioDef {
+    name:str = ""
+    prompt:str = ""
+    expr:str = ""
+    error:str = ""
+    line:u64 = 0
+    kind:u8 = 0 // 0 formula, 1 pick, 2 list, 3 column, 4 range, 5 unanswered
+    lit:u8 = 0
+    start:u64 = 0
+    end:u64 = 0
+    from:str = ""
+    low:i64 = 0
+    high:i64 = 0
+    options:Vec<FolioOption> = []
+}
+
+priv struct FolioHead {
+    line:u64 // zero-based
+    end:u64
+    level:u8
+    title:str
+    slug:str
+}
+
+priv struct FolioTarget {
+    end:u64 = 0
+    error:str = ""
+    name:str = ""
+    slug:str = ""
+    field:str = ""
+    value:str = ""
+    detail:str = ""
+    label:str = ""
+}
+
+priv fn fp_skip(s:str,from:u64)->u64 {
+    let i=from
+    while i<s.len() && (s.byte(i)==' ' || s.byte(i)=='\t') { i+=1 }
+    i
+}
+
+priv fn fp_digit(b:u8)->bool { b>='0' && b<='9' }
+
+/// End of an identifier at `from`, or `from` when there is none.
+priv fn fp_name(s:str,from:u64)->u64 {
+    if from>=s.len() || !linked_is_ident_start(s.byte(from)) { return from }
+    let i=from+1
+    while i<s.len() && linked_is_ident_part(s.byte(i)) { i+=1 }
+    if i-from>64 { from } else { i }
+}
+
+/// End of a double quoted string at `from`, or `from` when it is unterminated.
+priv fn fp_string(s:str,from:u64)->u64 {
+    if from>=s.len() || s.byte(from)!='"' { return from }
+    let i=from+1
+    while i<s.len() {
+        let b=s.byte(i)
+        if b==92 { i+=2; continue }
+        i+=1
+        if b=='"' { return i }
+    }
+    from
+}
+
+priv fn fp_unquote(raw:str)->str {
+    if !raw.starts_with("\"") { return raw.clone() }
+    try { std.json.decode<str>(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+}
+
+priv fn fp_literal(s:str,from:u64)->FolioLit {
+    if from>=s.len() { return FolioLit {} }
+    if s.byte(from)=='"' {
+        let end=fp_string(s,from)
+        if end==from { return FolioLit {} }
+        let good=try { std.json.decode<str>(s[from..end])?; true } catch { std.json.Bad { .. } => false }
+        return if good { FolioLit { end:end,kind:2 } } else { FolioLit {} }
+    }
+    let word=fp_name(s,from)
+    if word>from {
+        let text=s[from..word]
+        if text=="true" || text=="false" { return FolioLit { end:word,kind:3 } }
+        return FolioLit {}
+    }
+    let i=if s.byte(from)=='-' { from+1 } else { from }
+    let digits=i
+    while i<s.len() && fp_digit(s.byte(i)) { i+=1 }
+    if i==digits { return FolioLit {} }
+    if i+1<s.len() && s.byte(i)=='.' && fp_digit(s.byte(i+1)) {
+        i+=1
+        while i<s.len() && fp_digit(s.byte(i)) { i+=1 }
+    }
+    if i<s.len() && linked_is_ident_start(s.byte(i)) { return FolioLit {} }
+    FolioLit { end:i,kind:1 }
+}
+
+priv fn fp_whole(raw:str)->Option<i64> {
+    let n=std.num.parse_i64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n>1000000000 || n< -1000000000 { return .None }
+    .Some(n)
+}
+
+/// The word after `::`, or "" when the line is not a directive.
+priv fn fp_word(line:str)->str {
+    if !line.starts_with("::") { return "" }
+    let end=fp_name(line,2)
+    if end<line.len() && line.byte(end)!=' ' && line.byte(end)!='\t' { return "" }
+    line[2..end].clone()
+}
+
+priv fn fp_same(options:Vec<FolioOption>)->bool {
+    let seen=Set.new<str>()
+    for o in options { if !seen.insert(o.raw.clone()) { return false } }
+    true
+}
+
+/// Literal list separated by `mark`. Brackets are allowed only for picks and
+/// report the selected entry through def.start/end.
+priv fn fp_options(line:str,from:u64,mark:u8,mut def:FolioDef)->str {
+    let i=fp_skip(line,from)
+    let chosen=0u64
+    let type:u8=0
+    loop {
+        let boxed=mark=='|' && i<line.len() && line.byte(i)=='['
+        let at=if boxed { fp_skip(line,i+1) } else { i }
+        let lit=fp_literal(line,at)
+        if lit.kind==0 { return "Expected a number, text in quotes, true or false" }
+        if type!=0 && type!=lit.kind { return "Choices must all have the same type" }
+        type=lit.kind
+        let raw=line[at..lit.end].clone()
+        def.options.push(FolioOption { start:at,end:lit.end,shown:fp_unquote(raw),raw:raw.clone() })
+        if def.options.len()>FOLIO_MAX_OPTIONS { return "Too many choices (limit $FOLIO_MAX_OPTIONS)" }
+        i=fp_skip(line,lit.end)
+        if boxed {
+            if i>=line.len() || line.byte(i)!=']' { return "A selected choice needs a closing bracket" }
+            chosen+=1
+            def.start=at
+            def.end=lit.end
+            def.expr=raw
+            def.lit=lit.kind
+            i=fp_skip(line,i+1)
+        }
+        if i>=line.len() { break }
+        if line.byte(i)!=mark { return "Unexpected text after a choice" }
+        i=fp_skip(line,i+1)
+    }
+    if mark=='|' && chosen!=1 { return "Put brackets around exactly one choice" }
+    if mark=='|' && def.options.len()<2 { return "A pick needs at least two choices" }
+    if !fp_same(def.options) { return "Choices must be different" }
+    ""
+}
+
+priv fn fp_from(line:str,at:u64,mut def:FolioDef)->str {
+    let text=line[at..].trim().clone()
+    def.from=text.clone()
+    if text.is_empty() { return "Expected choices after from" }
+    let dots=text.find("..") ?? std.u64.MAX
+    if dots!=std.u64.MAX && linked_all_digits(text[0..dots]) {
+        let low=fp_whole(text[0..dots]) ?? return "The range is too large"
+        if !linked_all_digits(text[dots+2..]) { return "A range needs two whole numbers" }
+        let high=fp_whole(text[dots+2..]) ?? return "The range is too large"
+        if low>high { return "The range starts after it ends" }
+        if fp_whole(def.expr).is_none() { return "A range needs a whole number as its value" }
+        def.low=low
+        def.high=high
+        def.kind=4
+        return ""
+    }
+    if fp_literal(text,0).kind!=0 {
+        def.kind=2
+        let kept=def.lit
+        let bad=fp_options(line,at,',',mut def)
+        if !bad.is_empty() { return bad }
+        if fp_literal(def.options[0].raw,0).kind!=kept { return "Choices must match the type of the value" }
+        return ""
+    }
+    def.kind=3
+    ""
+}
+
+/// Parse `::let` or `::pick`. A problem is reported in `error`.
+priv fn fp_def(line:str,row:u64)->FolioDef {
+    let def=FolioDef { line:row }
+    let word=fp_word(line)
+    let i=fp_skip(line,2+word.len())
+    let end=fp_name(line,i)
+    if end==i { def.error="Expected a name"; return def }
+    def.name=line[i..end].clone()
+    if def.name=="true" || def.name=="false" { def.error="${def.name} cannot be a name"; return def }
+    i=fp_skip(line,end)
+    if i<line.len() && line.byte(i)=='"' {
+        let lit=fp_literal(line,i)
+        if lit.kind!=2 { def.error="Unfinished text"; return def }
+        def.prompt=fp_unquote(line[i..lit.end].clone())
+        i=fp_skip(line,lit.end)
+    } else if word=="pick" { def.error="A pick needs a label in quotes"; return def }
+    if i>=line.len() || line.byte(i)!='=' { def.error="Expected = after the name"; return def }
+    i=fp_skip(line,i+1)
+    if word=="pick" {
+        def.kind=1
+        def.error=fp_options(line,i,'|',mut def)
+        return def
+    }
+    def.expr=line[i..].trim().clone()
+    if def.expr.is_empty() { def.error="Expected a value after ="; return def }
+    if def.expr=="?" { def.kind=5; return def }
+    let lit=fp_literal(line,i)
+    if lit.kind!=0 {
+        let next=fp_skip(line,lit.end)
+        let stop=fp_name(line,next)
+        if stop>next && line[next..stop]=="from" {
+            def.expr=line[i..lit.end].clone()
+            def.lit=lit.kind
+            def.start=i
+            def.end=lit.end
+            def.error=fp_from(line,fp_skip(line,stop),mut def)
+        }
+    }
+    def
+}
+
+priv fn fp_slug(text:str)->str {
+    let out=""
+    let gap=false
+    for i in 0..text.len() {
+        let b=md_lower(text.byte(i))
+        if (b>='a' && b<='z') || fp_digit(b) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap=false
+            if b<128 { std.text.push_byte(mut out,b) }
+        } else { gap=true }
+    }
+    out
+}
+
+/// Heading text with references reduced to their labels.
+priv fn fp_title(text:str)->str {
+    let out=""
+    let i=0u64
+    while i<text.len() {
+        if md_wiki_span(text,i) is .Some(link) {
+            let (end,_,label)=link
+            out.push(label)
+            i=end
+            continue
+        }
+        if text[i..].starts_with("[[") {
+            let t=fp_target(text,i)
+            if t.error.is_empty() {
+                out.push(if t.label.is_empty() { t.detail.clone() } else { t.label.clone() })
+                i=t.end
+                continue
+            }
+        }
+        i=linked_copy_char(mut out,text,i)
+    }
+    out
+}
+
+/// Headings outside fences, with the exclusive end line of each section.
+priv fn fp_heads(lines:Vec<str>)->Vec<FolioHead> {
+    let heads:Vec<FolioHead>=[]
+    let open:Vec<u64>=[]
+    let fence=MdFence {}
+    for i in 0..lines.len() {
+        if md_fence_line(lines[i],mut fence) || fence.ch!=0 { continue }
+        let (level,text)=pg_md_heading(lines[i])
+        if level==0 { continue }
+        while !open.is_empty() && heads[open[open.len()-1]].level>=level {
+            heads[open[open.len()-1]].end=i
+            open.truncate(open.len()-1)
+        }
+        let title=fp_title(text)
+        open.push(heads.len())
+        heads.push(FolioHead { line:i,end:lines.len(),level:level,slug:fp_slug(title),title:title.clone() })
+    }
+    heads
+}
+
+/// Index of the only heading with `slug`. Otherwise the reason it is unusable.
+priv fn fp_find_head(heads:Vec<FolioHead>,slug:str)->(u64,str) {
+    let found=std.u64.MAX
+    for i in 0..heads.len() {
+        if heads[i].slug!=slug { continue }
+        if found!=std.u64.MAX { return (std.u64.MAX,"More than one heading matches #$slug") }
+        found=i
+    }
+    if found==std.u64.MAX { return (found,"No heading matches #$slug") }
+    (found,"")
+}
+
+priv fn fp_find_block(doc:Document,name:str)->(u64,str) {
+    let at=linked_block_by_alias(doc,name) ?? return (std.u64.MAX,"No block is named @$name")
+    if linked_alias_owner(doc,name,at).is_some() { return (std.u64.MAX,"More than one block is named @$name") }
+    (at,"")
+}
+
+priv fn fp_slug_end(s:str,from:u64)->u64 {
+    let i=from
+    while i<s.len() && ((s.byte(i)>='a' && s.byte(i)<='z') || fp_digit(s.byte(i)) || s.byte(i)=='-') { i+=1 }
+    if i>from && (s.byte(from)=='-' || s.byte(i-1)=='-') { from } else { i }
+}
+
+priv fn fp_percent(s:str,from:u64)->u64 {
+    let lit=fp_literal(s,from)
+    if lit.kind!=1 || s.byte(from)=='-' || lit.end>=s.len() || s.byte(lit.end)!='%' { return from }
+    let n=std.num.parse_f64(s[from..lit.end]) catch { std.Malformed { .. } => return from }
+    if n>100.0 { from } else { lit.end+1 }
+}
+
+/// `@block`, `@block#slug`, `@block[field=value]`, `@block(x%,y%)` or `#slug`.
+priv fn fp_target_body(s:str,from:u64)->FolioTarget {
+    let t=FolioTarget { end:from }
+    let i=from
+    if i<s.len() && s.byte(i)=='@' {
+        let end=fp_name(s,i+1)
+        if end==i+1 { t.error="Expected a block name after @"; return t }
+        t.name=s[i+1..end].clone()
+        i=end
+    } else if i>=s.len() || s.byte(i)!='#' { t.error="Expected a block name"; return t }
+    if i<s.len() && s.byte(i)=='#' {
+        let end=fp_slug_end(s,i+1)
+        if end==i+1 { t.error="Expected a heading after #"; return t }
+        t.slug=s[i+1..end].clone()
+        i=end
+    } else if i<s.len() && s.byte(i)=='[' {
+        let start=fp_skip(s,i+1)
+        let end=fp_name(s,start)
+        let k=fp_skip(s,end)
+        if end==start || k>=s.len() || s.byte(k)!='=' { t.error="Expected [field=value]"; return t }
+        t.field=s[start..end].clone()
+        k=fp_skip(s,k+1)
+        let lit=fp_literal(s,k)
+        // `2..4` is an integer range, so a number literal stops at the dots.
+        if lit.kind!=1 && lit.kind!=2 { t.error="Expected a number or text in the filter"; return t }
+        t.value=s[k..lit.end].clone()
+        k=lit.end
+        if lit.kind==1 && s[k..].starts_with("..") {
+            let last=fp_literal(s,k+2)
+            if last.kind!=1 { t.error="Expected the end of the range"; return t }
+            k=last.end
+        }
+        k=fp_skip(s,k)
+        if k>=s.len() || s.byte(k)!=']' { t.error="The filter needs a closing bracket"; return t }
+        i=k+1
+    } else if i<s.len() && s.byte(i)=='(' {
+        let start=fp_skip(s,i+1)
+        let x=fp_percent(s,start)
+        let k=fp_skip(s,x)
+        if x==start || k>=s.len() || s.byte(k)!=',' { t.error="Expected a point such as (24%,60%)"; return t }
+        let second=fp_skip(s,k+1)
+        let y=fp_percent(s,second)
+        k=fp_skip(s,y)
+        if y==second || k>=s.len() || s.byte(k)!=')' { t.error="Expected a point such as (24%,60%)"; return t }
+        i=k+1
+    }
+    t.detail=s[from..i].clone()
+    t.end=i
+    t
+}
+
+/// A whole `[[target|label]]` at `from`.
+priv fn fp_target(s:str,from:u64)->FolioTarget {
+    let t=fp_target_body(s,from+2)
+    if !t.error.is_empty() { return t }
+    let i=t.end
+    if i<s.len() && s.byte(i)=='|' {
+        let start=i+1
+        i=start
+        while i<s.len() && s.byte(i)!=']' { i+=1 }
+        t.label=s[start..i].trim().clone()
+        if t.label.is_empty() { t.error="The link label is empty"; return t }
+    }
+    if !s[i..].starts_with("]]") { t.error="The link needs closing brackets"; return t }
+    t.end=i+2
+    t
+}
+
+/// Position of the `}}` closing a substitution opened before `from`.
+priv fn fp_close(s:str,from:u64)->u64 {
+    let i=from
+    while i<s.len() {
+        if s.byte(i)=='"' {
+            let end=fp_string(s,i)
+            if end==i { return std.u64.MAX }
+            i=end
+            continue
+        }
+        if s[i..].starts_with("}}") { return i }
+        if s[i..].starts_with("{{") { return std.u64.MAX }
+        i+=linked_utf8_step(s,i)
+    }
+    std.u64.MAX
+}
+
+/// Split a check at its top-level comparison. The operator is empty without one.
+priv fn fp_compare(expr:str)->(str,str) {
+    let depth=0u64
+    let i=0u64
+    while i<expr.len() {
+        let b=expr.byte(i)
+        if b=='"' {
+            let end=fp_string(expr,i)
+            if end==i { break }
+            i=end
+            continue
+        }
+        if b=='(' || b=='[' { depth+=1 }
+        if (b==')' || b==']') && depth>0 { depth-=1 }
+        if depth==0 && (b=='<' || b=='>' || b=='=' || b=='!') {
+            let two=i+1<expr.len() && expr.byte(i+1)=='='
+            if two || b=='<' || b=='>' {
+                return (expr[0..i].trim().clone(),expr[i+(if two { 2 } else { 1 })..].trim().clone())
+            }
+        }
+        i+=linked_utf8_step(expr,i)
+    }
+    ("","")
+}
+
+/// Bare names an expression reads, without block names, fields or strings.
+priv fn fp_names(expr:str)->Vec<str> {
+    let out:Vec<str>=[]
+    let i=0u64
+    while i<expr.len() {
+        let b=expr.byte(i)
+        if b=='"' {
+            let end=fp_string(expr,i)
+            if end==i { break }
+            i=end
+            continue
+        }
+        if linked_is_ident_start(b) {
+            let end=i+1
+            while end<expr.len() && linked_is_ident_part(expr.byte(end)) { end+=1 }
+            let before:u8=if i==0 { ' ' } else { expr.byte(i-1) }
+            if before!='.' && before!='@' && before!='#' && before!='-' || before=='-' && !expr[0..i].contains("#") {
+                out.push(expr[i..end].clone())
+            }
+            i=end
+            continue
+        }
+        i+=linked_utf8_step(expr,i)
+    }
+    out
+}
+
+priv fn fp_clean(value:str)->str {
+    let out=""
+    let i=0u64
+    while i<value.len() {
+        let b=value.byte(i)
+        if b<32 || b==127 {
+            if !out.ends_with(" ") { out.push(" ") }
+            i+=1
+        } else { i=linked_copy_char(mut out,value,i) }
+    }
+    out.trim().clone()
+}
+
+/// True while `out` holds only block markers, where a value could start a block.
+priv fn fp_lead(out:str)->bool {
+    for i in 0..out.len() {
+        let b=out.byte(i)
+        if !(b==' ' || b=='\t' || b=='>' || b=='-' || b=='+' || b=='*' || b=='.' || b==')' || fp_digit(b)) { return false }
+    }
+    true
+}
+
+/// Quote resolved data so Markdown cannot read it as markup.
+priv fn fp_escape(value:str,lead:bool,cell:bool)->str {
+    let out=""
+    let i=0u64
+    let n=value.len()
+    while i<n {
+        let b=value.byte(i)
+        let next:u8=if i+1<n { value.byte(i+1) } else { ' ' }
+        let quote=b==92 || b=='`' || b=='*' || b=='[' || b==']' || b=='<' || b=='~'
+        if b=='_' { quote=i==0 || !pg_md_alnum(value.byte(i-1)) || !pg_md_alnum(next) }
+        if b=='&' { quote=next=='#' || pg_md_alnum(next) }
+        if b=='|' { quote=cell }
+        if lead && i==0 && (b=='#' || b=='>' || b=='=') { quote=true }
+        if lead && i==0 && (b=='-' || b=='+') { quote=next==' ' || next==b }
+        if lead && (b=='.' || b==')') && i>0 && linked_all_digits(value[0..i]) { quote=next==' ' }
+        if quote { std.text.push_byte(mut out,92) }
+        i=linked_copy_char(mut out,value,i)
+    }
+    out
+}
+
+priv fn fp_ticks(text:str)->u64 {
+    let best=0u64
+    let run=0u64
+    for i in 0..text.len() {
+        if text.byte(i)=='`' { run+=1; best=std.num.max(best,run) } else { run=0 }
+    }
+    best
+}
+
+priv fn fp_code(text:str,cell:bool)->str {
+    let clean=fp_clean(text)
+    let ticks=fp_ticks(clean)+1
+    let out=""
+    for _ in 0..ticks { out.push("`") }
+    if ticks>1 { out.push(" ") }
+    out.push(if cell { clean.replace("|","\\|") } else { clean.clone() })
+    if ticks>1 { out.push(" ") }
+    for _ in 0..ticks { out.push("`") }
+    out
+}

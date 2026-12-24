@@ -1,0 +1,620 @@
+namespace scratch
+
+// A named workspace remembers where the user was, never what they had written.
+// Buffers and blocks are stored by stable ID. A known ID decides which file is
+// meant. The name or index only decides for files that never had an ID. Opening a workspace reads the
+// newest note contents and lays the saved positions over them.
+
+const WS_CLOSED_LIMIT: u64 = 10
+
+@derive(std.Json)
+priv struct WorkspaceRow {
+    id: str = ""
+    start: u64 = 0
+    length: u64 = 0
+    offset: f64 = 0.0
+}
+
+/// Position inside one buffer. `anchor` is the first visible block in list
+/// view. `outer` and `rows` describe the board and each tile on it.
+@derive(std.Json)
+priv struct WorkspaceView {
+    block: str = ""
+    index: u64 = 0
+    start: u64 = 0
+    length: u64 = 0
+    anchor: str = ""
+    anchor_index: u64 = 0
+    within: f64 = 0.0
+    tiles: Vec<str> = []
+    outer: f64 = -1.0
+    rows: Vec<WorkspaceRow> = []
+}
+
+@derive(std.Json)
+priv struct WorkspaceBuffer {
+    name: str = ""
+    id: str = ""
+    view: WorkspaceView = WorkspaceView {}
+    /// Automatic resume could not find it. It stays listed until it returns.
+    absent: bool = false
+}
+
+priv struct WorkspaceMatch {
+    name: str = ""
+    id: str = ""
+    problem: str = ""
+    gone: u64 = 0
+}
+
+/// Resolved before anything changes, so a preview can be cancelled safely.
+priv struct WorkspacePlan {
+    names: Vec<str> = []
+    active: u64 = std.u64.MAX
+    reference: str = ""
+    reference_id: str = ""
+    missing: Vec<str> = []
+}
+
+/// `problem` explains a workspace that did not open. `kept` is false when it
+/// opened but could not be remembered for the next launch.
+priv struct WorkspaceOutcome {
+    opened: bool = false
+    kept: bool = true
+    problem: str = ""
+}
+
+priv struct WorkspaceCatalog {
+    ready: bool = false
+    names: Vec<str> = []
+    ids: Vec<str> = []
+}
+
+priv fn workspace_uid(doc: Document, index: u64) -> str {
+    if index >= doc.blocks.len() { return "" }
+    doc.blocks[index].uid.clone() ?? ""
+}
+
+/// Whether `doc` is the buffer that was saved as `id`. A file without an ID
+/// could be the original or something new under its name. It only counts as
+/// the original while it still holds one of the saved blocks.
+priv fn workspace_same(doc: Document, id: str, view: WorkspaceView) -> bool {
+    if id.is_empty() { return true }
+    let found = doc.uid.clone() ?? ""
+    if !found.is_empty() { return found == id }
+    if ag_index(doc,view.block).is_some() || ag_index(doc,view.anchor).is_some() { return true }
+    for token in view.tiles { if ag_index(doc,token).is_some() { return true } }
+    false
+}
+
+priv fn workspace_capture_view(d: Desk, doc: Document) -> WorkspaceView needs { Mac } {
+    let view = WorkspaceView {}
+    if doc.tiles is .Some(tokens) { view.tiles = tokens.clone() }
+    if d.panes.len() != doc.blocks.len() || d.active >= d.panes.len() { return view }
+    let editor = d.panes[d.active].editor
+    if editor == 0 { return view }
+    let range = selected(editor)
+    view.block = workspace_uid(doc,d.active)
+    view.index = d.active
+    view.start = range.start
+    view.length = range.length
+    if d.tiling.tokens.is_empty() {
+        if d.tops.len() != d.panes.len() { return view }
+        let y = scroll_offset(d)
+        let row = first_at(d.tops,y)
+        view.anchor = workspace_uid(doc,row)
+        view.anchor_index = row
+        view.within = std.num.max(0.0,y - d.tops[row])
+        return view
+    }
+    let places = tile_capture(d)
+    view.outer = places.outer
+    for item in places.rows {
+        view.rows.push(WorkspaceRow { id: item.id.clone(), start: item.range.start, length: item.range.length, offset: item.offset })
+    }
+    view
+}
+
+/// Keep the saved arrangement for blocks that still exist and add newer
+/// blocks below it. Never touches block contents or the undo history.
+priv fn workspace_apply_tiles(mut s: Session, tiles: Vec<str>) needs { Mac } {
+    if tiles.is_empty() {
+        if !tile_enabled(s.doc) { return }
+        // The workspace was saved in list view. Keep this buffer's own
+        // arrangement available to Resume Tiling.
+        let kept = s.doc.tiles.clone() ?? []
+        kept.insert(0,"list") ?? return
+        s.doc.tiles = .Some(move kept)
+        s.dirty = true
+        return
+    }
+    if s.doc.blocks.len() > TILE_MAX { return }
+    let listed = tiles[0] == "list"
+    let saved = if listed { tiles.slice(1,tiles.len()) } else { tiles.clone() }
+    let survives = for token in saved { if ag_index(s.doc,token).is_some() { break true } } else { false }
+    if !survives { return }
+    if ag_assign(mut s.doc) { s.dirty = true }
+    let next = tile_reconcile(saved,tile_ids(s.doc))
+    if listed { next.insert(0,"list") ?? return }
+    if s.doc.tiles == .Some(next.clone()) { return }
+    s.doc.tiles = .Some(move next)
+    s.dirty = true
+}
+
+priv fn workspace_row(doc: Document, id: str, index: u64) -> u64 {
+    ag_index(doc,id) ?? std.num.min(index,doc.blocks.len() - 1)
+}
+
+/// Lay a saved position over the live document of the active buffer.
+priv fn workspace_apply_view(mut d: Desk, mut s: Session, view: WorkspaceView) needs { Mac } {
+    workspace_apply_tiles(mut s,view.tiles)
+    let i = workspace_row(s.doc,view.block,view.index)
+    let known = view.block.is_empty() || workspace_uid(s.doc,i) == view.block
+    let text = if known && s.doc.blocks[i].lang != "Image" { s.doc.blocks[i].text.clone() } else { "" }
+    let start = safe_cursor(text,view.start)
+    let end = if view.length == 0 { start } else { safe_cursor(text,view.start + view.length) }
+    reset_views(mut d,s.doc,i,start)
+    if d.tiling.tokens.is_empty() {
+        let row = workspace_row(s.doc,view.anchor,view.anchor_index)
+        // Mounting rows replaces estimated heights. The second pass uses them.
+        for _ in 0..2 {
+            let y = d.tops[row] + std.num.min(view.within,std.num.max(0.0,d.panes[row].height - 1.0))
+            show_rows(mut d,s.doc,y)
+        }
+    } else if view.outer >= 0.0 {
+        let places = TilePlaces { outer: view.outer }
+        for item in view.rows {
+            places.rows.push(TilePlace { id: item.id.clone(), range: Range { start: item.start, length: item.length }, offset: item.offset })
+        }
+        tile_restore(d,s.doc,places)
+    }
+    if end > start && !d.panes[i].folded { Mac.two(d.panes[i].editor,Mac.sel(c"setSelectedRange:"),start,end - start) }
+    position(d)
+}
+
+/// Positions of the tab that is about to lose its native views.
+priv fn workspace_leave_tab(mut d: Desk, doc: Document, tab: u64) needs { Mac } {
+    let view = workspace_capture_view(d,doc)
+    d.tabs[tab].view = .Some(move view)
+    d.tabs[tab].view_pending = false
+    d.tabs[tab].uid = doc.uid.clone() ?? ""
+}
+
+/// Tabs restored in the background take their saved place on first use, unless
+/// another buffer replaced the file while the tab was waiting.
+priv fn workspace_enter_tab(mut d: Desk, mut s: Session, tab: u64) needs { Mac } {
+    let pending = d.tabs[tab].view_pending
+    let saved = std.mem.replace(mut d.tabs[tab].view,.None)
+    let known = std.mem.replace(mut d.tabs[tab].uid,s.doc.uid.clone() ?? "")
+    d.tabs[tab].view_pending = false
+    if !pending { return }
+    if saved is .Some(view) {
+        if workspace_same(s.doc,known,view) { workspace_apply_view(mut d,mut s,view) }
+        else { resume_replaced(mut d,known) }
+    }
+}
+
+/// Whether any part of the document still needs a stable ID.
+priv fn workspace_plain(doc: Document) -> bool {
+    if !(doc.uid ?? "").starts_with("d_") { return true }
+    let seen: Set<str> = Set.new()
+    for block in doc.blocks {
+        if block.uid is .Some(id) && tile_leaf_valid(id) && seen.insert(id.clone()) { continue }
+        return true
+    }
+    false
+}
+
+/// Give an inactive buffer the stable IDs a workspace refers to. The tab's
+/// undo history stays attached to the file it belongs to. When the file can't
+/// be written, `other` keeps only the IDs that are really in it.
+priv fn workspace_identify(mut d: Desk, tab: u64, mut other: Session) needs { Mac, std.sys.Fs } {
+    let owned = d.tabs[tab].disk == other.disk
+    if owned && d.tabs[tab].history.bytes > 0 { other.history = std.mem.replace(mut d.tabs[tab].history,History {}) }
+    let moved = other.history.bytes > 0
+    prepare_editing(mut other)
+    let before = other.doc.clone()
+    if ag_assign(mut other.doc) {
+        other.dirty = true
+        if save(mut other).ok { if owned { d.tabs[tab].disk = other.disk } }
+        else { other.doc = move before }
+    }
+    if moved { d.tabs[tab].history = std.mem.replace(mut other.history,History {}) }
+}
+
+/// Save the active buffer with its IDs and return what its file then holds.
+/// Never asks about a conflict.
+priv fn workspace_identify_active(mut d: Desk, mut s: Session) -> Option<Document> needs { Mac, std.sys.Fs } {
+    if ag_assign(mut s.doc) { s.dirty = true }
+    // Some callers assign IDs in memory only. Trust the file, not the document.
+    let stored = workspace_stored(d,d.name)
+    if !s.dirty && !(if stored is .Some(doc) { workspace_plain(doc) } else { false }) { return stored }
+    s.dirty = true
+    let _ = save_editor(mut d,mut s,false)
+    workspace_stored(d,d.name)
+}
+
+priv fn workspace_stored(d: Desk, name: str) -> Option<Document> needs { std.sys.Fs } {
+    let file = Session { path: buffer_path(d.base,name), doc: blank() }
+    if read_snapshot(mut file).ok && file.disk.is_some() { .Some(file.doc) } else { .None }
+}
+
+priv fn workspace_capture_active(mut d: Desk, mut s: Session) -> WorkspaceBuffer needs { Mac, std.sys.Fs } {
+    let stored = workspace_identify_active(mut d,mut s)
+    let view = workspace_capture_view(d,s.doc)
+    let id = s.doc.uid.clone() ?? ""
+    if s.dirty && stored is .Some(file) && (file.uid.is_none() || file.uid == s.doc.uid) {
+        // The save failed. Leave out IDs that are not in the file. The name
+        // and index still lead back here.
+        if file.uid.is_none() { id = "" }
+        if ag_index(file,view.block).is_none() { view.block = "" }
+        if ag_index(file,view.anchor).is_none() { view.anchor = "" }
+    }
+    WorkspaceBuffer { name: d.name.clone(), id, view: move view }
+}
+
+/// A background tab stands for the buffer last shown in it. If the file is
+/// missing or now holds another buffer, keep the original's entry.
+priv fn workspace_capture_tab(mut d: Desk, i: u64) -> WorkspaceBuffer needs { Mac, std.sys.Fs } {
+    let name = d.tabs[i].name.clone()
+    let id = d.tabs[i].uid.clone()
+    let view = d.tabs[i].view.clone() ?? WorkspaceView { index: d.tabs[i].index, start: d.tabs[i].cursor }
+    let other = Session { path: buffer_path(d.base,name), doc: blank() }
+    if !read_snapshot(mut other).ok || other.disk.is_none() { return WorkspaceBuffer { name, id, view: move view } }
+    let untouched = d.tabs[i].disk.is_some() && d.tabs[i].disk == other.disk
+    if !untouched && !workspace_same(other.doc,id,view) { return WorkspaceBuffer { name, id, view: move view } }
+    if workspace_plain(other.doc) { workspace_identify(mut d,i,mut other) }
+    id = other.doc.uid.clone() ?? ""
+    if !d.tabs[i].view_pending { view.tiles = other.doc.tiles.clone() ?? [] }
+    if view.block.is_empty() || (untouched && ag_index(other.doc,view.block).is_none()) { view.block = workspace_uid(other.doc,view.index) }
+    if view.anchor.is_empty() || (untouched && ag_index(other.doc,view.anchor).is_none()) { view.anchor = workspace_uid(other.doc,view.anchor_index) }
+    WorkspaceBuffer { name, id, view: move view }
+}
+
+priv fn workspace_capture_buffers(mut d: Desk, mut s: Session) -> Vec<WorkspaceBuffer> needs { Mac, std.sys.Fs } {
+    let out: Vec<WorkspaceBuffer> = []
+    for i in 0..d.tabs.len() {
+        let here = d.tabs[i].name == d.name
+        out.push(if here { workspace_capture_active(mut d,mut s) } else { workspace_capture_tab(mut d,i) })
+    }
+    out
+}
+
+priv fn workspace_gone(doc: Document, view: WorkspaceView) -> u64 {
+    let gone: u64 = 0
+    let listed = false
+    for token in view.tiles {
+        if token == view.block { listed = true }
+        if tile_leaf_valid(token) && ag_index(doc,token).is_none() { gone += 1 }
+    }
+    if !listed && !view.block.is_empty() && ag_index(doc,view.block).is_none() { gone += 1 }
+    gone
+}
+
+priv fn workspace_scan(d: Desk, s: Session, mut catalog: WorkspaceCatalog) needs { Mac, std.sys.Fs } {
+    if catalog.ready { return }
+    catalog.ready = true
+    for name in buffer_names(d.base) {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let id = if name == d.name { s.doc.uid.clone() ?? "" } else {
+            let other = Session { path: buffer_path(d.base,name), doc: blank() }
+            if read_snapshot(mut other).ok { other.doc.uid.clone() ?? "" } else { "" }
+        }
+        catalog.names.push(name.clone())
+        catalog.ids.push(move id)
+    }
+}
+
+/// The saved name wins while it still holds the saved buffer. Otherwise follow
+/// the ID, which finds a file renamed or moved outside Scratch. A different
+/// buffer under the old name is never opened in place of the original.
+priv fn workspace_match(d: Desk, s: Session, name: str, id: str, view: WorkspaceView, mut catalog: WorkspaceCatalog) -> WorkspaceMatch needs { Mac, std.sys.Fs } {
+    let problem = "“$name” is missing"
+    let path = buffer_path(d.base,name)
+    if name == d.name {
+        if workspace_same(s.doc,id,view) { return workspace_hit(name,s.doc,view) }
+        problem = "“$name” is now a different buffer"
+    } else if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) {
+        let here = Session { path, doc: blank() }
+        if read_snapshot(mut here).ok && here.disk.is_some() {
+            if workspace_same(here.doc,id,view) { return workspace_hit(name,here.doc,view) }
+            problem = "“$name” is now a different buffer"
+        } else { problem = "“$name” could not be opened" }
+    }
+    if !id.is_empty() {
+        workspace_scan(d,s,mut catalog)
+        for i in 0..catalog.ids.len() {
+            if catalog.ids[i] != id { continue }
+            let target = catalog.names[i].clone()
+            if target == d.name { return workspace_hit(target,s.doc,view) }
+            let other = Session { path: buffer_path(d.base,target), doc: blank() }
+            if read_snapshot(mut other).ok { return workspace_hit(target,other.doc,view) }
+        }
+    }
+    WorkspaceMatch { problem }
+}
+
+priv fn workspace_hit(name: str, doc: Document, view: WorkspaceView) -> WorkspaceMatch {
+    WorkspaceMatch { name: name.clone(), id: doc.uid.clone() ?? "", gone: workspace_gone(doc,view) }
+}
+
+priv fn workspace_plan(d: Desk, s: Session, entry: NamedLayout) -> WorkspacePlan needs { Mac, std.sys.Fs } {
+    let plan = WorkspacePlan {}
+    let catalog = WorkspaceCatalog {}
+    for i in 0..entry.buffers.len() {
+        let item = entry.buffers[i]
+        let hit = workspace_match(d,s,item.name,item.id,item.view,mut catalog)
+        if hit.name.is_empty() || plan.names.contains(hit.name) {
+            plan.missing.push(if hit.problem.is_empty() { "“${item.name}” is missing" } else { hit.problem.clone() })
+            plan.names.push("")
+            continue
+        }
+        if hit.gone > 0 {
+            plan.missing.push(if hit.gone == 1 { "1 block is no longer in “${hit.name}”" } else { "${hit.gone} blocks are no longer in “${hit.name}”" })
+        }
+        if item.name == entry.active { plan.active = i }
+        plan.names.push(hit.name.clone())
+    }
+    if plan.active == std.u64.MAX {
+        for i in 0..plan.names.len() { if !plan.names[i].is_empty() { plan.active = i; break } }
+    }
+    if (entry.mode == WS_RIGHT || entry.mode == WS_BELOW) && !entry.secondary.is_empty() {
+        let hit = workspace_match(d,s,entry.secondary,entry.secondary_id,WorkspaceView { block: entry.reference_block.clone() },mut catalog)
+        // An unavailable source keeps its name and ID, so the pane says what
+        // is absent and recovers when that buffer returns.
+        plan.reference = if hit.name.is_empty() { entry.secondary.clone() } else { hit.name.clone() }
+        plan.reference_id = if hit.name.is_empty() { entry.secondary_id.clone() } else { hit.id.clone() }
+        if !hit.problem.is_empty() { plan.missing.push("Reference ${hit.problem}") }
+    }
+    plan
+}
+
+/// Close tabs outside the workspace the way Close Other Tabs does. Pinned
+/// tabs stay, and so does any tab whose undo history could not be reopened.
+priv fn workspace_close_extras(mut d: Desk, keep: Vec<str>) needs { Mac } {
+    let bytes: u64 = 0
+    let closed: u64 = 0
+    let i = d.tabs.len()
+    while i > 0 {
+        i -= 1
+        let name = d.tabs[i].name.clone()
+        if name == d.name || keep.contains(name) || workspace_tab_pinned(d,name) { continue }
+        let size = d.tabs[i].history.bytes
+        if closed >= WS_CLOSED_LIMIT || bytes + size > HISTORY_MAX_BYTES { continue }
+        if remove_tab(mut d,i,true) { closed += 1; bytes += size }
+    }
+}
+
+priv fn workspace_open_tabs(mut d: Desk, entry: NamedLayout, plan: WorkspacePlan, resuming: bool) needs { Mac } {
+    for i in 0..plan.names.len() {
+        if plan.names[i].is_empty() { continue }
+        let tab = ensure_tab(mut d,plan.names[i])
+        let here = plan.names[i] == d.name
+        d.tabs[tab].view = if here { .None } else { .Some(entry.buffers[i].view.clone()) }
+        d.tabs[tab].view_pending = !here
+        if !here { d.tabs[tab].uid = entry.buffers[i].id.clone() }
+    }
+    if resuming { resume_close_extras(mut d,plan.names) } else { workspace_close_extras(mut d,plan.names) }
+    let to: u64 = 0
+    for name in plan.names {
+        if name.is_empty() { continue }
+        let .Some(from) = tab_index(d,name) else { continue }
+        let _ = move_tab_to(mut d,from,to)
+        to += 1
+    }
+}
+
+priv fn workspace_find(d: Desk, name: str) -> Option<u64> {
+    for i in 0..d.workspace.layouts.len() { if d.workspace.layouts[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Save everything needed to return to the current view. False means it only
+/// lasts until Scratch quits.
+priv fn workspace_save_current(mut d: Desk, mut s: Session, name: str) -> bool needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    let key = name.trim()
+    if key.is_empty() { return false }
+    sync_edit(mut d,mut s)
+    let buffers = workspace_capture_buffers(mut d,mut s)
+    let prior = if workspace_find(d,key) is .Some(i) { d.workspace.layouts[i].clone() } else { NamedLayout {} }
+    let entry = workspace_entry(d,s,key,move buffers,prior)
+    if workspace_find(d,key) is .Some(i) { d.workspace.layouts[i] = move entry }
+    else { d.workspace.layouts.push(move entry) }
+    d.workspace.layout_name = key.clone()
+    d.workspace.missing = []
+    let saved = workspace_write(d)
+    status(d,if saved { "Saved workspace $key" } else { "Workspace saved for this session only" })
+    saved
+}
+
+/// Describe the current view. `prior` is what this entry held before.
+priv fn workspace_entry(d: Desk, s: Session, name: str, move buffers: Vec<WorkspaceBuffer>, prior: NamedLayout) -> NamedLayout needs { Mac, std.sys.Fs } {
+    let entry = NamedLayout {
+        name: name.clone(), version: WS_VERSION, active: d.name.clone(), buffers: move buffers,
+        mode: d.workspace.mode, ratio: d.workspace.ratio, secondary: d.workspace.secondary.clone()
+    }
+    if d.workspace.mode != WS_NONE { workspace_capture_reference(d,s,mut entry,prior) }
+    move entry
+}
+
+priv fn workspace_capture_reference(d: Desk, s: Session, mut entry: NamedLayout, prior: NamedLayout) needs { Mac, std.sys.Fs } {
+    entry.secondary_id = d.workspace.secondary_id.clone()
+    if d.workspace.side_missing {
+        // Nothing to measure. Keep the place saved for the absent source.
+        if prior.secondary != entry.secondary || prior.secondary_id != entry.secondary_id { return }
+        entry.reference_block = prior.reference_block.clone()
+        entry.reference_index = prior.reference_index
+        entry.reference_at = prior.reference_at
+        return
+    }
+    let (block,at) = reference_place(d.workspace.side_text,d.workspace.side_scroll)
+    entry.reference_index = block
+    entry.reference_at = at
+    let name = if entry.secondary.is_empty() { d.name.clone() } else { entry.secondary.clone() }
+    if name==d.workspace.side_title_text && block<d.workspace.side_ids.len() &&
+        d.workspace.side_ids_stamp.is_some() && d.workspace.side_ids_stamp==workspace_stamp(d,name) {
+        entry.reference_block=d.workspace.side_ids[block].clone()
+        return
+    }
+    let source = Session { path: buffer_path(d.base,name), doc: blank() }
+    if !read_snapshot(mut source).ok || source.disk.is_none() { return }
+    let same = workspace_same(source.doc,entry.secondary_id,WorkspaceView {})
+    if !same && name != d.name && d.workspace.side_ids_stamp != source.disk { return }
+    if !same && name == d.name && source.doc.uid.is_some() { return }
+    entry.secondary_id = source.doc.uid.clone() ?? ""
+    entry.reference_block = workspace_uid(source.doc,block)
+}
+
+priv fn workspace_open_named(mut d: Desk, mut s: Session, name: str, ask: bool) -> bool needs { Mac, std.sys.Fs } {
+    workspace_open(mut d,mut s,name,ask).opened
+}
+
+/// Open a saved workspace over the newest contents of its buffers. Everything
+/// that can fail happens before the current arrangement changes. `ask` allows
+/// dialogs. Agents and tests pass false, and nothing then waits for an answer.
+priv fn workspace_open(mut d: Desk, mut s: Session, name: str, ask: bool) -> WorkspaceOutcome needs { Mac, std.sys.Fs } {
+    workspace_ensure_loaded(mut d)
+    let key = name.trim()
+    let .Some(found) = workspace_find(d,key) else { return workspace_refuse(d,"No saved workspace named $key") }
+    sync_edit(mut d,mut s)
+    let entry = d.workspace.layouts[found].clone()
+    if entry.buffers.is_empty() { return workspace_open_split_only(mut d,mut s,entry) }
+    let plan = workspace_plan(d,s,entry)
+    if ask && !plan.missing.is_empty() && !workspace_confirm_missing(key,plan) { return workspace_refuse(d,"Workspace not opened") }
+    if plan.active == std.u64.MAX {
+        let refused = workspace_refuse(d,"No buffers from $key are available")
+        refused.problem = "${refused.problem}: ${std.text.join(plan.missing,"; ")}"
+        return refused
+    }
+    let target = plan.names[plan.active].clone()
+    if !d.names.contains(target) { reload_buffers(mut d) }
+    if target != d.name {
+        // Switching saves this buffer first, and may ask about a conflict.
+        if (!ask && !save_editor(mut d,mut s,false)) || !switch_to(mut d,mut s,target) {
+            return WorkspaceOutcome { problem: "Could not leave “${d.name}”: ${read_string(get(d.status,c"stringValue"))}" }
+        }
+    }
+    d.workspace.missing = plan.missing.clone()
+    // Remember where renamed files went, and keep entries that are missing now.
+    for i in 0..plan.names.len() {
+        if plan.names[i].is_empty() { continue }
+        if entry.active == entry.buffers[i].name { d.workspace.layouts[found].active = plan.names[i].clone() }
+        d.workspace.layouts[found].buffers[i].name = plan.names[i].clone()
+    }
+    workspace_open_tabs(mut d,entry,plan,false)
+    d.workspace.layout_name = key.clone()
+    workspace_show_entry(mut d,mut s,entry,plan)
+    if d.workspace.mode != WS_NONE { d.workspace.layouts[found].secondary = plan.reference.clone() }
+    let kept = workspace_write(d)
+    remember_tabs(d)
+    let count = plan.missing.len()
+    status(d,if count == 0 { "Opened $key" } else if count == 1 { "Opened $key · ${plan.missing[0]}" }
+        else { "Opened $key · $count items unavailable · Workspace → Show Missing Items" })
+    WorkspaceOutcome { opened: true, kept }
+}
+
+/// Lay the reference and the active buffer's position out as saved. The tabs
+/// are already open and the active buffer is on screen.
+priv fn workspace_show_entry(mut d: Desk, mut s: Session, entry: NamedLayout, plan: WorkspacePlan) needs { Mac, std.sys.Fs } {
+    d.workspace.ratio = workspace_clamp_ratio(entry.ratio)
+    d.workspace.mode = if entry.mode == WS_RIGHT || entry.mode == WS_BELOW { entry.mode } else { WS_NONE }
+    if d.workspace.mode != WS_NONE {
+        d.workspace.secondary = plan.reference.clone()
+        d.workspace.secondary_id = plan.reference_id.clone()
+        workspace_render_reference(mut d,s)
+    }
+    workspace_relayout(mut d,s)
+    workspace_apply_view(mut d,mut s,entry.buffers[plan.active].view)
+    if d.workspace.mode != WS_NONE { workspace_place_reference(d,s,entry) }
+}
+
+priv fn workspace_refuse(d: Desk, problem: str) -> WorkspaceOutcome needs { Mac } {
+    status(d,problem)
+    WorkspaceOutcome { problem: problem.clone() }
+}
+
+priv fn workspace_place_reference(d: Desk, s: Session, entry: NamedLayout) needs { Mac, std.sys.Fs } {
+    if d.workspace.side_missing { return }
+    let index = entry.reference_index
+    if d.workspace.secondary == d.name { index = workspace_row(s.doc,entry.reference_block,index) }
+    else if !entry.reference_block.is_empty() {
+        let other = Session { path: buffer_path(d.base,d.workspace.secondary), doc: blank() }
+        if read_snapshot(mut other).ok { index = workspace_row(other.doc,entry.reference_block,index) }
+    }
+    reference_show(d.workspace.side_text,d.workspace.side_scroll,index,entry.reference_at)
+}
+
+/// Layouts saved before workspaces only describe the reference pane. Leave the
+/// open tabs and tiles alone.
+priv fn workspace_open_split_only(mut d: Desk, mut s: Session, entry: NamedLayout) -> WorkspaceOutcome needs { Mac, std.sys.Fs } {
+    d.workspace.layout_name = entry.name.clone()
+    d.workspace.ratio = workspace_clamp_ratio(entry.ratio)
+    d.workspace.missing = []
+    d.workspace.mode = if entry.mode == WS_RIGHT || entry.mode == WS_BELOW { entry.mode } else { WS_NONE }
+    if d.workspace.mode != WS_NONE {
+        d.workspace.secondary = if entry.secondary.is_empty() { workspace_peer_tab(d) } else { entry.secondary.clone() }
+        d.workspace.secondary_id = entry.secondary_id.clone()
+        workspace_follow_reference(mut d,s)
+        workspace_render_reference(mut d,s)
+        if d.workspace.side_missing { d.workspace.missing = ["Reference “${d.workspace.secondary}” is unavailable"] }
+    }
+    let kept = workspace_write(d)
+    workspace_relayout(mut d,s)
+    status(d,if d.workspace.missing.is_empty() { "Opened ${entry.name}" } else { "Opened ${entry.name} · ${d.workspace.missing[0]}" })
+    WorkspaceOutcome { opened: true, kept }
+}
+
+/// Find a reference whose file moved outside Scratch. The library is only
+/// scanned when the remembered name no longer holds the remembered buffer.
+priv fn workspace_follow_reference(mut d: Desk, s: Session) needs { Mac, std.sys.Fs } {
+    if d.workspace.secondary_id.is_empty() || d.workspace.secondary.is_empty() { return }
+    let catalog = WorkspaceCatalog {}
+    let hit = workspace_match(d,s,d.workspace.secondary,d.workspace.secondary_id,WorkspaceView {},mut catalog)
+    if !hit.name.is_empty() { d.workspace.secondary = hit.name.clone() }
+}
+
+/// Follow a rename made inside Scratch everywhere a workspace mentions that
+/// buffer. An entry for a different buffer with the same name stays as it is.
+priv fn workspace_mentions(layout: NamedLayout, name: str) -> bool {
+    if layout.secondary == name { return true }
+    for item in layout.buffers { if item.name == name { return true } }
+    false
+}
+
+priv fn workspace_rename_entry(mut layout: NamedLayout, doc: Document, from: str, to: str) -> bool {
+    let changed = false
+    if layout.secondary == from && workspace_same(doc,layout.secondary_id,WorkspaceView { block: layout.reference_block.clone() }) {
+        layout.secondary = to.clone()
+        changed = true
+    }
+    for item in mut layout.buffers {
+        if item.name != from || !workspace_same(doc,item.id,item.view) { continue }
+        item.name = to.clone()
+        if layout.active == from { layout.active = to.clone() }
+        changed = true
+    }
+    changed
+}
+
+priv fn workspace_renamed(mut d: Desk, s: Session, from: str, to: str) needs { std.sys.Fs } {
+    for name in mut d.workspace.pinned { if name == from { name = to.clone() } }
+    for visit in mut d.workspace.history { if visit.name == from { visit.name = to.clone() } }
+    let used = d.workspace.secondary == from || workspace_mentions(d.projects.book.home,from)
+    for layout in d.workspace.layouts { if workspace_mentions(layout,from) { used = true } }
+    for project in d.projects.book.items { if workspace_mentions(project.layout,from) { used = true } }
+    if !used { return }
+    let doc = if d.name == from || d.name == to { s.doc.clone() } else { workspace_stored(d,to) ?? workspace_stored(d,from) ?? blank() }
+    if d.workspace.secondary == from && workspace_same(doc,d.workspace.secondary_id,WorkspaceView {}) {
+        d.workspace.secondary = to.clone()
+        if d.workspace.side_title_text == from { d.workspace.side_title_text = to.clone() }
+    }
+    for layout in mut d.workspace.layouts { let _ = workspace_rename_entry(mut layout,doc,from,to) }
+    // One flag, not one write, so moving a folder of notes stays cheap. The
+    // next automatic save writes the book.
+    if workspace_rename_entry(mut d.projects.book.home,doc,from,to) { d.projects.dirty = true }
+    for project in mut d.projects.book.items {
+        if workspace_rename_entry(mut project.layout,doc,from,to) { d.projects.dirty = true }
+    }
+}

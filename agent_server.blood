@@ -1,0 +1,174 @@
+namespace scratch
+
+// A connection carries one newline-delimited request. A subscriber keeps
+// its read side open. Slow or incomplete clients never block the UI thread.
+priv fn ag_read_peer(mut c:AgPeer,mut buf:std.bytes.Bytes)->Option<str> needs { Mac } {
+    for _ in 0..8 {
+        let n = Mac.ag_recv(c.fd,mut buf.slice_mut(0,65536),0x80)
+        if n<0 { return .None }
+        if n==0 || c.incoming.len()+n.to_u64()>AG_MAX { return .Some("") }
+        c.incoming.push_bytes(buf.view_of()[0..n.to_u64()])
+        if buf.view_of()[n.to_u64()-1]==10 {
+            let bytes = std.mem.replace(mut c.incoming,std.bytes.Bytes.new())
+            return .Some(std.bytes.Bytes.into_str(move bytes) ?? "")
+        }
+    }
+    .None
+}
+priv fn ag_reply(mut c:AgPeer,response:str) {
+    c.outgoing = if response.len()>=AG_MAX { ag_err("Reply exceeds 4 MiB. Request a smaller range.") } else { response.clone() }
+    c.outgoing.push("\n")
+    c.sent=0
+}
+priv fn ag_flush_peer(mut c:AgPeer,now:f64)->bool needs { Mac } {
+    let bytes:[u8]=c.outgoing
+    let n = Mac.ag_send(c.fd,bytes[c.sent..bytes.len()],0x80)
+    if n<=0 { return c.until>now }
+    c.sent+=n.to_u64()
+    if c.sent<bytes.len() { return true }
+    if c.stream.is_empty() { return false }
+    c.sent=0
+    c.outgoing=""
+    c.until=now+30.0
+    true
+}
+priv fn ag_request(mut d:Desk,mut s:Session,mut c:AgPeer,raw:str)->str needs { Mac,std.sys.Fs } {
+    let envelope = std.json.Value.parse(raw) ?? return ag_err("Invalid request")
+    let method=ag_str(envelope,"method")
+    let token=ag_str(envelope,"token")
+    let args=ag_get(envelope,"args")
+    if method=="events.subscribe" {
+        prg_sweep(mut d,true)
+        let .Some(k)=ag_grant(d.agents,token) else { return ag_err("Connect an agent first") }
+        c.stream=token.clone()
+        c.since=d.agents.seq
+        return ag_log(d.agents,d.agents.grants[k],ag_num(args,"since",c.since))
+    }
+    ag_dispatch(mut d,mut s,token,method,args)
+}
+priv fn ag_delay(a:Agents,delay:f64)->f64 {
+    if a.server.fd<0 { return delay }
+    // A short transfer may need another turn immediately. Returning zero
+    // still lets queued AppKit events run before the next bounded slice.
+    if a.server.progressing { return 0.0 }
+    let pending=false
+    for c in a.server.clients {
+        if !c.outgoing.is_empty() || c.incoming.len()>0 { return std.num.min(delay,0.001) }
+        if c.stream.is_empty() { pending=true }
+    }
+    if pending { return std.num.min(delay,0.004) }
+    if a.server.watch==0 { return std.num.min(delay,0.04) }
+    delay
+}
+
+priv fn ag_observe(mut d:Desk,s:Session,now:f64) needs { Mac } {
+    if d.agents.grants.is_empty() {
+        let pending=if d.agents.pending.is_empty() { "" } else { "Review proposals (${d.agents.pending.len()})" }
+        if d.agents.last_badge!=pending {
+            d.agents.last_badge=move pending
+            position(d)
+        }
+        return
+    }
+    if d.active>=s.doc.blocks.len() { return }
+    let id=s.doc.blocks[d.active].uid.clone() ?? ""
+    let sel=selected(d.panes[d.active].editor)
+    if d.agents.observed!=d.name {
+        ag_emit(mut d.agents,"buffer.changed","You",d.name,s.doc,id)
+        d.agents.observed=d.name.clone()
+    } else if d.agents.generation!=s.history.generation {
+        ag_emit(mut d.agents,"document.changed","You",d.name,s.doc,id)
+    }
+    d.agents.generation=s.history.generation
+    if d.agents.current!=id || d.agents.cursor.start!=sel.start || d.agents.cursor.length!=sel.length {
+        d.agents.current=id.clone()
+        d.agents.cursor=sel
+        ag_emit(mut d.agents,"editor.selection","You",d.name,s.doc,id)
+    }
+    let badge="${d.agents.grants.len()} connected"
+    for i in d.live {
+        let slot=for k in 0..d.agents.grants.len() {
+            let g=d.agents.grants[k]
+            if g.active>now && g.buffer==d.name && !g.block.is_empty() && s.doc.blocks[i].uid is .Some(key) && key==g.block { break k+1 }
+        } else { 0 }
+        let mark=d.panes[i].presence
+        if slot==0 {
+            if mark!=0 && !flag(mark,c"isHidden") { set(mark,c"setHidden:",1) }
+            continue
+        }
+        let name=d.agents.grants[slot-1].label
+        let short=name[0..std.num.min(18,name.len())].clone()
+        badge="$short · Block ${i+1}"
+        if mark==0 {
+            mark=make(c"NSView")
+            attach(d.panes[i].root,mark)
+            frame(mark,11.5,bounds(d.panes[i].root).h-27.0,6.0,6.0)
+            d.panes[i].presence=mark
+        } else if !flag(mark,c"isHidden") && read_string(get(mark,c"toolTip"))==name { continue }
+        let color=ag_tint(name)
+        background(mark,color,3.0)
+        set(mark,c"setToolTip:",ns(name))
+        set(mark,c"setHidden:",0)
+    }
+    if !d.agents.pending.is_empty() { badge="Review proposals (${d.agents.pending.len()})" }
+    if badge!=d.agents.last_badge {
+        d.agents.last_badge=move badge
+        position(d)
+    }
+}
+
+priv fn ag_tick(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    let now=ag_now()
+    ag_expire(mut d,now,ag_wall())
+    ag_observe(mut d,s,now)
+    let server=std.mem.replace(mut d.agents.server,AgServer {})
+    server.progressing=false
+    ag_accept(mut server,now)
+    let used=false
+    let i=0u64
+    while i<server.clients.len() {
+        let client=server.clients.try_remove(i) ?? break
+        let keep=true
+        let received=client.incoming.len()
+        let sent=client.sent
+        if !client.stream.is_empty() && client.outgoing.is_empty() {
+            // An earlier request this turn may have moved a note or ended access.
+            if client.since<d.agents.seq { prg_sweep(mut d,true) }
+            if ag_grant(d.agents,client.stream) is .Some(k) {
+                if client.since<d.agents.seq {
+                    client.until=now+8.0
+                    let line=ag_log(d.agents,d.agents.grants[k],client.since)
+                    client.since=d.agents.seq
+                    ag_reply(mut client,line)
+                } else if now>=client.until {
+                    client.until=now+8.0
+                    ag_reply(mut client,"")
+                } else {
+                    let n=Mac.ag_recv(client.fd,mut server.scratch.slice_mut(0,1),0x82)
+                    if n>=0 { keep=false }
+                }
+            } else { keep=false }
+        } else if now>client.until { keep=false }
+        else if client.outgoing.is_empty() && !used {
+            if ag_read_peer(mut client,mut server.scratch) is .Some(raw) {
+                if raw.is_empty() { keep=false }
+                else {
+                    let line=ag_request(mut d,mut s,mut client,raw)
+                    ag_reply(mut client,line)
+                    client.until=ag_now()+8.0
+                    used=true
+                }
+            }
+        }
+        if keep && !client.outgoing.is_empty() { keep=ag_flush_peer(mut client,now) }
+        if keep {
+            if client.incoming.len()>received || client.sent>sent || (used && client.stream.is_empty() && client.outgoing.is_empty()) {
+                server.progressing=true
+            }
+            server.clients.insert(i,move client) ?? break
+            i+=1
+        } else { let _ = Mac.ag_close(client.fd) }
+    }
+    d.agents.server=move server
+    if used { ag_observe(mut d,s,now); call(get(Mac.cls(c"NSApplication"),c"sharedApplication"),c"updateWindows") }
+}

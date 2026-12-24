@@ -1,0 +1,250 @@
+namespace scratch
+
+// Reviewing proposals and the other things a user can do in the Agents panel.
+// Accept applies only the comparison on screen: if the note has moved on, it is
+// compared again and shown again first.
+
+/// Close one review and keep the saved copy in step. False when it is behind.
+priv fn bag_settle(mut b:Bui,index:u64,decision:str)->bool needs { Mac,std.sys.Fs } {
+    if index>=b.agent.a.pending.len() { return true }
+    let p=b.agent.a.pending[index].clone()
+    ag_finish_proposal(mut b.agent.a,index,decision)
+    if decision=="reject" {
+        ag_note(mut b.agent.a,AgAct {at:ag_wall(),agent:p.agent.clone(),buffer:p.buffer.clone(),uid:p.uid.clone(),kind:"reject"})
+    }
+    if b.agent.review is .Some(r) && r.id==p.id { b.agent.review=.None }
+    b.agent.rev+=1
+    ag_store_reviews(mut b.agent.a,b.base)
+}
+priv fn bag_reject(mut b:Bui,id:str) needs { Mac,std.sys.Fs } {
+    let .Some(i)=bag_pending(b.agent.a,id) else { return }
+    let saved=bag_settle(mut b,i,"reject")
+    if saved { bag_say(mut b,"Proposal discarded") } else { bag_warn(mut b,"Proposal discarded. ${ag_unsaved_text(b.agent.a,false)}") }
+}
+priv fn bag_open_review(mut b:Bui,id:str) needs { std.sys.Fs } {
+    let .Some(i)=bag_pending(b.agent.a,id) else { return }
+    b.agent.review=.Some(BAgReview {id:id.clone()})
+    b.agent.rev+=1
+    let p=b.agent.a.pending[i]
+    if p.buffer==b.name || !bag_current(b.book,p) { return }
+    if bag_uid(b,p.buffer)!=p.uid { return }
+    // Opening a note may close the panel. The review waits for both.
+    b.pending.push(BMsg {op:"open",text:p.buffer.clone()})
+    b.pending.push(BMsg {op:"panel",text:"agents"})
+}
+/// Compare again when the note or the proposal changed under an open review.
+priv fn bag_review_tick(mut b:Bui) needs { std.sys.Fs } {
+    let .Some(r)=b.agent.review else { return }
+    let id=r.id.clone()
+    let page=r.page
+    let .Some(i)=bag_pending(b.agent.a,id) else { b.agent.review=.None; b.agent.rev+=1; return }
+    let p=b.agent.a.pending[i].clone()
+    let live=bag_current(b.book,p)
+    let stamp="${b.name}/${b.s.doc.uid ?? ""}/${b.generation}/${b.s.history.generation}/${b.s.loaded}/$live/${p.buffer}"
+    if r.stamp==stamp { return }
+    let next=BAgReview {id:id.clone(),stamp:move stamp,page}
+    if !live { next.issue="Project access ended after ${p.agent} suggested this, so it can’t be applied. Your note stays unchanged." }
+    else if p.buffer!=b.name { next.issue=if bag_uid(b,p.buffer)==p.uid { "Open “${p.buffer}” to review this." } else { "“${p.buffer}” was moved, deleted or replaced. Discard the proposal or restore the original note." } }
+    else if !b.s.loaded || b.s.doc.uid!=.Some(p.uid.clone()) { next.issue="“${p.buffer}” is a different note now. Discard the proposal or restore the original note." }
+    else {
+        next.revision=ag_revision(b.s.doc)
+        if next.revision==r.revision && r.ready {
+            let .Some(same)=std.mem.replace(mut b.agent.review,.None) else { return }
+            same.stamp=next.stamp.clone()
+            b.agent.review=.Some(move same)
+            return
+        }
+        let deck=agr_deck(p.delta,p.revision,b.s.doc)
+        next.ready=true
+        next.stale=deck.stale
+        next.empty=deck.order.is_empty()
+        next.summary=agr_deck_summary(deck)
+        next.notice=agr_deck_notice(deck)
+        next.pages=deck.pages.len()
+        next.deck=.Some(move deck)
+        bag_page(mut next,page)
+    }
+    b.agent.review=.Some(move next)
+    b.agent.rev+=1
+}
+/// Lay out one page once, so drawing a frame never compares text.
+priv fn bag_page(mut r:BAgReview,page:u64) {
+    let .Some(deck)=r.deck else { return }
+    let at=std.num.min(page,deck.pages.len()-1)
+    let cards:Vec<BAgCard> = []
+    if !deck.order.is_empty() {
+        for part in deck.pages[at] {
+            let card=agr_card(deck,part.card)
+            let end=std.num.min(card.lines.len(),part.to)
+            let out=BAgCard {title:if part.parts==1 { card.title.clone() } else { "${card.title} · part ${part.part} of ${part.parts}" },tone:card.tone,
+                details:if part.part==1 { card.details.clone() } else { [] },lines:card.lines.slice(std.num.min(part.from,end),end)}
+            if part.part<part.parts {
+                let left=card.lines.len()-end
+                out.after="This block continues on the next page, with $left more ${agr_plural(left,"line","lines")}."
+            }
+            cards.push(move out)
+        }
+    }
+    let place=agr_place(deck,at)
+    r.cards=move cards
+    r.place=move place
+    r.page=at
+}
+/// Apply a reviewed proposal as one undo step. Empty when it was applied.
+priv fn bag_accept(mut b:Bui,id:str)->str needs { Mac,std.sys.Fs } {
+    let .Some(r)=b.agent.review else { return "Open the proposal before accepting it." }
+    if r.id!=id || !r.ready || r.stale || b.panel!="agents" { return "Open the proposal before accepting it." }
+    let .Some(i)=bag_pending(b.agent.a,id) else { return "The proposal is no longer pending." }
+    let p=b.agent.a.pending[i].clone()
+    if b.agent.busy { return "Finish editing, then accept the proposal." }
+    if p.buffer!=b.name || !b.s.loaded || b.s.doc.uid!=.Some(p.uid.clone()) { return "This proposal belongs to a different note." }
+    if !bag_current(b.book,p) { return "Project access ended after this was suggested. Nothing was applied." }
+    if disk_changed(b.s) { return "This note changed on disk. Save or reload it, then review the proposal again." }
+    let before=ag_revision(b.s.doc)
+    if before!=r.revision {
+        b.agent.review=.Some(BAgReview {id:id.clone(),page:r.page})
+        bag_review_tick(mut b)
+        return "The note changed while you were reading. The proposal is compared again below."
+    }
+    let merged=ag_merge(p.delta,b.s.doc)
+    if !merged.ok || !valid(merged.doc) { return "The note changed in the same place. Nothing was applied." }
+    let after=ag_revision(merged.doc)
+    if before!=after {
+        let old=bag_active_id(b)
+        let delta=ag_delta(b.s.doc,merged.doc)
+        let since=b.s.history.generation
+        let applied=ag_commit(mut b.s,merged.doc.clone())
+        if !applied.ok { return applied.error }
+        let owner=ag_own(mut b.agent.a,mut b.s.history,since)
+        bag_follow(mut b,old)
+        b.generation+=1
+        ag_note_delta(mut b.agent.a,"accept",p.agent,p.buffer,p.uid,delta,before,after,ag_wall(),owner)
+    }
+    if bag_settle(mut b,i,"accept") { bag_say(mut b,"Proposal applied. ⌘Z undoes it.") }
+    else { bag_warn(mut b,"Proposal applied, but the saved copy is out of date. ${ag_store_why(b.agent.a)}, so it may appear again after relaunch.") }
+    ""
+}
+priv fn bag_undo(mut b:Bui) needs { Mac } {
+    if b.agent.busy || !b.s.loaded { return }
+    let .Some(hit)=ag_undo_step(b.agent.a,b.s) else { bag_say(mut b,"No agent change to undo. Newer edits come first."); return }
+    let agent=b.agent.a.acts[hit.0].agent.clone()
+    let old=bag_active_id(b)
+    if undo_change(mut b.s.history,mut b.s.doc,false).is_none() { bag_warn(mut b,"Could not undo the agent change"); return }
+    b.s.dirty=true
+    bag_follow(mut b,old)
+    b.generation+=1
+    b.agent.rev+=1
+    if ag_revision(b.s.doc)!=hit.1.before { bag_warn(mut b,"Could not undo the agent change"); return }
+    ag_note(mut b.agent.a,AgAct {at:ag_wall(),agent:agent.clone(),buffer:b.name.clone(),uid:b.s.doc.uid.clone() ?? "",kind:"undo"})
+    ag_emit(mut b.agent.a,"history.undo","You",b.name,b.s.doc,"")
+    b.agent.a.generation=b.s.history.generation
+    bag_say(mut b,"Undid the last change by $agent. ⇧⌘Z brings it back.")
+}
+
+// ---- Actions ---------------------------------------------------------------
+
+priv struct BAgConfirm { title:str, info:str, action:str }
+/// What a second click is about to do. Empty for anything not worth asking.
+priv fn bag_confirm(b:Bui)->BAgConfirm {
+    let a=b.agent.a
+    match b.agent.confirm {
+        "discard" => {
+            let title=if bag_pending(a,b.agent.target) is .Some(i) { a.pending[i].title.clone() } else { "this proposal" }
+            BAgConfirm {title:"Discard “$title”?",info:"The note stays unchanged.",action:"Discard"}
+        }
+        "discard-all" => BAgConfirm {title:"Disconnect and discard?",info:"This ends every connection and discards ${a.pending.len()} ${agr_plural(a.pending.len(),"proposal","proposals")}. Your notes stay unchanged.",action:"Discard All"}
+        "forget" => BAgConfirm {title:"Forget remembered agents?",info:"Connected agents stay connected.",action:"Forget"}
+        "keep" => if a.keep { BAgConfirm {title:"Stop keeping reviews?",info:"This deletes the saved copy. Reviews that are open now stay available until you quit.",action:"Stop and Delete Copy"} }
+            else { BAgConfirm {title:"Keep reviews after relaunch?",info:"Pending proposals will be saved beside this library, including the text of the blocks they change. Connection tokens are never saved, and agents stay disconnected until you approve them.",action:"Keep Reviews"} }
+        "reset" => BAgConfirm {title:"Delete the saved agent data?",info:"Scratch couldn’t read it, or it was changed outside Scratch. This deletes setup.json and reviews.json in ${ag_store_dir(b.base)}. Your notes and any other files are not affected.",action:"Delete"}
+        "install" => BAgConfirm {title:"Install the Scratch command?",info:"This links ~/.local/bin/scratch to the current app. Existing commands and shell settings are left untouched. Keep Scratch in this location after installing.",action:"Install"}
+        _ => BAgConfirm {title:"",info:"",action:""}
+    }
+}
+priv fn bag_do(mut b:Bui,what:str,target:str) needs { Mac,std.sys.Fs } {
+    match what {
+        "discard" => bag_reject(mut b,target)
+        "discard-all" => {
+            b.agent.a.pending=[]
+            b.agent.review=.None
+            let cleared=ag_store_reviews(mut b.agent.a,b.base)
+            bag_close(mut b)
+            if cleared { bag_say(mut b,"Agents disconnected") } else { bag_warn(mut b,"Agents disconnected. ${ag_store_why(b.agent.a)}.") }
+        }
+        "forget" => if ag_forget(mut b.agent.a,b.base,"") { bag_say(mut b,"Remembered agents forgotten") } else { bag_warn(mut b,"Could not update the remembered agents") }
+        "keep" => {
+            let on=!b.agent.a.keep
+            if ag_store_keep(mut b.agent.a,b.base,on) { bag_say(mut b,if on { "Reviews are kept for this library" } else { "Reviews are kept until you quit" }) }
+            else { bag_warn(mut b,"${ag_store_why(b.agent.a)}.") }
+        }
+        "reset" => if b.agent.a.trouble {
+            if ag_store_reset(mut b.agent.a,b.base) { bag_say(mut b,"Saved agent data deleted") } else { bag_warn(mut b,"Could not delete the saved data in ${ag_store_dir(b.base)}") }
+        }
+        "install" => {
+            let env=get(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
+            let home=read_string(Mac.one(env,Mac.sel(c"objectForKey:"),ns("HOME")))
+            let exe=read_string(get(get(Mac.cls(c"NSBundle"),c"mainBundle"),c"executablePath"))
+            let issue=if home.is_empty() || exe.is_empty() { "Missing home directory or application path." } else { ag_install_link("$home/.local/bin",exe) }
+            if issue.is_empty() { bag_say(mut b,"Installed. Run ~/.local/bin/scratch --help in a terminal.") } else { bag_warn(mut b,issue) }
+        }
+        _ => ()
+    }
+    b.agent.rev+=1
+}
+/// Every "agent-" action. Unknown ones do nothing.
+priv fn bui_agent_on(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs } {
+    if !b.agent.started || !m.op.starts_with("agent-") { return }
+    b.agent.rev+=1
+    match m.op {
+        "agent-allow" => { bag_allow(mut b,m.i,ag_now()); return }
+        "agent-deny" => { bag_deny(mut b,m.i); return }
+        "agent-scope" | "agent-remember" | "agent-extra" | "agent-edit" => { bag_choose(mut b,m); return }
+        _ => ()
+    }
+    // A request is on screen, so nothing behind it can have been clicked.
+    if b.agent.ask.is_some() { return }
+    if m.op=="agent-confirm" {
+        // The second click has to match the question that was on screen.
+        let what=std.mem.replace(mut b.agent.confirm,"")
+        let target=std.mem.replace(mut b.agent.target,"")
+        if !what.is_empty() && what==m.text && target==m.value { bag_do(mut b,what,target) }
+        return
+    }
+    b.agent.confirm=""
+    b.agent.target=""
+    match m.op {
+        "agent-ask" => { b.agent.confirm=m.text.clone(); b.agent.target=m.value.clone() }
+        "agent-enable" => {
+            let issue=bag_listen(mut b)
+            if !issue.is_empty() { bag_warn(mut b,issue) }
+        }
+        "agent-disable" => {
+            let n=b.agent.a.pending.len()
+            bag_close(mut b)
+            bag_say(mut b,if n==0 { "Agents disconnected" } else { "Agents disconnected. $n ${agr_plural(n,"proposal","proposals")} kept." })
+        }
+        "agent-disconnect" => {
+            for i in 0..b.agent.a.grants.len() {
+                if bag_key(b.agent.a.grants[i].token)!=m.i { continue }
+                let label=bag_disconnect(mut b,i)
+                bag_say(mut b,"$label disconnected")
+                break
+            }
+        }
+        "agent-forget" => if !m.text.is_empty() && !ag_forget(mut b.agent.a,b.base,m.text) { bag_warn(mut b,"Could not update the remembered agents") }
+        "agent-undo" => bag_undo(mut b)
+        "agent-review" => bag_open_review(mut b,m.text)
+        "agent-review-close" => b.agent.review=.None
+        "agent-page" => if std.mem.replace(mut b.agent.review,.None) is .Some(r) {
+            let next=move r
+            bag_page(mut next,m.i)
+            b.agent.review=.Some(move next)
+        }
+        "agent-accept" => {
+            let issue=bag_accept(mut b,m.text)
+            if !issue.is_empty() { bag_warn(mut b,issue) }
+        }
+        "agent-reject" => if b.agent.review is .Some(r) && r.id==m.text { bag_reject(mut b,m.text) }
+        _ => ()
+    }
+}

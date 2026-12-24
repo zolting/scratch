@@ -1,0 +1,139 @@
+namespace scratch
+
+test "query parser supports filters, quoted phrases and negative terms" {
+    let q = search_parse_query(r#"lang:JavaScript project:"Work Notes" kind:image has:todo -done "exact phrase" alpha"#)
+    assert q.lang == "JavaScript"
+    assert q.project == "Work Notes"
+    assert q.kind == "image"
+    assert q.has_todo
+    assert q.negatives.len() == 1
+    assert q.negatives[0].text == "done"
+    assert q.terms.len() == 2
+    assert q.terms[0].text == "exact phrase" && q.terms[0].quoted
+    assert q.terms[1].text == "alpha" && !q.terms[1].quoted
+    let literal = search_parse_query(r#""lang:JavaScript" text"#)
+    assert literal.lang == ""
+    assert literal.terms.len() == 2
+    assert literal.terms[0].text == "lang:JavaScript" && literal.terms[0].quoted
+    let empty = search_parse_query("   ")
+    assert empty.terms.len() == 0 && empty.filter_count == 0
+}
+
+test "query filters match project paths, language aliases and todo lines" {
+    let q = search_parse_query("project:work lang:js has:todo")
+    assert search_buffer_matches(q, "work/Notes")
+    assert search_buffer_matches(q, "deep/work/client/day")
+    assert !search_buffer_matches(q, "home/Notes")
+    assert !search_buffer_matches(q, "Scratchpad")
+    let js = Block { lang: "JavaScript", text: "x" }
+    let text = Block { lang: "Text", text: "x" }
+    let image = Block { lang: "Image", text: "photo.png" }
+    assert search_block_matches(q, js)
+    assert !search_block_matches(q, text)
+    assert !search_block_matches(q, image)
+    let images = search_parse_query("kind:image photo")
+    assert search_block_matches(images, image)
+    assert !search_block_matches(images, js)
+    let math = search_parse_query("lang:Math")
+    assert search_block_matches(math, Block { lang: "Math", text: "1+1" })
+    assert !search_block_matches(math, text)
+    assert search_line_has_todo("- [ ] unfinished task")
+    assert search_line_has_todo("TODO: later")
+    assert !search_line_has_todo("- [x] finished task")
+    let todo = search_parse_query("has:todo")
+    assert search_line_filters(todo, "- [ ] write notes")
+    assert !search_line_filters(todo, "ordinary notes")
+    assert search_line_has_done("- [X] finished")
+}
+
+test "stamp keyed cache reuses entries and reloads changed files" {
+    provide { std.sys.MemFs } {
+        let first = Document { blocks: [Block { lang: "Text", text: "first needle" }] }
+        assert create_buffer("pad", "Other", first) == ""
+        let path = buffer_path("pad", "Other")
+        let stamp = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let cache = SearchCache {}
+        let idx = search_cache_resolve(mut cache, "pad", "Other", path, .Some(stamp)) ?? {
+            assert false
+            return
+        }
+        assert cache.loads == 1 && cache.reuses == 0
+        assert search_cache_entry_name(cache, idx) == "Other"
+        let again = search_cache_resolve(mut cache, "pad", "Other", path, .Some(stamp)) ?? {
+            assert false
+            return
+        }
+        assert again == idx
+        assert cache.loads == 1 && cache.reuses == 1
+        assert search_cache_entry_doc(cache, idx).blocks[0].text == "first needle"
+        let changed = Document { blocks: [Block { lang: "Text", text: "second needle changed" }] }
+        let wrote = try {
+            std.sys.Fs.write_atomic(path, encode_document(changed))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert wrote
+        let next_stamp = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let rebuilt = search_cache_resolve(mut cache, "pad", "Other", path, .Some(next_stamp)) ?? {
+            assert false
+            return
+        }
+        assert rebuilt == idx
+        assert cache.loads == 2 && cache.reuses == 1
+        assert search_cache_entry_doc(cache, rebuilt).blocks[0].text == "second needle changed"
+        assert search_cache_refuses_missing(mut cache, "pad", "Missing") == false
+    }
+}
+
+priv fn search_cache_refuses_missing(mut cache: SearchCache, base: str, name: str) -> bool needs { std.sys.Fs } {
+    let path = buffer_path(base, name)
+    search_cache_resolve(mut cache, base, name, path, .None) is .Some(_)
+}
+
+test "query parser adds app and modified filters and app matches block origin" {
+    let q = search_parse_query("app:Safari modified:today needle")
+    assert q.app == "Safari"
+    assert q.modified == "today"
+    assert q.filter_count == 2
+    let safari = Block { lang: "Text", text: "x", origin: .Some("Safari") }
+    let notes = Block { lang: "Text", text: "x", origin: .Some("Notes") }
+    let plain = Block { lang: "Text", text: "x" }
+    assert search_block_matches(q, safari)
+    assert !search_block_matches(q, notes)
+    assert !search_block_matches(q, plain)
+    let today = "2026-12-23"
+    let fresh = Block { lang: "Text", text: "x", created: .Some("2026-12-23T09:00:00Z") }
+    let old = Block { lang: "Text", text: "x", created: .Some("2025-01-01T09:00:00Z") }
+    let timeline = search_parse_query("modified:today")
+    assert search_block_modified_matches(timeline, fresh, "", today)
+    assert !search_block_modified_matches(timeline, old, "", today)
+    assert search_block_modified_matches(timeline, old, today, today)
+    assert !search_block_modified_matches(timeline, old, "2025-01-01", today)
+}
+
+test "trigram filters never reject non-ASCII or malformed blocks" {
+    let q = search_parse_query("needle")
+    let need = search_trigram_need(q, false)
+    let ascii = Block { lang: "Text", text: "a needle here" }
+    let filter = search_build_block_filter(ascii)
+    assert filter.ascii && filter.bits.len() == SEARCH_INDEX_WORDS
+    assert search_filter_may_match(need, filter)
+    let miss = search_build_block_filter(Block { lang: "Text", text: "alpha only" })
+    assert !search_filter_may_match(need, miss)
+    let unicode = search_build_block_filter(Block { lang: "Text", text: "Key 🌍" })
+    assert !unicode.ascii
+    assert search_filter_may_match(need, unicode)
+    let malformed = StoredBlockFilter { ascii: true, bits: [1u64, 2] }
+    assert search_filter_may_match(need, malformed)
+    let regex_need = search_trigram_need(search_parse_query("k.y"), true)
+    assert regex_need.terms.len() == 0
+    let quoted = search_trigram_need(search_parse_query("\"needle\""), true)
+    assert quoted.terms.len() == 1
+    let non_ascii_query = search_trigram_need(search_parse_query("café"), false)
+    assert non_ascii_query.terms.len() == 0
+}

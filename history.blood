@@ -1,0 +1,504 @@
+namespace scratch
+
+const HISTORY_MAX_CHANGES: u64 = 200
+const HISTORY_MAX_BYTES: u64 = 16777216
+const HISTORY_ENTRY_OVERHEAD: u64 = 64
+const HISTORY_BLOCK_OVERHEAD: u64 = 64
+
+struct TextReplacement {
+    index: u64
+    old: Block
+    new: Block
+}
+
+struct Change {
+    destination: u64 = 0
+    replacements: Vec<TextReplacement> = []
+    index: u64
+    kind: u8
+    prefix: u64
+    suffix: u64
+    removed: str
+    inserted: str
+    before: Vec<Block>
+    after: Vec<Block>
+    metadata_changed: bool = false
+    before_metadata: Option<str> = .None
+    after_metadata: Option<str> = .None
+    source_changed: bool = false
+    before_source: Option<str> = .None
+    after_source: Option<str> = .None
+    bytes: u64
+    split: Option<SplitHistory> = .None
+    owner: u64 = 0 // Session-only operation owner. Never saved.
+    // The destination ID is durable. None denotes history from a version
+    // that didn't distinguish project moves from ordinary block removals.
+    project_move: Option<str> = .Some("")
+}
+
+pub struct History {
+    generation:u64 = 0
+    undo: Vec<Change> = []
+    redo: Vec<Change> = []
+    bytes: u64 = 0
+}
+
+priv fn discard_redo(mut h: History) {
+    while h.redo.len() > 0 {
+        let item = h.redo.try_pop()
+        if item is .Some(c) {
+            h.bytes -= c.bytes
+        } else {
+            break
+        }
+    }
+}
+
+priv fn clear_history(mut h: History) {
+    // The document changed even though nothing can undo it.
+    h.generation+=1
+    h.undo.clear()
+    h.redo.clear()
+    h.bytes = 0
+}
+
+priv fn push_change(mut h: History, move c: Change) {
+    h.generation+=1
+    let size = c.bytes
+    h.undo.push(move c)
+    h.bytes += size
+    while h.undo.len() + h.redo.len() > HISTORY_MAX_CHANGES || h.bytes > HISTORY_MAX_BYTES {
+        let old = h.undo.try_remove(0)
+        if old is .Some(dropped) {
+            h.bytes -= dropped.bytes
+        } else {
+            break
+        }
+    }
+}
+
+/// Mark the entry that one operation just made. `since` is the generation from
+/// before it ran. An operation that recorded nothing leaves older entries alone.
+priv fn claim_change(mut h: History, since: u64, owner: u64) -> bool {
+    if owner == 0 || h.generation != since + 1 || h.undo.is_empty() { return false }
+    let last = h.undo.len() - 1
+    if h.undo[last].owner != 0 { return false }
+    h.undo[last].owner = owner
+    true
+}
+
+priv fn common_affixes(before: str, after: str) -> (u64, u64) {
+    let min_len = if before.len() < after.len() { before.len() } else { after.len() }
+    let a: [u8] = before
+    let b: [u8] = after
+    let prefix: u64 = 0
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1
+    }
+    if prefix > 0 {
+        prefix = before.floor_char_boundary(prefix)
+        let other = after.floor_char_boundary(prefix)
+        if other < prefix { prefix = other }
+    }
+    let before_left = before.len() - prefix
+    let after_left = after.len() - prefix
+    let max_suffix = if before_left < after_left { before_left } else { after_left }
+    let suffix: u64 = 0
+    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1
+    }
+    while suffix > 0 && (!before.is_char_boundary(before.len() - suffix) || !after.is_char_boundary(after.len() - suffix)) {
+        suffix -= 1
+    }
+    (prefix, suffix)
+}
+
+pub fn record_edit(mut h: History, index: u64, before: str, after: str) {
+    let (prefix, suffix) = common_affixes(before, after)
+    if prefix == before.len() && prefix == after.len() { return }
+    discard_redo(mut h)
+    let removed_end = before.len() - suffix
+    let inserted_end = after.len() - suffix
+    if !before.is_char_boundary(prefix) || !before.is_char_boundary(removed_end) {
+        return
+    }
+    if !after.is_char_boundary(prefix) || !after.is_char_boundary(inserted_end) {
+        return
+    }
+    let removed_len = removed_end - prefix
+    let inserted_len = inserted_end - prefix
+    let size = HISTORY_ENTRY_OVERHEAD + removed_len + inserted_len
+    if size > HISTORY_MAX_BYTES {
+        clear_history(mut h)
+        return
+    }
+    let removed: str = before[prefix..removed_end].clone()
+    let inserted: str = after[prefix..inserted_end].clone()
+    let c = Change {
+        index,
+        kind: 0,
+        prefix,
+        suffix,
+        removed,
+        inserted,
+        before: Vec.new(),
+        after: Vec.new(),
+        bytes: size,
+    }
+    push_change(mut h, move c)
+}
+
+priv fn same_block(a: Block, b: Block) -> bool {
+    // Fold state is presentation metadata and can change independently
+    // of an edit. It must not invalidate an otherwise valid undo.
+    a.assets == b.assets && a.images == b.images && a.width == b.width && a.lang == b.lang && a.text == b.text &&
+        a.created == b.created && a.automatic == b.automatic && a.alias == b.alias && a.origin == b.origin
+}
+
+priv fn same_blocks(a: Vec<Block>, b: Vec<Block>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if !same_block(a[i], b[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn block_size(block: Block) -> u64 {
+    let total = HISTORY_BLOCK_OVERHEAD + block.lang.len() + block.text.len()
+    if block.uid is .Some(uid) { total += uid.len() }
+    if block.origin is .Some(name) { total += name.len() }
+    if block.alias is .Some(name) { total += name.len() }
+    if block.created is .Some(stamp) { total += stamp.len() }
+    if block.assets is .Some(assets) { for asset in assets { total += 48 + asset.path.len() + asset.leaf.len() } }
+    if block.images is .Some(files) { for file in files { total += 24 + file.len() } }
+    total
+}
+
+priv fn blocks_size(blocks: Vec<Block>) -> u64 {
+    let total: u64 = 0
+    for block in blocks { total += block_size(block) }
+    total
+}
+
+priv fn clone_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    let out: Vec<Block> = Vec.with_capacity(blocks.len())
+    let i: u64 = 0
+    while i < blocks.len() {
+        out.push(blocks[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn record_blocks(mut h: History, index: u64, before: Vec<Block>, after: Vec<Block>) {
+    record_owned_blocks(mut h, index, clone_blocks(before), clone_blocks(after))
+}
+
+/// Record a whole-document replacement, including document metadata and
+/// source name, as one undoable change. Returns false when nothing differs or
+/// when the change exceeds the history budget (which clears stale history).
+pub fn record_document(mut h: History, before: Document, after: Document) -> bool {
+    let blocks_same = same_blocks(before.blocks, after.blocks)
+    let metadata_changed = before.metadata != after.metadata
+    let source_changed = before.source_name != after.source_name
+    if blocks_same && !metadata_changed && !source_changed { return false }
+    let size = HISTORY_ENTRY_OVERHEAD + blocks_size(before.blocks) + blocks_size(after.blocks)
+    if metadata_changed {
+        if before.metadata is .Some(value) { size += value.len() }
+        if after.metadata is .Some(value) { size += value.len() }
+    }
+    if source_changed {
+        if before.source_name is .Some(value) { size += value.len() }
+        if after.source_name is .Some(value) { size += value.len() }
+    }
+    if size > HISTORY_MAX_BYTES {
+        clear_history(mut h)
+        return false
+    }
+    discard_redo(mut h)
+    let before_blocks = clone_blocks(before.blocks)
+    let after_blocks = clone_blocks(after.blocks)
+    let before_metadata: Option<str> = if metadata_changed { before.metadata.clone() } else { .None }
+    let after_metadata: Option<str> = if metadata_changed { after.metadata.clone() } else { .None }
+    let before_source: Option<str> = if source_changed { before.source_name.clone() } else { .None }
+    let after_source: Option<str> = if source_changed { after.source_name.clone() } else { .None }
+    let change = Change {
+        index: 0,
+        kind: 1,
+        prefix: 0,
+        suffix: 0,
+        removed: "",
+        inserted: "",
+        before: move before_blocks,
+        after: move after_blocks,
+        metadata_changed,
+        before_metadata,
+        after_metadata,
+        source_changed,
+        before_source,
+        after_source,
+        bytes: size,
+    }
+    push_change(mut h, move change)
+    true
+}
+
+priv struct SplitHistory {
+    before: Option<Vec<str>>
+    after: Vec<str>
+}
+
+priv fn record_owned_blocks(mut h: History, index: u64, move before: Vec<Block>, move after: Vec<Block>) {
+    record_block_change(mut h,index,move before,move after,.None)
+}
+
+priv fn record_block_change(mut h: History, index: u64, move before: Vec<Block>, move after: Vec<Block>, move split: Option<SplitHistory>) {
+    if same_blocks(before, after) { return }
+    discard_redo(mut h)
+    let size = HISTORY_ENTRY_OVERHEAD + blocks_size(before) + blocks_size(after)
+    if split is .Some(layout) {
+        if layout.before is .Some(tokens) { for token in tokens { size += 24 + token.len() } }
+        for token in layout.after { size += 24 + token.len() }
+    }
+    if size > HISTORY_MAX_BYTES {
+        clear_history(mut h)
+        return
+    }
+    let c = Change {
+        index,
+        kind: 1,
+        prefix: 0,
+        suffix: 0,
+        removed: "",
+        inserted: "",
+        before: move before,
+        after: move after,
+        split: move split,
+        bytes: size,
+    }
+    push_change(mut h, move c)
+}
+
+priv fn replace_middle(current: str, prefix: u64, suffix: u64, old: str, replacement: str) -> Option<str> {
+    let mid_end = prefix + old.len()
+    if mid_end < prefix || mid_end > current.len() { return .None }
+    if current.len() - mid_end != suffix { return .None }
+    if !current.is_char_boundary(prefix) || !current.is_char_boundary(mid_end) { return .None }
+    let i: u64 = 0
+    while i < old.len() {
+        if current.byte(prefix + i) != old.byte(i) { return .None }
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(prefix + replacement.len() + suffix)
+    out.push_str(current[0..prefix])
+    out.push_str(replacement)
+    out.push_str(current[mid_end..])
+    .Some(std.bytes.Bytes.into_str(move out) ?? return .None)
+}
+
+priv fn apply_edit(mut doc: Document, c: Change, forward: bool) -> Option<u64> {
+    if c.index >= doc.blocks.len() { return .None }
+    let next = if forward {
+        replace_middle(doc.blocks[c.index].text, c.prefix, c.suffix, c.removed, c.inserted)
+    } else {
+        replace_middle(doc.blocks[c.index].text, c.prefix, c.suffix, c.inserted, c.removed)
+    }
+    let .Some(text) = next else { return .None }
+    doc.blocks[c.index].text = text
+    .Some(c.index)
+}
+
+priv fn blocks_match(doc: Document, index: u64, blocks: Vec<Block>) -> bool {
+    if index > doc.blocks.len() { return false }
+    if blocks.len() > doc.blocks.len() - index { return false }
+    let i: u64 = 0
+    while i < blocks.len() {
+        if !same_block(doc.blocks[index + i], blocks[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn replace_blocks(mut doc: Document, index: u64, old_count: u64, move replacement: Vec<Block>) -> bool {
+    if index > doc.blocks.len() || old_count > doc.blocks.len() - index { return false }
+    let new_len = doc.blocks.len() - old_count + replacement.len()
+    if new_len == 0 { return false }
+    // Replace All can span thousands of blocks. Overwrite equal-size
+    // ranges in place instead of shifting the tail twice per block.
+    if old_count == replacement.len() {
+        let pos = index
+        for block in move replacement {
+            doc.blocks[pos] = move block
+            pos += 1
+        }
+        return true
+    }
+    if old_count + replacement.len() > 16 || (old_count + replacement.len() > 6 && doc.blocks.len() - index > doc.blocks.len() / 2) {
+        // Rebuild once instead of shifting the tail multiple times.
+        let old = std.mem.take(mut doc.blocks)
+        let old_len = old.len()
+        doc.blocks = Vec.with_capacity(new_len)
+        let suffix: Vec<Block> = Vec.with_capacity(old_len - index - old_count)
+        let i: u64 = 0
+        for block in move old {
+            if i < index { doc.blocks.push(move block) }
+            else if i >= index + old_count { suffix.push(move block) }
+            i += 1
+        }
+        for block in move replacement { doc.blocks.push(move block) }
+        for block in move suffix { doc.blocks.push(move block) }
+        return true
+    }
+    let removed: u64 = 0
+    while removed < old_count {
+        let item = doc.blocks.try_remove(index)
+        if item is .None { return false }
+        removed += 1
+    }
+    let at = index
+    for block in move replacement {
+        doc.blocks.insert(at, move block) catch {
+            std.NotFound { .. } => return false,
+        }
+        at += 1
+    }
+    true
+}
+
+priv fn apply_blocks(mut doc: Document, c: Change, forward: bool) -> Option<u64> {
+    if forward { apply_block_range(mut doc, c.index, c.before, c.after) }
+    else { apply_block_range(mut doc, c.index, c.after, c.before) }
+}
+
+priv fn apply_block_range(mut doc: Document, index: u64, expected: Vec<Block>, replacement: Vec<Block>) -> Option<u64> {
+    if !blocks_match(doc, index, expected) { return .None }
+    let cloned = clone_blocks(replacement)
+    if !replace_blocks(mut doc, index, expected.len(), move cloned) { return .None }
+    let focus = if index < doc.blocks.len() { index } else { doc.blocks.len() - 1 }
+    .Some(focus)
+}
+
+/// Validate the complete change before mutating any block. An unrelated
+/// edit between two distant matches does not participate in this history.
+priv fn apply_replacements(mut doc: Document, changes: Vec<TextReplacement>, forward: bool) -> Option<u64> {
+    if changes.is_empty() { return .None }
+    for item in changes {
+        if item.index >= doc.blocks.len() || doc.blocks[item.index].lang == "Image" { return .None }
+        if forward && !same_block(doc.blocks[item.index], item.old) { return .None }
+        if !forward && !same_block(doc.blocks[item.index], item.new) { return .None }
+    }
+    for item in changes {
+        let preview = doc.blocks[item.index].preview
+        let fold = doc.blocks[item.index].folded
+        doc.blocks[item.index] = if forward { item.new.clone() } else { item.old.clone() }
+        doc.blocks[item.index].folded = fold
+        doc.blocks[item.index].preview = preview
+    }
+    .Some(changes[0].index)
+}
+
+priv fn record_replacements(mut h: History, mut doc: Document, changes: Vec<BlockChange>) -> bool {
+    let edits: Vec<TextReplacement> = Vec.with_capacity(changes.len())
+    let size = HISTORY_ENTRY_OVERHEAD
+    for item in changes {
+        if item.index >= doc.blocks.len() { return false }
+        let old = doc.blocks[item.index]
+        size += old.text.len() + item.text.len()
+        if size > HISTORY_MAX_BYTES { return false }
+        let next = old.clone()
+        next.text = item.text.clone()
+        edits.push(TextReplacement { index: item.index, old: old.clone(), new: move next })
+    }
+    commit_sparse(mut h, mut doc, move edits)
+}
+
+priv fn commit_sparse(mut h: History, mut doc: Document, move edits: Vec<TextReplacement>) -> bool {
+    let size = HISTORY_ENTRY_OVERHEAD
+    for i in 0..edits.len() {
+        let edit = edits[i]
+        if i > 0 && edits[i - 1].index >= edit.index { return false }
+        if edit.new.lang == "Image" || !inline_valid(edit.new) { return false }
+        size += block_size(edit.old) + block_size(edit.new)
+        if size > HISTORY_MAX_BYTES { return false }
+    }
+    let .Some(index) = apply_replacements(mut doc, edits, true) else { return false }
+    discard_redo(mut h)
+    push_change(mut h, Change {
+        index, kind: 2, prefix: 0, suffix: 0, inserted: "", removed: "",
+        before: [], after: [], replacements: move edits, bytes: size
+    })
+    true
+}
+
+/// A permutation needs only its endpoints. The document and undo stack
+/// already own the block contents, including any inline images.
+priv fn move_document_block(mut doc: Document, from: u64, to: u64) -> bool {
+    if from == to || from >= doc.blocks.len() || to >= doc.blocks.len() { return false }
+    let i = from
+    while i != to {
+        let next = if i < to { i + 1 } else { i - 1 }
+        doc.blocks.swap(i, next)
+        i = next
+    }
+    true
+}
+
+priv fn apply_change(mut doc: Document, c: Change, forward: bool) -> Option<u64> {
+    let focus: Option<u64> = if c.kind == 0 {
+        apply_edit(mut doc, c, forward)
+    } else if c.kind == 3 {
+        let from = if forward { c.index } else { c.destination }
+        let to = if forward { c.destination } else { c.index }
+        if move_document_block(mut doc, from, to) { .Some(to) } else { .None }
+    } else if c.kind == 2 {
+        apply_replacements(mut doc, c.replacements, forward)
+    } else {
+        apply_blocks(mut doc, c, forward)
+    }
+    let .Some(index) = focus else { return .None }
+    if c.kind == 1 {
+        // Preserve a layout the user has since changed independently.
+        if c.split is .Some(layout) {
+            if forward && doc.tiles == layout.before { doc.tiles = .Some(layout.after.clone()) }
+            if !forward && doc.tiles is .Some(current) && current == layout.after {
+                doc.tiles = layout.before.clone()
+                return .Some(c.index - 1)
+            }
+        }
+        if c.metadata_changed {
+            doc.metadata = if forward { c.after_metadata.clone() } else { c.before_metadata.clone() }
+        }
+        if c.source_changed {
+            doc.source_name = if forward { c.after_source.clone() } else { c.before_source.clone() }
+        }
+    }
+    .Some(index)
+}
+
+pub fn undo_change(mut h: History, mut doc: Document, redo: bool) -> Option<u64> {
+    if redo {
+        let .Some(c) = h.redo.try_pop() else { return .None }
+        let result = apply_change(mut doc, c, true)
+        let .Some(focus) = result else {
+            h.bytes -= c.bytes
+            return .None
+        }
+        h.generation+=1
+        h.undo.push(move c)
+        .Some(focus)
+    } else {
+        let .Some(c) = h.undo.try_pop() else { return .None }
+        let result = apply_change(mut doc, c, false)
+        let .Some(focus) = result else {
+            h.bytes -= c.bytes
+            return .None
+        }
+        h.generation+=1
+        h.redo.push(move c)
+        .Some(focus)
+    }
+}

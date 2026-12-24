@@ -1,0 +1,251 @@
+namespace scratch
+
+priv fn creation_time() -> str needs { Mac } {
+    let iso = make(c"NSISO8601DateFormatter")
+    set(iso, c"setFormatOptions:", 3955)
+    read_string(Mac.one(iso, Mac.sel(c"stringFromDate:"), get(Mac.cls(c"NSDate"), c"date")))
+}
+
+priv fn set_fold(mut d: Desk, mut s: Session, i: u64, fold: bool) needs { Mac } {
+    if fold == d.panes[i].folded { return }
+    s.doc.blocks[i].folded = if fold { .Some(true) } else { .None }
+    s.dirty = true
+    fold_pane(mut d, i, fold)
+}
+
+priv fn utf16_width(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 65535 { 2 } else { 1 } }
+    n
+}
+
+priv fn safe_stamp(iso: str) -> bool {
+    if iso.len() < 10 || iso.len() > 40 { return false }
+    for i in 0..iso.len() {
+        let b = iso.byte(i)
+        if !is_digit(b) && b != '-' && b != 'T' && b != 'Z' && b != ':' && b != '.' && b != '+' { return false }
+    }
+    true
+}
+
+@derive(std.Json, Copy)
+priv struct SavedRange { anchor: u64, head: u64 }
+
+@derive(std.Json)
+priv struct SavedSelection { ranges: Vec<SavedRange>, main: u64 }
+
+@derive(std.Json)
+priv struct SelectionHeader { cursors: Option<SavedSelection> = .None }
+
+/// Only split members of a complete, validated JSON object, skipping
+/// nested data and escaped strings. Preserve unknown values byte for byte,
+/// including integers that cannot be represented as floating point.
+priv fn extra_metadata(raw: str) -> Option<str> {
+    metadata_fields(raw, true)
+}
+
+priv fn metadata_fields(raw: str, keep_cursors: bool) -> Option<str> {
+    let source = raw.trim()
+    if !source.starts_with("{") || !source.ends_with("}") { return .None }
+    let _: SelectionHeader = std.json.decode(source) ?? return .None
+    let i: u64 = 1
+    let extras = ""
+    while i + 1 < source.len() {
+        while i < source.len() && source.byte(i) <= 32 { i += 1 }
+        if i + 1 >= source.len() { break }
+        let start = i
+        let key = std.json.get_str(source, mut i) ?? return .None
+        let keep = (keep_cursors || key != "cursors") && key != "name" && key != "formatVersion" && key != "foldedRanges"
+            && key != "scratchNames" && key != "scratchManual" && key != "scratchLanguages" && key != "scratchFolded"
+        let depth: u64 = 0
+        while i < source.len() {
+            let b = source.byte(i)
+            if b == 34 { let _ = std.json.get_str(source, mut i) ?? return .None; continue }
+            if b == 44 && depth == 0 { break }
+            if b == 123 || b == 91 { depth += 1 }
+            if b == 125 || b == 93 {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            i += 1
+        }
+        if keep {
+            if extras.is_empty() { extras.push("{") } else { extras.push(",") }
+            extras.push(source[start..i])
+        }
+        i += 1
+    }
+    if extras.is_empty() { return .None }
+    extras.push("}")
+    .Some(move extras)
+}
+
+@derive(Copy)
+priv struct ImageSpanEntry {
+    local_u16: u64
+    expanded_u16: u64
+    delta_before: u64
+    tag_width: u64
+}
+
+priv struct BlockImageTable {
+    spans: Vec<ImageSpanEntry>
+    u16_len: u64
+    surrogates: Vec<u64>
+}
+
+priv fn build_block_image_table(local: Block, expanded: str) -> BlockImageTable {
+    let total_u16 = ms_utf16_len(local.text)
+    let surrogates = surrogate_offsets(local.text)
+    let spans: Vec<ImageSpanEntry> = []
+    if local.lang == "Image" {
+        return BlockImageTable { spans, u16_len: total_u16, surrogates }
+    }
+    let .Some(files) = local.images else {
+        return BlockImageTable { spans, u16_len: total_u16, surrogates }
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    let delta: u64 = 0
+    let offset: u64 = 0
+    for ref in files {
+        let slot = local.text.find_from("\u{FFFC}", a) ?? break
+        offset += utf16_width(local.text[a..slot])
+        b += slot - a
+        a = slot + 3
+        if ref.is_empty() { b += 3; offset += 1; continue }
+        let end = expanded.find_from("∞>", b) ?? break
+        let width = utf16_width(expanded[b..end + 4])
+        spans.push(ImageSpanEntry {
+            local_u16: offset,
+            expanded_u16: offset + delta,
+            delta_before: delta,
+            tag_width: width,
+        })
+        delta += width - 1
+        b = end + 4
+        offset += 1
+    }
+    BlockImageTable { spans, u16_len: total_u16, surrogates }
+}
+
+priv fn translate_with_table(table: BlockImageTable, pos: u64, exporting: bool) -> u64 {
+    let n = table.spans.len()
+    if n == 0 { return pos }
+    if exporting {
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if table.spans[mid].local_u16 < pos { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return pos }
+        let prev = table.spans[lo - 1]
+        return pos + prev.delta_before + prev.tag_width - 1
+    }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if table.spans[mid].expanded_u16 < pos { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return pos }
+    let prev = table.spans[lo - 1]
+    if pos < prev.expanded_u16 + prev.tag_width { return prev.local_u16 }
+    pos - (prev.delta_before + prev.tag_width - 1)
+}
+
+priv fn imported_position(doc: Document, source: Document, offsets: Vec<u64>, mut tables: Map<u64, BlockImageTable>, target: u64) -> Option<(u64, u64)> {
+    let lo: u64 = 0
+    let hi = offsets.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if offsets[mid] <= target { lo = mid } else { hi = mid }
+    }
+    if target < offsets[lo] || doc.blocks[lo].lang == "Image" { return .None }
+    if !tables.contains(lo) {
+        tables.insert(lo, build_block_image_table(doc.blocks[lo], source.blocks[lo].text))
+    }
+    let .Some(table) = tables.get_view(lo) else { return .None }
+    let pos = translate_with_table(table, target - offsets[lo], false)
+    .Some((lo, snap_offset(table.surrogates, std.num.min(pos, table.u16_len), false)))
+}
+
+priv fn restore_selection(mut d: Desk, doc: Document, raw: str) needs { Mac } {
+    restore_source_selection(mut d, doc, raw, import_heynote(raw))
+}
+
+priv fn restore_source_selection(mut d: Desk, doc: Document, raw: str, source: Document) needs { Mac } {
+    let .Some(fields) = doc.metadata else { return }
+    let header: SelectionHeader = std.json.decode(fields) ?? return
+    let .Some(cursors) = header.cursors else { return }
+    if cursors.main >= cursors.ranges.len() || cursors.ranges.len() > 10000 { return }
+    if source.blocks.len() != doc.blocks.len() || doc.blocks.is_empty() { return }
+    let from: u64 = 0
+    let offset: u64 = 0
+    let offsets: Vec<u64> = Vec.with_capacity(doc.blocks.len())
+    for i in 0..doc.blocks.len() {
+        let .Some(hit) = find_delim(raw, from, i == 0) else { return }
+        offset += 5 + utf16_width(raw[hit.marker + 9..hit.next - 1].trim())
+        offsets.push(offset)
+        offset += utf16_width(source.blocks[i].text)
+        from = hit.next
+    }
+    let tables: Map<u64, BlockImageTable> = Map.new()
+    let ranges: Vec<SelRange> = Vec.with_capacity(cursors.ranges.len())
+    let active: u64 = 0
+    let cursor: u64 = 0
+    let span = false
+    for i in 0..cursors.ranges.len() {
+        let saved = cursors.ranges[i]
+        if saved.head > offset || saved.anchor > offset { return }
+        let .Some(head) = imported_position(doc, source, offsets, mut tables, saved.head) else { return }
+        let anchor = imported_position(doc, source, offsets, mut tables, saved.anchor) ?? head
+        if i == cursors.main { active = head.0; cursor = head.1 }
+        if head.0 == anchor.0 {
+            ranges.push(SelRange { block: head.0, anchor: std.num.min(anchor.1, head.1), head: std.num.max(anchor.1, head.1) })
+        } else {
+            if cursors.ranges.len() != 1 { return }
+            ranges = ms_span_ranges(doc, anchor.0, anchor.1, head.0, head.1)
+            span = true
+        }
+    }
+    if d.panes[active].folded { return }
+    reset_views(mut d, doc, active, cursor)
+    activate_ranges(mut d, doc, ranges, false, span)
+    position(d)
+}
+
+priv fn export_editor(d: Desk, doc: Document) -> Option<str> needs { Mac } {
+    export_positions(d, doc, doc)
+}
+
+priv fn export_positions(d: Desk, doc: Document, expanded: Document) -> Option<str> needs { Mac } {
+    let ranges: Vec<SelRange> = []
+    let active = d.active
+    if d.multi.active {
+        ranges = d.multi.ranges.clone()
+    } else if !d.carets.is_empty() {
+        for pos in d.carets { ranges.push(SelRange { block: active, anchor: pos, head: pos }) }
+    } else {
+        let selections = get(d.panes[active].editor, c"selectedRanges")
+        for i in 0..std.num.min(10000u64, get(selections, c"count")) {
+            let item = Mac.one(selections, Mac.sel(c"objectAtIndex:"), i)
+            let r = Mac.range(item, Mac.sel(c"rangeValue"))
+            ranges.push(SelRange { block: active, anchor: r.start, head: r.start + r.length })
+        }
+    }
+    let tables: Map<u64, BlockImageTable> = Map.new()
+    for r in mut ranges {
+        if r.block >= doc.blocks.len() { return .None }
+        let local = doc.blocks[r.block]
+        if local.images.is_none() { continue }
+        if !tables.contains(r.block) {
+            tables.insert(r.block, build_block_image_table(local, expanded.blocks[r.block].text))
+        }
+        let .Some(table) = tables.get_view(r.block) else { return .None }
+        r.anchor = translate_with_table(table, r.anchor, true)
+        r.head = translate_with_table(table, r.head, true)
+    }
+    export_ranges(expanded, ranges, if d.multi.active { d.multi.main } else { 0 }, d.multi.single_span)
+}

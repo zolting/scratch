@@ -1,0 +1,236 @@
+namespace scratch
+
+// `scratch folio window`: a small, Folio-sized answer from a large local file.
+// It runs without the app, opens only the paths it is given and writes only
+// to standard output, plus the index file when --index names one.
+
+const FOLIO_WINDOW_HELP: str = r#"scratch folio window INPUT [options]
+Print part or a summary of a large CSV or TSV file as a companion for Folio.
+
+Rows
+  --rows A..B        Row A to B, counted from 1. A.. starts at A
+  --last N           The last N rows
+  --every N          Every Nth row of the range
+  --limit N          Stop after N rows, up to 1024. An open range stops at 100
+  --where TEST       Keep matching rows, such as fare>=20 or city=Oslo.
+                     =, !=, <, <=, >, >= or ~ for contains. Repeat to combine
+Columns
+  --columns A,B      Choose, order and rename: --columns "day,price=Unit price"
+                     #3 is the third column
+  --row-numbers      Add a row column
+Summaries
+  --aggregate LIST   count, or count, sum, mean, min or max with a column:
+                     count,mean:fare,top=max:fare
+  --by COLUMN        One summary for each value
+  --bucket N         One summary for each N rows
+File
+  --info             Column names and the number of rows
+  --index FILE       Save row positions to FILE and jump with them next time
+  --delimiter NAME   comma, tab, semicolon or pipe. Detected if left out
+  --no-header        The first line is data. Columns are column_1, column_2
+  --no-quotes        Quotes are ordinary text
+  --lenient          Leave out rows and numbers that cannot be read
+Output
+  --format csv|json  Companion data. CSV if left out
+  --json             Rows and details in one JSON result
+  --benchmark[=N]    Time a generated file of N rows, 1000000 if left out"#
+
+priv struct FwinCli {
+    o: FwinOptions = FwinOptions {}
+    format: str = "csv"
+    help: bool = false
+    bench: u64 = 0
+}
+
+priv fn fwin_count(key: str, value: str) -> u64 fails { FwinFail } {
+    let n = std.num.parse_u64(value) ?? 0
+    if n == 0 || n > 1000000000000000 { fail fwin_fail("$key needs a whole number from 1") }
+    n
+}
+
+priv fn fwin_args(args: Vec<str>) -> FwinCli fails { FwinFail } {
+    let c = FwinCli {}
+    let literal = false
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if literal || !arg.starts_with("--") {
+            if !c.o.path.is_empty() { fail fwin_fail("Pass one input file. $arg is extra") }
+            c.o.path = move arg
+            continue
+        }
+        if arg == "--" { literal = true; continue }
+        if arg == "--help" { c.help = true; continue }
+        if arg == "--json" { continue }
+        if arg == "--no-header" { c.o.header = false; continue }
+        if arg == "--no-quotes" { c.o.quotes = false; continue }
+        if arg == "--lenient" { c.o.lenient = true; continue }
+        if arg == "--row-numbers" { c.o.numbered = true; continue }
+        if arg == "--info" { c.o.info = true; continue }
+        if arg == "--benchmark" { c.bench = 1000000; continue }
+        let split = arg.find("=") ?? arg.len()
+        let key = arg[..split].clone()
+        if !" --rows --last --every --limit --where --columns --aggregate --by --bucket --index --delimiter --format --benchmark ".contains(" $key ") {
+            fail fwin_fail("There is no option $key. Run scratch folio window --help")
+        }
+        let value = ""
+        if split < arg.len() { value = arg[split + 1..].clone() } else {
+            if i >= args.len() { fail fwin_fail("$key needs a value") }
+            value = args[i].clone()
+            i += 1
+        }
+        if value.is_empty() { fail fwin_fail("$key needs a value") }
+        if key == "--where" { c.o.wheres.push(move value) }
+        else if key == "--columns" { c.o.columns.push(move value) }
+        else if key == "--aggregate" { c.o.aggregates.push(move value) }
+        else if key == "--by" { c.o.by = move value }
+        else if key == "--index" { c.o.index = move value }
+        else if key == "--bucket" { c.o.bucket = fwin_count(key, value)? }
+        else if key == "--every" { c.o.every = fwin_count(key, value)? }
+        else if key == "--benchmark" {
+            c.bench = fwin_count(key, value)?
+            if c.bench < 1000 || c.bench > 100000000 { fail fwin_fail("--benchmark takes 1000 to 100000000 rows") }
+        }
+        else if key == "--last" || key == "--limit" {
+            let n = fwin_count(key, value)?
+            if n > LINKED_MAX_VALUES && (key == "--limit" || c.o.aggregates.is_empty()) && !args.contains("--aggregate") { fail fwin_fail("$key can be at most $LINKED_MAX_VALUES, which is the most rows Folio reads") }
+            if key == "--last" { c.o.tail = n } else { c.o.limit = n }
+        }
+        else if key == "--rows" {
+            let dots = value.find("..") ?? fail fwin_fail("Write --rows as A..B, such as 5000..5099, or A.. for the rows from A")
+            c.o.first = if dots == 0 { 1 } else { fwin_count(key, value[..dots])? }
+            c.o.last = if dots + 2 == value.len() { 0 } else { fwin_count(key, value[dots + 2..])? }
+            if c.o.last > 0 && c.o.last < c.o.first { fail fwin_fail("--rows ${value} ends before it starts") }
+        }
+        else if key == "--delimiter" {
+            c.o.delim = if value == "comma" || value == "," { ',' } else if value == "tab" || value == "\t" { '\t' } else if value == "semicolon" || value == ";" { ';' } else if value == "pipe" || value == "|" { '|' } else {
+                fail fwin_fail("Use --delimiter with comma, tab, semicolon or pipe")
+            }
+        }
+        else if value == "csv" || value == "json" { c.format = move value }
+        else { fail fwin_fail("Use --format csv or --format json") }
+    }
+    if c.help || c.bench > 0 { return c }
+    let summary = !c.o.aggregates.is_empty()
+    if c.o.path.is_empty() { fail fwin_fail("Pass a CSV or TSV file. Run scratch folio window --help") }
+    if c.o.tail > 0 && (c.o.first > 1 || c.o.last > 0) { fail fwin_fail("Use either --rows or --last") }
+    if !summary && (!c.o.by.is_empty() || c.o.bucket > 0) { fail fwin_fail("--by and --bucket need --aggregate, such as --aggregate count") }
+    if !c.o.by.is_empty() && c.o.bucket > 0 { fail fwin_fail("Use either --by or --bucket") }
+    if summary && (!c.o.columns.is_empty() || c.o.numbered || c.o.limit > 0) { fail fwin_fail("--columns, --row-numbers and --limit choose rows. They do not go with --aggregate") }
+    if summary && c.o.info { fail fwin_fail("Use either --info or --aggregate") }
+    c
+}
+
+/// Quote separators and blank values too, so every reader sees the same table.
+priv fn fwin_csv_cell(mut out: std.bytes.Bytes, cell: str, alone: bool) {
+    let b: [u8] = cell
+    let quote = alone && b.is_empty()
+    for x in b { if x == ',' || x == '"' || x == '\n' || x == '\r' || x == '\t' || x == ';' { quote = true; break } }
+    if !quote { out.push_str(cell); return }
+    out.push_byte('"')
+    for x in b { if x == '"' { out.push_byte('"') }; out.push_byte(x) }
+    out.push_byte('"')
+}
+
+priv fn fwin_csv(res: FwinResult) -> str {
+    let out = std.bytes.Bytes.new()
+    let alone = res.fields.len() == 1
+    for i in 0..res.fields.len() { if i > 0 { out.push_byte(',') }; fwin_csv_cell(mut out, res.fields[i], alone) }
+    out.push_byte('\n')
+    for row in res.rows {
+        for i in 0..row.len() { if i > 0 { out.push_byte(',') }; fwin_csv_cell(mut out, row[i], alone) }
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// A number JSON and Folio both read as written. 007 and 1e5 stay text.
+priv fn fwin_plain_number(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
+    let whole = i
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    if i == whole || (b[whole] == '0' && i > whole + 1) || b.len() > whole + 35 { return false }
+    if i == b.len() { return true }
+    if b[i] != '.' || i + 1 == b.len() { return false }
+    for k in i + 1..b.len() { if b[k] < '0' || b[k] > '9' { return false } }
+    true
+}
+
+/// One type for each column, by the rule Folio applies to CSV: a column is
+/// numbers or true/false only when every value that is not blank is one.
+priv fn fwin_json_rows(res: FwinResult) -> str {
+    let kinds: Vec<u8> = []
+    for c in 0..res.fields.len() {
+        let numbers = true
+        let flags = true
+        let filled = false
+        for row in res.rows {
+            let cell = row[c].trim().clone()
+            if cell.is_empty() { continue }
+            filled = true
+            if !fwin_plain_number(cell) { numbers = false }
+            if cell != "true" && cell != "false" { flags = false }
+        }
+        kinds.push(if filled && (numbers || flags) { 1 } else { 0 })
+    }
+    let out = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    for f in res.fields { names.push(std.json.encode(f)) }
+    out.push_byte('[')
+    for r in 0..res.rows.len() {
+        out.push_str(if r == 0 { "\n{" } else { ",\n{" })
+        for c in 0..names.len() {
+            if c > 0 { out.push_byte(',') }
+            out.push_str(names[c])
+            out.push_byte(':')
+            let cell = res.rows[r][c].clone()
+            if kinds[c] == 0 { out.push_str(std.json.encode(cell)) }
+            else if cell.trim().is_empty() { out.push_str("null") }
+            else { out.push_str(cell.trim()) }
+        }
+        out.push_byte('}')
+    }
+    out.push_str("\n]")
+    std.bytes.Bytes.into_str(move out) ?? "[]"
+}
+
+priv fn fwin_delim_name(d: u8) -> str {
+    if d == '\t' { "tab" } else if d == ';' { "semicolon" } else if d == '|' { "pipe" } else { "comma" }
+}
+
+priv fn fwin_details(res: FwinResult, info: bool) -> str {
+    let total = if res.total is .Some(n) { "$n" } else { "null" }
+    let next = if res.next > 0 { "${res.next}" } else { "null" }
+    let tail = if info { "" } else { ",\"columns\":${std.json.encode(res.fields)},\"matched\":${res.matched},\"scanned\":${res.scanned},\"next_row\":$next,\"skipped_rows\":${res.ragged},\"skipped_values\":${res.invalid},\"rows\":${fwin_json_rows(res)}" }
+    "{\"bytes\":${res.bytes},\"delimiter\":\"${fwin_delim_name(res.delim)}\",\"total_rows\":$total,\"index\":\"${res.index}\",\"source_columns\":${std.json.encode(res.source)}$tail}"
+}
+
+/// Hook for main: `args` is the whole list, starting with "folio", "window".
+priv fn folio_window_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let json = args.contains("--json")
+    try {
+        let c = fwin_args(args)?
+        if c.help { agc_line(FOLIO_WINDOW_HELP); return 0 }
+        if c.bench > 0 { return fwin_benchmark(c.bench)? }
+        let res = fwin_run(c.o)?
+        if c.o.info && !json {
+            agc_line("${res.total ?? 0} rows, ${res.source.len()} columns, ${res.bytes} bytes, ${fwin_delim_name(res.delim)} separated")
+            for i in 0..res.source.len() { agc_line("#${i + 1} ${res.source[i]}") }
+            return 0
+        }
+        let text = if json { ag_ok(fwin_details(res, c.o.info)) } else if c.format == "json" { "${fwin_json_rows(res)}\n" } else { fwin_csv(res) }
+        if !json && text.len() > LINKED_MAX_JSON_BYTES { fail fwin_fail("The window is ${text.len() / 1024 + 1} KB as ${c.format} and a Folio companion can hold ${LINKED_MAX_JSON_BYTES / 1024} KB. Choose fewer columns or rows") }
+        std.sys.Stdio.write_out(std.bytes.of_str(if json { "$text\n" } else { text })) catch { std.sys.IoError { .. } => fail fwin_fail("Could not write the window") }
+        if !json {
+            if res.next > 0 { agc_err("More rows match. Continue with --rows ${res.next}..") }
+            if res.ragged > 0 { agc_err("Left out ${res.ragged} rows with the wrong number of values") }
+            if res.invalid > 0 { agc_err("Left out ${res.invalid} values that are not numbers") }
+        }
+        0
+    } catch { FwinFail { text } => {
+        if json { agc_line(ag_err(text)) } else { agc_err(text) }
+        2
+    } }
+}

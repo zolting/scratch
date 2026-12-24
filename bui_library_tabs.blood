@@ -1,0 +1,447 @@
+namespace scratch
+
+// The header: tabs, their menu, and the few actions that belong beside them.
+// A tab is known by its note's name, so it keeps its identity as it moves.
+
+const BLIB_CLOSED: u64 = 10
+const BLIB_MENU: f32 = 232.0
+const BLIB_MENU_RULE: f32 = 9.0
+/// Pointer travel before a press on a tab becomes a drag.
+const BLIB_SLOP: f32 = 4.0
+
+priv struct BLibClosed {
+    name: str
+    index: u64
+}
+
+priv struct BLibTabs {
+    /// The tab under a drag, and its left edge in the strip.
+    drag: str = ""
+    at: f32 = 0.0
+    /// The room for the header when tabs last moved. They slide while it stays
+    /// the same, and follow a resize at once.
+    glide: f32 = 0.0
+    /// The tab whose menu is open, and the row that keys have reached.
+    menu: str = ""
+    row: u64 = std.u64.MAX
+    /// The control that opened the menu by key, which gets the focus back.
+    from: ui.Id = ui.Id.none()
+    /// Tabs seen last and their project, which show what has closed since.
+    names: Vec<str> = []
+    project: str = ""
+    closed: Vec<BLibClosed> = []
+}
+
+priv struct BLibItem {
+    label: str
+    /// Empty for a rule between groups.
+    act: str
+    keys: str = ""
+    off: bool = false
+}
+
+// Closed tabs
+
+/// Tabs close in several places, so compare with the ones seen last. A project
+/// swaps all its tabs, and a renamed or deleted note has no name to go back to.
+priv fn bui_lib_watch(mut b: Bui) {
+    let was = std.mem.replace(mut b.library.strip.names, b.tabs.clone())
+    if b.library.strip.project == b.book.active && was != b.tabs {
+        let i = was.len()
+        // From the right, so that the leftmost of several comes back first.
+        while i > 0 {
+            i -= 1
+            let name = was[i].clone()
+            if b.tabs.contains(name) || !b.names.contains(name) { continue }
+            b.library.strip.closed.retain(|c| c.name != name)
+            b.library.strip.closed.insert(0, BLibClosed { name: move name, index: i }) ?? ()
+        }
+        while b.library.strip.closed.len() > BLIB_CLOSED { let _ = b.library.strip.closed.try_remove(BLIB_CLOSED) }
+    }
+    b.library.strip.project = b.book.active.clone()
+    if !b.tabs.contains(b.library.strip.menu) { b.library.strip.menu = "" }
+    if b.library.strip.glide != bui_lib_room(b) { b.library.strip.glide = 0.0 }
+}
+
+priv fn bui_lib_can_reopen(b: Bui) -> bool {
+    for c in b.library.strip.closed { if !b.tabs.contains(c.name) && b.names.contains(c.name) { return true } }
+    false
+}
+
+/// Tabs that "Close Other Tabs" or "Close Tabs to the Right" would close.
+priv fn bui_lib_doomed(tabs: Vec<str>, keep: str, right: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let past = !right
+    for name in tabs {
+        if name == keep { past = true } else if past { out.push(name.clone()) }
+    }
+    out
+}
+
+// Layout
+
+/// Notes in the open project go by their own name. Two that match show paths.
+priv fn bui_lib_tab_labels(tabs: Vec<str>, folder: str) -> Vec<str> {
+    let counts: Map<str, u64> = Map.new()
+    for name in tabs {
+        let leaf = tree_leaf(name)
+        let seen = counts.lookup(leaf) ?? 0
+        counts.insert(move leaf, seen + 1)
+    }
+    let out: Vec<str> = []
+    for name in tabs {
+        let leaf = tree_leaf(name)
+        if (counts.lookup(leaf) ?? 0) < 2 { out.push(move leaf) }
+        else if proj_contains(folder, name) { out.push(name[folder.len()+1..name.len()].clone()) }
+        else { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Where each tab sits. `home` is its place at rest and `left` its place now,
+/// both in the order of the open tabs. A width of zero is in the "+N" button.
+priv struct BLibStrip {
+    /// Shown tabs from left to right, counting the one being dragged.
+    order: Vec<u64> = []
+    home: Vec<f32> = []
+    left: Vec<f32> = []
+    held: Option<u64> = .None
+    total: f32 = 0.0
+}
+
+/// How many of the other tabs a dragged one has passed: the slot nearest `at`.
+priv fn bui_lib_slot(others: Vec<f32>, at: f32) -> u64 {
+    let best: u64 = 0
+    let start: f32 = 0.0
+    let off = at.abs()
+    for i in 0..others.len() {
+        start += others[i]
+        if (start - at).abs() < off { best = i + 1; off = (start - at).abs() }
+    }
+    best
+}
+
+priv fn bui_lib_strip(widths: Vec<f64>, held: Option<u64>, at: f32) -> BLibStrip {
+    let s = BLibStrip {}
+    let shown: Vec<u64> = []
+    let others: Vec<f32> = []
+    for i in 0..widths.len() {
+        s.home.push(s.total)
+        if widths[i] <= 0.0 { continue }
+        s.total += widths[i].to_f32()
+        if held != .Some(i) { shown.push(i); others.push(widths[i].to_f32()) }
+    }
+    if held is .Some(i) && widths[i] > 0.0 {
+        shown.insert(bui_lib_slot(others, at), i) ?? ()
+        s.held = .Some(i)
+    }
+    s.left = s.home.clone()
+    let x: f32 = 0.0
+    for i in shown {
+        s.left[i] = x
+        x += widths[i].to_f32()
+    }
+    if s.held is .Some(i) { s.left[i] = at }
+    s.order = move shown
+    s
+}
+
+/// The tab beside the dragged one, and whether the drag ended after it.
+priv fn bui_lib_beside(order: Vec<u64>, i: u64) -> Option<(u64, bool)> {
+    for n in 0..order.len() {
+        if order[n] != i { continue }
+        if n > 0 { return .Some((order[n - 1], true)) }
+        if order.len() > 1 { return .Some((order[1], false)) }
+    }
+    .None
+}
+
+// Tabs
+
+priv fn bui_lib_tab_id(strip: ui.Id, name: str) -> ui.Id { strip.child("at:$name").child("tab") }
+
+/// Tab `i`. `near` is where a drag that ended now would put it.
+priv fn bui_lib_tab(b: Bui, mut v: ui.View<BMsg>, s: BLibStrip, i: u64, label: str, w: f32, icon: bool, slides: bool) {
+    let t = b.t
+    let name = b.tabs[i]
+    let on = name == b.name
+    let held = s.held == .Some(i)
+    let strip = v.scope_id()
+    let n: u64 = 0
+    for k in 0..s.order.len() { if s.order[k] == i { n = k } }
+    let count = s.order.len()
+    let home = s.home[i]
+    let most = std.num.max<f32>(s.total - w, 0.0)
+    let stale = !b.library.strip.drag.is_empty()
+    let drop = BMsg { op: "library-tab-drop", text: name.clone() }
+    if bui_lib_beside(s.order, i) is .Some((near, after)) { drop.value = b.tabs[near].clone(); drop.i = if after { 1 } else { 0 } }
+    // The Scratchpad stays when it is the only tab.
+    let fixed = b.tabs.len() == 1 && name == "Scratchpad"
+    v.row("at:$name", ui.Box { w: .Fixed(s.left[i] + w), h: .Fixed(28.0), pad: ui.Insets { left: s.left[i] } }) { mut v =>
+        let base = ui.Style { radius: 14.0, pad: ui.Insets { left: 10.0, right: 7.0 }, animate: slides && !held }
+        let st = if held {
+            // Lifted: opaque, so the tabs it passes over don't show through.
+            let face = bui_lib_tone(t, false, 0.10)
+            v.style(ui.Style { bg: .Some(face), hover_bg: .Some(face), pressed_bg: .Some(face), shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.18, ..base })
+        } else {
+            let normal=ui.Style {
+                bg: .Some(if on { t.surface } else { ui.Color.clear() })
+                hover_bg: .Some(if on { ui.Color.mix_srgb(t.surface,t.text,0.025) } else { bui_lib_tone(t, false, 0.05) })
+                pressed_bg: .Some(bui_lib_tone(t, false, 0.07))
+                border: .Some(if on { t.border.scale_alpha(0.68) } else { ui.Color.clear() })
+                border_w: if on { 1.0 } else { 0.0 }
+                shadow_blur: if on { 3.0 } else { 0.0 }, shadow_dy: 1.0, shadow_alpha: if on { 0.06 } else { 0.0 }
+                ..base
+            }
+            if on && b.material.glass {
+                normal.radius=14.0
+                normal.hover_bg=.Some(if bui_luminance(t.bg)<0.18 {bui_lib_tone(t,true,0.16)} else {t.surface})
+                normal.pressed_bg=.Some(t.surface.scale_alpha(0.57))
+                v.style(bui_glass_surface(b,move normal,false))
+            } else { v.style(normal) }
+        }
+        v.row("tab", ui.Box { style: st, w: .Fixed(w), h: .Fixed(28.0), gap: 3.0, align: .Center }) { mut v =>
+            v.on_click(BMsg { op: "open", text: name.clone() })
+            // A release always ends the drag, so a plain press opens from there.
+            v.on_drag(|ev| match ev.kind {
+                .Start => if stale { .Some(BMsg { op: "library-tab-drag" }) } else { .None }
+                .Move => if held || ev.dx.abs() >= BLIB_SLOP {
+                    .Some(BMsg { op: "library-tab-drag", text: name.clone(), i: bui_lib_pack(std.num.clamp<f32>(home + ev.dx, 0.0, most)) })
+                } else { .None }
+                .End => .Some(if held { drop.clone() } else { BMsg { op: "open", text: name.clone() } })
+                .Cancel => if held { .Some(BMsg { op: "library-tab-drag" }) } else { .None }
+            })
+            // An open menu takes the arrows instead.
+            if b.library.strip.menu.is_empty() {
+                let opt = ui.Mods { opt: true }
+                v.on_key(.Left, ui.Mods {}, BMsg { op: "library-focus", j: bui_lib_tab_id(strip, b.tabs[s.order[(n + count - 1) % count]]).bits })
+                v.on_key(.Right, ui.Mods {}, BMsg { op: "library-focus", j: bui_lib_tab_id(strip, b.tabs[s.order[(n + 1) % count]]).bits })
+                v.on_key(.Left, opt, BMsg { op: "library-tab-by", text: name.clone(), j: strip.bits })
+                v.on_key(.Right, opt, BMsg { op: "library-tab-by", text: name.clone(), i: 1, j: strip.bits })
+                v.on_key(.Down, ui.Mods {}, BMsg { op: "library-menu", text: name.clone(), i: 1, j: bui_lib_tab_id(strip, name).bits })
+                v.on_key(.F { n: 10 }, ui.Mods { shift: true }, BMsg { op: "library-menu", text: name.clone(), i: 1, j: bui_lib_tab_id(strip, name).bits })
+                if !fixed {
+                    v.on_key(.Delete, ui.Mods {}, BMsg { op: "close-tab", text: name.clone() })
+                    v.on_key(.Backspace, ui.Mods {}, BMsg { op: "close-tab", text: name.clone() })
+                }
+            }
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, name)
+            // Drop the glyph first on squeezed tabs. The label and close
+            // target always keep their space.
+            if icon {
+                let symbol = bui_note_symbol(tree_leaf(name))
+                v.system_symbol("type", symbol, 15.0, 12.0, 1, .Color {color:if on {t.accent} else {t.subtle}})
+                v.decorative()
+                v.spacer("space", .Fixed(1.0), .Hug)
+            }
+            bui_lib_text(mut v, "name", label, if on || held { t.text } else { t.muted }, 13.0, if on { 1 } else { 0 })
+            if fixed { return }
+            // Other tabs show their close button under the pointer. Delete closes too.
+            let reveal = v.style(ui.Style {
+                opacity: if on { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true
+            })
+            v.row("end", ui.Box { style: reveal, w: .Fixed(18.0), h: .Fixed(18.0) }) { mut v =>
+                let hot = v.style(ui.Style { hover_bg: .Some(bui_lib_tone(t, false, 0.17)), pressed_bg: .Some(bui_lib_tone(t, false, 0.22)), radius: 5.0 })
+                v.row("close", ui.Box { style: hot, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(BMsg { op: "close-tab", text: name.clone() })
+                    v.describe(0, "Close $name")
+                    let ink = v.style(ui.Style { color: .Some(t.subtle), hover_color: .Some(t.text), inherit_hover: true })
+                    v.system_symbol_styled("icon", "xmark", 12.0, 8.5, 1, .StyleInk, ink)
+                    v.decorative()
+                }
+            }
+        }
+        v.on_input(|move e| match e.kind {
+            .Down { button, .. } => if button is .Right || (button is .Left && e.mods.ctrl) {
+                .Send(BMsg { op: "library-menu", text: name.clone() })
+            } else { .Pass }
+            _ => .Pass
+        })
+    }
+}
+
+/// Tabs and actions above the blocks, as wide as the window leaves them.
+priv fn bui_header(b: Bui, mut v: ui.View<BMsg>) {
+    let t = b.t
+    let wide = b.width >= BLIB_WIDE
+    let side = bui_library_side(b) > 0.0
+    let inset = if side {8.0} else {BUI_TRAFFIC}
+    let room = bui_lib_room(b) - (inset - 8.0)
+    // Without a sidebar, the header names the project while there is space.
+    let chip: f32 = if side || room < 480.0 { 0.0 } else { 136.0 }
+    // Beside an open reference the tab matters more than these two buttons,
+    // which have shortcuts.
+    let lead = !side || room >= 260.0
+    let first = lead && (wide || chip == 0.0)
+    let find = room >= 640.0
+    let goto = room >= 300.0
+    let ends = 20.0 + 30.0 + if lead { 32.0 } else { 0.0 } + chip + if goto { 30.0 } else { 0.0 } + if find { 30.0 } else { 0.0 }
+    v.key(.Char { ch: 116 }, ui.Mods { cmd: true, shift: true }, BMsg { op: "library-tab-reopen" })
+    let labels = bui_lib_tab_labels(b.tabs, bui_lib_folder(b))
+    let held: Option<u64> = .None
+    let natural: Vec<f64> = []
+    let keep: Vec<u64> = []
+    for i in 0..labels.len() {
+        let open = b.tabs[i] == b.name
+        let lifted = b.tabs[i] == b.library.strip.drag
+        if open { keep.push(i) }
+        if lifted { held = .Some(i) }
+        // Past this many, a tab can't fit on any display.
+        let w = if i < 64 || open || lifted { v.measure_text(labels[i], ui.Font.sized(13.0, 1)).to_f64().ceil() } else { TAB_LIMIT }
+        natural.push(std.num.clamp(w + 66.0, 100.0, TAB_LIMIT))
+    }
+    if held is .Some(i) { keep.push(i) }
+    let widths = tab_fit(natural, keep, std.num.max<f32>(room - ends, 80.0).to_f64())
+    let strip = bui_lib_strip(widths, held, b.library.strip.at)
+    // Use one rule for the entire rail. Individual icons shouldn't pop in
+    // and out at different points during a resize.
+    let icons = true
+    for i in strip.order {
+        if widths[i] < std.num.min(natural[i], 128.0) { icons = false; break }
+    }
+    let back = v.style(ui.Style { bg: .Some(bui_chrome(b)) })
+    v.stack("bui-header", ui.Box { style: back, h: .Fixed(BLIB_BAR) }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(BLIB_BAR), gap: 2.0, align: .Center, pad: ui.Insets {left:inset,right:8.0} }) { mut v =>
+            if wide && lead { bui_lib_icon(mut v, "sidebar", "sidebar.left", if side { "Hide sidebar" } else { "Show sidebar" }, t, BMsg { op: "sidebar" }) }
+            else if first { bui_lib_icon(mut v, "projects", "folder", "Projects", t, BMsg { op: "panel", text: "projects" }) }
+            if chip > 0.0 { bui_lib_switcher(b, mut v, .Fixed(chip - 2.0)) }
+            v.row("tabs", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+                let rail=v.style(ui.Style {
+                    bg:.Some(bui_lib_tone(t,true,if bui_luminance(t.bg)<0.18 {0.032} else {0.052}).scale_alpha(0.84))
+                    radius:16.0,pad:ui.Insets.all(2.0)
+                })
+                v.stack("strip", ui.Box { style:rail,w: .Fixed(strip.total+4.0), h: .Fixed(32.0) }) { mut v =>
+                    // The raised tab casts onto the track. Leave the drag and
+                    // focus targets in the same coordinate space as before.
+                    for n in 0..strip.order.len() {
+                        let i=strip.order[n]
+                        if b.tabs[i]==b.name && b.material.glass && held.is_none() {
+                            let lift=v.style(ui.Style {radius:14.0,shadow_blur:4.0,shadow_dy:1.5,shadow_alpha:0.20})
+                            v.row("lift",ui.Box {pad:ui.Insets {left:strip.left[i]},h:.Fill}) { mut v =>
+                                v.rect("shade",ui.Box {style:lift,w:.Fixed(widths[i].to_f32()),h:.Fill})
+                                v.decorative()
+                            }
+                        } else if n>0 && held.is_none() && b.tabs[i]!=b.name && b.tabs[strip.order[n-1]]!=b.name {
+                            let line=v.style(ui.Style {bg:.Some(t.muted.scale_alpha(0.23)),radius:0.5})
+                            v.row("seam:$i",ui.Box {pad:ui.Insets {left:strip.left[i],top:6.0,bottom:6.0},h:.Fill}) { mut v =>
+                                v.rect("line",ui.Box {style:line,w:.Fixed(1.0),h:.Fill})
+                                v.decorative()
+                            }
+                        }
+                    }
+                    let slides = b.library.strip.glide == bui_lib_room(b)
+                    for i in strip.order { if strip.held != .Some(i) { bui_lib_tab(b, mut v, strip, i, labels[i], widths[i].to_f32(), icons, slides) } }
+                    // Last, so that it passes over the others.
+                    if strip.held is .Some(i) { bui_lib_tab(b, mut v, strip, i, labels[i], widths[i].to_f32(), icons, slides) }
+                }
+                let more = widths.len() - strip.order.len()
+                if more > 0 {
+                    let st = bui_lib_surface(mut v, t, false, ui.Insets.xy(6.0, 0.0), 8.0)
+                    v.row("more", ui.Box { style: st, w: .Hug, h: .Fixed(28.0), align: .Center }) { mut v =>
+                        v.on_click(BMsg { op: "panel", text: "goto" })
+                        v.describe(0, if more == 1 { "1 more tab" } else { "$more more tabs" })
+                        bui_lib_hug(mut v, "count", "+$more", t.muted, 12.0, 1)
+                    }
+                }
+                bui_lib_icon(mut v, "new", "plus", "New note", t, BMsg { op: "panel", text: "new" })
+            }
+            if find { bui_lib_icon(mut v, "find", "text.magnifyingglass", "Find in note", t, BMsg { op: "panel", text: "find" }) }
+            if goto { bui_lib_icon(mut v, "goto", "magnifyingglass", "Go to note", t, BMsg { op: "panel", text: "goto" }) }
+            bui_lib_icon(mut v, "commands", "ellipsis", "Commands", t, BMsg { op: "panel", text: "commands" })
+        }
+        for i in strip.order {
+            if b.tabs[i] != b.library.strip.menu { continue }
+            bui_lib_menu(b, mut v, inset + 2.0 + if first { 30.0 } else { 0.0 } + chip + strip.home[i])
+        }
+    }
+}
+
+// Tab menu
+
+priv fn bui_lib_menu_items(b: Bui) -> Vec<BLibItem> {
+    let name = b.library.strip.menu
+    let only = b.tabs.len() == 1
+    let on = b.library.favorites.contains(name)
+    [
+        BLibItem { label: "Close Tab", act: "close", keys: if name == b.name { "⌘W" } else { "" }, off: only && name == "Scratchpad" }
+        BLibItem { label: "Close Other Tabs", act: "others", off: only }
+        BLibItem { label: "Close Tabs to the Right", act: "right", off: bui_lib_doomed(b.tabs, name, true).is_empty() }
+        BLibItem { label: "", act: "" }
+        BLibItem { label: if on { "Remove from Favorites" } else { "Add to Favorites" }, act: "favorite", off: name == "Scratchpad" }
+        BLibItem { label: "", act: "" }
+        BLibItem { label: "Reopen Closed Tab", act: "reopen", keys: "⇧⌘T", off: !bui_lib_can_reopen(b) }
+    ]
+}
+
+/// The next row that can be chosen, wrapping at either end. Past the last row
+/// means that none is chosen yet.
+priv fn bui_lib_menu_step(items: Vec<BLibItem>, from: u64, down: bool) -> u64 {
+    let n = items.len()
+    let at = if from < n { from } else if down { n - 1 } else { 0 }
+    for step in 1..=n {
+        let k = if down { (at + step) % n } else { (at + 2 * n - step) % n }
+        if !items[k].act.is_empty() && !items[k].off { return k }
+    }
+    from
+}
+
+/// A layer that closes the menu on a press outside it.
+priv fn bui_lib_away(mut v: ui.View<BMsg>) {
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("away", ui.Box { style: veil, h: .Fill }) { mut v =>
+        v.rect("press", ui.Box { h: .Fill })
+        v.on_click(BMsg { op: "library-menu-close" })
+        v.decorative()
+    }
+}
+
+/// `at` is the left edge of the menu's tab in the header.
+priv fn bui_lib_menu(b: Bui, mut v: ui.View<BMsg>, at: f32) {
+    let t = b.t
+    let items = bui_lib_menu_items(b)
+    let row = b.library.strip.row
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true })
+    // The header is short, so the layer names its own size to cover the window.
+    v.stack("menu", ui.Box { style: veil, w: .Fixed(bui_lib_room(b)), h: .Fixed(b.height) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, BMsg { op: "library-menu-close" })
+        v.key(.Tab, ui.Mods {}, BMsg { op: "library-menu-close" })
+        v.key(.Down, ui.Mods {}, BMsg { op: "library-menu-step", i: 1 })
+        v.key(.Up, ui.Mods {}, BMsg { op: "library-menu-step" })
+        if row < items.len() {
+            v.key(.Enter, ui.Mods {}, BMsg { op: "library-menu-do", text: items[row].act.clone() })
+            v.key(.Space, ui.Mods {}, BMsg { op: "library-menu-do", text: items[row].act.clone() })
+        }
+        v.rect("away", ui.Box { h: .Fill })
+        v.on_click(BMsg { op: "library-menu-close" })
+        v.decorative()
+        let left = std.num.clamp<f32>(at, 8.0, std.num.max<f32>(bui_lib_room(b) - BLIB_MENU - 8.0, 8.0))
+        v.col("place", ui.Box { pad: ui.Insets { left, top: BLIB_BAR - 5.0 } }) { mut v =>
+            let sheet = v.style(bui_glass_surface(b,ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border)
+                radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.24
+            },true))
+            v.col("panel", ui.Box { style: sheet, w: .Fixed(BLIB_MENU), h: .Hug }) { mut v =>
+                for k in 0..items.len() {
+                    let item = items[k]
+                    if item.act.is_empty() {
+                        v.col_ix(k, ui.Box { h: .Fixed(BLIB_MENU_RULE), pad: ui.Insets.xy(8.0, 4.0) }) { mut v => bui_lib_rule(mut v, "rule", t) }
+                        continue
+                    }
+                    let on = k == row && !item.off
+                    let hot = bui_lib_tone(t, true, 0.08)
+                    let st = v.style(ui.Style {
+                        bg: .Some(if on { hot } else { ui.Color.clear() }), hover_bg: .Some(if item.off { ui.Color.clear() } else { hot })
+                        pressed_bg: .Some(if item.off { ui.Color.clear() } else { bui_lib_tone(t, true, 0.12) })
+                        radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), opacity: if item.off { 0.4 } else { 1.0 }
+                    })
+                    v.row_ix(k, ui.Box { style: st, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                        v.on_click(BMsg { op: "library-menu-do", text: item.act.clone() })
+                        v.describe(if item.off { ui.DISABLED } else if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item.label)
+                        bui_lib_text(mut v, "label", item.label, t.text, 13.0, 0)
+                        if !item.keys.is_empty() { bui_lib_hug(mut v, "keys", item.keys, t.subtle, 12.0, 0) }
+                    }
+                }
+            }
+        }
+    }
+}

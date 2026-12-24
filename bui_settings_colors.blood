@@ -1,0 +1,371 @@
+namespace scratch
+
+// The personal color editor. Edits apply to the theme in use and are stored as
+// exact Display P3 values, the same format the bundled themes use.
+
+/// What the color editor is showing. Hue and saturation are kept beside the
+/// color they produced, so passing through gray or black does not lose them.
+priv struct BColorEdit {
+    open:bool = false
+    role:u64 = T_ACCENT
+    hex:Option<str> = .None
+    from:u64 = 0
+    hue:u64 = 0
+    saturation:u64 = 0
+    brightness:u64 = 0
+    /// Colors that were just reset or replaced, so the person can go back.
+    dropped:Option<PersonalTheme> = .None
+}
+
+/// The roles this window draws. The other saved roles keep their values.
+priv fn bui_color_roles()->[u64;12] {
+    [T_CANVAS,T_RAISED,T_STROKE,T_TEXT,T_MUTED,T_ACCENT,T_STRING,T_KEYWORD,T_NUMBER,T_COMMENT,T_HEADING,T_KEY]
+}
+
+priv fn bui_color_name(role:u64)->str {
+    match role {
+        T_CANVAS => "Window"
+        T_RAISED => "Surfaces"
+        T_STROKE => "Borders"
+        T_TEXT => "Text"
+        T_MUTED => "Secondary text"
+        T_ACCENT => "Accent"
+        T_STRING => "Strings"
+        T_KEYWORD => "Keywords"
+        T_NUMBER => "Numbers"
+        T_COMMENT => "Comments"
+        T_HEADING => "Headings"
+        T_KEY => "Keys"
+        _ => ""
+    }
+}
+
+// ---- Conversions ----
+
+priv fn bui_gamma(v:f64)->f64 {
+    let x=std.num.clamp(v,0.0,1.0)
+    if x<=0.0031308 { x*12.92 } else { 1.055*std.f64.pow(x,1.0/2.4)-0.055 }
+}
+
+/// The inverse of bui_p3 for every color sRGB can show.
+priv fn bui_to_p3(c:ui.Color)->u64 {
+    let r=c.r.to_f64()
+    let g=c.g.to_f64()
+    let b=c.b.to_f64()
+    let x=(bui_gamma(0.8224621*r+0.1775380*g)*65535.0+0.5).to_u64()
+    let y=(bui_gamma(0.0331941*r+0.9668058*g)*65535.0+0.5).to_u64()
+    let z=(bui_gamma(0.0170827*r+0.0723974*g+0.9105199*b)*65535.0+0.5).to_u64()
+    (x << 32) | (y << 16) | z
+}
+
+priv fn bui_hsv_color(hue:u64,saturation:u64,brightness:u64)->ui.Color {
+    let v=brightness.to_f64()/100.0
+    let c=v*saturation.to_f64()/100.0
+    let sector=(hue%360).to_f64()/60.0
+    let half=sector-(sector/2.0).to_u64().to_f64()*2.0
+    let x=c*(1.0-std.f64.abs(half-1.0))
+    let m=v-c
+    let (r,g,b):(f64,f64,f64)=match sector.to_u64() {
+        0 => (c,x,0.0)
+        1 => (x,c,0.0)
+        2 => (0.0,c,x)
+        3 => (0.0,x,c)
+        4 => (x,0.0,c)
+        _ => (c,0.0,x)
+    }
+    ui.Color {r:bui_shine(r+m),g:bui_shine(g+m),b:bui_shine(b+m),a:1.0}
+}
+
+priv fn bui_shine(v:f64)->f32 {
+    let x=std.num.clamp(v,0.0,1.0)
+    (if x<=0.04045 { x/12.92 } else { std.f64.pow((x+0.055)/1.055,2.4) }).to_f32()
+}
+
+priv fn bui_color_hsv(value:u64)->[u64;3] {
+    let c=bui_p3(value)
+    let r=bui_gamma(c.r.to_f64())
+    let g=bui_gamma(c.g.to_f64())
+    let b=bui_gamma(c.b.to_f64())
+    let top=std.num.max(r,std.num.max(g,b))
+    let span=top-std.num.min(r,std.num.min(g,b))
+    if span<0.0005 { return [0,0,(top*100.0+0.5).to_u64()] }
+    let turn=if top==r { (g-b)/span+(if g<b { 6.0 } else { 0.0 }) } else if top==g { (b-r)/span+2.0 } else { (r-g)/span+4.0 }
+    [(turn*60.0+0.5).to_u64()%360,(span/top*100.0+0.5).to_u64(),(top*100.0+0.5).to_u64()]
+}
+
+priv fn bui_color_hex(value:u64)->str {
+    let c=bui_p3(value)
+    let digits="0123456789ABCDEF"
+    let out="#"
+    for part in [c.r,c.g,c.b] {
+        let n=(bui_gamma(part.to_f64())*255.0+0.5).to_u64()
+        out.push(digits[n/16..n/16+1])
+        out.push(digits[n%16..n%16+1])
+    }
+    out
+}
+
+/// Six hex digits, with or without a leading #.
+priv fn bui_hex_value(text:str)->Option<u32> {
+    let s=text.trim()
+    let at:u64=if s.starts_with("#") { 1 } else { 0 }
+    if s.len()!=at+6 { return .None }
+    let out=0u32
+    for i in at..s.len() {
+        let c=s.byte(i)
+        let n=if c>=48 && c<=57 { c-48 } else if c>=65 && c<=70 { c-55 } else if c>=97 && c<=102 { c-87 } else { return .None }
+        out=out*16+n.to_u32()
+    }
+    .Some(out)
+}
+
+// ---- Current colors ----
+
+/// Every role of a theme as this window shows it, so the first edit changes
+/// only the color that was edited.
+priv fn bui_colors_seed(name:str)->PersonalTheme {
+    let colors:Vec<u64>=[]
+    if scheme(name) is .Some(s) { for value in s.colors { colors.push(value) } }
+    else { for c in bui_tokens(name) { colors.push(bui_to_p3(c)) } }
+    let p=Settings {appearance:name.clone()}
+    let t=bui_theme(p,false)
+    let shown=[t.text,t.muted,t.accent]
+    let roles=[T_TEXT,T_MUTED,T_ACCENT]
+    for i in 0..3 { if bui_p3(colors[roles[i]])!=shown[i] { colors[roles[i]]=bui_to_p3(shown[i]) } }
+    let code=bui_syntax(p,false)
+    let parts=[T_STRING,T_KEYWORD,T_NUMBER,T_COMMENT,T_HEADING,T_KEY]
+    for i in 0..code.len() { if bui_p3(colors[parts[i]])!=code[i] { colors[parts[i]]=bui_to_p3(code[i]) } }
+    PersonalTheme {preset:name.clone(),colors}
+}
+
+/// Whether the theme in use has personal colors.
+priv fn bui_colors_own(b:Bui)->bool {
+    let .Some(p)=b.prefs.personal else { return false }
+    p.preset==bui_theme_name(b.prefs,b.system_dark) && personal_valid(p)
+}
+
+priv fn bui_colors_current(b:Bui)->PersonalTheme {
+    if b.prefs.personal is .Some(p) && bui_colors_own(b) { return p.clone() }
+    bui_colors_seed(bui_theme_name(b.prefs,b.system_dark))
+}
+
+/// Hue, saturation and brightness for the sliders.
+priv fn bui_color_parts(e:BColorEdit,value:u64)->[u64;3] {
+    if e.from==value { [e.hue,e.saturation,e.brightness] } else { bui_color_hsv(value) }
+}
+
+/// The theme for drawing Settings. Personal colors are shown as chosen in the
+/// rest of the window, but this page has to stay readable to undo a bad choice.
+priv fn bui_readable(t:ui.Theme)->ui.Theme {
+    let ink=bui_ink(t.bg)
+    let surface=if bui_contrast(ink,t.surface)>=4.5 { t.surface } else { ui.Color.over_srgb(t.bg,ink,0.05) }
+    ui.Theme {
+        surface,text:bui_lift(t.text,t.bg,surface,4.5),muted:bui_lift(t.muted,t.bg,surface,4.5)
+        subtle:bui_lift(t.subtle,t.bg,surface,3.0),accent:bui_lift(t.accent,t.bg,surface,3.0),..t
+    }
+}
+
+// ---- Updates ----
+
+priv fn bui_color_put(mut b:Bui,value:u64,live:bool) {
+    let next=bui_colors_current(b)
+    if b.prefs.personal is .Some(old) && old.preset!=next.preset { b.settings.colors.dropped=.Some(old.clone()) }
+    next.colors[b.settings.colors.role]=value
+    b.prefs.personal=.Some(move next)
+    b.t=bui_theme(b.prefs,b.system_dark)
+    b.syntax=bui_syntax(b.prefs,b.system_dark)
+    if !live { bui_settings_keep(mut b) }
+}
+
+/// One slider moved. `part` is 0 hue, 1 saturation, 2 brightness.
+priv fn bui_color_part(mut b:Bui,part:u64,n:u64,live:bool) {
+    let now=bui_colors_current(b).colors[b.settings.colors.role]
+    let hsv=bui_color_parts(b.settings.colors,now)
+    // Letting go without having moved keeps the exact stored color.
+    let value=if hsv[part]==n { now } else {
+        hsv[part]=n
+        bui_to_p3(bui_hsv_color(hsv[0],hsv[1],hsv[2]))
+    }
+    b.settings.colors.from=value
+    b.settings.colors.hue=hsv[0]
+    b.settings.colors.saturation=hsv[1]
+    b.settings.colors.brightness=hsv[2]
+    b.settings.colors.hex=.None
+    bui_color_put(mut b,value,live)
+}
+
+priv fn bui_color_type(mut b:Bui,text:str) {
+    b.settings.colors.hex=.Some(text.clone())
+    let .Some(rgb)=bui_hex_value(text) else {
+        let short=text.trim().len()<6
+        bui_settings_issue(mut b,if short { "" } else { "color" },if short { "" } else { "Use six hex digits, such as #3A7BD5." })
+        return
+    }
+    let value=bui_to_p3(ui.Color.from_rgb(rgb,1.0))
+    let now=bui_colors_current(b).colors[b.settings.colors.role]
+    if bui_color_hex(value)==bui_color_hex(now) { bui_settings_issue(mut b,"",""); return }
+    bui_color_put(mut b,value,false)
+}
+
+priv fn bui_colors_import(mut b:Bui) needs {ui.desktop.Host,std.sys.Fs} {
+    let bad="Choose a Scratch theme JSON file."
+    let choice=ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title:.Some("Import Scratch theme"),prompt:.Some("Import"),allowed_extensions:["json"]
+    }) ?? { bui_settings_issue(mut b,"color","Could not open the file dialog."); return }
+    let .Some(paths)=choice else { return }
+    if paths.len()!=1 { return }
+    let st=std.sys.Fs.lstat(paths[0]) ?? { bui_settings_issue(mut b,"color",bad); return }
+    if !(st.kind is .File) || st.len>8192 { bui_settings_issue(mut b,"color",bad); return }
+    let raw=std.sys.Fs.read_text(paths[0]) ?? { bui_settings_issue(mut b,"color",bad); return }
+    let theme:PersonalTheme=std.json.decode(raw) ?? { bui_settings_issue(mut b,"color",bad); return }
+    if !personal_valid(theme) { bui_settings_issue(mut b,"color",bad); return }
+    if b.prefs.personal is .Some(old) { b.settings.colors.dropped=.Some(old.clone()) }
+    bui_settings_remember(mut b.prefs)
+    b.prefs.appearance=theme.preset.clone()
+    b.prefs.personal=.Some(move theme)
+    b.settings.colors.hex=.None
+    bui_settings_keep(mut b)
+}
+
+priv fn bui_colors_export(mut b:Bui) needs {ui.desktop.Host,std.sys.Fs} {
+    let theme=bui_colors_current(b)
+    let choice=ui.desktop.save_file(ui.desktop.SaveFileOptions {
+        title:.Some("Export Scratch theme"),default_name:.Some("${theme.preset}.scratch-theme.json")
+    }) ?? { bui_settings_issue(mut b,"color","Could not open the save dialog."); return }
+    let .Some(path)=choice else { return }
+    if path==b.base || path.starts_with("${b.base}.") || path==b.s.path {
+        bui_settings_issue(mut b,"color","Export outside the Scratch library.")
+        return
+    }
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(std.json.encode(theme))) ?? {
+        bui_settings_issue(mut b,"color","Could not write the file. Choose a writable folder.")
+        return
+    }
+    bui_settings_issue(mut b,"","")
+    b.notice="Exported ${leaf_name(path)}"
+}
+
+priv fn bui_colors_on(mut b:Bui,move m:BMsg) needs {ui.desktop.Host,std.sys.Fs} {
+    match m.op {
+        "settings-colors-open" => { b.settings.colors.open=!b.settings.colors.open; b.settings.colors.hex=.None }
+        "settings-colors-role" => {
+            if bui_color_name(m.i).is_empty() { return }
+            b.settings.colors.role=m.i
+            b.settings.colors.hex=.None
+            if b.settings.issue_at=="color" { bui_settings_issue(mut b,"","") }
+        }
+        "settings-colors-hex" => bui_color_type(mut b,m.text)
+        "settings-colors-reset" => {
+            b.settings.colors.dropped=b.prefs.personal.clone()
+            b.prefs.personal=.None
+            b.settings.colors.hex=.None
+            bui_settings_keep(mut b)
+        }
+        "settings-colors-restore" => {
+            let .Some(old)=b.settings.colors.dropped.clone() else { return }
+            b.settings.colors.dropped=b.prefs.personal.clone()
+            b.prefs.personal=.Some(move old)
+            b.settings.colors.hex=.None
+            bui_settings_keep(mut b)
+        }
+        "settings-colors-import" => bui_colors_import(mut b)
+        "settings-colors-export" => bui_colors_export(mut b)
+        _ => ()
+    }
+}
+
+// ---- Drawing ----
+
+/// The worst contrast this role has where the window uses it, and what it needs.
+priv fn bui_color_contrast(t:ui.Theme,role:u64,color:ui.Color)->Option<(f64,f64)> {
+    if role==T_STROKE { return .None }
+    if role==T_CANVAS || role==T_RAISED { return .Some((bui_contrast(color,t.text),4.5)) }
+    .Some((std.num.min(bui_contrast(color,t.bg),bui_contrast(color,t.surface)),if role==T_ACCENT { 3.0 } else { 4.5 }))
+}
+
+priv fn bui_set_chip(mut v:ui.View<BMsg>,role:u64,color:ui.Color,on:bool,t:ui.Theme) {
+    let label=bui_color_name(role)
+    v.stack(label,ui.Box {h:.Fixed {pt:32.0}},|mut v| {
+        let hit=v.style(ui.Style {
+            font:ui.Font.sized(0.0,BUI_REGULAR),radius:8.0
+            bg:.Some(if on { ui.Color.over_srgb(t.surface,t.accent,0.15) } else { t.surface })
+            hover_bg:.Some(if on { ui.Color.over_srgb(t.surface,t.accent,0.15) } else { ui.Color.over_srgb(t.surface,t.text,0.05) })
+            focus_for:v.scope_id().child("pick")
+        })
+        v.button_box("pick",label,.Fill,.Fill,hit,BMsg {op:"settings-colors-role",i:role})
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+        let pad=v.style(ui.Style.with_pad_xy(ui.Style {},7.0,0.0))
+        v.row("face",ui.Box {h:.Fill,gap:9.0,align:.Center,style:pad},|mut v| {
+            v.decorative()
+            let swatch=v.style(ui.Style {radius:5.0,bg:.Some(color),border_w:1.0,border:.Some(t.subtle)})
+            v.rect("swatch",ui.Box {w:.Fixed {pt:18.0},h:.Fixed {pt:18.0},style:swatch})
+            bui_label(mut v,"name",label,t.text,13.0,if on { BUI_STRONG } else { BUI_REGULAR })
+        })
+    })
+}
+
+priv fn bui_set_part(mut v:ui.View<BMsg>,id:str,label:str,value:u64,shown:str,hi:u64,stops:[ui.Color],width:f32,t:ui.Theme) {
+    v.row(id,ui.Box {gap:12.0,align:.Center},|mut v| {
+        let st=v.style(ui.Style {font:ui.Font.sized(13.0,BUI_REGULAR),color:.Some(t.muted)})
+        v.text_box("label",label,.Fixed {pt:80.0},.Hug,st)
+        bui_set_track(mut v,id,label,value,shown,BRange {lo:0,hi},width,stops,t)
+    })
+}
+
+priv fn bui_set_colors(b:Bui,mut v:ui.View<BMsg>,page:f32) {
+    if !b.settings.colors.open || !bui_set_show(b,"colors") { return }
+    let t=bui_set_t(b)
+    let edit=b.settings.colors
+    let now=bui_colors_current(b).colors
+    let value=now[edit.role]
+    let color=bui_p3(value)
+    let room=page-30.0
+    let bg=v.style(ui.Style.with_pad_all(ui.Style {bg:.Some(t.surface)},14.0))
+    v.col("editor",ui.Box {gap:14.0,style:bg},|mut v| {
+        let tracks:Vec<ui.GridTrack>=[]
+        for _ in 0..(if room>=460.0 { 3u64 } else { 2 }) { tracks.push(ui.GridTrack.fr(1.0)) }
+        v.grid("roles",ui.Box {gap:4.0},tracks.view_of(),|mut v| {
+            for role in bui_color_roles() { bui_set_chip(mut v,role,bui_p3(now[role]),role==edit.role,t) }
+        })
+        let line=v.style(ui.Style {bg:.Some(t.border),corners:.Sharp})
+        v.rect("line",ui.Box {w:.Fill,h:.Fixed {pt:1.0},style:line})
+        v.row("chosen",ui.Box {gap:12.0,align:.Center},|mut v| {
+            let swatch=v.style(ui.Style {radius:8.0,bg:.Some(color),border_w:1.0,border:.Some(t.subtle)})
+            v.rect("swatch",ui.Box {w:.Fixed {pt:44.0},h:.Fixed {pt:30.0},style:swatch})
+            v.col("about",ui.Box {gap:1.0},|mut v| {
+                bui_label(mut v,"name",bui_color_name(edit.role),t.text,13.0,BUI_STRONG)
+                if bui_color_contrast(b.t,edit.role,color) is .Some((ratio,need)) {
+                    let tenths=(ratio*10.0).to_u64()
+                    let low=ratio<need
+                    let words="Contrast ${tenths/10}.${tenths%10}:1${if low { ", hard to read" } else { "" }}"
+                    bui_label(mut v,"contrast",words,if low { bui_alert(t) } else { t.muted },11.5,BUI_REGULAR)
+                }
+            })
+            let bad=b.settings.issue_at=="color" && edit.hex is .Some(_)
+            let st=bui_set_field_style(mut v,"hex",t,BUI_MONO,bad)
+            v.field("hex","${bui_color_name(edit.role)} hex color",edit.hex ?? bui_color_hex(value),ui.FieldSpec {w:.Fixed {pt:96.0},h:.Fixed {pt:30.0},style:st},|move s:str| -> BMsg {
+                BMsg {op:"settings-colors-hex",text:move s}
+            })
+        })
+        let hsv=bui_color_parts(edit,value)
+        let width=std.num.clamp(room-80.0-46.0-24.0,120.0,560.0)
+        let hues:Vec<ui.Color>=[]
+        let tones:Vec<ui.Color>=[]
+        let lights:Vec<ui.Color>=[]
+        for i in 0..=12 { hues.push(bui_hsv_color(i*30,100,100)) }
+        for i in 0..=8 {
+            tones.push(bui_hsv_color(hsv[0],i*100/8,std.num.max(hsv[2],35)))
+            lights.push(bui_hsv_color(hsv[0],hsv[1],i*100/8))
+        }
+        v.col("sliders",ui.Box {gap:8.0},|mut v| {
+            bui_set_part(mut v,"hue","Hue",hsv[0],"${hsv[0]}°",359,hues,width,t)
+            bui_set_part(mut v,"saturation","Saturation",hsv[1],"${hsv[1]}%",100,tones,width,t)
+            bui_set_part(mut v,"brightness","Brightness",hsv[2],"${hsv[2]}%",100,lights,width,t)
+        })
+        v.row("files",ui.Box {gap:8.0},|mut v| {
+            bui_button(mut v,"import","Import…",BMsg {op:"settings-colors-import"},t,false)
+            bui_button(mut v,"export","Export…",BMsg {op:"settings-colors-export"},t,false)
+        })
+    })
+    bui_set_problem(b,mut v,"color")
+}

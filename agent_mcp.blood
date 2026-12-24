@@ -1,0 +1,474 @@
+namespace scratch
+
+// MCP (Model Context Protocol) JSON-RPC 2.0 stdio adapter.
+//
+// Speaks newline-delimited JSON-RPC over stdin/stdout to an MCP client and
+// forwards tool calls through the package's ag_client router. The adapter
+// owns no application state and never writes anything but JSON-RPC messages
+// to stdout; diagnostics are left to the parent process.
+
+const AG_MCP_PROTOCOL_LATEST: str = "2025-11-25"
+const AG_MCP_SERVER_NAME: str = "scratch"
+const AG_MCP_SERVER_VERSION: str = "0.1.0"
+
+// ---- Small JSON construction helpers -------------------------------------
+
+priv fn ag_mcp_empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn ag_mcp_list(move items: buf<std.json.Value>) -> std.json.Value {
+    .List { items: move items }
+}
+
+priv fn ag_mcp_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn ag_mcp_bool(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+priv fn ag_mcp_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn ag_mcp_lookup(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn ag_mcp_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match ag_mcp_lookup(v, key) {
+        .Some(item) => match item {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ag_mcp_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match ag_mcp_lookup(v, key) {
+        .Some(item) => match item {
+            .Bool { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ag_mcp_value_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => std.json.Value.encode(v),
+    }
+}
+
+// ---- JSON-RPC envelopes ---------------------------------------------------
+
+priv fn ag_mcp_result_value(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("jsonrpc", ag_mcp_str("2.0"))
+    out.push("id", id)
+    out.push("result", result)
+    out.finish()
+}
+
+priv fn ag_mcp_error_value(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(code))
+    error.push("message", ag_mcp_str(message))
+    let out = std.json.object()
+    out.push("jsonrpc", ag_mcp_str("2.0"))
+    out.push("id", id)
+    out.push("error", error.finish())
+    out.finish()
+}
+
+priv fn ag_mcp_result_line(id: std.json.Value, result: std.json.Value) -> str {
+    std.json.Value.encode(ag_mcp_result_value(id, result))
+}
+
+priv fn ag_mcp_error_line(id: std.json.Value, code: i64, message: str) -> str {
+    std.json.Value.encode(ag_mcp_error_value(id, code, message))
+}
+
+// ---- Protocol methods -----------------------------------------------------
+
+priv fn ag_mcp_negotiate_version(requested: str) -> str {
+    if requested == "2025-11-25" || requested == "2025-06-18" || requested == "2025-03-26" || requested == "2024-11-05" {
+        return requested.clone()
+    }
+    AG_MCP_PROTOCOL_LATEST.clone()
+}
+
+priv fn ag_mcp_initialize(req: std.json.Value, id: std.json.Value) -> str {
+    let params = match ag_mcp_lookup(req, "params") {
+        .Some(value) => value,
+        .None => return ag_mcp_error_line(id, -32602, "Invalid params: initialize requires params"),
+    }
+    if !ag_mcp_is_object(params) {
+        return ag_mcp_error_line(id, -32602, "Invalid params: initialize params must be an object")
+    }
+    let requested = match ag_mcp_get_str(params, "protocolVersion") {
+        .Some(version) => version,
+        .None => return ag_mcp_error_line(id, -32602, "Invalid params: initialize requires protocolVersion"),
+    }
+    let version = ag_mcp_negotiate_version(requested)
+
+    let capabilities = std.json.object()
+    capabilities.push("tools", ag_mcp_empty_obj())
+
+    let server_info = std.json.object()
+    server_info.push("name", ag_mcp_str(AG_MCP_SERVER_NAME))
+    server_info.push("version", ag_mcp_str(AG_MCP_SERVER_VERSION))
+
+    let result = std.json.object()
+    result.push("protocolVersion", ag_mcp_str(version))
+    result.push("capabilities", capabilities.finish())
+    result.push("serverInfo", server_info.finish())
+    ag_mcp_result_line(id, result.finish())
+}
+
+priv fn ag_mcp_is_numeric_arg(name: str) -> bool {
+    tm_numeric(name) || name == "share" || name == "level" || name == "start" || name == "length" || name == "width" || name == "height" || name == "x" || name == "y" || name == "limit" || name == "offset" || name == "since" || name == "index"
+}
+
+priv fn ag_mcp_arg_schema(name: str) -> std.json.Value {
+    let schema = std.json.object()
+    if name == "steps" {
+        schema.push("type", ag_mcp_str("array"))
+        schema.push("description", ag_mcp_str("JSON array of steps"))
+    } else if name == "events" {
+        schema.push("type", ag_mcp_str("array"))
+        schema.push("description", ag_mcp_str("Ordered events, each {\"step\":\"fetch\",\"status\":\"done\",\"latency_ms\":420,\"tokens\":900}"))
+        let item = std.json.object()
+        item.push("type", ag_mcp_str("object"))
+        schema.push("items", item.finish())
+    } else if name == "edit" {
+        schema.push("type", ag_mcp_str("array"))
+        schema.push("description", ag_mcp_str("Notes to edit without review, up to $PRG_EDITS. The user approves each one."))
+        let item = std.json.object()
+        item.push("type", ag_mcp_str("string"))
+        schema.push("items", item.finish())
+    } else if name == "cases" {
+        schema.push("type", ag_mcp_str("array"))
+        schema.push("description", ag_mcp_str("Cases to compare, each {\"label\":\"Low\",\"set\":{\"price\":12}}"))
+        let item = std.json.object()
+        item.push("type", ag_mcp_str("object"))
+        schema.push("items", item.finish())
+    } else if name == "set" {
+        schema.push("type", ag_mcp_str("object"))
+        schema.push("description", ag_mcp_str("New values by name, such as {\"price\":14,\"foil\":true}"))
+    } else if name == "value" {
+        let types: buf<std.json.Value> = std.buf.new()
+        for kind in ["string", "number", "boolean"] { std.buf.push(mut types, ag_mcp_str(kind)) }
+        schema.push("type", ag_mcp_list(move types))
+    } else if ag_mcp_is_numeric_arg(name) {
+        let types: buf<std.json.Value> = std.buf.new()
+        std.buf.push(mut types, ag_mcp_str("integer"))
+        std.buf.push(mut types, ag_mcp_str("string"))
+        schema.push("type", ag_mcp_list(move types))
+        schema.push("description", ag_mcp_str("Unsigned integer (JSON number or decimal string)"))
+    } else {
+        schema.push("type", ag_mcp_str("string"))
+    }
+    schema.finish()
+}
+
+priv fn ag_mcp_agent_schema() -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", ag_mcp_str("string"))
+    schema.push("description", ag_mcp_str("Optional calling agent identifier"))
+    schema.finish()
+}
+
+priv fn ag_mcp_revision_schema() -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", ag_mcp_str("string"))
+    schema.push("description", ag_mcp_str("Optional revision guard from a previous result"))
+    schema.finish()
+}
+
+priv fn ag_mcp_tool_value(method: AgentMethod) -> std.json.Value {
+    let props = std.json.object()
+    let required: buf<std.json.Value> = std.buf.new()
+    let seen: Set<str> = Set.new()
+
+    for raw in method.args.split(" ") {
+        let token = raw.trim()
+        if token.is_empty() { continue }
+        let is_required = token.ends_with("!")
+        let cut = if is_required { token.len() - 1 } else { token.len() }
+        if cut == 0 { continue }
+        let name = token[0..cut].clone()
+        if seen.contains(name) { continue }
+        let _ = seen.insert(name.clone())
+        let schema = ag_mcp_arg_schema(name)
+        if is_required { std.buf.push(mut required, ag_mcp_str(name)) }
+        props.push(name, schema)
+    }
+
+    if ag_doc_method(method.name) && !seen.contains("target") { props.push("target",ag_mcp_arg_schema("target")) }
+    if !seen.contains("agent") {
+        let _ = seen.insert("agent")
+        props.push("agent", ag_mcp_agent_schema())
+    }
+    if (method.access == "write" || method.access == "destructive") && !seen.contains("revision") {
+        let _ = seen.insert("revision")
+        props.push("revision", ag_mcp_revision_schema())
+    }
+
+    let input_schema = std.json.object()
+    input_schema.push("type", ag_mcp_str("object"))
+    input_schema.push("properties", props.finish())
+    input_schema.push("required", ag_mcp_list(move required))
+
+    let description = if method.info.is_empty() { method.name.clone() } else { method.info.clone() }
+    let tool = std.json.object()
+    tool.push("name", ag_mcp_str(method.name))
+    tool.push("description", ag_mcp_str(description))
+    tool.push("inputSchema", input_schema.finish())
+    tool.finish()
+}
+
+priv fn ag_mcp_tools_list(req: std.json.Value, id: std.json.Value) -> str {
+    match ag_mcp_lookup(req, "params") {
+        .Some(params) => {
+            if !ag_mcp_is_object(params) {
+                return ag_mcp_error_line(id, -32602, "Invalid params: tools/list params must be an object")
+            }
+        },
+        .None => (),
+    }
+    let methods = ag_methods()
+    let tools: buf<std.json.Value> = std.buf.new()
+    for method in methods {
+        std.buf.push(mut tools, ag_mcp_tool_value(method))
+    }
+    let result = std.json.object()
+    result.push("tools", ag_mcp_list(move tools))
+    ag_mcp_result_line(id, result.finish())
+}
+
+priv fn ag_mcp_method_exists(name: str) -> bool {
+    let methods = ag_methods()
+    for method in methods {
+        if method.name == name { return true }
+    }
+    false
+}
+
+priv fn ag_mcp_text_content(text: str) -> std.json.Value {
+    let item = std.json.object()
+    item.push("type", ag_mcp_str("text"))
+    item.push("text", ag_mcp_str(text))
+    item.finish()
+}
+
+priv fn ag_mcp_tool_success(id: std.json.Value, result: std.json.Value) -> str {
+    let content: buf<std.json.Value> = std.buf.new()
+    std.buf.push(mut content, ag_mcp_text_content(ag_mcp_value_text(result)))
+    let tool_result = std.json.object()
+    tool_result.push("content", ag_mcp_list(move content))
+    tool_result.push("isError", ag_mcp_bool(false))
+    if ag_mcp_is_object(result) {
+        tool_result.push("structuredContent", result)
+    }
+    ag_mcp_result_line(id, tool_result.finish())
+}
+
+priv fn ag_mcp_tool_failure(id: std.json.Value, message: str) -> str {
+    let content: buf<std.json.Value> = std.buf.new()
+    std.buf.push(mut content, ag_mcp_text_content(message))
+    let tool_result = std.json.object()
+    tool_result.push("content", ag_mcp_list(move content))
+    tool_result.push("isError", ag_mcp_bool(true))
+    ag_mcp_result_line(id, tool_result.finish())
+}
+
+priv fn ag_mcp_tools_call(req: std.json.Value, id: std.json.Value) -> str needs { Mac, std.sys.Env, std.sys.Fs } {
+    let params = match ag_mcp_lookup(req, "params") {
+        .Some(value) => value,
+        .None => return ag_mcp_error_line(id, -32602, "Invalid params: tools/call requires params"),
+    }
+    if !ag_mcp_is_object(params) {
+        return ag_mcp_error_line(id, -32602, "Invalid params: tools/call params must be an object")
+    }
+    let name = match ag_mcp_get_str(params, "name") {
+        .Some(value) => value,
+        .None => return ag_mcp_error_line(id, -32602, "Invalid params: tools/call requires a tool name"),
+    }
+    if name.is_empty() {
+        return ag_mcp_error_line(id, -32602, "Invalid params: tools/call requires a tool name")
+    }
+    if !ag_mcp_method_exists(name) {
+        return ag_mcp_error_line(id, -32602, "Unknown tool: ${name}")
+    }
+    let arguments = match ag_mcp_lookup(params, "arguments") {
+        .Some(value) => if ag_mcp_is_object(value) {
+            value
+        } else {
+            return ag_mcp_error_line(id, -32602, "Invalid params: tool arguments must be an object")
+        },
+        .None => ag_mcp_empty_obj(),
+    }
+
+    let reply = ag_client(name, arguments)
+    let envelope = std.json.Value.parse(reply) catch {
+        std.json.Bad { .. } => return ag_mcp_error_line(id, -32603, "Internal error: agent returned invalid JSON"),
+    }
+    if !ag_mcp_is_object(envelope) {
+        return ag_mcp_error_line(id, -32603, "Internal error: agent returned an invalid envelope")
+    }
+    let ok = match ag_mcp_get_bool(envelope, "ok") {
+        .Some(value) => value,
+        .None => return ag_mcp_error_line(id, -32603, "Internal error: agent returned an invalid envelope"),
+    }
+    if ok {
+        let result = match ag_mcp_lookup(envelope, "result") {
+            .Some(value) => value,
+            .None => return ag_mcp_error_line(id, -32603, "Internal error: agent response has no result"),
+        }
+        return ag_mcp_tool_success(id, result)
+    }
+    let message = match ag_mcp_lookup(envelope, "error") {
+        .Some(value) => ag_mcp_value_text(value),
+        .None => "Tool call failed",
+    }
+    ag_mcp_tool_failure(id, message)
+}
+
+// ---- JSON-RPC request dispatch -------------------------------------------
+
+priv fn ag_mcp_dispatch(req: std.json.Value, id: std.json.Value, method: str) -> str needs { Mac, std.sys.Env, std.sys.Fs } {
+    if method == "initialize" { return ag_mcp_initialize(req, id) }
+    if method == "ping" { return ag_mcp_result_line(id, ag_mcp_empty_obj()) }
+    if method == "tools/list" { return ag_mcp_tools_list(req, id) }
+    if method == "tools/call" { return ag_mcp_tools_call(req, id) }
+    ag_mcp_error_line(id, -32601, "Method not found: ${method}")
+}
+
+priv fn ag_mcp_valid_id(v: std.json.Value) -> bool {
+    match v {
+        .Str { .. } | .Number { .. } | .Null => true,
+        _ => false,
+    }
+}
+
+priv fn ag_mcp_str_eq(v: std.json.Value, key: str, expected: str) -> bool {
+    match ag_mcp_lookup(v, key) {
+        .Some(item) => match item {
+            .Str { value } => value == expected,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Handle one MCP message line. Returns an owned JSON-RPC response line, or an
+/// empty string when the message was a notification (or blank input).
+priv fn ag_mcp_line(line: str) -> str needs { Mac, std.sys.Env, std.sys.Fs } {
+    let text = line.trim()
+    if text.is_empty() { return "" }
+    let req = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return ag_mcp_error_line(.Null, -32700, "Parse error"),
+    }
+    if !ag_mcp_is_object(req) {
+        return ag_mcp_error_line(.Null, -32600, "Invalid Request")
+    }
+    let id = match ag_mcp_lookup(req, "id") {
+        .Some(value) => value,
+        .None => return "", // Notifications never receive a JSON-RPC response.
+    }
+    if !ag_mcp_valid_id(id) {
+        return ag_mcp_error_line(.Null, -32600, "Invalid Request: invalid id")
+    }
+    if !ag_mcp_str_eq(req, "jsonrpc", "2.0") {
+        return ag_mcp_error_line(id, -32600, "Invalid Request: jsonrpc must be \"2.0\"")
+    }
+    let method = match ag_mcp_get_str(req, "method") {
+        .Some(value) => value,
+        .None => return ag_mcp_error_line(id, -32600, "Invalid Request: method must be a string"),
+    }
+    ag_mcp_dispatch(req, id, method)
+}
+
+// ---- Stdio transport ------------------------------------------------------
+
+priv fn ag_mcp_find_newline(input: std.bytes.Bytes) -> u64 {
+    let view = input.view_of()
+    std.bytes.find_byte(view, 0, view.len(), 10)
+}
+
+priv fn ag_mcp_write_line(mut out: std.io.StdoutWriter, line: str) -> bool needs { std.sys.Stdio } {
+    out.write_str(line) catch { std.sys.IoError { .. } => return false }
+    out.write_byte(10) catch { std.sys.IoError { .. } => return false }
+    out.flush() catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn ag_mcp_process_range(input: std.bytes.Bytes, end: u64, mut out: std.io.StdoutWriter) -> bool needs { Mac, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if end>AG_MAX { return ag_mcp_write_line(mut out,ag_mcp_error_line(.Null,-32600,"Maximum frame size is 4 MiB")) }
+    let line = input.to_str_range(0, end) catch {
+        std.Malformed { .. } => {
+            let reply = ag_mcp_error_line(.Null, -32700, "Parse error: input is not valid UTF-8")
+            return ag_mcp_write_line(mut out, reply)
+        },
+    }
+    let reply = ag_mcp_line(line)
+    if reply.is_empty() { return true }
+    ag_mcp_write_line(mut out, reply)
+}
+
+priv fn ag_mcp_drain(mut input: std.bytes.Bytes, mut out: std.io.StdoutWriter) -> bool needs { Mac, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    while input.len() > 0 {
+        let endloc = ag_mcp_find_newline(input)
+        if endloc >= input.len() { break }
+        if !ag_mcp_process_range(input, endloc, mut out) { return false }
+        input.consume(endloc + 1)
+    }
+    true
+}
+
+/// Run the MCP stdio adapter until stdin closes. Returns 0 on a clean EOF and
+/// 1 on a stdin/stdout I/O error. Each response is written as one compact JSON
+/// line and flushed immediately so a client waiting on it never stalls.
+priv fn ag_mcp() -> u8 needs { Mac, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let input = std.bytes.Bytes.new()
+    let out = std.io.StdoutWriter.new()
+    let running = true
+    while running {
+        let start=input.len()
+        let got = std.sys.Stdio.read_in(mut input) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        // Search only the newly arrived bytes for the next delimiter.
+        // Scanning the full prefix on every pipe read is quadratic for images.
+        for i in start..input.len() {
+            if input.view_of()[i]==10 {
+                if !ag_mcp_drain(mut input,mut out) { return 1 }
+                break
+            }
+        }
+        if input.len()>AG_MAX { return 1 }
+        if got == 0 {
+            if input.len() > 0 {
+                if !ag_mcp_process_range(input, input.len(), mut out) { return 1 }
+            }
+            running = false
+        }
+    }
+    out.flush() catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

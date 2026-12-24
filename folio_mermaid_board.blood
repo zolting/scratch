@@ -1,0 +1,307 @@
+namespace scratch
+
+// Mermaid boards: kanban here, swimlanes and event models in the files beside
+// this one. Headers: kanban, swimlane, swimlane-beta, eventmodeling.
+// Text shrinks with the canvas, so every board picks the arrangement that fits
+// FMK_WIDE before it settles for a wider one.
+
+const FMK_WIDE:f64 = 760.0
+const FMK_LEAST:f64 = 540.0
+/// The tallest canvas the Folio renderer draws.
+const FMK_TALL:f64 = 2000.0
+const FMK_MAX_COLUMNS:u64 = 24
+const FMK_MAX_CARDS:u64 = 160
+const FMK_MAX_LABEL:u64 = 400
+
+priv struct FmkCard {
+    text:str = ""
+    ticket:str = ""
+    assigned:str = ""
+    priority:str = ""
+    words:FmbText = FmbText {}
+    meta:Vec<FmkChip> = []
+    h:f64 = 0.0
+}
+/// A short fact under the card's text, placed relative to the card.
+priv struct FmkChip { text:str = "", paint:str = "muted", dot:bool = false, x:f64 = 0.0, y:f64 = 0.0 }
+priv struct FmkColumn { title:str = "", words:FmbText = FmbText {}, cards:Vec<FmkCard> = [], h:f64 = 0.0 }
+
+priv fn fm_board(source:str)->FmResult {
+    if source.len()>MER_MAX_SOURCE { return fm_fail("Diagram exceeds 128 KiB") }
+    let body=source.trim().clone()
+    let title=""
+    if body.starts_with("---") {
+        let doc=fmb_read(body)
+        if !doc.error.is_empty() { return fm_fail(doc.error) }
+        title=doc.title.clone()
+        let close=body.find_from("\n---",3) ?? return fm_fail("Front matter needs a closing '---'.")
+        let end=body.find_from("\n",close+1) ?? body.len()
+        body=body[end..].trim().clone()
+    }
+    let word=std.text.lower(mer_first_word(body))
+    let cut=std.num.min(word.find(";") ?? word.len(),word.find("%%") ?? word.len())
+    let out=match word[0..cut] {
+        "kanban" => fmk_kanban(body),
+        "swimlane" | "swimlane-beta" => fmk_swimlane(body),
+        "eventmodeling" => fmk_events(body),
+        _ => fm_fail("Expected 'kanban', 'swimlane' or 'eventmodeling'."),
+    }
+    if out.error.is_empty() && !out.ui.diagnostics.is_empty() { return fm_fail(out.ui.diagnostics[0]) }
+    if !title.is_empty() { out.title=title }
+    out
+}
+
+// ---- Words ----
+
+/// Like fmb_wrap, but a long name breaks at its humps and separators first.
+priv fn fmk_wrap(text:str,size:f64,limit:f64)->FmbText {
+    let out=""
+    for part in text.split("\n") {
+        if !out.is_empty() { out.push("\n") }
+        for word in part.split(" ") {
+            if word.is_empty() { continue }
+            if fmb_width(word,size)<=limit { out.push(word); out.push(" "); continue }
+            let line=""
+            let piece=""
+            let last:u32=0
+            for c in word.chars() {
+                let hump=c>=65 && c<=90 && (last>=97 && last<=122 || last>=48 && last<=57)
+                if !piece.is_empty() && (hump || last==45 || last==95 || last==47 || last==46) {
+                    if !line.is_empty() && fmb_width("$line$piece",size)>limit { out.push(line); out.push(" "); line="" }
+                    line.push(piece)
+                    piece=""
+                }
+                std.text.push_scalar(mut piece,c)
+                last=c+0
+            }
+            if !line.is_empty() && fmb_width("$line$piece",size)>limit { out.push(line); out.push(" "); line="" }
+            out.push(line)
+            out.push(piece)
+            out.push(" ")
+        }
+    }
+    fmb_wrap(out,size,limit)
+}
+/// One line, cut with an ellipsis when it is too wide.
+priv fn fmk_clip(text:str,size:f64,limit:f64)->str {
+    let flat=text.replace("\n"," ")
+    if fmb_width(flat,size)<=limit { return flat }
+    let out=""
+    for c in flat.chars() {
+        let more=out.clone()
+        std.text.push_scalar(mut more,c)
+        if fmb_width(more,size)+size>limit { break }
+        out=more
+    }
+    "$out…"
+}
+
+// ---- Kanban source ----
+
+/// Reads `key: value` pairs from just after "@{". Returns the place after the
+/// closing brace, or FMB_NONE when the text ends first.
+priv fn fmk_meta(text:str,from:u64,mut keys:Vec<(str,str)>)->u64 {
+    let i=from
+    loop {
+        while i<text.len() && (text.byte(i)<=32 || text.byte(i)==',') { i+=1 }
+        if i>=text.len() { return FMB_NONE }
+        if text.byte(i)=='}' { return i+1 }
+        let start=i
+        while i<text.len() && text.byte(i)!=':' && text.byte(i)!=',' && text.byte(i)!='}' && text.byte(i)!=10 { i+=1 }
+        if i>=text.len() { return FMB_NONE }
+        let key=fmb_unquote(text[start..i].trim())
+        let value=""
+        if text.byte(i)==':' {
+            i+=1
+            while i<text.len() && (text.byte(i)==32 || text.byte(i)==9) { i+=1 }
+            if i>=text.len() { return FMB_NONE }
+            let quote=text.byte(i)
+            if quote==34 || quote==39 {
+                i+=1
+                let open=i
+                while i<text.len() && text.byte(i)!=quote { i+=if quote==34 && text.byte(i)==92 { 2 } else { 1 } }
+                if i>=text.len() { return FMB_NONE }
+                value=text[open..i].clone()
+                i+=1
+            } else {
+                let open=i
+                while i<text.len() && text.byte(i)!=',' && text.byte(i)!='}' && text.byte(i)!=10 { i+=1 }
+                value=text[open..i].trim().clone()
+            }
+        }
+        keys.push((ascii_lower(key),value))
+    }
+}
+
+/// `id`, `[text]`, `id[text]` or `id(text)`, each with an optional `@{...}`.
+priv fn fmk_item(text:str,mut keys:Vec<(str,str)>)->(str,str) {
+    let at=0u64
+    while at<text.len() && text.byte(at)!='[' && text.byte(at)!='(' && text.byte(at)!='{' && !mer_at(text,at,"@{") { at+=1 }
+    let label=text[0..at].trim().clone()
+    let next=at
+    if at<text.len() && text.byte(at)!='@' {
+        let open="["
+        let close="]"
+        for pair in [("[[","]]"),("((","))"),("{{","}}"),("(",")")] {
+            if mer_at(text,at,pair.0) { open=pair.0.clone(); close=pair.1.clone(); break }
+        }
+        if !mer_at(text,at,open) { return ("","Expected [text] or (text)") }
+        let read=mer_read_label(text,at+open.len(),close,label)
+        if !read.ok { return ("",read.error) }
+        label=read.text
+        next=mer_skip_ws(text,read.next)
+    }
+    if mer_at(text,next,"@{") {
+        let end=fmk_meta(text,next+2,mut keys)
+        if end==FMB_NONE { return ("","Expected } after the metadata") }
+        next=mer_skip_ws(text,end)
+    }
+    if next<text.len() && !mer_at(text,next,":::") { return ("","Unexpected '${mer_snippet(text,next)}'. Put brackets inside a quoted label.") }
+    for pair in keys { if pair.0=="label" && !pair.1.is_empty() { label=pair.1.clone() } }
+    label=fmb_words(label)
+    if label.is_empty() { return ("","Expected some text") }
+    if label.len()>FMK_MAX_LABEL { return ("","Text is longer than $FMK_MAX_LABEL bytes") }
+    (label,"")
+}
+
+priv fn fmk_kanban_read(source:str)->(Vec<FmkColumn>,str) {
+    let out:Vec<FmkColumn>=[]
+    let doc=fmb_read(source)
+    if !doc.error.is_empty() { return (move out,doc.error) }
+    let level=0u64
+    let cards=0u64
+    let i=0u64
+    while i<doc.lines.len() {
+        let line=doc.lines[i].clone()
+        i+=1
+        let text=line.text[0..mer_comment_at(line.text)].trim().clone()
+        if i==1 {
+            if ascii_lower(text)!="kanban" { return (move out,"Line ${line.no}: Put the first column below 'kanban'") }
+            continue
+        }
+        // Icons and CSS classes have no counterpart in the document's theme.
+        if text.is_empty() || text.starts_with(":::") || text.starts_with("::icon(") { continue }
+        if text.contains("@{") {
+            let at=(text.find("@{") ?? 0)+2
+            loop {
+                if text.len()>4096 { return (move out,"Line ${line.no}: Expected } after the metadata") }
+                let probe:Vec<(str,str)>=[]
+                if fmk_meta(text,at,mut probe)!=FMB_NONE || i>=doc.lines.len() { break }
+                text.push("\n")
+                text.push(doc.lines[i].text)
+                i+=1
+            }
+        }
+        let keys:Vec<(str,str)>=[]
+        let (label,error)=fmk_item(text,mut keys)
+        if !error.is_empty() { return (move out,"Line ${line.no}: $error") }
+        if out.is_empty() { level=line.indent }
+        if line.indent<level { return (move out,"Line ${line.no}: '${fmb_short(label,40)}' is indented less than the first column") }
+        if line.indent==level {
+            if out.len()>=FMK_MAX_COLUMNS { return (move out,"Kanban has more than $FMK_MAX_COLUMNS columns") }
+            out.push(FmkColumn {title:label})
+            continue
+        }
+        cards+=1
+        if cards>FMK_MAX_CARDS { return (move out,"Kanban has more than $FMK_MAX_CARDS cards. Split it into smaller boards.") }
+        let card=FmkCard {text:label}
+        for pair in keys {
+            match pair.0 {
+                "ticket" => { card.ticket=fmb_words(pair.1) }
+                "assigned" => { card.assigned=fmb_words(pair.1) }
+                "priority" => { card.priority=fmb_words(pair.1) }
+                _ => {}
+            }
+        }
+        let k=out.len()-1
+        out[k].cards.push(move card)
+    }
+    if out.is_empty() { return (move out,"Expected a column, for example todo[To do]") }
+    (move out,"")
+}
+
+// ---- Kanban layout ----
+
+priv fn fmk_priority(raw:str)->FmkChip {
+    let (text,paint)=match ascii_lower(raw) {
+        "very high" => ("Very high","red"), "high" => ("High","orange"), "medium" => ("Medium","yellow"),
+        "low" => ("Low","blue"), "very low" => ("Very low","muted"), _ => (raw.clone(),"muted"),
+    }
+    FmkChip {text:text.clone(),paint:paint.clone(),dot:true}
+}
+
+priv fn fmk_card(mut c:FmkCard,w:f64) {
+    c.words=fmk_wrap(c.text,13.0,w-24.0)
+    let list:Vec<FmkChip>=[]
+    if !c.priority.is_empty() { list.push(fmk_priority(c.priority)) }
+    if !c.ticket.is_empty() { list.push(FmkChip {text:c.ticket.clone(),paint:"accent"}) }
+    if !c.assigned.is_empty() { list.push(FmkChip {text:c.assigned.clone()}) }
+    let x=0.0f64
+    let y=c.words.h+18.0
+    for chip in mut list {
+        let lead=if chip.dot { 11.0f64 } else { 0.0 }
+        chip.text=fmk_clip(chip.text,11.0,w-24.0-lead)
+        let wide=fmb_width(chip.text,11.0)+lead
+        if x>0.0 && x+wide>w-24.0 { x=0.0; y+=16.0 }
+        chip.x=12.0+x
+        chip.y=y+8.0
+        x+=wide+12.0
+    }
+    c.h=if list.is_empty() { c.words.h+20.0 } else { y+26.0 }
+    c.meta=move list
+}
+
+priv fn fmk_kanban(source:str)->FmResult {
+    let (columns,error)=fmk_kanban_read(source)
+    if !error.is_empty() { return fm_fail(error) }
+    let n=columns.len()
+    // Five columns fit across. More continue on another row, evenly shared.
+    let bands=(n+4)/5
+    let per=(n+bands-1)/bands
+    let w=if per<=2 { FMK_LEAST } else { FMK_WIDE }
+    let gap=12.0f64
+    let wide=std.num.min(300.0f64,((w-4.0-gap*(per-1).to_f64())/per.to_f64()).floor())
+    let left=(w-wide*per.to_f64()-gap*(per-1).to_f64())*0.5
+    let cards=0u64
+    for c in mut columns {
+        c.words=fmk_wrap(c.title,13.0,wide-58.0)
+        c.h=c.words.h+28.0
+        for k in 0..c.cards.len() { fmk_card(mut c.cards[k],wide-16.0); c.h+=c.cards[k].h+8.0; cards+=1 }
+        if c.cards.is_empty() { c.h+=24.0 }
+    }
+    let tops:Vec<f64>=[]
+    let deep:Vec<f64>=[]
+    let y=2.0f64
+    for b in 0..bands {
+        let most=0.0f64
+        for i in b*per..std.num.min(n,(b+1)*per) { most=std.num.max(most,columns[i].h) }
+        tops.push(y)
+        deep.push(most)
+        y+=most+16.0
+    }
+    let h=y-14.0
+    if h>FMK_TALL { return fm_fail("Board is too tall. Split it into smaller boards.") }
+    let ui=fm_canvas(w,h.ceil())
+    for i in 0..n {
+        let c=columns[i]
+        let x=left+(i%per).to_f64()*(wide+gap)
+        let top=tops[i/per]
+        fmb_box(mut ui,x,top,wide,deep[i/per],"radius=12 fill=muted/7 stroke=muted/18 thick=1")
+        fmb_words_at(mut ui,x+14.0,top+12.0+c.words.h*0.5,c.words.text,"anchor=left size=13 weight=semibold color=text")
+        fmb_words_at(mut ui,x+wide-14.0,top+12.0+c.words.h*0.5,"${c.cards.len()}","anchor=right size=12 weight=medium color=muted")
+        let at=top+c.words.h+22.0
+        for card in c.cards {
+            fmb_box(mut ui,x+8.0,at,wide-16.0,card.h,"radius=8 fill=surface stroke=muted/26 thick=1")
+            fmb_words_at(mut ui,x+20.0,at+10.0+card.words.h*0.5,card.words.text,"anchor=left size=13 weight=medium color=text")
+            for chip in card.meta {
+                let lead=if chip.dot { 11.0f64 } else { 0.0 }
+                if chip.dot { fmb_circle(mut ui,x+11.5+chip.x,at+chip.y,3.5,"fill=${chip.paint}") }
+                let color=if chip.dot { "text" } else { chip.paint.clone() }
+                fmb_words_at(mut ui,x+8.0+chip.x+lead,at+chip.y,chip.text,"anchor=left size=11 weight=medium color=$color")
+            }
+            at+=card.h+8.0
+        }
+    }
+    let noun=if cards==1 { "card" } else { "cards" }
+    FmResult {ui:move ui,title:"Kanban board · $n ${if n==1 { "column" } else { "columns" }} · $cards $noun"}
+}

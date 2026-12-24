@@ -1,0 +1,397 @@
+namespace scratch
+
+// The Wardley map language. Positions are written [visibility, evolution] and
+// kept as fractions of each axis. Statements may come in any order.
+
+const FMY_MAP_SPOTS:u64 = 160
+const FMY_MAP_LINKS:u64 = 200
+const FMY_MAP_MARKS:u64 = 80
+
+@derive(Copy, Eq)
+priv enum FmySpotKind { Component, Anchor, Child }
+@derive(Copy, Eq)
+priv enum FmyMarkKind { Note, Annotation, Speed, Slow }
+
+priv struct FmySpot {
+    id:str
+    name:str
+    x:f64
+    y:f64
+    kind:FmySpotKind = .Component
+    // The label offset the author asked for, in pixels.
+    shift:Option<(f64,f64)> = .None
+    strategy:str = ""
+    inertia:bool = false
+    parent:bool = false
+}
+priv struct FmyLink { from:str, to:str, label:str = "", ahead:bool = false, behind:bool = false, dashed:bool = false, a:u64 = 0, b:u64 = 0 }
+priv struct FmyMark { kind:FmyMarkKind, text:str, x:f64, y:f64, number:u64 = 0 }
+priv struct FmyStage { name:str, end:f64 = -1.0 }
+priv struct FmyTrend { name:str, x:f64, y:f64 = -1.0, at:u64 = 0 }
+priv struct FmyPipe { parent:str, at:u64 = 0, kids:Vec<u64> = [], parts:Vec<FmySpot> = [], no:u64 = 0 }
+priv struct FmyMap {
+    w:f64 = 0.0
+    h:f64 = 0.0
+    stages:Vec<FmyStage> = []
+    spots:Vec<FmySpot> = []
+    links:Vec<FmyLink> = []
+    marks:Vec<FmyMark> = []
+    trends:Vec<FmyTrend> = []
+    pipes:Vec<FmyPipe> = []
+    // Statements that name something the map does not have.
+    lost:Vec<str> = []
+    error:str = ""
+}
+
+priv fn fmy_arrow_here(t:str,i:u64)->bool {
+    let c=t.byte(i)
+    if c=='>' { return true }
+    if c=='-' { return mer_at(t,i,"->") || mer_at(t,i,"-->") || mer_at(t,i,"-.->") || mer_at(t,i,"-.-") }
+    c=='+' && (mer_at(t,i,"+>") || mer_at(t,i,"+<") || mer_at(t,i,"+'"))
+}
+/// True when an arrow stands outside quotes and before any label.
+priv fn fmy_has_arrow(t:str)->bool {
+    let quote=0u8
+    let i=0u64
+    while i<t.len() {
+        let c=t.byte(i)
+        if quote!=0 { if c==92 { i+=1 } else if c==quote { quote=0 } }
+        else if fmy_arrow_here(t,i) { return true }
+        else if c==34 || c==39 { quote=c }
+        else if c==';' { return false }
+        i+=1
+    }
+    false
+}
+
+/// A quoted or bare name. "" when there is none or its quote never closes.
+priv fn fmy_name(t:str,mut pos:u64,stage:bool)->str {
+    pos=mer_skip_ws(t,pos)
+    if fmy_is_quote(t,pos) { return fmy_quoted(t,mut pos) ?? "" }
+    let from=pos
+    while pos<t.len() {
+        let c=t.byte(pos)
+        if c=='[' || c=='{' || c==';' || c==34 || c==39 || fmy_arrow_here(t,pos) || stage && (c=='@' || c=='/') { break }
+        pos+=1
+    }
+    t[from..pos].trim().clone()
+}
+priv fn fmy_number(t:str,mut pos:u64)->Option<f64> {
+    pos=mer_skip_ws(t,pos)
+    let from=pos
+    if pos<t.len() && t.byte(pos)=='-' { pos+=1 }
+    while pos<t.len() && (fp_digit(t.byte(pos)) || t.byte(pos)=='.') { pos+=1 }
+    if pos-from>24 { return .None }
+    fmx_number(t[from..pos])
+}
+priv fn fmy_sign(t:str,mut pos:u64,sign:str)->bool {
+    pos=mer_skip_ws(t,pos)
+    if !mer_at(t,pos,sign) { return false }
+    pos+=sign.len()
+    true
+}
+priv fn fmy_pair(t:str,mut pos:u64,open:str,close:str)->Option<(f64,f64)> {
+    if !fmy_sign(t,mut pos,open) { return .None }
+    let a=fmy_number(t,mut pos) ?? return .None
+    if !fmy_sign(t,mut pos,",") { return .None }
+    let b=fmy_number(t,mut pos) ?? return .None
+    if fmy_sign(t,mut pos,close) { .Some((a,b)) } else { .None }
+}
+/// Up to 1 is a fraction of the axis. Above that, a percentage.
+priv fn fmy_share(v:f64)->Option<f64> { if v<0.0 || v>100.0 { .None } else if v<=1.0 { .Some(v) } else { .Some(v/100.0) } }
+/// `[visibility, evolution]` as (evolution, visibility).
+priv fn fmy_place_at(t:str,mut pos:u64)->Option<(f64,f64)> {
+    let (v,e)=fmy_pair(t,mut pos,"[","]") ?? return .None
+    let y=fmy_share(v) ?? return .None
+    let x=fmy_share(e) ?? return .None
+    .Some((x,y))
+}
+
+priv fn fmy_spot_index(m:FmyMap,id:str)->Option<u64> {
+    for i in 0..m.spots.len() { if m.spots[i].id==id { return .Some(i) } }
+    .None
+}
+/// An id wins over a label, so a pipeline part can go by its short name.
+priv fn fmy_resolve(m:FmyMap,name:str)->Option<u64> {
+    if fmy_spot_index(m,name) is .Some(i) { return .Some(i) }
+    for i in 0..m.spots.len() { if m.spots[i].name==name { return .Some(i) } }
+    .None
+}
+/// A repeated name replaces the earlier one but keeps its label offset.
+priv fn fmy_spot_add(mut m:FmyMap,move s:FmySpot)->u64 {
+    if fmy_spot_index(m,s.id) is .Some(i) {
+        if s.shift is .None { s.shift=m.spots[i].shift }
+        m.spots[i]=move s
+        return i
+    }
+    m.spots.push(move s)
+    m.spots.len()-1
+}
+
+/// What may follow a component's position: a label offset, a sourcing
+/// strategy and inertia. Returns what is wrong, or "".
+priv fn fmy_extras(t:str,mut pos:u64,mut s:FmySpot)->str {
+    loop {
+        pos=mer_skip_ws(t,pos)
+        if pos>=t.len() { return "" }
+        if mer_at(t,pos,"label") {
+            pos+=5
+            s.shift=.Some(fmy_pair(t,mut pos,"[","]") ?? return "Expected label [x, y]")
+            continue
+        }
+        let round=t.byte(pos)=='('
+        if round { pos=mer_skip_ws(t,pos+1) }
+        let word=""
+        for w in ["build","buy","outsource","market","inertia"] { if mer_at(t,pos,w) { word=w.clone() } }
+        if word.is_empty() || !round && word!="inertia" { return "Expected label [x, y], (build), (buy), (outsource), (market) or (inertia)" }
+        pos+=word.len()
+        if round && !fmy_sign(t,mut pos,")") { return "Expected )" }
+        if word=="inertia" { s.inertia=true } else { s.strategy=word }
+    }
+}
+
+priv fn fmy_link(t:str)->Option<FmyLink> {
+    let pos=0u64
+    let from=fmy_name(t,mut pos,false)
+    let link=FmyLink {from,to:""}
+    let port=false
+    // A flow after either name wins over one in the arrow.
+    for k in 0..2u64 {
+        pos=mer_skip_ws(t,pos)
+        if mer_at(t,pos,"+<>") { if !port { link.ahead=true; link.behind=true }; port=true; pos+=3 }
+        else if mer_at(t,pos,"+>") { if !port { link.ahead=true }; port=true; pos+=2 }
+        else if mer_at(t,pos,"+<") { if !port { link.behind=true }; port=true; pos+=2 }
+        if k==1 { break }
+        pos=mer_skip_ws(t,pos)
+        let ahead=false
+        let behind=false
+        if mer_at(t,pos,"+'") {
+            let end=t.find_from("'",pos+2) ?? return .None
+            link.label=fmy_text(t[pos+2..end])
+            pos=end+1
+            if mer_at(t,pos,"<>") { ahead=true; behind=true; pos+=2 }
+            else if mer_at(t,pos,"<") { behind=true; pos+=1 }
+            else if mer_at(t,pos,">") { ahead=true; pos+=1 }
+            else { return .None }
+        }
+        else if mer_at(t,pos,"-.->") { link.dashed=true; pos+=4 }
+        else if mer_at(t,pos,"-->") { pos+=3 }
+        else if mer_at(t,pos,"->") { pos+=2 }
+        else if mer_at(t,pos,">") { pos+=1 }
+        else if !port && !fmy_is_quote(t,pos) { return .None }
+        link.to=fmy_name(t,mut pos,false)
+        // A flow after the second name still outranks the arrow's own.
+        let after=mer_skip_ws(t,pos)
+        if !port && !mer_at(t,after,"+") { link.ahead=ahead; link.behind=behind }
+    }
+    pos=mer_skip_ws(t,pos)
+    if pos<t.len() {
+        if t.byte(pos)!=';' { return .None }
+        if link.label.is_empty() { link.label=fmy_text(fmy_uncommented(t[pos+1..])) }
+    }
+    if link.from.is_empty() || link.to.is_empty() { .None } else { .Some(move link) }
+}
+
+priv fn fmy_map_read(doc:FmbDoc)->FmyMap {
+    let m=FmyMap {}
+    let pipe:Option<FmyPipe>=.None
+    let row=0u64
+    while row<doc.lines.len() {
+        let no=doc.lines[row].no
+        let t=doc.lines[row].text.clone()
+        row+=1
+        // A quoted text may run over several lines.
+        while fmy_open_quote(t) && row<doc.lines.len() && t.len()<FMB_MAX_LABEL*4 { t="$t\n${doc.lines[row].text}"; row+=1 }
+        if fmy_open_quote(t) { m.error="Line $no: The quote never closes"; return m }
+        t=t[0..mer_comment_at(t)].trim().clone()
+        if t.is_empty() { continue }
+        if t.len()>FMB_MAX_LABEL*4 { m.error="Line $no: This line is too long"; return m }
+        let why=if pipe is .Some(open) {
+            if t=="}" { m.pipes.push(FmyPipe {parent:open.parent.clone(),parts:open.parts.clone(),no:open.no}); pipe=.None; "" }
+            else {
+                let kid=fmy_pipe_part(t)
+                if kid is .Some(s) {
+                    let parts=open.parts.clone()
+                    parts.push(s.clone())
+                    let next=FmyPipe {parent:open.parent.clone(),parts:move parts,no:open.no}
+                    pipe=.Some(move next)
+                    ""
+                } else { "Expected component Name [evolution] or }" }
+            }
+        } else if t.starts_with("pipeline") && t.ends_with("{") {
+            let pos=8u64
+            let parent=fmy_name(t,mut pos,false)
+            pipe=.Some(FmyPipe {parent,no})
+            ""
+        } else { fmy_statement(mut m,t) }
+        if why.is_empty() && (m.spots.len()>FMY_MAP_SPOTS || m.links.len()>FMY_MAP_LINKS || m.marks.len()>FMY_MAP_MARKS) {
+            why="A map holds at most $FMY_MAP_SPOTS components, $FMY_MAP_LINKS links and $FMY_MAP_MARKS notes"
+        }
+        if !why.is_empty() { m.error="Line $no: $why"; return m }
+    }
+    if pipe is .Some(open) { m.error="Line ${open.no}: The pipeline needs a closing }"; return m }
+    fmy_connect(mut m)
+    m
+}
+/// An unclosed double quote. Apostrophes are too common in words to count.
+priv fn fmy_open_quote(t:str)->bool {
+    let open=false
+    let i=0u64
+    while i<t.len() {
+        if t.byte(i)==92 && open { i+=2; continue }
+        if t.byte(i)==34 { open= !open }
+        i+=1
+    }
+    open
+}
+
+priv fn fmy_pipe_part(t:str)->Option<FmySpot> {
+    if !t.starts_with("component") { return .None }
+    let pos=9u64
+    let id=fmy_name(t,mut pos,false)
+    if id.is_empty() || !fmy_sign(t,mut pos,"[") { return .None }
+    let x=fmy_share(fmy_number(t,mut pos) ?? return .None) ?? return .None
+    if !fmy_sign(t,mut pos,"]") { return .None }
+    let s=FmySpot {name:fmy_text(id),id,x,y:0.0,kind:.Child}
+    if fmy_extras(t,mut pos,mut s).is_empty() { .Some(move s) } else { .None }
+}
+
+/// One statement. Returns what is wrong with it, or "".
+priv fn fmy_statement(mut m:FmyMap,t:str)->str {
+    let where="Expected [visibility, evolution], each from 0 to 1"
+    let pos=0u64
+    if t.starts_with("evolution") {
+        m.stages=[]
+        pos=9
+        loop {
+            let name=fmy_name(t,mut pos,true)
+            if name.is_empty() { return "Expected a stage name" }
+            let stage=FmyStage {name:fmy_text(name)}
+            if fmy_sign(t,mut pos,"@") {
+                stage.end=std.num.clamp(fmy_number(t,mut pos) ?? return "Expected a boundary such as @0.4",0.0f64,1.0f64)
+            }
+            if fmy_sign(t,mut pos,"/") {
+                let second=fmy_name(t,mut pos,true)
+                if second.is_empty() { return "Expected a second stage name" }
+                stage.name="${stage.name} / ${fmy_text(second)}"
+            }
+            m.stages.push(move stage)
+            if m.stages.len()>12 { return "An evolution axis holds at most 12 stages" }
+            if fmy_sign(t,mut pos,"->") { continue }
+            break
+        }
+        if mer_skip_ws(t,pos)<t.len() || m.stages.len()<2 { return "Expected stages such as evolution Genesis -> Custom" }
+        return ""
+    }
+    if fmy_is_quote(t,0) || fmy_has_arrow(t) {
+        // A trend is written name -.- (evolution, visibility).
+        let name=fmy_name(t,mut pos,false)
+        pos=mer_skip_ws(t,pos)
+        if mer_at(t,pos,"-.-") && !mer_at(t,pos,"-.->") {
+            pos+=3
+            let (x,y)=fmy_pair(t,mut pos,"(",")") ?? return "Expected name -.- (evolution, visibility)"
+            m.trends.push(FmyTrend {name,x:fmy_share(x) ?? return where,y:fmy_share(y) ?? return where})
+            return ""
+        }
+        m.links.push(fmy_link(t) ?? return "Expected a link such as A -> B; label")
+        return ""
+    }
+    if t.starts_with("size") {
+        pos=4
+        let (w,h)=fmy_pair(t,mut pos,"[","]") ?? return "Expected size [width, height]"
+        m.w=w
+        m.h=h
+        return if mer_skip_ws(t,pos)<t.len() { "Expected size [width, height]" } else { "" }
+    }
+    if t.starts_with("evolve") {
+        let cut=t.len()
+        while cut>6 && t.byte(cut-1)>32 && t.byte(cut-1)!=34 && t.byte(cut-1)!=39 { cut-=1 }
+        let end=cut
+        let x=fmy_share(fmy_number(t,mut end) ?? return "Expected evolve Name 0.8") ?? return where
+        let name=fmy_name(t[6..cut],mut pos,false)
+        if name.is_empty() || end<t.len() { return "Expected evolve Name 0.8" }
+        // The last one for a name wins.
+        for trend in mut m.trends { if trend.name==name && trend.y<0.0 { trend.x=x; return "" } }
+        m.trends.push(FmyTrend {name,x})
+        return ""
+    }
+    if t.starts_with("annotations") {
+        // The numbered texts are listed under the map, so the position only has to parse.
+        pos=11
+        return if fmy_place_at(t,mut pos).is_some() { "" } else { where.clone() }
+    }
+    if t.starts_with("annotation") {
+        pos=10
+        let number=fmy_number(t,mut pos) ?? return "Expected annotation 1,[0.5, 0.5] \"text\""
+        let _=fmy_sign(t,mut pos,",")
+        let (x,y)=fmy_place_at(t,mut pos) ?? return where
+        pos=mer_skip_ws(t,pos)
+        if !fmy_is_quote(t,pos) || number<0.0 || number>999.0 { return "Expected annotation 1,[0.5, 0.5] \"text\"" }
+        m.marks.push(FmyMark {kind:.Annotation,text:fmy_text(fmy_quoted(t,mut pos) ?? return "The quote never closes"),x,y,number:number.to_u64()})
+        return if mer_skip_ws(t,pos)<t.len() { "Expected one text in quotes" } else { "" }
+    }
+    for (word,kind) in [("note",FmyMarkKind.Note),("accelerator",FmyMarkKind.Speed),("deaccelerator",FmyMarkKind.Slow)] {
+        if !t.starts_with(word) { continue }
+        pos=mer_skip_ws(t,word.len())
+        if kind is .Note && !fmy_is_quote(t,pos) { return "Expected note \"text\" [0.5, 0.5]" }
+        let text=fmy_text(fmy_name(t,mut pos,false))
+        if text.is_empty() { return "Expected text before the position" }
+        let (x,y)=fmy_place_at(t,mut pos) ?? return where
+        if mer_skip_ws(t,pos)<t.len() || text.len()>FMB_MAX_LABEL { return "Expected one short text and a position" }
+        m.marks.push(FmyMark {kind,text,x,y})
+        return ""
+    }
+    for (word,kind) in [("anchor",FmySpotKind.Anchor),("component",FmySpotKind.Component)] {
+        if !t.starts_with(word) { continue }
+        pos=word.len()
+        let id=fmy_name(t,mut pos,false)
+        if id.is_empty() || id.len()>FMB_MAX_LABEL { return "Expected a short name" }
+        let (x,y)=fmy_place_at(t,mut pos) ?? return where
+        let s=FmySpot {name:fmy_text(id),id,x,y,kind}
+        let why=fmy_extras(t,mut pos,mut s)
+        if !why.is_empty() { return why }
+        let _=fmy_spot_add(mut m,move s)
+        return ""
+    }
+    "Expected component, anchor, evolve, pipeline, note or a link. Found: ${mer_snippet(t,0)}"
+}
+
+/// Join names to components once every statement is known. As in Mermaid, a
+/// link or evolve that names nothing is left out, and the map says so.
+priv fn fmy_connect(mut m:FmyMap) {
+    let pipes:Vec<FmyPipe>=[]
+    for p in std.mem.take(mut m.pipes) {
+        let at=fmy_spot_index(m,p.parent) ?? { m.error="Line ${p.no}: The pipeline needs a component named ${mer_snippet(p.parent,0)}"; return }
+        if p.parts.is_empty() { m.error="Line ${p.no}: The pipeline needs a component"; return }
+        let kids:Vec<u64>=[]
+        for part in p.parts {
+            let s=FmySpot {id:"${p.parent}_${part.id}",name:part.name.clone(),x:part.x,y:m.spots[at].y,kind:.Child,shift:part.shift,strategy:part.strategy.clone(),inertia:part.inertia}
+            kids.push(fmy_spot_add(mut m,move s))
+        }
+        if m.spots.len()>FMY_MAP_SPOTS { m.error="A map holds at most $FMY_MAP_SPOTS components"; return }
+        m.spots[at].parent=true
+        // A second pipeline for the same parent replaces the first.
+        let kept:Vec<FmyPipe>=[]
+        for old in move pipes { if old.at!=at { kept.push(FmyPipe {parent:old.parent.clone(),at:old.at,kids:old.kids.clone()}) } }
+        kept.push(FmyPipe {parent:p.parent.clone(),at,kids:move kids})
+        pipes=move kept
+    }
+    let links:Vec<FmyLink>=[]
+    for l in std.mem.take(mut m.links) {
+        let a=fmy_resolve(m,l.from)
+        let b=fmy_resolve(m,l.to)
+        if a is .Some(from) && b is .Some(to) {
+            let inside=false
+            for p in pipes { if p.at==to && p.kids.contains(from) { inside=true } }
+            if from!=to && !inside { links.push(FmyLink {from:l.from.clone(),to:l.to.clone(),label:l.label.clone(),ahead:l.ahead,behind:l.behind,dashed:l.dashed,a:from,b:to}) }
+        } else { m.lost.push("${fmy_text(l.from)} → ${fmy_text(l.to)}") }
+    }
+    let trends:Vec<FmyTrend>=[]
+    for t in std.mem.take(mut m.trends) {
+        if fmy_resolve(m,t.name) is .Some(at) { trends.push(FmyTrend {name:t.name.clone(),x:t.x,y:t.y,at}) }
+        else { m.lost.push("evolve ${fmy_text(t.name)}") }
+    }
+    m.pipes=move pipes
+    m.links=move links
+    m.trends=move trends
+}

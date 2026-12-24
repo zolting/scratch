@@ -1,0 +1,325 @@
+namespace scratch
+
+// Consent for agent connections. A request is copied into `ask` once, shown,
+// and answered by its number, so a click can only approve what was on screen.
+
+/// Send the waiting client its answer and forget the request.
+priv fn bag_answer(mut b:Bui,line:str) needs { Mac } {
+    let .Some(k)=std.mem.replace(mut b.agent.ask,.None) else { return }
+    b.agent.rev+=1
+    let now=ag_now()
+    for c in mut b.agent.a.server.clients {
+        if k.peer<0 || c.fd!=k.peer { continue }
+        ag_reply(mut c,line)
+        c.until=now+8.0
+    }
+    if b.agent.opened {
+        b.agent.opened=false
+        if b.panel=="agents" && !b.closing { b.pending.push(BMsg {op:"panel"}) }
+    }
+}
+/// The client hung up. A new connection has nobody left to give it to. More
+/// access for a grant that still exists is still the user's to decide.
+priv fn bag_left(mut b:Bui,fd:i32) needs { Mac } {
+    let .Some(k)=std.mem.replace(mut b.agent.ask,.None) else { return }
+    let mine=k.peer==fd
+    let expand=k.kind=="expand"
+    let label=k.label.clone()
+    if mine { k.peer=-1 }
+    b.agent.ask=.Some(move k)
+    if !mine || expand { return }
+    bag_answer(mut b,"")
+    bag_say(mut b,"$label stopped waiting. Nothing was allowed.")
+}
+priv fn bag_ask_tick(mut b:Bui,now:f64) needs { Mac } {
+    let .Some(k)=b.agent.ask else { return }
+    let label=k.label.clone()
+    if now>k.until {
+        bag_answer(mut b,ag_err("Nobody answered the request in Scratch. Try again when you’re at the window."))
+        bag_say(mut b,"The request from $label timed out. Nothing was allowed.")
+        return
+    }
+    if k.kind=="expand" && ag_grant(b.agent.a,k.token).is_none() {
+        bag_answer(mut b,ag_err("The project changed before access was approved. Connect again."))
+        return
+    }
+    if b.panel=="agents" {
+        if k.shown==0.0 {
+            let next=k.clone()
+            next.shown=now
+            b.agent.ask=.Some(move next)
+        }
+    } else if k.shown>0.0 {
+        // Leaving the request is an answer.
+        b.agent.opened=false
+        let expand=k.kind=="expand"
+        bag_answer(mut b,ag_err(if expand { "The user did not add any access" } else { "Connection declined" }))
+        bag_say(mut b,"The request from $label was declined")
+    }
+}
+/// Show a request. The answer comes later, so there is no reply yet.
+priv fn bag_wait(mut b:Bui,move k:BAgAsk)->Option<str> {
+    b.agent.serial+=1
+    k.id=b.agent.serial
+    b.agent.confirm=""
+    b.agent.ask=.Some(move k)
+    b.agent.rev+=1
+    if b.panel!="agents" { b.agent.opened=true; b.pending.push(BMsg {op:"panel",text:"agents"}) }
+    .None
+}
+priv fn bag_join_issue(a:Agents,name:str)->str {
+    if !ag_label_ok(name) { return "Choose a short agent name using letters, digits, spaces, . _ or -" }
+    if a.grants.len()>=16 { "Connection limit reached" } else { "" }
+}
+/// Earlier access is offered only while the same document is still there.
+priv fn bag_previous(b:Bui,name:str)->Option<AgClient> needs { std.sys.Fs } {
+    for c in b.agent.a.clients {
+        if c.label!=name { continue }
+        if c.scope=="library" || bag_uid(b,c.buffer)==c.uid { return .Some(c.clone()) }
+        return .None
+    }
+    .None
+}
+priv fn bag_same_client(x:Option<AgClient>,y:Option<AgClient>)->bool {
+    let .Some(a)=x else { return false }
+    let .Some(c)=y else { return false }
+    a.label==c.label && a.scope==c.scope && a.buffer==c.buffer && a.uid==c.uid
+}
+
+// ---- Asking ----------------------------------------------------------------
+
+priv fn bag_connect(mut b:Bui,peer:i32,a:std.json.Value)->Option<str> needs { Mac,std.sys.Fs } {
+    if b.agent.ask.is_some() { return .Some(ag_err("Another request is waiting in Scratch. Answer it first.")) }
+    if b.agent.busy || !(b.panel.is_empty() || b.panel=="agents") { return .Some(ag_err("Finish editing before connecting")) }
+    let project=agb_has(a,"project")
+    if !project && agb_has(a,"edit") { return .Some(ag_err("Name a project with edit. Other grants are chosen in Scratch.")) }
+    let label=ag_str(a,"agent")
+    let issue=bag_join_issue(b.agent.a,label)
+    if !issue.is_empty() { return .Some(ag_err(issue)) }
+    if project { return bag_ask_project(mut b,peer,label,a) }
+    let uid=b.s.doc.uid.clone() ?? ""
+    let k=BAgAsk {id:0,kind:"connect",peer,label:label.clone(),until:ag_now()+BAG_WAIT,buffer:b.name.clone(),
+        uid:if uid.starts_with("d_") { uid } else { "" },previous:bag_previous(b,label),scope:"propose"}
+    k.remember=k.previous.is_some() && !b.agent.a.trouble
+    // Offered from inside a project. It covers the notes there now, read and
+    // propose only.
+    let id=bag_owner(b.book,b.name)
+    if bag_project(b.book,id) is .Some(i) {
+        let names=bag_names(b,id)
+        if !b.book.items[i].archived && !names.is_empty() && names.len()<=PRG_NOTES {
+            k.project=id.clone()
+            k.epoch=b.book.items[i].epoch
+            k.folder=b.book.items[i].folder.clone()
+            k.names=move names
+        }
+    }
+    bag_wait(mut b,move k)
+}
+/// Match an ID or whole folder path, then an unambiguous last component.
+priv fn bag_find(book:ProjectBook,text:str,archived:bool)->Option<u64> {
+    if text.is_empty() { return .None }
+    let found:Option<u64> = .None
+    let many=false
+    for i in 0..book.items.len() {
+        let p=book.items[i]
+        if p.archived && !archived { continue }
+        if p.id==text || p.folder==text { return .Some(i) }
+        if leaf_name(p.folder)==text { many=found.is_some(); found=.Some(i) }
+    }
+    if many { .None } else { found }
+}
+/// Names from a string or a list, as given or relative to the project folder.
+/// Anything else is refused whole instead of being skipped.
+priv fn bag_targets(b:Bui,id:str,a:std.json.Value)->Result<Vec<str>,str> {
+    let asked:Vec<str> = []
+    match ag_get(a,"edit") {
+        .Null => (),
+        .Str { value } => { if !value.is_empty() { asked.push(value.clone()) } },
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i] is .Str { value } { asked.push(value.clone()) } else { return .Err { error:"List note names in edit" } }
+            }
+        },
+        _ => return .Err { error:"List note names in edit" }
+    }
+    let names=bag_names(b,id)
+    let folder=bag_folder(b.book,id)
+    let out:Vec<str> = []
+    for text in asked {
+        let full=if names.contains(text) { text.clone() } else { "$folder/$text" }
+        if !names.contains(full) { return .Err { error:"“$text” is not a note in this project" } }
+        if !out.contains(full) { out.push(full) }
+    }
+    if out.len()>PRG_EDITS { return .Err { error:"Ask to edit up to $PRG_EDITS notes at a time" } }
+    .Ok { value:move out }
+}
+priv fn bag_marks(names:Vec<str>)->Vec<BAgEdit> {
+    let out:Vec<BAgEdit> = []
+    for name in names { out.push(BAgEdit {name:name.clone()}) }
+    move out
+}
+priv fn bag_ask_project(mut b:Bui,peer:i32,label:str,a:std.json.Value)->Option<str> needs { Mac } {
+    let .Some(i)=bag_find(b.book,ag_str(a,"project"),false) else { return .Some(ag_err("No active project has that name. Use its full folder path if several share it.")) }
+    let id=b.book.items[i].id.clone()
+    let edits=match bag_targets(b,id,a) { .Ok { value } => value.clone(), .Err { error } => return .Some(ag_err(error)) }
+    let names=bag_names(b,id)
+    if names.is_empty() { return .Some(ag_err("This project has no notes yet")) }
+    if names.len()>PRG_NOTES { return .Some(ag_err("A project grant covers up to $PRG_NOTES notes")) }
+    let k=BAgAsk {id:0,kind:"project",peer,label:label.clone(),until:ag_now()+BAG_WAIT,scope:"project",project:id.clone(),
+        epoch:b.book.items[i].epoch,folder:b.book.items[i].folder.clone(),names:move names,edits:bag_marks(edits)}
+    bag_wait(mut b,move k)
+}
+priv fn bag_ask_expand(mut b:Bui,peer:i32,g:AgGrant,a:std.json.Value)->Option<str> needs { Mac,std.sys.Fs } {
+    if g.scope!="project" { return .Some(ag_err("Full library control already covers every project")) }
+    if b.agent.ask.is_some() { return .Some(ag_err("Another request is waiting in Scratch. Answer it first.")) }
+    if b.agent.busy || !(b.panel.is_empty() || b.panel=="agents") { return .Some(ag_err(BAG_BUSY)) }
+    let wanted=match bag_targets(b,g.project,a) { .Ok { value } => value.clone(), .Err { error } => return .Some(ag_err(error)) }
+    let fresh:Vec<str> = []
+    let edits:Vec<str> = []
+    for name in bag_names(b,g.project) {
+        // A different document under an approved name counts as new.
+        let known=for n in g.notes { if n.buffer==name { break n.uid==bag_uid(b,name) } } else { false }
+        if !known { fresh.push(name.clone()) }
+        let editing=for n in g.notes { if n.buffer==name { break known && n.edit } } else { false }
+        if wanted.contains(name) && !editing { edits.push(name.clone()) }
+    }
+    if fresh.is_empty() && edits.is_empty() { return .Some(ag_err("This grant already covers what you asked for")) }
+    let k=BAgAsk {id:0,kind:"expand",peer,label:g.label.clone(),until:ag_now()+BAG_WAIT,scope:"project",project:g.project.clone(),
+        epoch:g.epoch,folder:g.place.clone(),token:g.token.clone(),extra:!fresh.is_empty() && edits.is_empty(),fresh:move fresh,edits:bag_marks(edits)}
+    bag_wait(mut b,move k)
+}
+
+// ---- Answering -------------------------------------------------------------
+
+/// Notes written before stable IDs get theirs once the user has approved.
+priv fn bag_name_uid(mut b:Bui,name:str)->str needs { Mac,std.sys.Fs } {
+    if name==b.name { bag_identify(mut b); return b.s.doc.uid.clone() ?? "" }
+    let known=bag_uid(b,name)
+    if known.starts_with("d_") { return known }
+    let path=library_buffer_file_path(b.base,name) ?? return ""
+    let other=Session {path:move path,doc:blank()}
+    if !load(mut other).ok { return "" }
+    let stamp=other.disk
+    if ag_assign(mut other.doc) {
+        other.dirty=true
+        if !save(mut other).ok { return "" }
+        for h in mut b.agent.held { if h.name==name && h.disk==stamp { h.disk=other.disk } }
+    }
+    other.doc.uid.clone() ?? ""
+}
+/// Bind each approved name to the document there now. One that cannot be read
+/// is left out.
+priv fn bag_snapshot(mut b:Bui,id:str,names:Vec<str>,edits:Vec<str>)->Vec<PrgNote> needs { Mac,std.sys.Fs } {
+    let out:Vec<PrgNote> = []
+    for name in names {
+        if out.len()==PRG_NOTES || bag_owner(b.book,name)!=id || !b.names.contains(name) { continue }
+        let uid=bag_name_uid(mut b,name)
+        if ag_place_ok(name,uid) { out.push(PrgNote {buffer:name.clone(),uid:move uid,edit:edits.contains(name)}) }
+    }
+    move out
+}
+priv fn bag_approve_project(mut b:Bui,k:BAgAsk,edits:Vec<str>)->str needs { Mac,std.sys.Fs } {
+    // The project may have changed while the request was open.
+    if !bag_live(b.book,k.project,k.epoch) { return ag_err("The project changed before access was approved. Connect again.") }
+    let notes=bag_snapshot(mut b,k.project,k.names,edits)
+    if notes.is_empty() { return ag_err("Scratch could not read any notes in this project") }
+    let token=ag_uuid()
+    let folder=bag_folder(b.book,k.project)
+    let count=notes.len()
+    b.agent.a.grants.push(AgGrant {label:k.label.clone(),scope:"project",token:token.clone(),buffer:"",uid:"",
+        project:k.project.clone(),epoch:k.epoch,place:folder.clone(),notes:move notes,used:ag_now(),wall:ag_wall()})
+    bag_say(mut b,"${k.label} connected to $folder")
+    ag_ok("{\"token\":${std.json.encode(token)},\"scope\":\"project\",\"project\":${std.json.encode(folder)},\"notes\":$count,\"unavailable\":${k.names.len()-count}}")
+}
+/// Add approved notes and edit targets to a grant that is still valid. A name
+/// that now holds a different document is bound again, without its old access.
+priv fn bag_grow(mut b:Bui,token:str,add:Vec<str>,edits:Vec<str>)->str needs { Mac,std.sys.Fs } {
+    bag_sweep(mut b,true)
+    let .Some(k)=ag_grant(b.agent.a,token) else { return ag_err("The project changed before access was approved. Connect again.") }
+    let id=b.agent.a.grants[k].project.clone()
+    let names=add.clone()
+    for name in edits { if !names.contains(name) { names.push(name.clone()) } }
+    let fresh=bag_snapshot(mut b,id,names,edits)
+    let notes:Vec<PrgNote> = []
+    for n in b.agent.a.grants[k].notes { if !names.contains(n.buffer) { notes.push(n.clone()) } }
+    if notes.len()+fresh.len()>PRG_NOTES { return ag_err("A project grant covers up to $PRG_NOTES notes") }
+    for n in fresh { notes.push(n.clone()) }
+    b.agent.a.grants[k].notes=move notes
+    let label=b.agent.a.grants[k].label.clone()
+    let place=b.agent.a.grants[k].place.clone()
+    ag_note(mut b.agent.a,AgAct {at:ag_wall(),agent:label.clone(),buffer:place.clone(),uid:"",kind:"project.expand"})
+    bag_say(mut b,"$label can use more of $place")
+    bag_inspect(b,b.agent.a.grants[k])
+}
+/// Access to one note, or to the library. Every approval makes a new token, and
+/// remembering stores the choice only.
+priv fn bag_approve(mut b:Bui,k:BAgAsk)->str needs { Mac,std.sys.Fs } {
+    let g=AgGrant {token:ag_uuid(),label:k.label.clone(),scope:k.scope.clone(),buffer:k.buffer.clone(),uid:"",used:ag_now(),wall:ag_wall()}
+    if k.scope=="previous" {
+        let now=bag_previous(b,k.label)
+        if !bag_same_client(k.previous,now) { return ag_err("The earlier access is no longer available. Connect again.") }
+        if now is .Some(c) { g.scope=c.scope.clone(); g.buffer=c.buffer.clone(); g.uid=c.uid.clone() }
+    } else {
+        // The user can move to another note while this waits. The grant is for
+        // the note that was named, and only while it is the same document.
+        if k.buffer==b.name { bag_identify(mut b) }
+        g.uid=bag_uid(b,k.buffer)
+        if !ag_place_ok(k.buffer,g.uid) || (if k.uid.is_empty() { k.buffer!=b.name } else { g.uid!=k.uid }) {
+            return ag_err("The note changed before access was approved. Connect again.")
+        }
+    }
+    if g.scope!="propose" && g.scope!="edit" && g.scope!="library" { return ag_err("Connection declined") }
+    let saved=!k.remember || ag_remember(mut b.agent.a,b.base,g,g.wall.to_u64())
+    let reply=ag_ok("{\"token\":${std.json.encode(g.token)},\"scope\":${std.json.encode(g.scope)},\"buffer\":${std.json.encode(g.buffer)}}")
+    bag_say(mut b,if saved { "${g.label} connected" } else { "${g.label} connected, but could not be remembered for next time" })
+    b.agent.a.grants.push(move g)
+    move reply
+}
+priv fn bag_allow(mut b:Bui,id:u64,now:f64) needs { Mac,std.sys.Fs } {
+    let .Some(live)=b.agent.ask else { return }
+    if live.id!=id || b.panel!="agents" || live.shown==0.0 || now-live.shown<BAG_ARM { return }
+    let k=live.clone()
+    if now>k.until { bag_ask_tick(mut b,now); return }
+    if k.kind!="expand" {
+        // Never make a grant for a client that isn't there to receive it.
+        let here=for c in b.agent.a.server.clients { if c.fd==k.peer { break true } } else { false }
+        let probe=std.bytes.Bytes.zeroed(1)
+        if k.peer<0 || !here || bag_gone(k.peer,mut probe) { bag_left(mut b,k.peer); return }
+        let issue=bag_join_issue(b.agent.a,k.label)
+        if !issue.is_empty() { bag_answer(mut b,ag_err(issue)); bag_warn(mut b,issue); return }
+    }
+    let edits:Vec<str> = []
+    for e in k.edits { if e.on { edits.push(e.name.clone()) } }
+    let line=if k.kind=="expand" {
+        if !k.extra && edits.is_empty() { ag_err("The user did not add any access") }
+        else { bag_grow(mut b,k.token,if k.extra { k.fresh.clone() } else { [] },edits) }
+    } else if k.kind=="project" { bag_approve_project(mut b,k,edits) }
+    else if k.scope=="project" { bag_approve_project(mut b,k,[]) }
+    else { bag_approve(mut b,k) }
+    if !ag_good(line) {
+        let why=std.json.Value.parse(line) ?? std.json.Value.Null
+        bag_warn(mut b,ag_str(why,"error"))
+    }
+    bag_answer(mut b,line)
+}
+priv fn bag_deny(mut b:Bui,id:u64) needs { Mac } {
+    let .Some(k)=b.agent.ask else { return }
+    if k.id!=id { return }
+    let expand=k.kind=="expand"
+    bag_answer(mut b,ag_err(if expand { "The user did not add any access" } else { "Connection declined" }))
+}
+/// Change what a request would allow. Only choices it was shown with count.
+priv fn bag_choose(mut b:Bui,m:BMsg) {
+    let trouble=b.agent.a.trouble
+    let .Some(live)=b.agent.ask else { return }
+    if live.id!=m.i { return }
+    let k=live.clone()
+    if m.op=="agent-scope" && k.kind=="connect" {
+        if m.text=="propose" || m.text=="edit" || m.text=="library" || (m.text=="project" && !k.project.is_empty()) || (m.text=="previous" && k.previous.is_some()) { k.scope=m.text.clone() }
+    }
+    if m.op=="agent-remember" && k.kind=="connect" && !trouble { k.remember=!k.remember }
+    if m.op=="agent-extra" && k.kind=="expand" && !k.fresh.is_empty() { k.extra=!k.extra }
+    if m.op=="agent-edit" && k.kind!="connect" && m.j<k.edits.len() && k.edits[m.j].name==m.text { k.edits[m.j].on=!k.edits[m.j].on }
+    b.agent.ask=.Some(move k)
+    b.agent.rev+=1
+}

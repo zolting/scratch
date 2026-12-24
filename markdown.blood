@@ -1,0 +1,899 @@
+namespace scratch
+
+// Markdown task lists and clickable URLs for the native TextKit editor.
+// The public entry points are markdown_enter, markdown_toggle,
+// markdown_click and markdown_style. Edits go through the NSTextView's
+// text storage in UTF-16 coordinates and finish with didChangeText so the
+// normal change observer, session history and decoration pass stay in sync.
+
+const MD_STYLE_BYTES: u64 = 65536
+const MD_STYLE_CAP: u64 = 4096
+const MD_LOOKBACK: u64 = 2048
+const MD_FENCE_LOOKBACK: u64 = 8192
+const MD_MAX_LINES: u64 = 4096
+const MD_MOD_CMD: u64 = 0x100000
+
+priv fn md_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 12 || b == 11
+}
+
+priv fn md_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn md_blank_after(line: str, start: u64) -> bool {
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn md_char_bytes(b: u8) -> u64 {
+    if b < 0x80 { 1 }
+    else if b < 0xE0 { 2 }
+    else if b < 0xF0 { 3 }
+    else { 4 }
+}
+
+priv fn md_char_u16(b: u8) -> u64 {
+    if b < 0x80 { 1 }
+    else if b < 0xF0 { 1 }
+    else { 2 }
+}
+
+priv fn md_u16_len(src: str) -> u64 {
+    let i: u64 = 0
+    let out: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        let step = md_char_bytes(b)
+        if i + step > src.len() { break }
+        i += step
+        out += md_char_u16(b)
+    }
+    out
+}
+
+priv fn md_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@derive(Copy)
+priv struct MdTaskLine {
+    ok: bool = false
+    checked: bool = false
+    marker: u64 = 0
+}
+
+/// A Markdown task item line: optional indentation, dash and spaces, then
+/// [ ], [x] or [X] and a trailing space. `marker` points at the inner
+/// character between the brackets.
+priv fn md_task_line(line: str) -> MdTaskLine {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && md_ws(line.byte(i)) { i += 1 }
+    if i >= n || line.byte(i) != '-' { return MdTaskLine {} }
+    i += 1
+    while i < n && md_ws(line.byte(i)) { i += 1 }
+    if i + 3 >= n { return MdTaskLine {} }
+    if line.byte(i) != '[' { return MdTaskLine {} }
+    let ch = line.byte(i + 1)
+    if ch != ' ' && ch != 'x' && ch != 'X' { return MdTaskLine {} }
+    if line.byte(i + 2) != ']' { return MdTaskLine {} }
+    if line.byte(i + 3) != ' ' { return MdTaskLine {} }
+    MdTaskLine { ok: true, checked: ch == 'x' || ch == 'X', marker: i + 1 }
+}
+
+priv struct MdList {
+    ok: bool = false
+    prefix: str = ""
+    end: u64 = 0
+}
+
+/// Parse a bullet, ordered or task list marker at byte position `at`.
+/// Returns the continuation marker (with task boxes reset to unchecked).
+priv fn md_parse_list(line: str, at: u64) -> MdList {
+    let n = line.len()
+    if at >= n { return MdList {} }
+    let b = line.byte(at)
+    if b == '-' || b == '+' || b == '*' {
+        if at + 1 >= n || !md_ws(line.byte(at + 1)) { return MdList {} }
+        let k = at + 1
+        while k < n && md_ws(line.byte(k)) { k += 1 }
+        if k + 3 < n && line.byte(k) == '[' &&
+            (line.byte(k + 1) == ' ' || line.byte(k + 1) == 'x' || line.byte(k + 1) == 'X') &&
+            line.byte(k + 2) == ']' && md_ws(line.byte(k + 3)) {
+            let after = k + 3
+            while after < n && md_ws(line.byte(after)) { after += 1 }
+            let prefix: str = ""
+            prefix.push(line[at..k])
+            prefix.push("[ ]")
+            prefix.push(line[k + 3..after])
+            return MdList { ok: true, prefix, end: after }
+        }
+        let plain: str = ""
+        plain.push(line[at..k])
+        return MdList { ok: true, prefix: plain, end: k }
+    }
+    if b >= '0' && b <= '9' {
+        let k = at
+        let digits: u64 = 0
+        let number: u64 = 0
+        while k < n && line.byte(k) >= '0' && line.byte(k) <= '9' && digits < 9 {
+            number = number * 10 + (line.byte(k) - '0').to_u64()
+            k += 1
+            digits += 1
+        }
+        if digits == 0 || k >= n { return MdList {} }
+        let delim = line.byte(k)
+        if delim != '.' && delim != ')' { return MdList {} }
+        k += 1
+        let ws_start = k
+        while k < n && md_ws(line.byte(k)) { k += 1 }
+        let prefix: str = "${number + 1}"
+        if delim == '.' { prefix.push(".") } else { prefix.push(")") }
+        prefix.push(line[ws_start..k])
+        return MdList { ok: true, prefix, end: k }
+    }
+    MdList {}
+}
+
+priv struct MdEnterLine {
+    kind: u8 = 0 // 0 not list/quote markup, 1 continue, 2 exit empty item
+    markup_end: u64 = 0
+    prefix: str = ""
+}
+
+/// Parse the blockquote/list markup at the start of a Markdown line.
+priv fn md_parse_markup(line: str) -> MdEnterLine {
+    let n = line.len()
+    if n == 0 { return MdEnterLine {} }
+    let i: u64 = 0
+    while i < n && md_ws(line.byte(i)) { i += 1 }
+    if i >= n { return MdEnterLine {} }
+    let indent_end = i
+    let quoted = false
+    let quote_end = i
+    while i < n && line.byte(i) == '>' {
+        quoted = true
+        i += 1
+        if i < n && line.byte(i) == ' ' { i += 1 }
+        quote_end = i
+        let probe = i
+        while probe < n && md_ws(line.byte(probe)) { probe += 1 }
+        if probe < n && line.byte(probe) == '>' { i = probe } else { break }
+    }
+    if quoted {
+        let list_at = quote_end
+        while list_at < n && md_ws(line.byte(list_at)) { list_at += 1 }
+        let list = md_parse_list(line, list_at)
+        if list.ok {
+            let prefix: str = ""
+            prefix.push(line[0..list_at])
+            prefix.push(list.prefix)
+            return MdEnterLine {
+                kind: if md_blank_after(line, list.end) { 2 } else { 1 }
+                markup_end: list.end
+                prefix
+            }
+        }
+        let quote_prefix: str = ""
+        quote_prefix.push(line[0..quote_end])
+        return MdEnterLine {
+            kind: if md_blank_after(line, quote_end) { 2 } else { 1 }
+            markup_end: quote_end
+            prefix: quote_prefix
+        }
+    }
+    let list = md_parse_list(line, indent_end)
+    if list.ok {
+        let prefix: str = ""
+        prefix.push(line[0..indent_end])
+        prefix.push(list.prefix)
+        return MdEnterLine {
+            kind: if md_blank_after(line, list.end) { 2 } else { 1 }
+            markup_end: list.end
+            prefix
+        }
+    }
+    MdEnterLine {}
+}
+
+@derive(Copy)
+priv struct MdFence {
+    ch: u8 = 0
+    count: u64 = 0
+}
+
+/// Update fenced-code state for one line. True when the line itself is a
+/// fence opener or closer, so callers do not treat its contents as prose.
+priv fn md_fence_line(line: str, mut f: MdFence) -> bool {
+    let n = line.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    if i >= n { return false }
+    let b = line.byte(i)
+    if b != '`' && b != '~' { return false }
+    let count: u64 = 0
+    while i + count < n && line.byte(i + count) == b { count += 1 }
+    if count < 3 { return false }
+    let rest = i + count
+    if f.ch != 0 {
+        if b != f.ch || count < f.count { return false }
+        let j = rest
+        while j < n {
+            let x = line.byte(j)
+            if x != ' ' && x != '\t' { return false }
+            j += 1
+        }
+        f.ch = 0
+        f.count = 0
+        return true
+    }
+    if b == '`' {
+        let j = rest
+        while j < n {
+            if line.byte(j) == '`' { return false }
+            j += 1
+        }
+    }
+    f.ch = b
+    f.count = count
+    true
+}
+
+priv fn md_fence_state(src: str) -> MdFence {
+    let f = MdFence {}
+    let i: u64 = 0
+    while i < src.len() {
+        let start = i
+        while i < src.len() && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+        let line: view str = src[start..i]
+        let _ = md_fence_line(line, mut f)
+        if i < src.len() {
+            let b = src.byte(i)
+            i += 1
+            if b == '\r' && i < src.len() && src.byte(i) == '\n' { i += 1 }
+        }
+    }
+    f
+}
+
+priv fn md_fence_before(src: str, target_u16: u64) -> bool {
+    let f = MdFence {}
+    let i: u64 = 0
+    let u: u64 = 0
+    while i < src.len() {
+        if u >= target_u16 { break }
+        let start = i
+        while i < src.len() && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+        let line: view str = src[start..i]
+        let _ = md_fence_line(line, mut f)
+        u += md_u16_len(line)
+        if i < src.len() {
+            let b = src.byte(i)
+            i += 1
+            if b == '\r' && i < src.len() && src.byte(i) == '\n' { i += 1 }
+            u += 1
+        }
+    }
+    f.ch != 0
+}
+
+
+priv fn md_url_prefix(src: str, pos: u64, end: u64) -> u64 {
+    if pos + 7 > end { return 0 }
+    if md_lower(src.byte(pos)) != 'h' || md_lower(src.byte(pos + 1)) != 't' ||
+        md_lower(src.byte(pos + 2)) != 't' || md_lower(src.byte(pos + 3)) != 'p' {
+        return 0
+    }
+    if pos + 8 <= end && md_lower(src.byte(pos + 4)) == 's' &&
+        src.byte(pos + 5) == ':' && src.byte(pos + 6) == '/' && src.byte(pos + 7) == '/' {
+        return 8
+    }
+    if src.byte(pos + 4) == ':' && src.byte(pos + 5) == '/' && src.byte(pos + 6) == '/' {
+        return 7
+    }
+    0
+}
+
+priv fn md_url_stop(b: u8) -> bool {
+    b == ')' || b <= 32 || b == 127
+}
+
+/// True only for an http(s) URL with a non-empty host and no whitespace,
+/// control bytes, quotes or backslashes. This is the click-time gate.
+priv fn markdown_url_safe(url: str) -> bool {
+    let n = url.len()
+    let scheme = md_url_prefix(url, 0, n)
+    if scheme == 0 || scheme >= n { return false }
+    let first = url.byte(scheme)
+    if first == '/' || first == '\\' || first == '?' || first == '#' { return false }
+    let host_end = scheme
+    while host_end < n {
+        let b = url.byte(host_end)
+        if b == '/' || b == '?' || b == '#' { break }
+        host_end += 1
+    }
+    if host_end <= scheme { return false }
+    let host_ok = for j in scheme..host_end {
+        if url.byte(j) != '.' { break true }
+    } else { false }
+    if !host_ok { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Return the http(s) URL covering a UTF-16 character offset in `text`.
+priv fn markdown_link_at(text: str, index: u64) -> Option<str> {
+    let pos: u64 = 0
+    let line_u16: u64 = 0
+    while pos < text.len() {
+        let start = pos
+        while pos < text.len() && text.byte(pos) != '\n' && text.byte(pos) != '\r' { pos += 1 }
+        let line: view str = text[start..pos]
+        let i: u64 = 0
+        let rel: u64 = 0
+        while i < line.len() {
+            let b = line.byte(i)
+            if b == 'h' || b == 'H' {
+                let scheme = md_url_prefix(line, i, line.len())
+                if scheme > 0 {
+                    let ustart = line_u16 + rel
+                    let k = i + scheme
+                    let u = rel + scheme
+                    while k < line.len() && !md_url_stop(line.byte(k)) {
+                        let c = line.byte(k)
+                        let step = md_char_bytes(c)
+                        if k + step > line.len() { break }
+                        k += step
+                        u += md_char_u16(c)
+                    }
+                    if k > i + scheme {
+                        let uend = line_u16 + u
+                        if index >= ustart && index < uend {
+                            return .Some(text[start + i..start + k].clone())
+                        }
+                    }
+                    i = k
+                    rel = u
+                    continue
+                }
+            }
+            let step = md_char_bytes(b)
+            if i + step > line.len() { break }
+            i += step
+            rel += md_char_u16(b)
+        }
+        line_u16 += md_u16_len(line)
+        if pos < text.len() {
+            let b = text.byte(pos)
+            pos += 1
+            line_u16 += 1
+            if b == '\r' && pos < text.len() && text.byte(pos) == '\n' {
+                pos += 1
+                line_u16 += 1
+            }
+        }
+    }
+    .None
+}
+
+priv fn md_substr(nsText: u64, start: u64, length: u64) -> str needs { Mac } {
+    if length == 0 { return "" }
+    read_string(Mac.pair(nsText, Mac.sel(c"substringWithRange:"), start, length))
+}
+
+priv fn md_char(nsText: u64, index: u64) -> u64 needs { Mac } {
+    Mac.one(nsText, Mac.sel(c"characterAtIndex:"), index) & 65535
+}
+
+priv fn md_line_ref(nsText: u64, start: u64, raw_len: u64) -> MdLineRef needs { Mac } {
+    let content_len = raw_len
+    while content_len > 0 {
+        let ch = md_char(nsText, start + content_len - 1)
+        if ch == 10 || ch == 13 { content_len -= 1 } else { break }
+    }
+    let read_len = std.num.min(content_len, 512)
+    let safe_len = if read_len > 1 && md_char(nsText, start + read_len - 1) >= 0xD800 &&
+        md_char(nsText, start + read_len - 1) <= 0xDBFF { read_len - 1 } else { read_len }
+    let head = md_substr(nsText, start, safe_len)
+    let blank = content_len == 0 || (safe_len == content_len && head.trim().is_empty())
+    MdLineRef { start, content_len, total_len: raw_len, head, blank }
+}
+
+priv struct MdLineRef {
+    start: u64
+    content_len: u64
+    total_len: u64
+    head: str = ""
+    blank: bool = false
+}
+
+priv struct MdEdit {
+    start: u64
+    length: u64
+    text: str
+}
+
+priv fn md_single_edit(e: u64, start: u64, length: u64, text: str, cursor: u64, cursor_len: u64) needs { Mac } {
+    let value = ns(text)
+    let storage = get(e, c"textStorage")
+    call(storage, c"beginEditing")
+    Mac.replace_chars(storage, Mac.sel(c"replaceCharactersInRange:withString:"), start, length, value)
+    call(storage, c"endEditing")
+    Mac.two(e, Mac.sel(c"setSelectedRange:"), cursor, cursor_len)
+    call(e, c"didChangeText")
+    Mac.two(e, Mac.sel(c"scrollRangeToVisible:"), cursor, 0)
+}
+
+priv fn md_apply_edits(e: u64, edits: [MdEdit], ranges: [MdRange], scroll: bool) needs { Mac } {
+    if edits.len() == 0 { return }
+    let storage = get(e, c"textStorage")
+    call(storage, c"beginEditing")
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        let ed = edits[i]
+        Mac.replace_chars(storage, Mac.sel(c"replaceCharactersInRange:withString:"), ed.start, ed.length, ns(ed.text))
+    }
+    call(storage, c"endEditing")
+    if ranges.len() == 1 {
+        Mac.two(e, Mac.sel(c"setSelectedRange:"), ranges[0].start, ranges[0].length)
+    } else if ranges.len() > 1 {
+        let list = make(c"NSMutableArray")
+        for r in ranges {
+            let value = Mac.pair(Mac.cls(c"NSValue"), Mac.sel(c"valueWithRange:"), r.start, r.length)
+            set(list, c"addObject:", value)
+        }
+        set(e, c"setSelectedRanges:", list)
+    }
+    call(e, c"didChangeText")
+    if scroll && ranges.len() > 0 {
+        Mac.two(e, Mac.sel(c"scrollRangeToVisible:"), ranges[0].start, ranges[0].length)
+    }
+}
+
+/// Continue or exit a Markdown bullet, ordered, task or blockquote line.
+pub fn markdown_enter(e: u64) -> bool needs { Mac } {
+    if e == 0 || !flag(e, c"isEditable") { return false }
+    if flag(e, c"hasMarkedText") { return false }
+    let ranges = get(e, c"selectedRanges")
+    if get(ranges, c"count") != 1 { return false }
+    let sel = selected(e)
+    if sel.length != 0 { return false }
+    let nsText = get(e, c"string")
+    let length = get(nsText, c"length")
+    if length == 0 { return false }
+    let cursor = std.num.min(sel.start, length)
+    let line = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), cursor, 0)
+    let info = md_line_ref(nsText, line.start, line.length)
+    let content = md_substr(nsText, line.start, info.content_len)
+    let rel = cursor - line.start
+    let parsed = md_parse_markup(content)
+    if parsed.kind == 0 { return false }
+    if rel < parsed.markup_end { return false }
+    if md_fence_before(read_string(nsText), line.start) { return false }
+    if parsed.kind == 2 {
+        // Empty item: remove the markup and leave a blank line.
+        md_single_edit(e, line.start, info.content_len, "", line.start, 0)
+        return true
+    }
+    let from = cursor
+    while from > line.start + parsed.markup_end {
+        let ch = md_char(nsText, from - 1)
+        if ch == 32 || ch == 9 { from -= 1 } else { break }
+    }
+    let insert: str = "\n"
+    insert.push(parsed.prefix)
+    let new_cursor = from + insert.len()
+    md_single_edit(e, from, cursor - from, insert, new_cursor, 0)
+    true
+}
+
+priv fn md_map_pos(pos: u64, edits: [MdEdit]) -> u64 {
+    let p = pos
+    for ed in edits {
+        if p >= ed.start { p += ed.text.len() }
+    }
+    p
+}
+
+priv fn md_original_ranges(e: u64) -> Vec<MdRange> needs { Mac } {
+    let ranges: Vec<MdRange> = []
+    let list = get(e, c"selectedRanges")
+    let n = std.num.min(get(list, c"count"), 256)
+    for i in 0..n {
+        let v = Mac.one(list, Mac.sel(c"objectAtIndex:"), i)
+        let r = Mac.range(v, Mac.sel(c"rangeValue"))
+        ranges.push(MdRange { start: r.start, length: r.length })
+    }
+    ranges
+}
+
+/// Toggle task checkboxes on the selected lines. If no task item is
+/// selected, turn the selected line(s) into unchecked task items.
+pub fn markdown_toggle(e: u64) -> bool needs { Mac } {
+    if e == 0 || !flag(e, c"isEditable") { return false }
+    let nsText = get(e, c"string")
+    let length = get(nsText, c"length")
+    let ranges = md_original_ranges(e)
+    if ranges.is_empty() { return false }
+    let lines: Vec<MdLineRef> = []
+    let starts: Set<u64> = Set.new()
+    let any_range = false
+    for r in ranges {
+        if r.length > 0 { any_range = true }
+        let end_pos = if r.length > 0 { r.start + r.length - 1 } else { r.start }
+        let first = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), std.num.min(r.start, length), 0)
+        let last = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), std.num.min(end_pos, length), 0)
+        let pos = first.start
+        let guard: u64 = 0
+        while pos <= last.start && guard < MD_MAX_LINES {
+            if starts.insert(pos) {
+                if lines.len() == MD_MAX_LINES { return false }
+                let lr = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), pos, 0)
+                let ref = md_line_ref(nsText, lr.start, lr.length)
+                lines.push(ref)
+            }
+            guard += 1
+            let lr = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), pos, 0)
+            if lr.length == 0 { break }
+            let next = pos + lr.length
+            if next <= pos { break }
+            pos = next
+        }
+    }
+    if lines.is_empty() { return false }
+    let tasks: Vec<MdTaskRef> = []
+    for i in 0..lines.len() {
+        let t = md_task_line(lines[i].head)
+        if t.ok {
+            tasks.push(MdTaskRef { line: i, marker: lines[i].start + t.marker, checked: t.checked })
+        }
+    }
+    if !tasks.is_empty() {
+        let edits: Vec<MdEdit> = []
+        if any_range {
+            let checked: u64 = tasks.filter { t => t.checked }.len()
+            let target = checked <= tasks.len() - checked
+            for t in tasks {
+                if t.checked != target {
+                    edits.push(MdEdit { start: t.marker, length: 1, text: if target { "x" } else { " " } })
+                }
+            }
+            if edits.is_empty() { return false }
+        } else {
+            for t in tasks {
+                edits.push(MdEdit { start: t.marker, length: 1, text: if t.checked { " " } else { "x" } })
+            }
+        }
+        edits.sort_by { (a: MdEdit, b: MdEdit) -> Ordering => a.start.cmp(b.start) }
+        md_apply_edits(e, edits, ranges, false)
+        return true
+    }
+    // No existing checkboxes: create task markers for the selected lines.
+    let edits: Vec<MdEdit> = []
+    let nonblank: u64 = lines.filter { l => !l.blank }.len()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.blank && nonblank > 0 { continue }
+        if line.blank && lines.len() > 1 && nonblank == 0 && i > 0 { continue }
+        let head = line.head
+        let n = head.len()
+        let indent: u64 = 0
+        while indent < n && md_space(head.byte(indent)) { indent += 1 }
+        let at = indent
+        if at < n && (head.byte(at) == '-' || head.byte(at) == '+' || head.byte(at) == '*') &&
+            at + 1 < n && md_ws(head.byte(at + 1)) {
+            let k = at + 1
+            while k < n && md_ws(head.byte(k)) { k += 1 }
+            // All bytes before the item content are ASCII, so byte and UTF-16 offsets agree.
+            edits.push(MdEdit { start: line.start + k, length: 0, text: "[ ] " })
+        } else {
+            edits.push(MdEdit { start: line.start + indent, length: 0, text: "- [ ] " })
+        }
+    }
+    if edits.is_empty() { return false }
+    edits.sort_by { (a: MdEdit, b: MdEdit) -> Ordering => a.start.cmp(b.start) }
+    let moved: Vec<MdRange> = []
+    for r in ranges {
+        let start = md_map_pos(r.start, edits)
+        let end = md_map_pos(r.start + r.length, edits)
+        moved.push(MdRange { start, length: end - start })
+    }
+    md_apply_edits(e, edits, moved, true)
+    true
+}
+
+@derive(Copy)
+priv struct MdTaskRef {
+    line: u64
+    marker: u64
+    checked: bool
+}
+
+@derive(Copy)
+priv struct MdRange {
+    start: u64
+    length: u64
+}
+
+priv fn md_replace_char(e: u64, start: u64, text: str) needs { Mac } {
+    let storage = get(e, c"textStorage")
+    Mac.replace_chars(storage, Mac.sel(c"replaceCharactersInRange:withString:"), start, 1, ns(text))
+    call(e, c"didChangeText")
+}
+
+priv fn md_event_index(e: u64, event: u64) -> Option<u64> needs { Mac } {
+    if e == 0 || event == 0 { return .None }
+    if get(event, c"type") != 1 { return .None }
+    let nsText = get(e, c"string")
+    let length = get(nsText, c"length")
+    if length == 0 { return .None }
+    let point = Mac.measure(event, Mac.sel(c"locationInWindow"))
+    let b = bounds(e)
+    let r = Mac.local(e, Mac.sel(c"convertRect:toView:"), b.x, b.y, b.w, b.h, 0)
+    let x = b.x + (point.w - r.x)
+    let y = if flag(e, c"isFlipped") {
+        b.y + (r.y + r.h - point.h)
+    } else {
+        b.y + (point.h - r.y)
+    }
+    let index = Mac.font(e, Mac.sel(c"characterIndexForInsertionAtPoint:"), x, y)
+    .Some(std.num.min(index, length))
+}
+
+priv fn md_open_url(url: str) needs { Mac } {
+    // Tests drive hidden windows through sharedApplication without a running
+    // application. Never launch an external URL unless Scratch is active.
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    // Scratch drives nextEventMatchingMask: directly, without NSApp.run.
+    if !flag(app, c"isActive") || get(app, c"keyWindow") == 0 { return }
+    let obj = Mac.one(Mac.cls(c"NSURL"), Mac.sel(c"URLWithString:"), ns(url))
+    if obj == 0 { return }
+    let workspace = get(Mac.cls(c"NSWorkspace"), c"sharedWorkspace")
+    let _ = Mac.one(workspace, Mac.sel(c"openURL:"), obj)
+}
+
+/// Click a task checkbox in a Markdown block, or command-click an http(s)
+/// URL. Other schemes and non-left clicks return false. URL opening is
+/// suppressed while the application is not active.
+pub fn markdown_click(e: u64, event: u64, is_markdown: bool) -> bool needs { Mac } {
+    if e == 0 || event == 0 { return false }
+    if get(event, c"type") != 1 { return false }
+    let .Some(index) = md_event_index(e, event) else { return false }
+    let nsText = get(e, c"string")
+    let length = get(nsText, c"length")
+    if length == 0 { return false }
+    if is_markdown {
+        let line = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), index, 0)
+        if line.length > 0 {
+            let info = md_line_ref(nsText, line.start, line.length)
+            let content = md_substr(nsText, line.start, info.content_len)
+            let task = md_task_line(content)
+            if task.ok {
+                let bracket = task.marker - 1
+                let rel = index - line.start
+                if rel >= bracket && rel <= bracket + 4 {
+                    md_replace_char(e, line.start + task.marker, if task.checked { " " } else { "x" })
+                    return true
+                }
+            }
+        }
+    }
+    let mods = get(event, c"modifierFlags")
+    if (mods & MD_MOD_CMD) == 0 { return false }
+    let line = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), index, 0)
+    let text = md_substr(nsText, line.start, line.length)
+    let found = markdown_link_at(text, index - line.start)
+    if found.is_none() && index > line.start { found = markdown_link_at(text, index - line.start - 1) }
+    let .Some(url) = found else { return false }
+    if !markdown_url_safe(url) { return false }
+    if flag(get(e, c"window"), c"isKeyWindow") { md_open_url(url) }
+    true
+}
+
+@derive(Copy)
+priv struct MdStyleState {
+    applied: u64 = 0
+}
+
+priv fn md_style_scan(src: str, base: u64, is_markdown: bool, mut fence: MdFence,
+                      lm: u64, bg_key: u64, ul_key: u64, bg_checked: u64, bg_open: u64,
+                      underline: u64, mut st: MdStyleState) needs { Mac } {
+    let pos: u64 = 0
+    let u: u64 = 0
+    let add = Mac.sel(c"addTemporaryAttribute:value:forCharacterRange:")
+    while pos < src.len() {
+        if st.applied >= MD_STYLE_CAP { return }
+        let start = pos
+        while pos < src.len() && src.byte(pos) != '\n' && src.byte(pos) != '\r' { pos += 1 }
+        let line: view str = src[start..pos]
+        let line_u16 = base + u
+        let line_len_u16 = md_u16_len(line)
+        let raw = line
+        let nl_u16: u64 = if pos < src.len() {
+            let b = src.byte(pos)
+            pos += 1
+            if b == '\r' && pos < src.len() && src.byte(pos) == '\n' {
+                pos += 1
+                2
+            } else { 1 }
+        } else { 0 }
+        let is_fence = md_fence_line(raw, mut fence)
+        if is_markdown && fence.ch == 0 && !is_fence && st.applied < MD_STYLE_CAP {
+            let task = md_task_line(raw)
+            if task.ok {
+                let begin = line_u16 + task.marker - 1
+                Mac.attribute(lm, add, bg_key, if task.checked { bg_checked } else { bg_open }, begin, 3)
+                st.applied += 1
+            }
+        }
+        if st.applied < MD_STYLE_CAP {
+            let i: u64 = 0
+            let rel: u64 = 0
+            while i < raw.len() && st.applied < MD_STYLE_CAP {
+                let b = raw.byte(i)
+                if b == 'h' || b == 'H' {
+                    let scheme = md_url_prefix(raw, i, raw.len())
+                    if scheme > 0 {
+                        let ustart = rel
+                        let k = i + scheme
+                        let end_u16 = rel + scheme
+                        while k < raw.len() && !md_url_stop(raw.byte(k)) {
+                            let c = raw.byte(k)
+                            let step = md_char_bytes(c)
+                            if k + step > raw.len() { break }
+                            k += step
+                            end_u16 += md_char_u16(c)
+                        }
+                        if k > i + scheme {
+                            Mac.attribute(lm, add, ul_key, underline, line_u16 + ustart, end_u16 - ustart)
+                            st.applied += 1
+                        }
+                        i = k
+                        rel = end_u16
+                        continue
+                    }
+                }
+                let step = md_char_bytes(b)
+                if i + step > raw.len() { break }
+                i += step
+                rel += md_char_u16(b)
+            }
+        }
+        u += line_len_u16 + nl_u16
+    }
+}
+
+/// Apply temporary layout attributes: checkbox marker backgrounds in
+/// Markdown and underlines for http(s) URLs. Only markdown-owned temporary
+/// attributes are cleared; syntax foreground colors are never touched.
+pub fn markdown_style(e: u64, text: str, is_markdown: bool) needs { Mac } {
+    if e == 0 { return }
+    let lm = get(e, c"layoutManager")
+    if lm == 0 { return }
+    let nsText = get(e, c"string")
+    let length = get(nsText, c"length")
+    let bg_key = ns("NSBackgroundColor")
+    let ul_key = ns("NSUnderline")
+    Mac.color(lm, Mac.sel(c"removeTemporaryAttribute:forCharacterRange:"), bg_key, 0, length)
+    Mac.color(lm, Mac.sel(c"removeTemporaryAttribute:forCharacterRange:"), ul_key, 0, length)
+    if text.is_empty() || length == 0 { return }
+    let night = dark()
+    let bg_checked = themed(T_CHECKED, if night { 0x214C3A } else { 0xD7F2E3 })
+    let bg_open = themed(T_ACTIVE, if night { 0x4A3030 } else { 0xF6E1DD })
+    let underline = Mac.one(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithInteger:"), 1)
+    let st = MdStyleState {}
+    if text.len() <= MD_STYLE_BYTES {
+        let fence = MdFence {}
+        md_style_scan(text, 0, is_markdown, mut fence, lm, bg_key, ul_key,
+            bg_checked, bg_open, underline, mut st)
+        return
+    }
+    let view = Mac.rect(e, Mac.sel(c"visibleRect"))
+    if view.h <= 0.0 || view.w <= 0.0 { return }
+    let container = get(e, c"textContainer")
+    let top = std.num.max(0.0, view.y - 8.0)
+    let glyphs = Mac.glyphs(lm, Mac.sel(c"glyphRangeForBoundingRect:inTextContainer:"),
+        0.0, top, view.w, view.h + 64.0, container)
+    let chars = Mac.characters(lm, Mac.sel(c"characterRangeForGlyphRange:actualGlyphRange:"),
+        glyphs.start, glyphs.length, 0)
+    if chars.length == 0 { return }
+    let from = if chars.start > MD_LOOKBACK { chars.start - MD_LOOKBACK } else { 0 }
+    let to = std.num.min(length, chars.start + chars.length + MD_LOOKBACK)
+    let line = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), from, 0)
+    from = line.start
+    if to <= from { return }
+    let last = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), to - 1, 0)
+    to = std.num.min(length, last.start + last.length)
+    if to <= from { return }
+    let look = if from > MD_FENCE_LOOKBACK { from - MD_FENCE_LOOKBACK } else { 0 }
+    let look_line = Mac.line_range(nsText, Mac.sel(c"lineRangeForRange:"), look, 0)
+    look = look_line.start
+    let before = md_substr(nsText, look, from - look)
+    let fence = md_fence_state(before)
+    let slice = md_substr(nsText, from, to - from)
+    md_style_scan(slice, from, is_markdown, mut fence, lm, bg_key, ul_key,
+        bg_checked, bg_open, underline, mut st)
+}
+
+priv fn visible_text_range(editor: u64) -> Range needs { Mac } {
+    let view = Mac.rect(editor, Mac.sel(c"visibleRect"))
+    if view.h <= 0.0 || view.w <= 0.0 { return Range { start: 0, length: 0 } }
+    let lm = get(editor, c"layoutManager")
+    let glyphs = Mac.glyphs(lm, Mac.sel(c"glyphRangeForBoundingRect:inTextContainer:"),
+        0.0, std.num.max(0.0, view.y - 8.0), view.w, view.h + 64.0, get(editor, c"textContainer"))
+    Mac.characters(lm, Mac.sel(c"characterRangeForGlyphRange:actualGlyphRange:"), glyphs.start, glyphs.length, 0)
+}
+
+priv fn refresh_markup(mut p: Pane, block: Block) needs { Mac } {
+    p.markup_from = 0
+    p.markup_to = 0
+    viewport_markup(mut p, block, true)
+}
+
+priv fn viewport_markup(mut p: Pane, block: Block, force: bool) needs { Mac } {
+    let large = block.text.len() > MD_STYLE_BYTES
+    if !force && (!large || p.folded) { return }
+    let markdown = block.lang == "Markdown" || block.lang == "Folio"
+    let css = p.previews && block.text.len() <= 262144 && (block.lang == "CSS" ||
+        block.lang == "HTML" || block.lang == "JavaScript" || block.lang == "TypeScript" ||
+        block.lang == "Vue" || block.lang == "TSX")
+    if !force && !p.links && !css { return }
+    if large && !p.folded && (markdown || css || p.links || block.text.contains("://")) {
+        let visible = visible_text_range(p.editor)
+        if visible.length == 0 && !force { return }
+        let end = visible.start + visible.length
+        if !force && visible.start >= p.markup_from && end <= p.markup_to { return }
+        if visible.length > 0 {
+            p.markup_from = if visible.start > MD_LOOKBACK { visible.start - MD_LOOKBACK } else { 0 }
+            p.markup_to = std.num.min(get(get(p.editor, c"string"), c"length"), end + MD_LOOKBACK)
+        }
+    }
+    let active = markdown || block.text.contains("://")
+    // Both styles use NSUnderline. Remove stale colors before restoring links.
+    if p.swatches { paint_swatches(mut p, false, 0, 0) }
+    if active || p.links { markdown_style(p.editor, block.text, markdown) }
+    p.links = active
+    if css && (block.text.contains("#") || block.text.contains("(")) {
+        let stop = if large { p.markup_to } else { get(get(p.editor, c"string"), c"length") }
+        paint_swatches(mut p, true, p.markup_from, stop)
+    }
+}
+
+priv fn markup_click(mut d: Desk, mut s: Session, ev: u64) -> bool needs { Mac } {
+    let point = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+    let command = (get(ev, c"modifierFlags") & MD_MOD_CMD) != 0
+    for i in d.live {
+        if d.panes[i].reader!=0 { continue }
+        let md = s.doc.blocks[i].lang == "Markdown" || s.doc.blocks[i].lang == "Folio"
+        if (!md && !command) || d.panes[i].folded { continue }
+        let e = d.panes[i].editor
+        if !flag(e, c"isEditable") || flag(e, c"hasMarkedText") { continue }
+        let area = Mac.rect(e, Mac.sel(c"visibleRect"))
+        let box = Mac.local(e, Mac.sel(c"convertRect:toView:"), area.x, area.y, area.w, area.h, 0)
+        if point.w < box.x || point.w >= box.x + box.w || point.h < box.y || point.h >= box.y + box.h { continue }
+        if !markdown_click(e, ev, md) { return false }
+        if get(d.changes, c"representedObject") != 0 {
+            let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), e)
+            changed(mut d, mut s)
+            sync_edit(mut d, mut s)
+            position(d)
+        }
+        return true
+    }
+    false
+}

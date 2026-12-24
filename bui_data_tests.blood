@@ -1,0 +1,420 @@
+namespace scratch
+
+priv fn bdt_draw(b: Bui, mut v: ui.View<BMsg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v => if b.panel == "data" { bui_data(b, mut v) } }
+}
+
+priv fn bdt_on(mut b: Bui, move m: BMsg, move cmds: ui.Cmds<BMsg>) -> ui.Cmds<BMsg> {
+    b.pending.push(move m)
+    cmds
+}
+
+priv fn bdt_step(b: Bui, mut w: ui.Scene<BMsg>) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, bdt_draw)
+}
+
+/// Stand in for the parent: panel actions, then its own queue, until quiet.
+priv fn bdt_drain(mut b: Bui, mut w: ui.Scene<BMsg>) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    while !b.pending.is_empty() {
+        for m in move std.mem.replace(mut b.pending, []) {
+            if m.op.starts_with("data-") { bui_data_on(mut b, move m) }
+            else if m.op == "panel" { b.panel = m.text.clone(); if b.panel == "data" { bui_data_begin(mut b) } }
+            else { bui_edit_action(mut b, move m) }
+        }
+    }
+    w.invalidate()
+    bdt_step(b, mut w)
+    if !b.focus.is_none() {
+        let id = b.focus
+        w.input_with(mut b, .Focus { id }, bdt_draw, bdt_on)
+        b.focus = ui.Id.none()
+        bdt_step(b, mut w)
+    }
+}
+
+priv fn bdt_note(blocks: [(str, str)]) -> Bui needs { Mac } {
+    let b = Bui { base: "pad", width: 900.0, height: 600.0 }
+    b.s.doc.blocks = []
+    for i in 0..blocks.len { let (lang, text) = blocks[i]; b.s.doc.blocks.push(Block { lang: lang.clone(), text: text.clone() }) }
+    ag_ensure(mut b.s.doc)
+    // Tests never touch the pasteboard people use.
+    b.data.board = get(Mac.cls(c"NSPasteboard"), c"pasteboardWithUniqueName")
+    b
+}
+
+priv fn bdt_open(mut b: Bui) -> ui.Scene<BMsg> needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let w = ui.Scene.open<BMsg>(1024, b.width, b.height)
+    w.prefer(.Instant)
+    b.pending.push(BMsg { op: "panel", text: "data" })
+    bdt_drain(mut b, mut w)
+    w
+}
+
+priv fn bdt_key(mut b: Bui, mut w: ui.Scene<BMsg>, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    w.input_with(mut b, .Key { key, mods }, bdt_draw, bdt_on)
+    bdt_drain(mut b, mut w)
+}
+
+priv fn bdt_type(mut b: Bui, mut w: ui.Scene<BMsg>, text: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    for c in text.chars() { bdt_key(mut b, mut w, .Char { ch: c }) }
+}
+
+priv fn bdt_rect(w: ui.Scene<BMsg>, id: ui.Id) -> ui.Rect {
+    let .Some(i) = w.slab.shown.find(id) else { return ui.Rect.zero() }
+    w.slab.shown.presented[i]
+}
+
+priv fn bdt_press(mut b: Bui, mut w: ui.Scene<BMsg>, x: f32, y: f32) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    w.input_with(mut b, .Move { x, y }, bdt_draw, bdt_on)
+    w.input_with(mut b, .Down { x, y }, bdt_draw, bdt_on)
+    bdt_drain(mut b, mut w)
+    w.input_with(mut b, .Up { x, y }, bdt_draw, bdt_on)
+    bdt_drain(mut b, mut w)
+}
+
+priv fn bdt_click(mut b: Bui, mut w: ui.Scene<BMsg>, id: ui.Id) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let r = bdt_rect(w, id)
+    assert r.w > 0.0 && r.h > 0.0
+    bdt_press(mut b, mut w, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn bdt_pasted(b: Bui) -> str needs { Mac } {
+    read_string(Mac.one(b.data.board, Mac.sel(c"stringForType:"), ns("public.utf8-plain-text")))
+}
+
+const BDT_PEOPLE: str = "name,age,city\nAda,36,London\nGrace,85,New York\nLin,9,Taipei\n"
+
+test "data patch changes one cell and keeps every other byte" {
+    let src = "\u{FEFF}id,\"name\" ,note\r\n\r\n1,\"a \"\"b\"\"\",\"x,y\"\r\n2,c\r\n\r\n3,d,\r\n"
+    let table = ic_parse(src).table
+    assert table.rows.len() == 4 && table.rows[1][1] == "a \"b\""
+    let one = bui_data_patch(src, table, 1, 1, "plain")
+    assert one.error.is_empty() && one.text == "\u{FEFF}id,\"name\" ,note\r\n\r\n1,plain,\"x,y\"\r\n2,c\r\n\r\n3,d,\r\n"
+    // A short record grows only as far as it must.
+    let two = bui_data_patch(src, table, 2, 2, "x\ny")
+    assert two.text == "\u{FEFF}id,\"name\" ,note\r\n\r\n1,\"a \"\"b\"\"\",\"x,y\"\r\n2,c,\"x\ny\"\r\n\r\n3,d,\r\n"
+    let three = bui_data_patch(src, table, 3, 2, "e")
+    assert three.text.ends_with("3,d,e\r\n") && three.table.rows[3][2] == "e"
+}
+
+test "data patch protects one-column tables and refuses what it cannot keep" {
+    let src = "word\none\ntwo"
+    let table = ic_parse(src).table
+    // An empty field alone on its line would vanish, and a semicolon would split.
+    let blank = bui_data_patch(src, table, 1, 0, "")
+    assert blank.text == "word\n\"\"\ntwo" && blank.table.rows.len() == 3
+    let split = bui_data_patch(src, table, 0, 0, "a;b")
+    assert split.text == "\"a;b\"\none\ntwo" && split.table.rows[0].len() == 1
+    let last = bui_data_patch(src, table, 2, 0, "say \"hi\"")
+    assert last.text == "word\none\n\"say \"\"hi\"\"\""
+    assert !bui_data_patch(src, table, 1, IC_MAX_COLS, "x").error.is_empty()
+    assert !bui_data_patch(src, table, 9, 0, "x").error.is_empty()
+}
+
+test "data patch agrees with the parser for every cell" {
+    let samples = [BDT_PEOPLE, "a;b\n1;\"2\n3\"\n;\n", "x\ty\r1\t2\r", "\n\na,b\n\n\"q\"  ,\nlast,", "a,b,c\n1\n,,\n"]
+    for k in 0..5 {
+        let p = ic_parse(samples[k])
+        assert p.ok
+        for r in 0..p.table.rows.len() { for c in 0..ic_col_count(p.table) {
+            for value in ["new", "", "a,b", "c;d", "two\nlines", " spaced ", "\"", "007"] {
+                let next = bui_data_patch(samples[k], p.table, r, c, value)
+                assert next.error.is_empty()
+                assert next.table.rows.len() == p.table.rows.len()
+                for i in 0..p.table.rows.len() { for j in 0..p.table.rows[i].len() {
+                    assert next.table.rows[i][j] == (if i == r && j == c { value } else { p.table.rows[i][j] })
+                } }
+            }
+        } }
+    }
+}
+
+test "data escapes carry any text through a one-line field" {
+    for text in ["a\nb", "tab\there", "back\\slash\n", "\r\n", "\u{2028}é\n", "\\n stays"] {
+        let coded = bui_data_encode(text)
+        assert !bui_data_coded(coded) && bui_data_decode(coded) == text
+    }
+    assert !bui_data_coded("C:\\new") && bui_data_decode("50\\%") == "50\\%"
+}
+
+test "data query text, names and messages" {
+    assert bui_data_sql("SELECT *  -- all\nFROM data\n  WHERE a = 'x  -- y'") == "SELECT * FROM data WHERE a = 'x  -- y'"
+    assert bui_data_names("SELECT :a, ':no' FROM data WHERE b = :b_2 AND c = :a") == ["a", "b_2"]
+    assert bui_data_sentence("SQL error at byte 4: expected a name") == "Expected a name · character 5"
+    assert bui_data_sentence("source block is empty") == "Source block is empty"
+}
+
+test "data grid: click, type and Return write one undoable change" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("Text", "intro"), ("CSV", BDT_PEOPLE)])
+        let w = bdt_open(mut b)
+        assert b.data.mode == "table" && b.data.at == 1 && b.data.header && b.data.view == [1, 2, 3]
+        assert w.eph.focus == bui_data_id_rows()
+        bdt_key(mut b, mut w, .Down)
+        bdt_key(mut b, mut w, .Right)
+        assert b.data.row == 1 && b.data.col == 1
+        bdt_key(mut b, mut w, .Enter)
+        assert b.data.edit.on && b.data.edit.text == "85" && w.eph.focus == bui_data_id_edit(1)
+        bdt_type(mut b, mut w, "0")
+        assert b.data.edit.text == "850" && b.s.doc.blocks[1].text == BDT_PEOPLE
+        bdt_key(mut b, mut w, .Enter)
+        let edited = "name,age,city\nAda,36,London\nGrace,850,New York\nLin,9,Taipei\n"
+        assert b.s.doc.blocks[1].text == edited && b.s.dirty && b.s.history.undo.len() == 1
+        assert b.data.row == 2 && !b.data.edit.on && w.eph.focus == bui_data_id_rows()
+        // Undo and redo go through the note's history and come back to the grid.
+        bdt_key(mut b, mut w, .Char { ch: 122 }, ui.Mods { cmd: true })
+        assert b.s.doc.blocks[1].text == BDT_PEOPLE && ic_cell(b.data.table, 2, 1) == "85"
+        // Nothing here is left to undo, so the note's older history is safe.
+        assert !bui_data_can(b, false) && bui_data_can(b, true)
+        bdt_key(mut b, mut w, .Char { ch: 122 }, ui.Mods { cmd: true, shift: true })
+        assert b.s.doc.blocks[1].text == edited && ic_cell(b.data.table, 2, 1) == "850"
+    }
+}
+
+test "data grid: Tab edits onward, Escape cancels and a double click opens" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("CSV", BDT_PEOPLE)])
+        let w = bdt_open(mut b)
+        let cell = bdt_rect(w, bui_data_id_rows().index(0).child("c2"))
+        let (x, y) = (cell.x + 20.0, cell.y + 8.0)
+        bdt_press(mut b, mut w, x, y)
+        assert b.data.row == 0 && b.data.col == 2 && !b.data.edit.on
+        bdt_press(mut b, mut w, x, y)
+        assert b.data.edit.on && b.data.edit.text == "London"
+        bdt_type(mut b, mut w, "x")
+        bdt_key(mut b, mut w, .Tab)
+        // The end of a row carries on to the next one.
+        assert b.data.edit.on && b.data.row == 1 && b.data.col == 0 && b.s.doc.blocks[0].text.contains("Ada,36,Londonx\n")
+        bdt_key(mut b, mut w, .Tab, ui.Mods { shift: true })
+        assert b.data.edit.on && b.data.row == 0 && b.data.edit.text == "Londonx"
+        bdt_type(mut b, mut w, "yz")
+        bdt_key(mut b, mut w, .Escape)
+        assert !b.data.edit.on && b.panel == "data" && !b.s.doc.blocks[0].text.contains("xyz")
+        // Typing over a selected cell replaces it, keystroke by keystroke.
+        w.input_with(mut b, .Commit { text: "R" }, bdt_draw, bdt_on)
+        w.input_with(mut b, .Commit { text: "o" }, bdt_draw, bdt_on)
+        bdt_drain(mut b, mut w)
+        assert b.data.edit.on && b.data.edit.text == "Ro"
+        // Any other action keeps the typed text.
+        b.pending.push(BMsg { op: "data-sort", i: 0 })
+        bdt_drain(mut b, mut w)
+        assert b.s.doc.blocks[0].text.contains("Ada,36,Ro\n") && b.data.sort == 0
+    }
+}
+
+test "data grid: sort and filter change the view and never the note" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("CSV", BDT_PEOPLE)])
+        let w = bdt_open(mut b)
+        let age = bui_data_id_body().child("sheet").child("heads").index(1)
+        bdt_click(mut b, mut w, age)
+        assert b.data.view == [3, 1, 2]
+        bdt_click(mut b, mut w, age)
+        assert b.data.view == [2, 1, 3]
+        // An edit in a sorted view reaches the right record.
+        b.pending.push(BMsg { op: "data-press", i: 0, j: 0, text: "edit" })
+        bdt_drain(mut b, mut w)
+        bdt_type(mut b, mut w, "!")
+        bdt_key(mut b, mut w, .Enter)
+        assert b.s.doc.blocks[0].text == "name,age,city\nAda,36,London\nGrace!,85,New York\nLin,9,Taipei\n"
+        bdt_click(mut b, mut w, age)
+        assert b.data.view == [1, 2, 3]
+        bdt_key(mut b, mut w, .Char { ch: 102 }, ui.Mods { cmd: true })
+        assert w.eph.focus == bui_data_id_find(b.data)
+        bdt_type(mut b, mut w, "tai")
+        assert b.data.view == [3] && bui_data_number(b.data, 0) == 3
+        bdt_key(mut b, mut w, .Escape)
+        assert b.data.view.len() == 3 && b.panel == "data"
+        bdt_key(mut b, mut w, .Escape)
+        assert b.panel.is_empty()
+    }
+}
+
+test "data grid follows the block and asks before replacing a newer cell" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("CSV", BDT_PEOPLE), ("Text", "")])
+        let w = bdt_open(mut b)
+        b.pending.push(BMsg { op: "data-press", i: 0, j: 0, text: "edit" })
+        bdt_drain(mut b, mut w)
+        bdt_type(mut b, mut w, "m")
+        // A block arrives above, and an agent changes another cell and then this one.
+        bui_edit_action(mut b, BMsg { op: "add", i: 0 })
+        bui_edit_action(mut b, BMsg { op: "replace", i: 1, text: BDT_PEOPLE.replace("London", "Paris") })
+        bdt_drain(mut b, mut w)
+        assert b.data.edit.on && b.data.edit.text == "Adam"
+        bui_edit_action(mut b, BMsg { op: "replace", i: 1, text: BDT_PEOPLE.replace("London", "Paris").replace("Ada", "Eve") })
+        b.pending.push(BMsg { op: "data-commit" })
+        bdt_drain(mut b, mut w)
+        assert b.data.edit.on && b.data.bad && b.s.doc.blocks[1].text.contains("Eve,36,Paris")
+        b.pending.push(BMsg { op: "data-commit" })
+        bdt_drain(mut b, mut w)
+        assert !b.data.edit.on && b.s.doc.blocks[1].text.contains("Adam,36,Paris") && b.data.at == 1
+        // The source goes away. Nothing is written anywhere else.
+        b.pending.push(BMsg { op: "data-edit" })
+        bdt_drain(mut b, mut w)
+        bdt_type(mut b, mut w, "z")
+        bui_edit_action(mut b, BMsg { op: "drop", i: 1 })
+        let kept = b.s.doc.blocks.clone()
+        b.pending.push(BMsg { op: "data-commit" })
+        bdt_drain(mut b, mut w)
+        assert b.data.gone && !b.data.edit.on && b.s.doc.blocks.len() == kept.len()
+        for i in 0..kept.len() { assert b.s.doc.blocks[i].text == kept[i].text }
+    }
+}
+
+priv fn bdt_name(lang: str, text: str) -> str { bui_data_title(Block { lang: lang.clone(), text: text.clone() }) }
+
+test "data sources are named by what tells them apart" {
+    assert bdt_name("CSV", "title, artist,,\"a, b\"\n1,2,3,4") == "title, artist, a, b"
+    assert bdt_name("CSV", "1,2,3\n4,5,6") == "Table"
+    assert bdt_name("CSV", " \n") == "Empty table"
+    assert bdt_name("CSV", "\"open\nquote\",b") == "Table"
+    assert bdt_name("JSON", "[1,\n2]") == "JSON list" && bdt_name("JSON", " {\"a\":1}") == "JSON object" && bdt_name("JSON", "") == "Empty JSON"
+    assert bui_data_title(Block { lang: "CSV", text: "a,b", alias: .Some("People") }) == "People"
+}
+
+test "data grid reports a change the block refuses" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("CSV", "a,b\n1,\u{FFFC}\n")])
+        let w = bdt_open(mut b)
+        assert b.data.mode == "table"
+        // The marker now stands for a picture, which an edit may not remove.
+        b.s.doc.blocks[0].images = .Some(["one.png"])
+        b.pending.push(BMsg { op: "data-press", i: 0, j: 1 })
+        b.pending.push(BMsg { op: "data-type", text: "gone" })
+        b.pending.push(BMsg { op: "data-commit" })
+        bdt_drain(mut b, mut w)
+        assert b.data.bad
+        assert b.s.doc.blocks[0].text == "a,b\n1,\u{FFFC}\n"
+        assert ic_cell(b.data.table, 1, 1) == "\u{FFFC}"
+    }
+}
+
+test "data tree: folding, filtering and copying" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("JSON", "{\"items\":[{\"name\":\"Ada\",\"n\":1.50},{\"name\":\"Lin\"}],\"ok\":true}")])
+        let w = bdt_open(mut b)
+        assert b.data.mode == "tree" && b.data.rows.rows.len() == 3
+        bdt_key(mut b, mut w, .Down)
+        bdt_key(mut b, mut w, .Right)
+        assert b.data.rows.rows.len() == 5
+        bdt_key(mut b, mut w, .Right)
+        assert b.data.row == 2
+        bdt_key(mut b, mut w, .Char { ch: 99 }, ui.Mods { cmd: true })
+        assert bdt_pasted(b) == "{\"name\":\"Ada\",\"n\":1.50}" && b.data.status == "Copied value"
+        b.pending.push(BMsg { op: "data-copy", text: "path" })
+        bdt_drain(mut b, mut w)
+        assert bdt_pasted(b) == "$.items[0]"
+        bdt_key(mut b, mut w, .Left)
+        bdt_key(mut b, mut w, .Left)
+        assert b.data.row == 1 && b.data.rows.rows.len() == 3
+        // The chevron folds, and the rest of the row only selects.
+        let row = bdt_rect(w, bui_data_id_rows().index(1))
+        bdt_press(mut b, mut w, row.x + bui_data_indent(1) + 5.0, row.y + 10.0)
+        assert b.data.rows.rows.len() == 5
+        bdt_press(mut b, mut w, row.x + 300.0, row.y + 10.0)
+        assert b.data.rows.rows.len() == 5
+        b.pending.push(BMsg { op: "data-find", text: "$.items[*].name" })
+        bdt_drain(mut b, mut w)
+        assert b.data.rows.match_count == 2 && b.data.rows.rows.len() == 6
+        b.pending.push(BMsg { op: "data-find", text: "$.items[" })
+        bdt_drain(mut b, mut w)
+        assert !b.data.rows.error.is_empty()
+        b.pending.push(BMsg { op: "data-find" })
+        b.pending.push(BMsg { op: "data-all", text: "open" })
+        bdt_drain(mut b, mut w)
+        assert b.data.rows.rows.len() == 8
+        // Open branches stay open when the block changes.
+        bui_edit_action(mut b, BMsg { op: "replace", i: 0, text: "{\"items\":[{\"name\":\"Ada\",\"n\":2},{\"name\":\"Lin\"}],\"ok\":true}" })
+        b.pending.push(BMsg { op: "data-focus" })
+        bdt_drain(mut b, mut w)
+        assert b.data.rows.rows.len() == 8
+        assert b.s.history.undo.len() == 1
+    }
+}
+
+test "data query: live results, values, copy and insert leave the source alone" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("CSV", BDT_PEOPLE), ("SQL", "SELECT name, age -- both\nFROM data WHERE age > :least ORDER BY age DESC")])
+        b.active = 1
+        let w = bdt_open(mut b)
+        assert b.data.mode == "query" && b.data.at == 0 && b.data.names == ["least"] && b.data.fault == "Add a value for :least"
+        assert w.eph.focus == bui_data_id_sql() && !bui_data_ready(b.data)
+        w.input_with(mut b, .Focus { id: bui_data_id_body().child("values-0").child("least") }, bdt_draw, bdt_on)
+        bdt_type(mut b, mut w, "10")
+        assert b.data.fault.is_empty() && b.data.result.rows.len() == 2 && bui_data_value(b.data, 0, 0) == "Grace"
+        b.pending.push(BMsg { op: "data-copy", text: "all" })
+        bdt_drain(mut b, mut w)
+        assert bdt_pasted(b) == "name\tage\nGrace\t85\nAda\t36\n"
+        b.pending.push(BMsg { op: "data-insert" })
+        bdt_drain(mut b, mut w)
+        assert b.s.doc.blocks.len() == 3 && b.s.doc.blocks[1].lang == "CSV" && b.s.doc.blocks[1].text.starts_with("name,age\nGrace,85\nAda,36")
+        assert b.s.doc.blocks[0].text == BDT_PEOPLE && b.panel == "data" && b.data.at == 0
+        // A half-typed query keeps the last rows, and neither copies nor inserts.
+        b.pending.push(BMsg { op: "data-sql", text: "SELECT nam" })
+        b.pending.push(BMsg { op: "data-insert" })
+        bdt_drain(mut b, mut w)
+        assert !b.data.fault.is_empty() && b.data.result.rows.len() == 2 && b.s.doc.blocks.len() == 3
+        // Only SELECT is a query.
+        b.pending.push(BMsg { op: "data-sql", text: "DELETE FROM data" })
+        bdt_drain(mut b, mut w)
+        assert !b.data.fault.is_empty() && b.s.doc.blocks[0].text == BDT_PEOPLE
+    }
+}
+
+test "data sources: menu, switching, empty and unreadable blocks" {
+    provide { Mac, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = bdt_note([("Text", "nothing here")])
+        let w = bdt_open(mut b)
+        assert b.data.mode.is_empty()
+        bdt_key(mut b, mut w, .Escape)
+        b = bdt_note([("CSV", BDT_PEOPLE), ("JSON", "[1,"), ("JSON", "[{\"a\":1}]"), ("CSV", "")])
+        w = bdt_open(mut b)
+        bdt_click(mut b, mut w, bui_data_id_picker())
+        assert b.data.menu && b.data.sources.len() == 4
+        // Escape closes the menu before the panel.
+        bdt_key(mut b, mut w, .Escape)
+        assert !b.data.menu && b.panel == "data"
+        bdt_click(mut b, mut w, bui_data_id_picker())
+        bdt_click(mut b, mut w, bui_data_id_source(1))
+        assert b.data.mode == "tree" && b.data.at == 1 && b.data.problem == "This JSON cannot be read" && !b.data.detail.is_empty()
+        b.pending.push(BMsg { op: "data-mode", text: "query" })
+        bdt_drain(mut b, mut w)
+        assert b.data.problem == "This block cannot be queried" && !bui_data_ready(b.data)
+        b.pending.push(BMsg { op: "data-sources" })
+        b.pending.push(BMsg { op: "data-pick", i: 2 })
+        bdt_drain(mut b, mut w)
+        assert b.data.mode == "query" && b.data.result.rows.len() == 1
+        b.pending.push(BMsg { op: "data-mode", text: "table" })
+        bdt_drain(mut b, mut w)
+        assert b.data.mode == "query"
+        b.pending.push(BMsg { op: "data-sources" })
+        b.pending.push(BMsg { op: "data-pick", i: 3 })
+        b.pending.push(BMsg { op: "data-mode", text: "table" })
+        bdt_drain(mut b, mut w)
+        assert b.data.mode == "table" && b.data.problem == "No rows yet"
+        // Every action is harmless while there is nothing to act on.
+        for op in ["data-edit", "data-type", "data-commit", "data-press", "data-move", "data-sort", "data-header", "data-copy", "data-fold", "data-branch", "data-run", "data-insert", "data-undo", "data-redo", "data-scroll", "data-grab"] {
+            b.pending.push(BMsg { op: op.clone(), i: 7, j: 7, text: "x" })
+        }
+        bdt_drain(mut b, mut w)
+        assert b.s.history.undo.is_empty()
+    }
+}

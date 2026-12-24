@@ -1,0 +1,494 @@
+namespace scratch
+
+// Requests that act on the library or the window instead of one document.
+// Only a whole-library grant gets here. Checks run in the order of
+// agent_dispatch.blood, and changes go through the store the window itself
+// uses, so tabs, unsaved edits, undo history and recovery stay intact.
+
+const BAG_ARCHIVED:str = "That project is archived. The user has to restore it first."
+
+/// Where the user was before an agent opened another note.
+priv struct BAgSpot { name:str, uid:str = "", block:str = "" }
+/// Messages on screen, put aside while the store runs.
+priv struct BAgHush { error:str, notice:str, trouble:bool }
+
+priv fn bag_tool_call(mut b:Bui,token:str,g:AgGrant,m:AgentMethod,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    // The caller checks this too. Everything below reaches the whole library.
+    if g.scope!="library" { return ag_err("This grant does not permit that operation") }
+    let method=m.name.clone()
+    let target=ag_str(a,"target")
+    if !target.is_empty() && target!=b.name { return ag_err("Open the target buffer for this method") }
+    let writes=m.access!="read"
+    // While the user answers a request, nothing may move under it.
+    if b.agent.busy || bag_picking(b) || (writes && (bag_holding(b) || b.agent.ask.is_some())) { return ag_err(BAG_BUSY) }
+    if !b.s.loaded { return ag_err("Buffer is not available") }
+    bag_identify(mut b)
+    let expected=ag_str(a,"revision")
+    // These compare it with the note they name instead.
+    let named=method=="buffer.delete" || method=="buffer.rename" || method=="buffer.move"
+    if !named && !expected.is_empty() && expected!=ag_revision(b.s.doc) { return ag_err("Revision conflict") }
+    if writes && disk_changed(b.s) { return ag_err("Active buffer changed on disk") }
+    let tracked=writes && ag_method_noted(method)
+    let content=method.starts_with("image.") || method.starts_with("data.") || method.starts_with("history.")
+    let prior:Option<Document> = if tracked && content && blocks_size(b.s.doc.blocks)<8388608 { .Some(b.s.doc.clone()) } else { .None }
+    let origin=b.name.clone()
+    let since=b.s.history.generation
+    let reply=if method.starts_with("tile.") { bag_tile(mut b,method,a) }
+        else if method.starts_with("image.") || method.starts_with("data.") { bag_data(mut b,method,a) }
+        else if method=="project.open" || method=="search" || method.starts_with("buffer.") || method.starts_with("folder.") || method.starts_with("history.") { bag_library(mut b,method,a) }
+        else { bag_workspace(mut b,method,a) }
+    if !ag_good(reply) || !writes { return move reply }
+    bag_identify(mut b)
+    ag_emit(mut b.agent.a,method,g.label,b.name,b.s.doc,ag_str(a,"id"))
+    if tracked {
+        // Stepping through history moves entries that others made.
+        let made=content && origin==b.name && method!="history.undo" && method!="history.redo"
+        let owner=if made { ag_own(mut b.agent.a,mut b.s.history,since) } else { 0 }
+        ag_note_other(mut b.agent.a,g.label,method,b.name,b.s.doc,if origin==b.name { prior } else { .None },owner)
+    }
+    // The event above says who did this. Don't report it again as the user.
+    b.agent.a.generation=b.s.history.generation
+    b.agent.a.observed=b.name.clone()
+    b.agent.a.current=bag_active_id(b)
+    if ag_grant(b.agent.a,token) is .Some(k) {
+        let id=ag_str(a,"id")
+        b.agent.a.grants[k].active=ag_now()+5.0
+        b.agent.a.grants[k].action=method.clone()
+        b.agent.a.grants[k].block=if tile_leaf_valid(id) { move id } else { "" }
+        b.agent.a.grants[k].buffer=b.name.clone()
+        b.agent.a.grants[k].uid=b.s.doc.uid.clone() ?? ""
+    }
+    move reply
+}
+
+// ---- Working with the store ------------------------------------------------
+
+priv fn bag_hush(mut b:Bui)->BAgHush {
+    let out=BAgHush {error:b.error.clone(),notice:b.notice.clone(),trouble:!b.store.trouble.is_empty() && b.error==b.store.trouble}
+    b.error=""
+    b.notice=""
+    move out
+}
+/// Put the messages back. Returns why the store refused, or nothing. The user
+/// still sees a problem with their own edits, and anything new worth knowing.
+priv fn bag_unhush(mut b:Bui,was:BAgHush,ok:bool,otherwise:str)->str {
+    b.agent.rev+=1
+    if ok {
+        if b.error.is_empty() && !was.trouble { b.error=was.error.clone() }
+        if b.notice.is_empty() { b.notice=was.notice.clone() }
+        return ""
+    }
+    let why=if b.error.is_empty() { otherwise.clone() } else { b.error.clone() }
+    if !b.s.save_blocked { b.error=was.error.clone() }
+    b.notice=was.notice.clone()
+    move why
+}
+/// The open note changed. The parent redraws and saves it.
+priv fn bag_touch(mut b:Bui) {
+    b.s.dirty=true
+    b.generation+=1
+    b.reset=true
+    b.agent.rev+=1
+}
+priv fn bag_relist(mut b:Bui) needs { std.sys.Fs } {
+    b.names=buffer_names(b.base)
+    b.reset=true
+    b.agent.rev+=1
+}
+priv fn bag_spot(b:Bui)->BAgSpot { BAgSpot {name:b.name.clone(),uid:b.s.doc.uid.clone() ?? "",block:bag_active_id(b)} }
+/// Another note is open now. Nothing kept for the last one's blocks applies.
+priv fn bag_landed(mut b:Bui,from:BAgSpot,back:bool) needs { Mac,std.sys.Fs } {
+    if from.name==b.name && from.uid==(b.s.doc.uid.clone() ?? "") { return }
+    b.blocks=BBlocks {}
+    b.reset=true
+    b.agent.rev+=1
+    if back { bui_reference_record(mut b,from.name,from.uid,from.block) }
+}
+/// Save the open note before anything that may leave it.
+priv fn bag_keep(mut b:Bui)->str needs { std.sys.Fs } {
+    let was=bag_hush(mut b)
+    let ok=bui_store_write(mut b,true)
+    bag_unhush(mut b,was,ok,"The current buffer could not be saved.")
+}
+priv fn bag_goto(mut b:Bui,name:str)->str needs { Mac,std.sys.Fs } {
+    if name==b.name { return "" }
+    let from=bag_spot(b)
+    let was=bag_hush(mut b)
+    let ok=bui_store_open(mut b,name,"") && b.name==name
+    let why=bag_unhush(mut b,was,ok,"Cannot open buffer.")
+    bag_landed(mut b,from,true)
+    move why
+}
+priv fn bag_archived(b:Bui,name:str)->bool {
+    if bag_project(b.book,bag_owner(b.book,name)) is .Some(i) { b.book.items[i].archived } else { false }
+}
+/// What an earlier note of this name left behind belongs to that one.
+priv fn bag_fresh_name(mut b:Bui,name:str) {
+    if bui_store_place(b,name) is .Some(i) { let _=b.store.places.try_remove(i) }
+    b.agent.held.retain { h => h.name!=name }
+}
+/// A move changes the file's stamp. If its contents changed too, keep the old
+/// one so the next look notices.
+priv fn bag_restamp(old:Option<std.sys.Stat>,path:str)->Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Some(was)=old else { return .None }
+    let now=std.sys.Fs.lstat(path) ?? return .Some(was)
+    if now.len==was.len && now.modified==was.modified { .Some(now) } else { .Some(was) }
+}
+/// A closed note's file is not the one this session last read or wrote.
+priv fn bag_drifted(b:Bui,name:str,path:str)->bool needs { std.sys.Fs } {
+    let now=std.sys.Fs.lstat(path) ?? return true
+    for p in b.store.places { if p.name==name && !p.pending && p.disk is .Some(old) && old!=now { return true } }
+    false
+}
+priv fn bag_source_ok(b:Bui,name:str,a:std.json.Value)->bool needs { std.sys.Fs } {
+    let rev=ag_str(a,"revision")
+    if rev.is_empty() { return true }
+    if name==b.name { return rev==ag_revision(b.s.doc) }
+    let .Some(doc)=ag_lib_read_document(b.base,name) else { return false }
+    rev==ag_revision(doc)
+}
+
+// ---- Methods ---------------------------------------------------------------
+
+priv fn bag_library(mut b:Bui,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    if !library_base_ok(b.base) { return ag_err("Missing library path.") }
+    match method {
+        "project.open" => bag_open_project(mut b,a)
+        "buffer.inspect" => bag_buffer_inspect(b,ag_str(a,"name"))
+        "buffer.new" => bag_buffer_new(mut b,ag_str(a,"name"),ag_lib_bool_value(ag_get(a,"open")))
+        "buffer.open" => bag_buffer_open(mut b,ag_str(a,"name"))
+        "buffer.rename" | "buffer.move" => bag_buffer_move(mut b,method,a)
+        "buffer.archive" => bag_buffer_archive(mut b,ag_str(a,"name"))
+        "buffer.delete" => bag_buffer_delete(mut b,a)
+        "buffer.restore" => bag_buffer_restore(mut b,a)
+        "folder.new" => {
+            let name=ag_str(a,"name")
+            let error=library_create_folder(b.base,name)
+            if !error.is_empty() { return ag_err(error) }
+            bag_relist(mut b)
+            ag_ok("{\"folder\":${std.json.encode(name)},\"created\":true,\"active\":${std.json.encode(b.name)}}")
+        }
+        "search" => bag_search(b,a)
+        "history.undo" | "history.redo" => bag_history_step(mut b,method=="history.redo")
+        "history.snapshot" => bag_history_snapshot(b)
+        "history.list" => bag_history_list(b)
+        "history.restore" => bag_history_restore(mut b,ag_num(a,"id",0))
+        _ => ag_err(BAG_UNSUPPORTED)
+    }
+}
+priv fn bag_open_project(mut b:Bui,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let name=ag_project_name(ag_str(a,"name"),ag_str(a,"source"))
+    if name.is_empty() { return ag_err("Use a valid project label and source agent or rex") }
+    if name!=b.name {
+        if bag_archived(b,name) { return ag_err(BAG_ARCHIVED) }
+        let why=bag_keep(mut b)
+        if !why.is_empty() { return ag_err(why) }
+        if library_buffer_file_path(b.base,name).is_none() {
+            let issue=create_buffer(b.base,name,blank())
+            if !issue.is_empty() { return ag_err(issue) }
+            bag_fresh_name(mut b,name)
+            bag_relist(mut b)
+        }
+        why=bag_goto(mut b,name)
+        if !why.is_empty() { return ag_err(why) }
+    }
+    bag_identify(mut b)
+    ag_ok("{\"buffer\":${std.json.encode(b.name)},\"uid\":${std.json.encode(b.s.doc.uid)},\"revision\":${std.json.encode(ag_revision(b.s.doc))}}")
+}
+priv fn bag_buffer_inspect(b:Bui,asked:str)->str needs { Mac,std.sys.Fs } {
+    let name=if asked.is_empty() { b.name.clone() } else { asked.clone() }
+    let here=name==b.name
+    let doc=if here { b.s.doc.clone() } else { ag_lib_read_document(b.base,name) ?? return ag_err("Buffer not found or unreadable.") }
+    let languages:Vec<str> = []
+    for block in doc.blocks { if !languages.contains(block.lang) { languages.push(block.lang.clone()) } }
+    let source=if doc.source_name is .Some(s) { ",\"source_name\":${std.json.encode(s)}" } else { "" }
+    ag_ok("{\"name\":${std.json.encode(name)},\"active\":$here,\"folder\":${std.json.encode(ag_lib_folder_of(name))},\"loaded\":true,\"dirty\":${here && b.s.dirty},\"blocks\":${doc.blocks.len()},\"languages\":${std.json.encode(languages)},\"id\":${std.json.encode(doc.uid.clone() ?? "")},\"revision\":${std.json.encode(ag_revision(doc))}$source}")
+}
+priv fn bag_buffer_new(mut b:Bui,name:str,open:bool)->str needs { Mac,std.sys.Fs } {
+    if name.is_empty() { return ag_err("Buffer name is required.") }
+    let problem=library_destination_problem(b.base,name)
+    if !problem.is_empty() { return ag_err(problem) }
+    if bag_archived(b,name) { return ag_err(BAG_ARCHIVED) }
+    if open {
+        let why=bag_keep(mut b)
+        if !why.is_empty() { return ag_err(why) }
+    }
+    let doc=blank()
+    ag_ensure(mut doc)
+    let error=create_buffer(b.base,name,doc)
+    if !error.is_empty() { return ag_err(error) }
+    bag_fresh_name(mut b,name)
+    bag_relist(mut b)
+    if open {
+        let why=bag_goto(mut b,name)
+        if !why.is_empty() { return ag_err("Buffer created, but could not open it. $why") }
+    }
+    ag_ok("{\"name\":${std.json.encode(name)},\"created\":true,\"opened\":$open,\"active\":${std.json.encode(b.name)}}")
+}
+priv fn bag_buffer_open(mut b:Bui,name:str)->str needs { Mac,std.sys.Fs } {
+    if name.is_empty() { return ag_err("Buffer name is required.") }
+    if name!=b.name {
+        let folders:Vec<str> = []
+        if name!="Scratchpad" && !enumerate_library(b.base,mut folders).contains(name) { return ag_err("Buffer not found.") }
+        if bag_archived(b,name) { return ag_err(BAG_ARCHIVED) }
+        let why=bag_goto(mut b,name)
+        if !why.is_empty() { return ag_err(why) }
+    }
+    ag_ok("{\"name\":${std.json.encode(name)},\"active\":${std.json.encode(b.name)},\"dirty\":${b.s.dirty}}")
+}
+
+// ---- Moving, archiving and recovery ----------------------------------------
+
+priv fn bag_buffer_move(mut b:Bui,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let name=ag_str(a,"name")
+    let to=ag_str(a,"to")
+    let into=method=="buffer.move" && !(ag_get(a,"folder") is .Null)
+    if !into && to.is_empty() && name.is_empty() { return ag_err("Missing destination buffer name.") }
+    // With one name and no destination, it is the new name of the open note.
+    let from=if name.is_empty() || (!into && to.is_empty()) { b.name.clone() } else { name.clone() }
+    let dest=if !to.is_empty() { move to } else { move name }
+    if into {
+        let folder=ag_str(a,"folder")
+        if !folder.is_empty() && !library_valid_folder_path(folder) { return ag_err("Invalid folder name.") }
+        dest=if folder.is_empty() { ag_lib_leaf(from) } else { "$folder/${ag_lib_leaf(from)}" }
+    }
+    if !bag_source_ok(b,from,a) { return ag_err("Revision conflict") }
+    let error=bag_relocate(mut b,from,dest)
+    if !error.is_empty() { return ag_err(error) }
+    let changed=from!=dest
+    let did=if method=="buffer.rename" { "renamed" } else { "moved" }
+    ag_ok("{\"name\":${std.json.encode(dest)},\"from\":${std.json.encode(from)},\"active\":${std.json.encode(b.name)},\"changed\":$changed,\"$did\":$changed}")
+}
+priv fn bag_relocate(mut b:Bui,from:str,dest:str)->str needs { Mac,std.sys.Fs } {
+    if from=="Scratchpad" || reserved_name(from) || dest=="Scratchpad" || reserved_name(dest) { return "Scratchpad is protected." }
+    if !safe_name(from) { return "Invalid buffer name." }
+    if !safe_name(dest) { return "Invalid destination buffer name." }
+    if dest==from { return "" }
+    if bag_archived(b,dest) { return BAG_ARCHIVED }
+    if from==b.name {
+        let spot=bag_spot(b)
+        let was=bag_hush(mut b)
+        // The file can move even if its new project then fails to open.
+        let ok=bui_store_rename(mut b,dest) || b.name==dest
+        let why=bag_unhush(mut b,was,ok,"Cannot move buffer.")
+        if ok { bag_landed(mut b,spot,false); b.generation+=1; bag_relist(mut b) }
+        return move why
+    }
+    let .Some(path)=library_buffer_file_path(b.base,from) else { return "Buffer not found in the library." }
+    if bag_drifted(b,from,path) { return "The buffer changed on disk. Reload it before renaming or moving." }
+    // Saved layouts and bookmarks follow the document, so it has to be readable.
+    let .Some(doc)=ag_lib_read_document(b.base,from) else { return "Buffer is unreadable or invalid." }
+    let stamps:Vec<Option<std.sys.Stat>> = []
+    for h in b.agent.held { stamps.push(h.disk) }
+    let error=bui_store_move(b.base,from,dest)
+    if !error.is_empty() { return move error }
+    let was=bag_hush(mut b)
+    let problem=bui_store_follow(mut b,from,dest)
+    let now=buffer_path(b.base,dest)
+    for p in mut b.store.places { if p.name==dest { p.disk=bag_restamp(p.disk,now) } }
+    for h in mut b.agent.held { if h.name==dest { h.disk=bag_restamp(h.disk,now) } }
+    bui_store_move_marks(b.base,doc,from,dest,false)
+    if !b.store.book_broken && !b.book.items.is_empty() {
+        let _=workspace_rename_entry(mut b.book.home,doc,from,dest)
+        for p in mut b.book.items { let _=workspace_rename_entry(mut p.layout,doc,from,dest) }
+        proj_remap(mut b.book,from,dest,false)
+    }
+    // Its tab goes with it to another project, unless it is pinned.
+    if bag_owner(b.book,dest)!=b.book.active && bui_store_pinned(b.base,[dest.clone()]).is_empty() {
+        if bui_store_tab(b,dest) is .Some(i) { let _=b.tabs.try_remove(i) }
+    }
+    bag_relist(mut b)
+    bui_store_remember(mut b)
+    if !problem.is_empty() { b.notice=move problem }
+    let _=bag_unhush(mut b,was,true,"")
+    ""
+}
+/// Copy the Scratchpad into a new note, then clear it as one undoable change.
+priv fn bag_buffer_archive(mut b:Bui,name:str)->str needs { Mac,std.sys.Fs } {
+    if name.is_empty() { return ag_err("Archive buffer name is required.") }
+    let problem=library_destination_problem(b.base,name)
+    if !problem.is_empty() { return ag_err(problem) }
+    if bag_archived(b,name) { return ag_err(BAG_ARCHIVED) }
+    let why=bag_goto(mut b,"Scratchpad")
+    if why.is_empty() { why=bag_keep(mut b) }
+    if !why.is_empty() { return ag_err(why) }
+    if b.name!="Scratchpad" || b.s.path!=b.base || !b.s.loaded { return ag_err("Scratchpad is not active.") }
+    if !valid(b.s.doc) { return ag_err("Invalid Scratchpad document.") }
+    if disk_changed(b.s) { return ag_err("Scratchpad changed on disk. Reload it before archiving.") }
+    bag_identify(mut b)
+    let old=b.s.doc.clone()
+    // The copy is its own document and keeps the copied block IDs.
+    let copy=old.clone()
+    copy.uid=.Some("d_${ag_uuid()}")
+    let empty=blank()
+    empty.uid=old.uid.clone()
+    ag_ensure(mut empty)
+    let staged=b.s.history.clone()
+    let changed=record_document(mut staged,old,empty)
+    if !changed && !same_blocks(old.blocks,empty.blocks) { return ag_err("Archive exceeds the undo budget. Export a copy instead.") }
+    let error=create_buffer(b.base,name,copy)
+    if !error.is_empty() { return ag_err(error) }
+    bag_fresh_name(mut b,name)
+    if changed {
+        let dirty=b.s.dirty
+        let history=std.mem.replace(mut b.s.history,move staged)
+        b.s.doc=move empty
+        b.s.dirty=true
+        let cleared=save(mut b.s)
+        if !cleared.ok {
+            b.s.doc=move old
+            b.s.history=move history
+            b.s.dirty=dirty
+            bag_relist(mut b)
+            return ag_err("Archived the content, but could not clear Scratchpad. ${cleared.error}")
+        }
+        b.active=0
+        b.store.cursor=0
+        b.blocks=BBlocks {}
+        b.generation+=1
+    }
+    bag_relist(mut b)
+    ag_ok("{\"name\":${std.json.encode(name)},\"archived\":true,\"active\":${std.json.encode(b.name)},\"document_id\":${std.json.encode(b.s.doc.uid.clone() ?? "")},\"blocks\":${b.s.doc.blocks.len()}}")
+}
+priv fn bag_buffer_delete(mut b:Bui,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let asked=ag_str(a,"name")
+    let name=if asked.is_empty() { b.name.clone() } else { asked }
+    if !bag_source_ok(b,name,a) { return ag_err("Revision conflict") }
+    if name=="Scratchpad" || reserved_name(name) { return ag_err("Scratchpad is protected.") }
+    if !safe_name(name) { return ag_err("Invalid buffer name.") }
+    let .Some(path)=library_buffer_file_path(b.base,name) else { return ag_err("This buffer is not stored in the library.") }
+    if name!=b.name && bag_drifted(b,name,path) { return ag_err("The buffer changed on disk. Check the new version before deleting it.") }
+    // Closing saves the note first, and opens the one next to it.
+    let spot=bag_spot(b)
+    let was=bag_hush(mut b)
+    let ok=bui_store_close(mut b,name) && b.name!=name && !b.tabs.contains(name)
+    let why=bag_unhush(mut b,was,ok,"The buffer is still open because it could not be saved.")
+    bag_landed(mut b,spot,false)
+    if !why.is_empty() { return ag_err(why) }
+    let error=library_move_to_recovery(b.base,name)
+    if !error.is_empty() { return ag_err(error) }
+    bui_store_forget(mut b,name)
+    b.agent.held.retain { h => h.name!=name }
+    bag_relist(mut b)
+    was=bag_hush(mut b)
+    bui_store_remember(mut b)
+    let _=bag_unhush(mut b,was,true,"")
+    let id=0u64
+    for e in library_trash_entries(b.base) { if e.was==name && e.id>id { id=e.id } }
+    ag_ok("{\"name\":${std.json.encode(name)},\"deleted\":true,\"active\":${std.json.encode(b.name)},\"id\":$id}")
+}
+priv fn bag_buffer_restore(mut b:Bui,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let id=ag_num(a,"id",0)
+    let name=ag_str(a,"name")
+    if id==0 && name.is_empty() { return ag_err("Deleted buffer id or name is required.") }
+    let found:Option<LibraryTrashEntry> = .None
+    // Newest first.
+    for e in library_trash_entries(b.base) {
+        if (id>0 && e.id==id) || (id==0 && e.name==name) { found=.Some(e.clone()); break }
+    }
+    let .Some(entry)=found else { return ag_err("Deleted buffer not found.") }
+    // Never put a damaged file back in the library.
+    let raw=std.sys.Fs.read_text(entry.data) ?? return ag_err("Deleted buffer is not readable.")
+    let doc:Document=std.json.decode(raw) ?? return ag_err("Deleted buffer is not valid.")
+    if !valid(doc) { return ag_err("Deleted buffer is not valid.") }
+    let why=bag_keep(mut b)
+    if !why.is_empty() { return ag_err(why) }
+    let error=library_restore_entry(b.base,entry.id)
+    // The one message that comes after the note is already back.
+    if !error.is_empty() && !error.starts_with("Buffer restored") { return ag_err(error) }
+    bag_fresh_name(mut b,entry.name)
+    bag_relist(mut b)
+    // An archived project stays closed. The note is back in its folder.
+    if !bag_archived(b,entry.name) {
+        why=bag_goto(mut b,entry.name)
+        if !why.is_empty() { return ag_err("Restored ${entry.name}, but it could not be opened. $why") }
+    }
+    let warning=if error.is_empty() { "" } else { ",\"warning\":${std.json.encode(error)}" }
+    ag_ok("{\"id\":${entry.id},\"name\":${std.json.encode(entry.name)},\"restored\":true,\"opened\":${b.name==entry.name},\"active\":${std.json.encode(b.name)}$warning}")
+}
+
+// ---- Search ----------------------------------------------------------------
+
+priv fn bag_search(b:Bui,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let query=ag_str(a,"query")
+    if query.len()>SEARCH_MAX_QUERY_BYTES { return ag_err("Search query is too long.") }
+    if query.trim().len()<SEARCH_MIN_QUERY_BYTES { return ag_err("Search query must be at least 3 bytes.") }
+    let r=SearchResults {query:query.clone()}
+    let folders:Vec<str> = []
+    let names=enumerate_library(b.base,mut folders)
+    search_library_all(mut r,b.base.clone(),names,b.name.clone(),b.s.doc.clone())
+    if !r.error.is_empty() { return ag_err(r.error) }
+    let groups:Vec<str> = []
+    for g in r.groups {
+        let hits:Vec<str> = []
+        for h in g.hits {
+            let spans:Vec<str> = []
+            for s in h.spans { spans.push("{\"start\":${s.start},\"end\":${s.end}}") }
+            hits.push("{\"block\":${h.block},\"line\":${h.line},\"offset\":${h.offset},\"length\":${h.length},\"preview\":${std.json.encode(h.preview)},\"spans\":[${std.text.join(spans,",")}]}")
+        }
+        groups.push("{\"name\":${std.json.encode(g.name)},\"open\":${g.open},\"hits\":[${std.text.join(hits,",")}]}")
+    }
+    ag_ok("{\"query\":${std.json.encode(r.query)},\"case_sensitive\":${r.case_sensitive},\"whole_word\":${r.whole_word},\"regex\":${r.regex},\"limited\":${r.limited},\"scanned_bytes\":${r.scanned_bytes},\"count\":${r.result_count},\"result_count\":${r.result_count},\"groups\":[${std.text.join(groups,",")}]}")
+}
+
+// ---- Undo and versions -----------------------------------------------------
+
+priv fn bag_history_step(mut b:Bui,redo:bool)->str needs { Mac,std.sys.Fs } {
+    let none=if redo { "Nothing to redo." } else { "Nothing to undo." }
+    let left=if redo { b.s.history.redo.len() } else { b.s.history.undo.len() }
+    if left==0 && b.store.unfinished.is_empty() { return ag_err(none) }
+    let was=bag_hush(mut b)
+    // A project move spans two notes. Its record undoes both, or neither.
+    let whole=bui_store_history(mut b,redo)
+    let ok=!whole || b.error.is_empty()
+    let why=bag_unhush(mut b,was,ok,"")
+    if whole { b.blocks=BBlocks {}; b.reset=true }
+    if !ok { return ag_err(why) }
+    if !whole {
+        let .Some(i)=undo_change(mut b.s.history,mut b.s.doc,redo) else { return ag_err(none) }
+        b.active=std.num.min(i,b.s.doc.blocks.len()-1)
+        bag_touch(mut b)
+    }
+    bag_identify(mut b)
+    ag_ok("{\"action\":\"${if redo { "redo" } else { "undo" }}\",\"block\":${b.active},\"blocks\":${b.s.doc.blocks.len()},\"undo\":${b.s.history.undo.len()},\"redo\":${b.s.history.redo.len()},\"dirty\":${b.s.dirty},\"revision\":${std.json.encode(ag_revision(b.s.doc))}}")
+}
+priv fn bag_history_snapshot(b:Bui)->str needs { Mac,std.sys.Fs } {
+    if !revision_context_ok(b.base,b.name) { return ag_err("Versions require a library buffer.") }
+    let loaded=revision_load_meta(b.base,b.name)
+    if !loaded.ok { return ag_err("Version metadata is unreadable.") }
+    let meta=if loaded.present { loaded.meta } else { RevisionMeta {name:b.name.clone()} }
+    let enabled=meta.enabled
+    let r=revision_capture(mut meta,b.base,b.name,b.s.doc,false,revision_now_ns())
+    if !r.ok { return ag_err(r.error) }
+    if r.created && enabled { let _=revision_save_undo(b.base,b.name,b.s.doc,b.s.history) }
+    ag_ok("{\"created\":${r.created},\"id\":${r.id},\"count\":${r.count},\"bytes\":${r.bytes},\"name\":${std.json.encode(b.name)}}")
+}
+priv fn bag_history_list(b:Bui)->str needs { Mac,std.sys.Fs } {
+    if !revision_context_ok(b.base,b.name) { return ag_err("Versions require a library buffer.") }
+    let loaded=revision_load_meta(b.base,b.name)
+    if !loaded.ok { return ag_err("Version metadata is unreadable.") }
+    let rows:Vec<str> = []
+    let i=if loaded.present { loaded.meta.entries.len() } else { 0 }
+    while i>0 {
+        i-=1
+        let e=loaded.meta.entries[i]
+        rows.push("{\"id\":${e.id},\"at\":${e.at},\"bytes\":${e.bytes},\"blocks\":${e.blocks},\"automatic\":${e.automatic},\"hash\":${std.json.encode(e.hash)}}")
+    }
+    ag_ok("{\"name\":${std.json.encode(b.name)},\"enabled\":${loaded.present && loaded.meta.enabled},\"undo\":${b.s.history.undo.len()},\"redo\":${b.s.history.redo.len()},\"dirty\":${b.s.dirty},\"count\":${rows.len()},\"versions\":[${std.text.join(rows,",")}]}")
+}
+priv fn bag_history_restore(mut b:Bui,id:u64)->str needs { Mac,std.sys.Fs } {
+    if !revision_context_ok(b.base,b.name) { return ag_err("Versions require a library buffer.") }
+    if id==0 { return ag_err("Version id is required.") }
+    let loaded=revision_load_meta(b.base,b.name)
+    if !loaded.ok { return ag_err("Version metadata is unreadable.") }
+    if !loaded.present { return ag_err("Version not found.") }
+    let i=for j in 0..loaded.meta.entries.len() { if loaded.meta.entries[j].id==id { break j } } else { return ag_err("Version not found.") }
+    let .Some(doc)=revision_read_snapshot(b.base,b.name,loaded.meta.entries[i]) else { return ag_err("Version snapshot is unreadable.") }
+    if !revision_apply_document(mut b.s,doc) { return ag_err("Version already matches this buffer.") }
+    b.active=0
+    b.store.cursor=0
+    b.blocks=BBlocks {}
+    bag_touch(mut b)
+    bag_identify(mut b)
+    ag_ok("{\"id\":$id,\"restored\":true,\"name\":${std.json.encode(b.name)},\"blocks\":${b.s.doc.blocks.len()},\"dirty\":${b.s.dirty},\"revision\":${std.json.encode(ag_revision(b.s.doc))}}")
+}

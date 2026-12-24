@@ -1,0 +1,244 @@
+namespace scratch
+
+priv fn text_slice(text: u64, start: u64, length: u64) -> str needs { Mac } {
+    read_string(Mac.pair(text, Mac.sel(c"substringWithRange:"), start, length))
+}
+
+/// Reuse the actual attributed characters, including their image cells.
+/// Each slot is one UTF-16 unit, even next to a supplementary scalar.
+priv fn capture_slots(e: u64, start: u64, length: u64, mut slots: Vec<u64>) needs { Mac } {
+    let storage = get(e, c"textStorage")
+    let text = get(e, c"string")
+    let needle = ns("\u{FFFC}")
+    let i = start
+    while i < start + length {
+        let hit = Mac.find(text, Mac.sel(c"rangeOfString:options:range:"), needle, 2, i, start + length - i)
+        if hit.length == 0 { break }
+        slots.push(Mac.pair(storage, Mac.sel(c"attributedSubstringFromRange:"), hit.start, 1))
+        i = hit.start + 1
+    }
+}
+
+priv fn rewrite_lines(e: u64, start: u64, length: u64, text: str, first: Range, second: Range) needs { Mac } {
+    if !text.contains("\u{FFFC}") { write_range(e, start, length, text); return }
+    let slots: Vec<u64> = []
+    capture_slots(e, first.start, first.length, mut slots)
+    capture_slots(e, second.start, second.length, mut slots)
+    if slots.len() != image_slots(text) { return }
+    let storage = get(e, c"textStorage")
+    let value = Mac.one(get(Mac.cls(c"NSMutableAttributedString"), c"alloc"), Mac.sel(c"initWithString:"), ns(text))
+    defer call(value, c"release")
+    let size = get(value, c"length")
+    Mac.color(value, Mac.sel(c"setAttributes:range:"), get(e, c"typingAttributes"), 0, size)
+    let method = Mac.sel(c"replaceCharactersInRange:withAttributedString:")
+    let pos: u64 = 0
+    let index: u64 = 0
+    for c in text.chars() {
+        if c == 65532 {
+            Mac.replace_chars(value, method, pos, 1, slots[index])
+            index += 1
+        }
+        pos += if c > 65535 { 2 } else { 1 }
+    }
+    Mac.replace_chars(storage, method, start, length, value)
+    select_range(e, start + size, 0)
+    call(e, c"didChangeText")
+}
+
+priv fn write_range(e: u64, start: u64, length: u64, text: str) needs { Mac } {
+    Mac.two(e, Mac.sel(c"setSelectedRange:"), start, length)
+    set(e, c"insertText:", ns(text))
+}
+
+priv fn code_unit(text: u64, index: u64) -> u64 needs { Mac } {
+    Mac.one(text, Mac.sel(c"characterAtIndex:"), index) & 65535
+}
+
+priv fn line_break_size(text: u64, end: u64) -> u64 needs { Mac } {
+    if end == 0 { return 0 }
+    let ch = code_unit(text, end - 1)
+    if ch == 10 && end > 1 && code_unit(text, end - 2) == 13 { return 2 }
+    if ch == 10 || ch == 13 { 1 } else { 0 }
+}
+
+/// Work on native UTF-16 line ranges. Moving or duplicating the last line
+/// must preserve whether the document ends in a newline.
+priv fn edit_lines(e: u64, op: str) needs { Mac } {
+    if !flag(e, c"isEditable") || flag(e, c"hasMarkedText") { return }
+    let r = selected(e)
+    let text = get(e, c"string")
+    let n = get(text, c"length")
+    let lines = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), r.start, r.length)
+    let start = lines.start
+    let end = start + lines.length
+    let trailing = std.num.min(lines.length, line_break_size(text, end))
+    let before = line_break_size(text, start)
+    if op == "deleteLine" {
+        let cut = if trailing == 0 { start - before } else { start }
+        write_range(e, cut, end - cut, "")
+        return
+    }
+    let empty = Range { start: 0, length: 0 }
+    let body = text_slice(text, start, lines.length - trailing)
+    let newline = if trailing == 2 || (trailing == 0 && before == 2) { "\r\n" } else { "\n" }
+    if op == "copyLineUp" || op == "copyLineDown" {
+        rewrite_lines(e, start, 0, "$body$newline", lines, empty)
+        let pos = if op == "copyLineUp" { r.start } else { r.start + lines.length - trailing + newline.len() }
+        select_range(e, pos, std.num.min(r.length, get(get(e, c"string"), c"length") - pos))
+        return
+    }
+    if op == "moveLineUp" && before > 0 {
+        let prior = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), start - before, 0)
+        let content = text_slice(text, prior.start, start - prior.start - before)
+        let sep = text_slice(text, start - before, before)
+        rewrite_lines(e, prior.start, end - trailing - prior.start, "$body$sep$content", lines, prior)
+        select_range(e, prior.start + r.start - start, r.length)
+    } else if op == "moveLineDown" && trailing > 0 {
+        let next = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), end, 0)
+        let stop = next.start + next.length
+        let length = next.length - std.num.min(next.length, line_break_size(text, stop))
+        let content = text_slice(text, end, length)
+        rewrite_lines(e, start, lines.length + length, "$content$newline$body", next, lines)
+        let pos = r.start + length + newline.len()
+        select_range(e, pos, std.num.min(r.length, n - pos))
+    }
+}
+
+priv fn pair_key(e: u64, ch: u64, backspace: bool) -> bool needs { Mac } {
+    let r = selected(e)
+    let text = get(e, c"string")
+    let size = get(text, c"length")
+    let next = if r.start < size { code_unit(text, r.start) } else { 0 }
+    let prev = if r.start > 0 { code_unit(text, r.start - 1) } else { 0 }
+    let c = if backspace { prev } else { ch }
+    let closer: u64 = match c {
+        40 => 41
+        91 => 93
+        123 => 125
+        34 | 39 | 96 => c
+        _ => 0
+    }
+    if backspace {
+        if r.length != 0 || closer == 0 || next != closer { return false }
+        write_range(e, r.start - 1, 2, "")
+        return true
+    }
+    if r.length == 0 && ch == next && (ch == 41 || ch == 93 || ch == 125 || ch == 34 || ch == 39 || ch == 96) {
+        select_range(e, r.start + 1, 0)
+        return true
+    }
+    if closer == 0 { return false }
+    if r.length == 0 && next > 32 && next != 41 && next != 93 && next != 125 && next != 44 && next != 59 { return false }
+    if ch == 39 && r.length == 0 && prev > 32 && prev != 40 && prev != 91 { return false }
+    let insert = ""
+    std.text.push_ascii(mut insert, std.text.Ascii(c.to_u8()))
+    if r.length > 0 { insert.push(text_slice(text, r.start, r.length)) }
+    std.text.push_ascii(mut insert, std.text.Ascii(closer.to_u8()))
+    rewrite_lines(e, r.start, r.length, insert, r, Range { start: 0, length: 0 })
+    select_range(e, r.start + 1, r.length)
+    true
+}
+
+priv fn leading_space(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == 32 || line.byte(i) == 9) { i += 1 }
+    i
+}
+
+priv fn indent_editor(e: u64, width: u64, use_tabs: bool, outdent: bool, newline: bool) -> bool needs { Mac } {
+    let sel = selected(e)
+    let text = get(e, c"string")
+    let lines = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), sel.start, sel.length)
+    if width == 0 || width > 32 { return false }
+    let unit = if use_tabs { "\t" } else { std.text.repeat(" ", width) }
+    if newline {
+        let prefix = text_slice(text, lines.start, std.num.min(sel.start - lines.start, 4096))
+        let spaces = leading_space(prefix)
+        let extra = sel.start > lines.start && code_unit(text, sel.start - 1) == 123
+        if spaces == 0 && !extra { return false }
+        let insert = "\n"
+        insert.push(prefix[0..spaces])
+        if extra { insert.push(unit) }
+        let target = sel.start + insert.len()
+        if extra && sel.start < get(text, c"length") && code_unit(text, sel.start) == 125 {
+            insert.push("\n")
+            insert.push(prefix[0..spaces])
+        }
+        write_range(e, sel.start, sel.length, insert)
+        select_range(e, target, 0)
+        return true
+    }
+    if sel.length == 0 && !outdent {
+        let col = sel.start - lines.start
+        let pad = if use_tabs { "\t" } else { std.text.repeat(" ", width - col % width) }
+        write_range(e, sel.start, 0, pad)
+        return true
+    }
+    let body = text_slice(text, lines.start, lines.length)
+    let pieces = body.split("\n")
+    let out = ""
+    for i in 0..pieces.len() {
+        if i > 0 { out.push("\n") }
+        let line = pieces[i]
+        if line.is_empty() && i + 1 == pieces.len() { continue }
+        if outdent {
+            let k: u64 = 0
+            while k < width && k < line.len() && line.byte(k) == 32 { k += 1 }
+            if k == 0 && line.starts_with("\t") { k = 1 }
+            out.push(line[k..])
+        } else {
+            out.push(unit)
+            out.push(line)
+        }
+    }
+    if out == body { return true }
+    rewrite_lines(e, lines.start, lines.length, out, lines, Range { start: 0, length: 0 })
+    let len = utf16_width(out)
+    if sel.length > 0 { select_range(e, lines.start, len) }
+    else { select_range(e, std.num.max(lines.start, sel.start + len - std.num.min(lines.length, sel.start + len)), 0) }
+    true
+}
+
+priv fn line_shortcut(e: u64, lang: str, ev: u64, code: u64, cmd: bool, opt: bool, ctrl: bool, shift: bool, key: str, width: u64, tabs: bool, pairs: bool) -> bool needs { Mac } {
+    if ctrl || !flag(e, c"isEditable") || flag(e, c"hasMarkedText") { return false }
+    if cmd && shift && key == "k" { edit_lines(e, "deleteLine"); return true }
+    if cmd { return false }
+    if opt {
+        if code == 125 || code == 126 {
+            let up = code == 126
+            let op = if shift { if up { "copyLineUp" } else { "copyLineDown" } }
+                else if up { "moveLineUp" } else { "moveLineDown" }
+            edit_lines(e, op)
+            return true
+        }
+        if shift && code == 2 {
+            let date = get(Mac.cls(c"NSDate"), c"date")
+            set(e, c"insertText:", Mac.three(Mac.cls(c"NSDateFormatter"), Mac.sel(c"localizedStringFromDate:dateStyle:timeStyle:"), date, 2, 1))
+            return true
+        }
+        return false
+    }
+    if code == 48 { return indent_editor(e, width, tabs, shift, false) }
+    if code == 36 || code == 76 {
+        if lang == "Python" {
+            let sel = selected(e)
+            let text = get(e, c"string")
+            let line = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), sel.start, 0)
+            let prefix = text_slice(text, line.start, sel.start - line.start)
+            if prefix.trim().ends_with(":") {
+                let insert = "\n"
+                insert.push(prefix[0..leading_space(prefix)])
+                insert.push(if tabs { "\t" } else { std.text.repeat(" ", std.num.clamp(width, 1u64, 32u64)) })
+                write_range(e, sel.start, sel.length, insert)
+                return true
+            }
+        }
+        return indent_editor(e, width, tabs, false, true)
+    }
+    if !pairs { return false }
+    let chars = get(ev, c"characters")
+    if get(chars, c"length") != 1 { return false }
+    let ch = code_unit(chars, 0)
+    if ch != 40 && ch != 41 && ch != 91 && ch != 93 && ch != 123 && ch != 125 && ch != 34 && ch != 39 && ch != 96 && code != 51 { return false }
+    pair_key(e, ch, code == 51)
+}

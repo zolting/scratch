@@ -1,0 +1,202 @@
+namespace scratch
+
+// Mermaid mindmap and gitGraph as native Folio scenes. This file reads what the
+// two share: front matter, directives, comments, label text and wrapping.
+//
+// A canvas scales its shapes but not its words, so both diagrams choose the
+// arrangement that fits FMB_WIDE rather than counting on being shrunk.
+
+const FMB_WIDE:f64 = 760.0
+const FMB_NARROW:f64 = 480.0
+/// The tallest canvas the Folio renderer draws.
+const FMB_TALL:f64 = 2000.0
+const FMB_MAX_SOURCE:u64 = 65536
+const FMB_MAX_LABEL:u64 = 400
+const FMB_NONE:u64 = std.u64.MAX
+
+priv struct FmbLine { no:u64 = 0, indent:u64 = 0, text:str = "" }
+priv struct FmbDoc { title:str = "", setup:str = "", lines:Vec<FmbLine> = [], error:str = "" }
+/// Wrapped words and the room they take.
+priv struct FmbText { text:str = "", w:f64 = 0.0, h:f64 = 0.0 }
+
+priv fn fm_branches(source:str)->FmResult {
+    if source.len()>FMB_MAX_SOURCE { return fm_fail("Diagram is too long. Split it into smaller diagrams.") }
+    let doc=fmb_read(source)
+    if !doc.error.is_empty() { return fm_fail(doc.error) }
+    if doc.lines.is_empty() { return fm_fail("Empty diagram. Start with 'mindmap' or 'gitGraph'.") }
+    let head=std.text.ascii_lower_str(doc.lines[0].text)
+    let out=if head=="mindmap" || head.starts_with("mindmap ") { fmb_mindmap(doc) }
+        else if head.starts_with("gitgraph") { fmb_git(doc) }
+        else { fm_fail("Line ${doc.lines[0].no}: Expected 'mindmap' or 'gitGraph'.") }
+    if out.error.is_empty() && !out.ui.diagnostics.is_empty() { return fm_fail(out.ui.diagnostics[0]) }
+    out
+}
+
+/// Lines that carry meaning, with their place in the source.
+priv fn fmb_read(source:str)->FmbDoc {
+    let doc=FmbDoc {}
+    let rows=source.split("\n")
+    let i=0u64
+    while i<rows.len() && rows[i].trim().is_empty() { i+=1 }
+    if i<rows.len() && rows[i].trim()=="---" {
+        let from=i+1
+        i+=1
+        while i<rows.len() && rows[i].trim()!="---" {
+            let row=rows[i].trim()
+            if row.starts_with("title:") { doc.title=fmb_unquote(row[6..row.len()].trim()) }
+            doc.setup.push(row)
+            doc.setup.push("\n")
+            i+=1
+        }
+        if i>=rows.len() { doc.error="Line $from: Front matter needs a closing '---'."; return doc }
+        i+=1
+    }
+    while i<rows.len() {
+        let row=rows[i].trim()
+        if row.starts_with("%%{") {
+            let from=i+1
+            while i<rows.len() && !rows[i].contains("}%%") { doc.setup.push(rows[i]); doc.setup.push("\n"); i+=1 }
+            if i>=rows.len() { doc.error="Line $from: Directive needs a closing '}%%'."; return doc }
+            doc.setup.push(rows[i])
+            doc.setup.push("\n")
+            i+=1
+            continue
+        }
+        i+=1
+        if row.is_empty() || row.starts_with("%%") { continue }
+        let indent=0u64
+        while indent<rows[i-1].len() && (rows[i-1].byte(indent)==32 || rows[i-1].byte(indent)==9) { indent+=1 }
+        doc.lines.push(FmbLine { no:i,indent:indent,text:row.clone() })
+    }
+    doc
+}
+
+/// One value from front matter or an init directive, YAML or JSON. "" if absent.
+priv fn fmb_setting(setup:str,key:str)->str {
+    let at=setup.find(key) ?? return ""
+    let i=at+key.len()
+    while i<setup.len() && (setup.byte(i)==34 || setup.byte(i)==39) { i+=1 }
+    while i<setup.len() && setup.byte(i)==32 { i+=1 }
+    if i>=setup.len() || setup.byte(i)!=':' { return "" }
+    i+=1
+    let end=i
+    let quote=0u8
+    while end<setup.len() {
+        let c=setup.byte(end)
+        if quote!=0 { if c==quote { quote=0 } }
+        else if c==34 || c==39 { quote=c }
+        else if c==44 || c==125 || c==10 { break }
+        end+=1
+    }
+    fmb_unquote(setup[i..end].trim())
+}
+priv fn fmb_unquote(raw:str)->str {
+    let n=raw.len()
+    if n>=2 && raw.byte(0)==raw.byte(n-1) && (raw.byte(0)==34 || raw.byte(0)==39) { raw[1..n-1].clone() } else { raw.clone() }
+}
+
+// ---- Words ----
+
+/// Authored text as it reads: breaks, entities and Markdown strings.
+priv fn fmb_words(raw:str)->str {
+    let text=raw.trim().clone()
+    if text.len()>=2 && text.starts_with("`") && text.ends_with("`") {
+        let inner=text[1..text.len()-1].clone()
+        text=inner.replace("**","").replace("__","")
+    }
+    for tag in ["<br/>","<br />","<br>","<BR/>","<BR />","<BR>"] { text=text.replace(tag,"\n") }
+    if !text.contains(";") { return text.trim().clone() }
+    let out=""
+    let i=0u64
+    while i<text.len() {
+        let c=text.byte(i)
+        if c=='#' || c=='&' {
+            let from=if c=='&' && i+1<text.len() && text.byte(i+1)=='#' { i+2 } else { i+1 }
+            let end=text.find_from(";",from) ?? text.len()
+            if end<text.len() && end>from && end-from<=8 {
+                let sign=fmb_entity(text[from..end])
+                if sign!=0 { std.text.push_scalar(mut out,sign); i=end+1; continue }
+            }
+        }
+        let next=i+1
+        while next<text.len() && !text.is_char_boundary(next) { next+=1 }
+        out.push(text[i..next])
+        i=next
+    }
+    out.trim().clone()
+}
+priv fn fmb_entity(name:str)->u32 {
+    match name {
+        "quot" => { return 34 }, "amp" => { return 38 }, "lt" => { return 60 }, "gt" => { return 62 },
+        "apos" => { return 39 }, "nbsp" => { return 160 }, _ => {}
+    }
+    let n=std.num.parse_u64(name) ?? 0
+    if n<32 || n>0x10FFFF || n>=0xD800 && n<=0xDFFF { 0 } else { n.to_u32() }
+}
+
+/// Room for one line. Capitals and wide letters outgrow the shared average.
+priv fn fmb_width(text:str,size:f64)->f64 {
+    let w=canvas_text_width(text,size)
+    for c in text.chars() {
+        if c==77 || c==87 || c==109 || c==119 || c==64 { w+=size*0.28 }
+        else if c>=65 && c<=90 { w+=size*0.12 }
+    }
+    w
+}
+priv fn fmb_line_height(size:f64)->f64 { (size*1.4).ceil() }
+
+/// Break at words, and inside a word only when it can't fit on a line.
+priv fn fmb_wrap(text:str,size:f64,limit:f64)->FmbText {
+    let lines:Vec<str>=[]
+    for part in text.split("\n") {
+        let line=""
+        for word in part.replace("\t"," ").replace("\r"," ").split(" ") {
+            if word.is_empty() { continue }
+            let joined=if line.is_empty() { word.clone() } else { "$line $word" }
+            if fmb_width(joined,size)<=limit { line=joined; continue }
+            if !line.is_empty() { lines.push(line.clone()) }
+            line=""
+            for c in word.chars() {
+                let more=line.clone()
+                std.text.push_scalar(mut more,c)
+                if !line.is_empty() && fmb_width(more,size)>limit { lines.push(line.clone()); line=""; std.text.push_scalar(mut line,c) }
+                else { line=more }
+            }
+        }
+        lines.push(line)
+    }
+    let w=0.0
+    for line in lines { w=std.num.max(w,fmb_width(line,size)) }
+    FmbText { text:std.text.join(lines,"\n"),w:w.ceil(),h:fmb_line_height(size)*lines.len().to_f64() }
+}
+/// Names in chips stay on one line.
+priv fn fmb_short(text:str,most:u64)->str {
+    let out=""
+    let n=0u64
+    for c in text.replace("\n"," ").chars() {
+        if n+1>=most && text.len()>most { out.push("…"); break }
+        std.text.push_scalar(mut out,c)
+        n+=1
+    }
+    out
+}
+
+// ---- Marks ----
+
+/// Coordinates to a tenth, so styles stay short.
+priv fn fmb_at(v:f64)->f64 { (v*10.0+0.5).floor()/10.0 }
+priv fn fmb_xy(x:f64,y:f64)->str { "${fmb_at(x)},${fmb_at(y)}" }
+priv fn fmb_words_at(mut ui:FolioComponent,x:f64,y:f64,text:str,style:str) { fm_label(mut ui,fmb_at(x),fmb_at(y),text,style) }
+priv fn fmb_box(mut ui:FolioComponent,x:f64,y:f64,w:f64,h:f64,style:str) { fm_rect(mut ui,fmb_at(x),fmb_at(y),fmb_at(w),fmb_at(h),style) }
+priv fn fmb_circle(mut ui:FolioComponent,x:f64,y:f64,r:f64,style:str) { fm_draw(mut ui,"circle","x=${fmb_at(x)} y=${fmb_at(y)} r=${fmb_at(r)} $style","") }
+priv fn fmb_path(mut ui:FolioComponent,d:str,style:str) { if !d.is_empty() { fm_draw(mut ui,"path","d=$d $style","") } }
+/// A curve that leaves and arrives level (or upright, when `down`).
+priv fn fmb_curve(x1:f64,y1:f64,x2:f64,y2:f64,down:bool)->str {
+    let mx=(x1+x2)*0.5
+    let my=(y1+y2)*0.5
+    let a=if down { fmb_xy(x1,my) } else { fmb_xy(mx,y1) }
+    let b=if down { fmb_xy(x2,my) } else { fmb_xy(mx,y2) }
+    "M${fmb_xy(x1,y1)}C$a,$b,${fmb_xy(x2,y2)}"
+}
+priv fn fmb_segment(x1:f64,y1:f64,x2:f64,y2:f64)->str { "M${fmb_xy(x1,y1)}L${fmb_xy(x2,y2)}" }
+priv fn fmb_hue(n:u64)->str { match n%4 { 0 => "accent", 1 => "positive", 2 => "text", _ => "muted" } }

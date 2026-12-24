@@ -1,0 +1,891 @@
+namespace scratch
+
+/// Library search is bounded so typing stays responsive on large libraries.
+/// A search stops after a byte, hit, group or buffer budget and reports that
+/// the scan was limited instead of freezing the window.
+pub const SEARCH_MIN_QUERY_BYTES: u64 = 3
+pub const SEARCH_MAX_QUERY_BYTES: u64 = 512
+pub const SEARCH_MAX_BLOCK_BYTES: u64 = 262144
+pub const SEARCH_MAX_TOTAL_BYTES: u64 = 4194304
+pub const SEARCH_MAX_HITS: u64 = 400
+pub const SEARCH_MAX_GROUPS: u64 = 100
+pub const SEARCH_MAX_BUFFERS: u64 = 512
+pub const SEARCH_MAX_FILE_BYTES: u64 = 4194304
+pub const SEARCH_MAX_LINES: u64 = 8000
+pub const SEARCH_MAX_SUBMATCHES: u64 = 24
+pub const SEARCH_PREVIEW_BEFORE: u64 = 20
+pub const SEARCH_PREVIEW_AFTER: u64 = 120
+pub const SEARCH_PREVIEW_MAX: u64 = 240
+
+@derive(Copy)
+pub struct TextSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct SearchHit {
+    // Zero-based block index in the buffer.
+    pub block: u64 = 0
+    // One-based line number within that block.
+    pub line: u64 = 0
+    pub preview: str = ""
+    // UTF-16 ranges into preview, matching NSAttributedString ranges.
+    pub spans: Vec<TextSpan> = []
+    // First visible match position, in UTF-16 units inside the block.
+    pub offset: u64 = 0
+    pub length: u64 = 0
+}
+
+pub struct SearchGroup {
+    pub name: str = ""
+    pub hits: Vec<SearchHit> = []
+    pub open: bool = true
+}
+
+pub struct SearchResults {
+    pub query: str = ""
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub regex: bool = false
+    pub has_query: bool = false
+    pub error: str = ""
+    pub groups: Vec<SearchGroup> = []
+    pub result_count: u64 = 0
+    pub limited: bool = false
+    pub selected: u64 = std.u64.MAX
+    pub scanned_bytes: u64 = 0
+    pub cache: SearchCache = SearchCache {}
+    pub cursor: SearchCursor = SearchCursor {}
+}
+
+@derive(Copy)
+pub struct SearchRow {
+    // 0 = buffer group header, 1 = match preview.
+    pub kind: u8
+    pub group: u64
+    pub hit: u64
+}
+
+@derive(std.Json, Copy)
+priv struct SearchToggles {
+    caseSensitive: bool = false
+    wholeWord: bool = false
+    regexp: bool = false
+}
+
+@derive(Copy)
+priv struct TagSpan {
+    byte_start: u64
+    byte_end: u64
+    u16_start: u64
+    u16_end: u64
+    removed: u64
+}
+
+priv struct PreviewWindow {
+    text: str
+    spans: Vec<TextSpan>
+}
+
+priv struct SearchEngine {
+    probe: str
+    regex: bool
+    regex_obj: u64
+    limited: bool = false
+    scanned: u64 = 0
+    lines: u64 = 0
+    hit_count: u64 = 0
+    groups: u64 = 0
+}
+
+priv fn search_query_ready(query: str) -> bool {
+    let trimmed = query.trim()
+    trimmed.len() >= SEARCH_MIN_QUERY_BYTES && query.len() <= SEARCH_MAX_QUERY_BYTES
+}
+
+priv fn search_flatten_rows(r: SearchResults) -> Vec<SearchRow> {
+    let rows: Vec<SearchRow> = []
+    for gi in 0..r.groups.len() {
+        rows.push(SearchRow { kind: 0, group: gi, hit: 0 })
+        if r.groups[gi].open {
+            for hi in 0..r.groups[gi].hits.len() {
+                rows.push(SearchRow { kind: 1, group: gi, hit: hi })
+            }
+        }
+    }
+    rows
+}
+
+priv fn search_row_count(r: SearchResults) -> u64 {
+    let count: u64 = 0
+    for group in r.groups {
+        count += 1
+        if group.open { count += group.hits.len() }
+    }
+    count
+}
+
+priv fn search_group_display(name: str) -> (str, str) {
+    let slash = name.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return (name.clone(), "") }
+    let leaf = name[slash + 1..name.len()].clone()
+    let dir = name[0..slash].clone()
+    (leaf, dir)
+}
+
+/// Persist the three match toggles beside the library, like `.position`.
+/// This never writes note or buffer content.
+priv fn load_search_toggles(mut r: SearchResults, base: str) needs { std.sys.Fs } {
+    if base.is_empty() || has_nul(base) { return }
+    let raw = std.sys.Fs.read_text("${base}.search") ?? ""
+    if raw.is_empty() { return }
+    let prefs: SearchToggles = std.json.decode(raw) catch {
+        std.json.Bad { .. } => return
+    }
+    r.case_sensitive = prefs.caseSensitive
+    r.whole_word = prefs.wholeWord
+    r.regex = prefs.regexp
+}
+
+priv fn save_search_toggles(r: SearchResults, base: str) -> bool needs { std.sys.Fs } {
+    if base.is_empty() || has_nul(base) { return false }
+    let prefs = SearchToggles {
+        caseSensitive: r.case_sensitive,
+        wholeWord: r.whole_word,
+        regexp: r.regex,
+    }
+    try {
+        std.sys.Fs.write_atomic("${base}.search", std.bytes.of_str(std.json.encode(prefs)))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn scalar_bytes(c: u32) -> u64 {
+    if c <= 0x7F { 1 }
+    else if c <= 0x7FF { 2 }
+    else if c <= 0xFFFF { 3 }
+    else { 4 }
+}
+
+priv fn search_utf16_len(text: str) -> u64 {
+    let total: u64 = 0
+    for c in text.chars() {
+        if c > 65535 { total += 2 } else { total += 1 }
+    }
+    total
+}
+
+/// Byte offset of the scalar containing or starting at a UTF-16 index.
+priv fn byte_at_utf16(text: str, target: u64) -> u64 {
+    let bytes: u64 = 0
+    let units: u64 = 0
+    for c in text.chars() {
+        if units >= target { return bytes }
+        let width: u64 = if c > 65535 { 2 } else { 1 }
+        if units + width > target { return bytes }
+        units += width
+        bytes += scalar_bytes(c)
+    }
+    bytes
+}
+
+/// Ranges of Heynote `<∞...∞>` syntax tags in UTF-16 units.
+/// Tracks running byte/UTF-16 offsets so scanning stays O(L) even with thousands of tags.
+priv fn syntax_tags(line: str) -> Vec<TagSpan> {
+    let tags: Vec<TagSpan> = []
+    if !line.contains("<∞") { return tags }
+    let at: u64 = 0
+    let u16_at: u64 = 0
+    let removed: u64 = 0
+    while at < line.len() {
+        let start = line.find_from("<∞", at) ?? line.len()
+        if start >= line.len() { break }
+        let close = line.find_from("∞>", start + 4) ?? line.len()
+        if close >= line.len() { break }
+        let end = close + 4
+        let u16_start = u16_at + search_utf16_len(line[at..start])
+        let u16_end = u16_start + search_utf16_len(line[start..end])
+        removed += u16_end - u16_start
+        tags.push(TagSpan { removed, byte_start: start, byte_end: end, u16_start, u16_end })
+        at = end
+        u16_at = u16_end
+    }
+    tags
+}
+
+priv fn display_line(raw: str, tags: Vec<TagSpan>) -> str {
+    if tags.is_empty() { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let cursor: u64 = 0
+    for tag in tags {
+        if tag.byte_start > cursor { out.push(raw[cursor..tag.byte_start]) }
+        cursor = tag.byte_end
+    }
+    if cursor < raw.len() { out.push(raw[cursor..raw.len()]) }
+    out
+}
+
+priv fn tag_index(pos: u64, tags: Vec<TagSpan>) -> u64 {
+    let lo: u64 = 0
+    let hi = tags.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if tags[mid].u16_end <= pos { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn display_offset(pos: u64, tags: Vec<TagSpan>) -> u64 {
+    let index = tag_index(pos, tags)
+    if index == 0 { pos } else { pos - tags[index - 1].removed }
+}
+
+priv fn build_preview(display: str, spans: Vec<TextSpan>) -> PreviewWindow {
+    if spans.is_empty() { return PreviewWindow { text: display.clone(), spans: [] } }
+    let first_start = spans[0].start
+    let first_end = spans[0].end
+    let want_start = if first_start > SEARCH_PREVIEW_BEFORE { first_start - SEARCH_PREVIEW_BEFORE } else { 0 }
+    let after = first_end + SEARCH_PREVIEW_AFTER
+    let start_byte: u64 = 0
+    let start_u16: u64 = 0
+    let have_start = false
+    let end_byte: u64 = display.len()
+    let end_u16: u64 = 0
+    let want_end = after
+    let bytes: u64 = 0
+    let units: u64 = 0
+    for c in display.chars() {
+        let cw: u64 = if c > 65535 { 2 } else { 1 }
+        if !have_start && (units >= want_start || units + cw > want_start) {
+            start_byte = bytes
+            start_u16 = units
+            have_start = true
+            want_end = std.num.min(after, start_u16 + SEARCH_PREVIEW_MAX)
+        }
+        if have_start && (units >= want_end || units + cw > want_end) {
+            end_byte = bytes
+            end_u16 = units
+            break
+        }
+        units += cw
+        bytes += scalar_bytes(c)
+    }
+    if !have_start {
+        start_byte = bytes
+        start_u16 = units
+    }
+    if end_byte == display.len() { end_u16 = units }
+    let out = if start_byte > 0 { "..." } else { "" }
+    if end_byte > start_byte { out.push(display[start_byte..end_byte]) }
+    if end_byte < display.len() { out.push("...") }
+    let prefix: u64 = if start_byte > 0 { 3 } else { 0 }
+    let out_spans: Vec<TextSpan> = []
+    for span in spans {
+        if span.end <= start_u16 || span.start >= end_u16 { continue }
+        let s = std.num.max(span.start, start_u16)
+        let e = std.num.min(span.end, end_u16)
+        if e > s {
+            out_spans.push(TextSpan {
+                start: prefix + (s - start_u16),
+                end: prefix + (e - start_u16),
+            })
+        }
+    }
+    PreviewWindow { text: out, spans: out_spans }
+}
+
+priv fn make_engine(query: str, case_sensitive: bool, whole_word: bool, regex: bool) -> SearchEngine needs { Mac } {
+    let pattern = replace_pattern(query, regex, whole_word)
+    let options: u64 = if case_sensitive { 0 } else { 1 }
+    let obj = Mac.three(
+        Mac.cls(c"NSRegularExpression"),
+        Mac.sel(c"regularExpressionWithPattern:options:error:"),
+        ns(pattern), options, 0
+    )
+    SearchEngine {
+        probe: if regex { "" } else { literal_probe(query) },
+        regex,
+        regex_obj: obj,
+    }
+}
+
+/// Match one line and produce a bounded UTF-16 preview with highlight spans.
+/// Tags are stripped for display and matches inside them are ignored.
+priv fn match_line(
+    engine: SearchEngine,
+    block_index: u64,
+    line_no: u64,
+    line_abs_u16: u64,
+    raw_line: str,
+) -> Option<SearchHit> needs { Mac } {
+    let tags = syntax_tags(raw_line)
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let text_obj = ns(raw_line)
+    let raw_len = get(text_obj, c"length")
+    let raw_spans: Vec<TextSpan> = []
+    let pos: u64 = 0
+    let iterations: u64 = 0
+    while pos < raw_len && raw_spans.len() < SEARCH_MAX_SUBMATCHES && iterations < 128 {
+        let hit = Mac.find(
+            engine.regex_obj, Mac.sel(c"rangeOfFirstMatchInString:options:range:"),
+            text_obj, 24, pos, raw_len - pos
+        )
+        if hit.start == std.u64.MAX { break }
+        if hit.length == 0 {
+            if hit.start >= raw_len { break }
+            let cluster = Mac.cluster(text_obj, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), hit.start)
+            let step = if cluster.length > 0 { cluster.length } else { 1 }
+            pos = hit.start + step
+            iterations += 1
+            continue
+        }
+        let end = hit.start + hit.length
+        if hit.start >= raw_len || end > raw_len { break }
+        let tag = tag_index(hit.start, tags)
+        if tag < tags.len() && tags[tag].u16_start < end {
+            pos = tags[tag].u16_end
+            while tag + 1 < tags.len() && tags[tag + 1].u16_start == pos {
+                tag += 1
+                pos = tags[tag].u16_end
+            }
+        } else {
+            raw_spans.push(TextSpan { start: hit.start, end: end })
+            pos = end
+        }
+        iterations += 1
+    }
+    if raw_spans.is_empty() { return .None }
+    let display_spans: Vec<TextSpan> = []
+    for span in raw_spans {
+        let ds = display_offset(span.start, tags)
+        let de = display_offset(span.end, tags)
+        if de > ds { display_spans.push(TextSpan { start: ds, end: de }) }
+    }
+    if display_spans.is_empty() { return .None }
+    let preview = if tags.is_empty() { build_preview(raw_line, display_spans) }
+        else { build_preview(display_line(raw_line, tags), display_spans) }
+    let first = raw_spans[0]
+    .Some(SearchHit {
+        block: block_index,
+        line: line_no,
+        preview: preview.text,
+        spans: preview.spans,
+        offset: line_abs_u16 + first.start,
+        length: first.end - first.start,
+    })
+}
+
+priv fn scan_document(mut engine: SearchEngine, mut r: SearchResults, name: str, doc: Document) needs { Mac } {
+    if engine.regex_obj == 0 { return }
+    if engine.hit_count >= SEARCH_MAX_HITS || engine.groups >= SEARCH_MAX_GROUPS || engine.scanned >= SEARCH_MAX_TOTAL_BYTES {
+        engine.limited = true
+        return
+    }
+    let group = SearchGroup { name: name.clone() }
+    for bi in 0..doc.blocks.len() {
+        if engine.hit_count >= SEARCH_MAX_HITS || engine.groups >= SEARCH_MAX_GROUPS || engine.scanned >= SEARCH_MAX_TOTAL_BYTES || engine.lines >= SEARCH_MAX_LINES {
+            engine.limited = true
+            break
+        }
+        let block = doc.blocks[bi]
+        if block.lang == "Image" || block.text.is_empty() { continue }
+        let raw_len = block.text.len()
+        let remaining = SEARCH_MAX_TOTAL_BYTES - engine.scanned
+        let take = std.num.min(std.num.min(SEARCH_MAX_BLOCK_BYTES, remaining), raw_len)
+        let slice_end = if take < raw_len {
+            engine.limited = true
+            block.text.floor_char_boundary(take)
+        } else {
+            raw_len
+        }
+        let block_text = block.text[0..slice_end]
+        engine.scanned += block_text.len()
+        if block_text.is_empty() { continue }
+        if !engine.regex && !engine.probe.is_empty() && !might_contain(block_text, engine.probe) { continue }
+        let pos: u64 = 0
+        let line_no: u64 = 1
+        let line_abs: u64 = 0
+        while pos < block_text.len() {
+            if engine.hit_count >= SEARCH_MAX_HITS || engine.lines >= SEARCH_MAX_LINES {
+                engine.limited = true
+                break
+            }
+            engine.lines += 1
+            let line_end = block_text.find_from("\n", pos) ?? block_text.len()
+            let has_newline = line_end < block_text.len()
+            let line = block_text[pos..line_end]
+            if !line.is_empty() {
+                if engine.regex || engine.probe.is_empty() || might_contain(line, engine.probe) {
+                    let hit = match_line(engine, bi, line_no, line_abs, line.clone())
+                    if hit is .Some(found) {
+                        group.hits.push(move found)
+                        r.result_count += 1
+                        engine.hit_count += 1
+                    }
+                }
+            }
+            if !has_newline { break }
+            line_abs += search_utf16_len(line) + 1
+            line_no += 1
+            pos = line_end + 1
+        }
+    }
+    if group.hits.len() > 0 {
+        engine.groups += 1
+        r.groups.push(move group)
+    }
+}
+
+/// Plan built from the parsed query: one highlight engine, per-term engines
+/// for AND checks, and exclusion engines for `-terms`.
+priv struct SearchPlan {
+    query: SearchQuery
+    highlight: SearchEngine
+    positives: Vec<SearchEngine>
+    negatives: Vec<SearchEngine>
+    positive_count: u64
+    need: TrigramNeed
+    today: str
+}
+
+priv fn empty_engine() -> SearchEngine {
+    SearchEngine { probe: "", regex: false, regex_obj: 0 }
+}
+
+priv fn make_engine_for(pattern: str, case_sensitive: bool, regex: bool, probe: str) -> SearchEngine needs { Mac } {
+    let options: u64 = if case_sensitive { 0 } else { 1 }
+    let obj = Mac.three(
+        Mac.cls(c"NSRegularExpression"),
+        Mac.sel(c"regularExpressionWithPattern:options:error:"),
+        ns(pattern), options, 0
+    )
+    SearchEngine { probe: probe.clone(), regex: regex, regex_obj: obj }
+}
+
+priv fn search_plan(r: SearchResults) -> (SearchPlan, bool) needs { Mac } {
+    let q = search_parse_query(r.query)
+    let positives: Vec<SearchEngine> = []
+    let negatives: Vec<SearchEngine> = []
+    let invalid = false
+    let highlight = empty_engine()
+    let count = q.terms.len()
+    if count == 1 {
+        let term = q.terms[0]
+        let use_regex = r.regex && !term.quoted
+        let pattern = replace_pattern(term.text, use_regex, r.whole_word)
+        let probe = if use_regex { "" } else { literal_probe(term.text) }
+        let eng = make_engine_for(pattern, r.case_sensitive, use_regex, probe)
+        if eng.regex_obj == 0 { invalid = true }
+        highlight = move eng
+    } else if count > 1 {
+        let combined = std.text.with_capacity(64)
+        for term in q.terms {
+            let use_regex = r.regex && !term.quoted
+            let pattern = replace_pattern(term.text, use_regex, r.whole_word)
+            let probe = if use_regex { "" } else { literal_probe(term.text) }
+            let eng = make_engine_for(pattern, r.case_sensitive, use_regex, probe)
+            if eng.regex_obj == 0 { invalid = true }
+            positives.push(move eng)
+            if combined.len() > 0 { combined.push("|") }
+            combined.push("(?:")
+            combined.push(pattern)
+            combined.push(")")
+        }
+        let eng = make_engine_for(combined, r.case_sensitive, true, "")
+        if eng.regex_obj == 0 { invalid = true }
+        highlight = move eng
+    }
+    for term in q.negatives {
+        let use_regex = r.regex && !term.quoted
+        let pattern = replace_pattern(term.text, use_regex, r.whole_word)
+        let probe = if use_regex { "" } else { literal_probe(term.text) }
+        let eng = make_engine_for(pattern, r.case_sensitive, use_regex, probe)
+        if eng.regex_obj == 0 { invalid = true }
+        negatives.push(move eng)
+    }
+    let need = search_trigram_need(q, r.regex)
+    let today = if q.modified == "today" { search_today_day() } else { "" }
+    (SearchPlan {
+        query: q,
+        highlight: highlight,
+        positives: positives,
+        negatives: negatives,
+        positive_count: count,
+        need: need,
+        today: today,
+    }, invalid)
+}
+
+priv fn search_query_key(r: SearchResults) -> str {
+    let key = std.text.with_capacity(r.query.len() + 8)
+    key.push("q:")
+    key.push(r.query)
+    key.push(if r.case_sensitive { "|case" } else { "|fold" })
+    key.push(if r.whole_word { "|word" } else { "|any" })
+    key.push(if r.regex { "|re" } else { "|lit" })
+    key
+}
+
+priv fn engine_matches_line(engine: SearchEngine, raw_line: str) -> bool needs { Mac } {
+    if engine.regex_obj == 0 { return false }
+    if !engine.probe.is_empty() && !might_contain(raw_line, engine.probe) { return false }
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let text_obj = ns(raw_line)
+    let size = get(text_obj, c"length")
+    if size == 0 { return false }
+    let hit = Mac.find(
+        engine.regex_obj, Mac.sel(c"rangeOfFirstMatchInString:options:range:"),
+        text_obj, 24, 0, size
+    )
+    hit.start != std.u64.MAX && hit.length > 0
+}
+
+priv fn search_filter_hit(block_index: u64, line_no: u64, raw_line: str) -> SearchHit {
+    let tags = syntax_tags(raw_line)
+    let display = if tags.is_empty() { raw_line.clone() } else { display_line(raw_line, tags) }
+    let preview = build_preview(display, [TextSpan { start: 0, end: 0 }])
+    SearchHit {
+        block: block_index,
+        line: line_no,
+        preview: preview.text,
+        spans: [],
+        offset: 0,
+        length: 0,
+    }
+}
+
+priv fn search_page_full(c: SearchCursor) -> bool {
+    c.page_hits >= SEARCH_MAX_HITS ||
+        c.page_bytes >= SEARCH_MAX_TOTAL_BYTES ||
+        c.page_lines >= SEARCH_MAX_LINES ||
+        c.page_buffers >= SEARCH_MAX_BUFFERS
+}
+
+/// Scan one buffer from the cursor until the buffer ends or this page fills.
+/// Every line boundary updates the cursor, so a page can stop anywhere and the
+/// next call resumes at the exact line without re-reading unchanged files.
+priv fn search_scan_buffer(
+    mut c: SearchCursor,
+    mut groups: Vec<SearchGroup>,
+    mut result_count: u64,
+    mut scanned_bytes: u64,
+    name: str,
+    doc: Document,
+    plan: SearchPlan,
+    filter_ok: bool,
+    filters: Vec<StoredBlockFilter>,
+    file_day: str,
+) -> bool needs { Mac } {
+    while c.block_index < doc.blocks.len() {
+        if search_page_full(c) { return false }
+        let block = doc.blocks[c.block_index]
+        let skip_block = !search_block_matches(plan.query, block) ||
+            !search_block_modified_matches(plan.query, block, file_day, plan.today)
+        if !skip_block && filter_ok && c.block_index < filters.len() {
+            if !search_filter_may_match(plan.need, filters[c.block_index]) { skip_block = true }
+        }
+        if skip_block {
+            c.block_index += 1
+            c.line_pos = 0
+            c.line_no = 1
+            c.line_abs = 0
+            continue
+        }
+        if block.text.is_empty() || c.line_pos >= block.text.len() {
+            c.block_index += 1
+            c.line_pos = 0
+            c.line_no = 1
+            c.line_abs = 0
+            continue
+        }
+        if search_page_full(c) { return false }
+        if c.group_index == std.u64.MAX && c.page_groups >= SEARCH_MAX_GROUPS { return false }
+        let text_len = block.text.len()
+        let line_end = block.text.find_from("\n", c.line_pos) ?? text_len
+        let has_newline = line_end < text_len
+        let line = block.text[c.line_pos..line_end].clone()
+        let raw_len = line.len()
+        c.page_lines += 1
+        if !line.is_empty() {
+            let accepted = search_line_filters(plan.query, line)
+            if accepted {
+                for eng in plan.negatives {
+                    if engine_matches_line(eng, line) {
+                        accepted = false
+                        break
+                    }
+                }
+            }
+            if accepted {
+                let found: Option<SearchHit> = .None
+                if plan.positive_count == 0 {
+                    found = .Some(search_filter_hit(c.block_index, c.line_no, line))
+                } else if plan.positive_count == 1 {
+                    found = match_line(plan.highlight, c.block_index, c.line_no, c.line_abs, line)
+                } else {
+                    let all = for eng in plan.positives {
+                        if !engine_matches_line(eng, line) { break false }
+                    } else { true }
+                    if all {
+                        found = match_line(plan.highlight, c.block_index, c.line_no, c.line_abs, line)
+                    }
+                }
+                if found is .Some(hit) {
+                    if c.group_index == std.u64.MAX {
+                        groups.push(SearchGroup { name: name.clone() })
+                        c.group_index = groups.len() - 1
+                        c.page_groups += 1
+                    }
+                    groups[c.group_index].hits.push(move hit)
+                    result_count += 1
+                    c.page_hits += 1
+                }
+            }
+        }
+        let advance_bytes = raw_len + if has_newline { 1 } else { 0 }
+        c.page_bytes += advance_bytes
+        scanned_bytes += advance_bytes
+        if has_newline {
+            c.line_pos = line_end + 1
+            c.line_no += 1
+            c.line_abs += search_utf16_len(line) + 1
+        } else {
+            c.block_index += 1
+            c.line_pos = 0
+            c.line_no = 1
+            c.line_abs = 0
+        }
+    }
+    true
+}
+
+priv fn search_scan_page(
+    mut r: SearchResults,
+    base: str,
+    names: Vec<str>,
+    current_name: str,
+    current_doc: Document,
+    plan: SearchPlan,
+) needs { Mac, std.sys.Fs } {
+    let c = r.cursor
+    c.page_hits = 0
+    c.page_groups = 0
+    c.page_bytes = 0
+    c.page_lines = 0
+    c.page_buffers = 0
+    while true {
+        if !c.in_buffer && c.buffer_index >= names.len() {
+            c.finished = true
+            c.active = false
+            c.in_buffer = false
+            break
+        }
+        if search_page_full(c) { break }
+        let name = if c.buffer_index < names.len() { names[c.buffer_index].clone() } else { "" }
+        if !c.in_buffer {
+            c.page_buffers += 1
+            if !search_buffer_matches(plan.query, name) {
+                c.buffer_index += 1
+                continue
+            }
+            c.in_buffer = true
+            c.block_index = 0
+            c.line_pos = 0
+            c.line_no = 1
+            c.line_abs = 0
+            c.group_index = std.u64.MAX
+        }
+        let finished_buf = false
+        let no_filters: Vec<StoredBlockFilter> = []
+        if name == current_name {
+            let file_day = if plan.query.modified.is_empty() { "" } else { search_file_day(buffer_path(base, name)) }
+            finished_buf = search_scan_buffer(
+                mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
+                name, current_doc, plan, false, no_filters, file_day
+            )
+        } else {
+            let path = buffer_path(base, name)
+            if path.is_empty() {
+                c.had_issue = true
+                c.in_buffer = false
+                c.buffer_index += 1
+                c.group_index = std.u64.MAX
+                continue
+            }
+            let present = std.sys.Fs.exists(path) ?? false
+            if !present {
+                c.in_buffer = false
+                c.buffer_index += 1
+                c.group_index = std.u64.MAX
+                continue
+            }
+            let stamp = std.sys.Fs.lstat(path) catch {
+                std.sys.IoError { .. } => {
+                    c.had_issue = true
+                    c.in_buffer = false
+                    c.buffer_index += 1
+                    c.group_index = std.u64.MAX
+                    continue
+                }
+            }
+            let pidx = search_persistent_lookup(r.cache, name, path, stamp)
+            if plan.query.modified.is_empty() {
+                let skip_buf = false
+                if pidx is .Some(pi) {
+                    if pi < r.cache.persistent.entries.len() {
+                        let entry = r.cache.persistent.entries[pi]
+                        if !entry.truncated && !search_persistent_buffer_may_match(entry, plan.need) {
+                            skip_buf = true
+                        }
+                    }
+                }
+                if skip_buf {
+                    r.cache.persistent_skips += 1
+                    c.in_buffer = false
+                    c.buffer_index += 1
+                    c.group_index = std.u64.MAX
+                    continue
+                }
+            }
+            let resolved = search_cache_resolve(mut r.cache, base, name, path, .Some(stamp))
+            let .Some(idx) = resolved else {
+                c.had_issue = true
+                c.in_buffer = false
+                c.buffer_index += 1
+                c.group_index = std.u64.MAX
+                continue
+            }
+            let file_day = if plan.query.modified.is_empty() { "" } else { search_stamp_day(stamp) }
+            if pidx is .Some(pi) {
+                if pi < r.cache.persistent.entries.len() {
+                    finished_buf = search_scan_buffer(
+                        mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
+                        name, r.cache.entries[idx].doc, plan, true,
+                        r.cache.persistent.entries[pi].blocks, file_day
+                    )
+                } else {
+                    finished_buf = search_scan_buffer(
+                        mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
+                        name, r.cache.entries[idx].doc, plan, false, no_filters, file_day
+                    )
+                }
+            } else {
+                finished_buf = search_scan_buffer(
+                    mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
+                    name, r.cache.entries[idx].doc, plan, false, no_filters, file_day
+                )
+            }
+        }
+        if finished_buf {
+            c.in_buffer = false
+            c.buffer_index += 1
+            c.group_index = std.u64.MAX
+            c.block_index = 0
+            c.line_pos = 0
+            c.line_no = 1
+            c.line_abs = 0
+        } else {
+            break
+        }
+    }
+    let done = c.finished
+    let issue = c.had_issue
+    if done { c.active = false }
+    r.cursor = c
+    r.limited = !done || issue
+}
+
+/// Search every readable buffer in the library in display order. The current
+/// buffer is read from memory, including unsaved typing; other buffers come
+/// from the stamp-keyed index cache, so repeated queries avoid disk and JSON
+/// decoding until a file changes. Only the first page is scanned; call
+/// search_library_more to continue from the exact line where it stopped.
+priv fn search_library(
+    mut r: SearchResults,
+    base: str,
+    names: Vec<str>,
+    current_name: str,
+    current_doc: Document,
+) needs { Mac, std.sys.Fs } {
+    r.groups = []
+    r.result_count = 0
+    r.error = ""
+    r.limited = false
+    r.has_query = false
+    r.selected = std.u64.MAX
+    r.scanned_bytes = 0
+    r.cursor = SearchCursor {}
+    search_cache_reset_stats(mut r.cache)
+    let trimmed = r.query.trim()
+    if trimmed.len() < SEARCH_MIN_QUERY_BYTES { return }
+    r.has_query = true
+    if r.query.len() > SEARCH_MAX_QUERY_BYTES {
+        r.error = "Search query is too long."
+        return
+    }
+    search_cache_ensure_persistent(mut r.cache, base)
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let (plan, invalid) = search_plan(r)
+    if invalid {
+        r.error = "Invalid regular expression."
+        return
+    }
+    let c = SearchCursor {
+        active: true,
+        finished: false,
+        query_key: search_query_key(r),
+        base: base.clone(),
+        names_len: names.len(),
+        buffer_index: 0,
+        block_index: 0,
+        line_pos: 0,
+        line_no: 1,
+        line_abs: 0,
+        group_index: std.u64.MAX,
+        in_buffer: false,
+    }
+    r.cursor = c
+    search_scan_page(mut r, base, names, current_name, current_doc, plan)
+}
+
+/// Append the next bounded page of results and continue where the previous
+/// page stopped. Returns false when there is no valid continuation.
+pub fn search_library_more(
+    mut r: SearchResults,
+    base: str,
+    names: Vec<str>,
+    current_name: str,
+    current_doc: Document,
+) -> bool needs { Mac, std.sys.Fs } {
+    if !r.cursor.active || !r.has_query || !r.error.is_empty() { return false }
+    if r.cursor.query_key != search_query_key(r) { return false }
+    if r.cursor.base != base || r.cursor.names_len != names.len() { return false }
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let (plan, invalid) = search_plan(r)
+    if invalid { return false }
+    search_scan_page(mut r, base, names, current_name, current_doc, plan)
+    true
+}
+
+/// Collect every page. Useful for tests and explicit complete exports; the
+/// panel itself pages incrementally as the user moves past the last row.
+pub fn search_library_all(
+    mut r: SearchResults,
+    base: str,
+    names: Vec<str>,
+    current_name: str,
+    current_doc: Document,
+) needs { Mac, std.sys.Fs } {
+    search_library(mut r, base, names, current_name, current_doc)
+    let guard: u64 = 0
+    while r.cursor.active && guard < 1000000 {
+        if !search_library_more(mut r, base, names, current_name, current_doc) { break }
+        guard += 1
+    }
+}

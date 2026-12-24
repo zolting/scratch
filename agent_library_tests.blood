@@ -1,0 +1,298 @@
+namespace scratch
+
+priv fn al_args(raw: str) -> std.json.Value {
+    let value: std.json.Value = std.json.decode(raw) ?? .Null
+    value
+}
+
+priv fn al_ok(reply: str) -> bool {
+    ag_good(reply)
+}
+
+priv fn al_read_doc(path: str) -> Document needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    let doc: Document = std.json.decode(raw) ?? blank()
+    doc
+}
+
+test "agent library catalog exposes required methods and access levels" {
+    let methods = ag_library_methods()
+    let names: Vec<str> = []
+    for m in methods {
+        names.push(m.name.clone())
+        if m.name == "buffer.new" {
+            assert m.args.contains("name!")
+            assert m.access == "write"
+        }
+        if m.name == "search" {
+            assert m.args.contains("query!")
+            assert m.access == "read"
+        }
+        if m.name == "buffer.delete" || m.name == "buffer.restore" ||
+            m.name == "buffer.archive" || m.name == "buffer.rename" ||
+            m.name == "buffer.move" || m.name == "history.undo" ||
+            m.name == "history.redo" || m.name == "history.restore" {
+            assert m.access == "destructive"
+        }
+        assert m.access == "read" || m.access == "write" || m.access == "control" || m.access == "destructive"
+    }
+    for expected in [
+        "buffer.ls", "buffer.inspect", "buffer.new", "buffer.open",
+        "buffer.rename", "buffer.move", "buffer.archive", "buffer.delete",
+        "buffer.restore", "folder.new", "search", "history.undo",
+        "history.redo", "history.snapshot", "history.list", "history.restore",
+    ] {
+        assert names.contains(expected)
+    }
+}
+
+test "agent library buffers, folders, rename, move, delete and restore" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        std.sys.write_text("pad.json", std.json.encode(Document { blocks: [
+            Block { lang: "Text", text: "scratch" },
+        ] }))?
+        d.name = "Scratchpad"
+        reload_buffers(mut d)
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        reset_views(mut d, s.doc, 0, 0)
+
+        let ls = ag_library(mut d, mut s, "buffer.ls", al_args("{}"))
+        assert al_ok(ls)
+        assert ls.contains("\"Scratchpad\"")
+
+        let created = ag_library(mut d, mut s, "buffer.new", al_args("{\"name\":\"Work/Thing\"}"))
+        assert al_ok(created)
+        assert created.contains("\"opened\":false")
+        assert d.name == "Scratchpad"
+        assert d.names.contains("Work/Thing")
+
+        let opened = ag_library(mut d, mut s, "buffer.new", al_args("{\"name\":\"Other\",\"open\":\"true\"}"))
+        assert al_ok(opened)
+        assert opened.contains("\"opened\":true")
+        assert d.name == "Other"
+        assert s.doc.blocks[0].text == ""
+
+        // Refuse overwrite and traversal names without changing existing content.
+        let dup = ag_library(mut d, mut s, "buffer.new", al_args("{\"name\":\"Other\"}"))
+        assert !al_ok(dup)
+        let bad = ag_library(mut d, mut s, "buffer.new", al_args("{\"name\":\"../Escape\"}"))
+        assert !al_ok(bad)
+        assert !std.sys.Fs.exists("Escape.json")?
+
+        let inspected = ag_library(mut d, mut s, "buffer.inspect", al_args("{\"name\":\"Work/Thing\"}"))
+        assert al_ok(inspected)
+        assert inspected.contains("\"blocks\":1")
+        assert inspected.contains("\"active\":false")
+
+        let folder = ag_library(mut d, mut s, "folder.new", al_args("{\"name\":\"Projects/Empty\"}"))
+        assert al_ok(folder)
+        assert (std.sys.Fs.lstat("pad.json.buffers/Projects/Empty")?).kind is .Dir
+        let bad_folder = ag_library(mut d, mut s, "folder.new", al_args("{\"name\":\"../Outside\"}"))
+        assert !al_ok(bad_folder)
+
+        // Open Work/Thing, keep an undo entry, then rename and move it.
+        let opened_work = ag_library(mut d, mut s, "buffer.open", al_args("{\"name\":\"Work/Thing\"}"))
+        assert al_ok(opened_work)
+        assert d.name == "Work/Thing"
+        record_edit(mut s.history, 0, s.doc.blocks[0].text, "edited")
+        s.doc.blocks[0].text = "edited"
+        s.dirty = true
+        let renamed = ag_library(mut d, mut s, "buffer.rename", al_args("{\"to\":\"Work/Renamed\"}"))
+        assert al_ok(renamed)
+        assert d.name == "Work/Renamed"
+        assert s.path == "pad.json.buffers/Work/Renamed.json"
+        assert !std.sys.Fs.exists("pad.json.buffers/Work/Thing.json")?
+        assert std.sys.Fs.exists("pad.json.buffers/Work/Renamed.json")?
+        assert d.tabs.len() == 3
+        assert s.history.undo.len() == 1
+
+        let moved = ag_library(mut d, mut s, "buffer.move", al_args("{\"folder\":\"Projects\"}"))
+        assert al_ok(moved)
+        assert d.name == "Projects/Renamed"
+        assert s.path == "pad.json.buffers/Projects/Renamed.json"
+        assert std.sys.Fs.exists("pad.json.buffers/Projects/Renamed.json")?
+        assert !std.sys.Fs.exists("pad.json.buffers/Work/Renamed.json")?
+
+        // Renaming onto an existing name is refused and leaves the source intact.
+        let collision = ag_library(mut d, mut s, "buffer.rename", al_args("{\"to\":\"Other\"}"))
+        assert !al_ok(collision)
+        assert std.sys.Fs.exists("pad.json.buffers/Projects/Renamed.json")?
+        assert d.name == "Projects/Renamed"
+
+        let deleted = ag_library(mut d, mut s, "buffer.delete", al_args("{}"))
+        assert al_ok(deleted)
+        assert d.name == "Other"
+        assert !std.sys.Fs.exists("pad.json.buffers/Projects/Renamed.json")?
+        let trash = library_trash_entries("pad.json")
+        assert trash.len() == 1
+        assert trash[0].name == "Projects/Renamed"
+        let ls_deleted = ag_library(mut d, mut s, "buffer.ls", al_args("{}"))
+        assert al_ok(ls_deleted)
+        assert ls_deleted.contains("Projects/Renamed")
+
+        let restored = ag_library(mut d, mut s, "buffer.restore", al_args("{\"id\":\"1\"}"))
+        assert al_ok(restored)
+        assert d.name == "Projects/Renamed"
+        assert s.doc.blocks[0].text == "edited"
+
+        // Delete a non-active named buffer without switching the active session.
+        let created2 = ag_library(mut d, mut s, "buffer.new", al_args("{\"name\":\"Closed\"}"))
+        assert al_ok(created2)
+        let del2 = ag_library(mut d, mut s, "buffer.delete", al_args("{\"name\":\"Closed\"}"))
+        assert al_ok(del2)
+        assert d.name == "Projects/Renamed"
+        assert s.doc.blocks[0].text == "edited"
+        assert library_trash_entries("pad.json").len() == 1
+        let del2_entries = library_trash_entries("pad.json")
+        assert del2_entries[0].name == "Closed"
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "agent library archive and history preserve active IDs and undo" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        let original = Document { blocks: [
+            Block { lang: "Markdown", text: "# Keep me" },
+            Block { lang: "Math", text: "1 + 1" },
+        ] }
+        std.sys.write_text("pad.json", std.json.encode(original))?
+        d.name = "Scratchpad"
+        reload_buffers(mut d)
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        reset_views(mut d, s.doc, 0, 0)
+        ag_ensure(mut s.doc)
+        let old_doc_uid = (s.doc.uid ?? "").clone()
+        let first_block_uid = (s.doc.blocks[0].uid ?? "").clone()
+        assert !old_doc_uid.is_empty() && !first_block_uid.is_empty()
+
+        let archived = ag_library(mut d, mut s, "buffer.archive", al_args("{\"name\":\"Archive/Copy\"}"))
+        assert al_ok(archived)
+        assert d.name == "Scratchpad"
+        assert s.doc.blocks.len() == 1
+        assert s.doc.blocks[0].text == ""
+        assert s.doc.uid == .Some(old_doc_uid.clone())
+        let blank_uid = (s.doc.blocks[0].uid ?? "").clone()
+        assert !blank_uid.is_empty()
+        let archived_doc = al_read_doc("pad.json.buffers/Archive/Copy.json")
+        assert archived_doc.blocks.len() == 2
+        assert archived_doc.blocks[0].text == "# Keep me"
+        assert archived_doc.blocks[1].lang == "Math"
+        assert archived_doc.blocks[0].uid == .Some(first_block_uid.clone())
+        assert archived_doc.uid != s.doc.uid
+
+        let undone = ag_library(mut d, mut s, "history.undo", al_args("{}"))
+        assert al_ok(undone)
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[0].text == "# Keep me"
+        assert s.doc.blocks[0].uid == .Some(first_block_uid)
+        assert s.doc.uid == .Some(old_doc_uid.clone())
+        let redone = ag_library(mut d, mut s, "history.redo", al_args("{}"))
+        assert al_ok(redone)
+        assert s.doc.blocks.len() == 1
+        assert s.doc.blocks[0].uid == .Some(blank_uid)
+        assert (s.doc.uid ?? "") == old_doc_uid.clone()
+        let nothing = ag_library(mut d, mut s, "history.redo", al_args("{}"))
+        assert !al_ok(nothing)
+
+        // Manual snapshots list newest first and restore as one undoable change.
+        let snap1 = ag_library(mut d, mut s, "history.snapshot", al_args("{}"))
+        assert al_ok(snap1)
+        assert snap1.contains("\"created\":true")
+        let list1 = ag_library(mut d, mut s, "history.list", al_args("{}"))
+        assert al_ok(list1)
+        assert list1.contains("\"count\":1")
+        assert list1.contains("\"id\":1")
+        assert list1.contains("\"automatic\":false")
+        let text_before = s.doc.blocks[0].text.clone()
+
+        // Make an edit, snapshot it, then restore version 1 and undo.
+        record_edit(mut s.history, 0, text_before.clone(), "changed")
+        s.doc.blocks[0].text = "changed"
+        s.dirty = true
+        let snap2 = ag_library(mut d, mut s, "history.snapshot", al_args("{}"))
+        assert al_ok(snap2)
+        assert snap2.contains("\"id\":2")
+        let list2 = ag_library(mut d, mut s, "history.list", al_args("{}"))
+        assert al_ok(list2)
+        assert list2.contains("\"count\":2")
+        // Newest first: id 2 appears before id 1.
+        let p2 = list2.find("\"id\":2") ?? std.u64.MAX
+        let p1 = list2.find("\"id\":1") ?? std.u64.MAX
+        assert p2 < p1
+
+        let restored = ag_library(mut d, mut s, "history.restore", al_args("{\"id\":\"1\"}"))
+        assert al_ok(restored)
+        assert s.doc.blocks[0].text == text_before
+        assert s.doc.uid == .Some(old_doc_uid.clone())
+        let undo_restore = ag_library(mut d, mut s, "history.undo", al_args("{}"))
+        assert al_ok(undo_restore)
+        assert s.doc.blocks[0].text == "changed"
+        let bad_version = ag_library(mut d, mut s, "history.restore", al_args("{\"id\":\"99\"}"))
+        assert !al_ok(bad_version)
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "agent library search finds active unsaved text and other buffers" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        std.sys.write_text("pad.json", std.json.encode(Document { blocks: [
+            Block { lang: "Text", text: "needle in scratchpad" },
+        ] }))?
+        assert create_buffer("pad.json", "Notes/Other", Document { blocks: [
+            Block { lang: "Text", text: "another needle here" },
+        ] }) == ""
+        d.name = "Scratchpad"
+        reload_buffers(mut d)
+        let s = Session { path: "pad.json", doc: blank() }
+        assert load(mut s).ok
+        reset_views(mut d, s.doc, 0, 0)
+        // Fresh unsaved edit in the active document is searched from memory.
+        s.doc.blocks[0].text = "needle unsaved"
+        s.dirty = true
+
+        let result = ag_library(mut d, mut s, "search", al_args("{\"query\":\"needle\"}"))
+        assert al_ok(result)
+        assert result.contains("\"count\":2")
+        assert result.contains("needle unsaved")
+        assert result.contains("another needle here")
+        assert result.contains("Notes/Other")
+        // The search did not replace active unsaved state or open the panel.
+        assert d.name == "Scratchpad"
+        assert s.doc.blocks[0].text == "needle unsaved"
+        assert d.results.groups.is_empty()
+
+        let short = ag_library(mut d, mut s, "search", al_args("{\"query\":\"ab\"}"))
+        assert !al_ok(short)
+        let missing = ag_library(mut d, mut s, "search", al_args("{}"))
+        assert !al_ok(missing)
+        let regex_bad = ag_library(mut d, mut s, "search", al_args("{\"query\":\"[\",\"regex\":\"true\"}"))
+        assert !al_ok(regex_bad)
+        let case_result = ag_library(mut d, mut s, "search", al_args("{\"query\":\"NEEDLE\",\"case_sensitive\":\"true\"}"))
+        assert al_ok(case_result)
+        assert case_result.contains("\"count\":0")
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

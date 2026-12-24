@@ -1,0 +1,879 @@
+namespace scratch
+
+// Folio source to a Markdown page. Each output line is one physical row, so an
+// action can name the row it belongs to. Evaluation lives in folio_eval, and
+// table, plot, margin and show lines belong to folio_view.
+
+const FOLIO_MAX_LINES:u64 = 3990
+const FOLIO_MAX_BYTES:u64 = 130000
+const FOLIO_MAX_REFS:u64 = 512
+const FOLIO_MAX_EVALS:u64 = 1024
+const FOLIO_MAX_DEPTH:u64 = 32
+const FOLIO_MAX_ACTIONS:u64 = 4096
+const FOLIO_MAX_DIAGNOSTICS:u64 = 200
+
+priv struct FolioScope {
+    index:u64
+    lines:Vec<str>
+    heads:Vec<FolioHead>
+    defs:Vec<FolioDef>
+    names:Map<str,u64>
+    bindings:Vec<FolioBinding>
+}
+
+priv struct FolioDraft {
+    owner:u64
+    diagrams:u64 = 0
+    plans:u64 = 0
+    searches:u64 = 0
+    linked:Vec<FolioScope> = []
+    linked_bytes:u64 = 0
+    figures:Vec<FolioFigure> = []
+    evaluator:FeState = FeState {index:0}
+    lines:Vec<str> = []
+    actions:Vec<FolioAction> = []
+    diagnostics:Vec<str> = []
+    cache:Map<str,FolioValue>
+    path:Vec<(u64,u64)> = []
+    bytes:u64 = 0
+    refs:u64 = 0
+    evals:u64 = 0
+    gap:bool = false
+    stopped:bool = false
+}
+
+priv fn fp_note(doc:Document,mut d:FolioDraft,block:u64,row:u64,message:str) {
+    if d.diagnostics.len()>=FOLIO_MAX_DIAGNOSTICS { return }
+    let where=if block==d.owner { "Line $row" } else { "${linked_block_name(doc,block)} line $row" }
+    let text="$where: $message"
+    if !d.diagnostics.contains(text) { d.diagnostics.push(text) }
+}
+
+priv fn fp_stop(mut d:FolioDraft) {
+    if d.stopped { return }
+    d.stopped=true
+    d.lines.push("")
+    d.lines.push("⚠ This page is too long to show in full.")
+    d.diagnostics.push("The page reached its size limit. The rest of the source is not shown.")
+}
+
+priv fn fp_push(mut d:FolioDraft,line:str) {
+    if d.stopped { return }
+    if d.lines.len()>=FOLIO_MAX_LINES || d.bytes+line.len()+1>FOLIO_MAX_BYTES { fp_stop(mut d); return }
+    d.bytes+=line.len()+1
+    d.lines.push(line.clone())
+}
+
+priv fn fp_break(mut d:FolioDraft) {
+    if !d.lines.is_empty() && !d.lines[d.lines.len()-1].is_empty() { fp_push(mut d,"") }
+}
+
+priv fn fp_act(mut d:FolioDraft,move a:FolioAction) {
+    if !d.stopped && d.actions.len()<FOLIO_MAX_ACTIONS { d.actions.push(move a) }
+}
+
+priv fn fp_row(d:FolioDraft)->u64 { d.lines.len()+1 }
+
+/// Bindings for a whole Folio block. Broken and duplicated names stay unbound,
+/// so nothing can be calculated from a guess.
+priv fn fp_scope(doc:Document,index:u64)->FolioScope {
+    let lines=std.text.lines(doc.blocks[index].text)
+    let defs:Vec<FolioDef>=[]
+    let counts=Map.new<str,u64>()
+    let fence=MdFence {}
+    for i in 0..lines.len() {
+        if md_fence_line(lines[i],mut fence) || fence.ch!=0 { continue }
+        let word=fp_word(lines[i])
+        if word!="let" && word!="pick" { continue }
+        let def=fp_def(lines[i],i+1)
+        if defs.len()>=FOLIO_MAX_BINDINGS { def.error="Too many names (limit $FOLIO_MAX_BINDINGS)" }
+        if !def.name.is_empty() { counts.insert(def.name.clone(),(counts.get(def.name) ?? 0)+1) }
+        defs.push(move def)
+    }
+    let names=Map.new<str,u64>()
+    let bindings:Vec<FolioBinding>=[]
+    for i in 0..defs.len() {
+        if !defs[i].name.is_empty() && (counts.get(defs[i].name) ?? 0)>1 {
+            defs[i].error="${defs[i].name} is defined more than once"
+        }
+        if !defs[i].error.is_empty() { continue }
+        names.insert(defs[i].name.clone(),i)
+        bindings.push(FolioBinding { name:defs[i].name.clone(),expr:defs[i].expr.clone() })
+    }
+    let heads=fp_heads(lines)
+    FolioScope { index:index,lines:move lines,heads:move heads,defs:move defs,names:move names,bindings:move bindings }
+}
+
+priv fn fp_eval(doc:Document,scope:FolioScope,expr:str,mut d:FolioDraft)->FolioValue {
+    let key="${scope.index}:$expr"
+    if d.cache.lookup(key) is .Some(hit) { return hit }
+    if d.evals>=FOLIO_MAX_EVALS { return FolioValue { kind:"error",text:"This page has too many calculations" } }
+    d.evals+=1
+    let value=fe_cached(mut d.evaluator,doc,scope.index,scope.bindings,expr)
+    if fp_scalar(value) && value.text.len()<=4096 { d.cache.insert(key,value.clone()) }
+    value
+}
+
+priv fn fp_scalar(v:FolioValue)->bool { v.kind=="number" || v.kind=="string" || v.kind=="bool" }
+
+/// The unanswered input an expression depends on, if there is one.
+priv fn fp_need(scope:FolioScope,expr:str)->Option<u64> {
+    let queue=fp_names(expr)
+    let seen=Set.new<str>()
+    let i=0u64
+    while i<queue.len() && i<4096 {
+        let name=queue[i].clone()
+        i+=1
+        if !seen.insert(name.clone()) { continue }
+        let at=scope.names.lookup(name) ?? continue
+        if scope.defs[at].kind==5 { return .Some(at) }
+        for next in fp_names(scope.defs[at].expr) { queue.push(next.clone()) }
+    }
+    .None
+}
+
+priv fn fp_prompt(def:FolioDef)->str {
+    let text=fp_clean(def.prompt)
+    if text.is_empty() { def.name.clone() } else { text }
+}
+
+priv fn fp_input(scope:FolioScope,def:FolioDef,label:str,mut d:FolioDraft) {
+    fp_act(mut d,FolioAction {
+        row:fp_row(d),label:label.clone(),kind:"input",block:scope.index,line:def.line,
+        before:scope.lines[def.line-1].clone(),detail:fp_prompt(def),
+    })
+}
+
+/// Resolve one substitution. Returns visible text and records its action.
+priv fn fp_value(doc:Document,scope:FolioScope,expr:str,row:u64,mut d:FolioDraft)->str {
+    let v=fp_eval(doc,scope,expr,mut d)
+    if fp_scalar(v) {
+        let shown=fp_clean(v.text)
+        if shown.is_empty() { return shown }
+        let base=expr[0..expr.find("|") ?? expr.len()].trim()
+        let line=row
+        let detail=expr.clone()
+        let editable=""
+        if scope.names.lookup(base) is .Some(at) {
+            line=scope.defs[at].line
+            detail="$base = ${scope.defs[at].expr}"
+            if scope.defs[at].kind==4 && scope.defs[at].high>scope.defs[at].low && scope.lines[line-1].len()<=512 {
+                editable=scope.lines[line-1].clone()
+            }
+        }
+        fp_act(mut d,FolioAction { row:fp_row(d),label:shown.clone(),kind:"trace",block:scope.index,line:line,before:move editable,detail:detail })
+        return shown
+    }
+    if fp_need(scope,expr) is .Some(at) {
+        let label="Needs answer: ${fp_prompt(scope.defs[at])}"
+        fp_input(scope,scope.defs[at],label,mut d)
+        return label
+    }
+    let why=if !v.text.is_empty() && (v.kind=="error" || v.kind=="missing") { v.text.clone() }
+        else if v.kind=="error" || v.kind=="missing" { "The value is unavailable" }
+        else { "Expected one value here, not a ${v.kind}" }
+    fp_note(doc,mut d,scope.index,row,"$expr: $why")
+    fp_act(mut d,FolioAction { row:fp_row(d),label:"Unavailable",kind:"trace",block:scope.index,line:row,detail:expr.clone() })
+    "Unavailable"
+}
+
+/// First source row holding `field` with `value` in a JSON block, one-based.
+priv fn fp_record(text:str,field:str,value:str)->u64 {
+    let key="\"$field\""
+    let lines=std.text.lines(text)
+    for i in 0..lines.len() {
+        let line=lines[i]
+        let at=line.find(key) ?? continue
+        let k=fp_skip(line,at+key.len())
+        if k>=line.len() || line.byte(k)!=':' { continue }
+        let lit=fp_literal(line,fp_skip(line,k+1))
+        if lit.kind!=0 && line[fp_skip(line,k+1)..lit.end]==value { return i+1 }
+    }
+    1
+}
+
+// Keep a small per-projection index for repeated citations and includes.
+priv fn fp_linked_scope(doc:Document,block:u64,mut d:FolioDraft)->u64 {
+    for k in 0..d.linked.len() { if d.linked[k].index==block { return k } }
+    let bytes=doc.blocks[block].text.len()
+    let at=d.linked.len()
+    if at<16 && d.linked_bytes+bytes<=1048576 {
+        d.linked.push(fp_scope(doc,block))
+        d.linked_bytes+=bytes
+    }
+    at
+}
+
+priv fn fp_heading_at(heads:Vec<FolioHead>,block:u64,slug:str)->(u64,u64,str,str) {
+    let (at,bad)=fp_find_head(heads,slug)
+    if !bad.is_empty() { return (0,0,"",bad) }
+    (block,heads[at].line+1,heads[at].title.clone(),"")
+}
+
+/// Resolve a parsed target to a block, one-based line, label and problem.
+priv fn fp_locate(doc:Document,scope:FolioScope,t:FolioTarget,mut d:FolioDraft)->(u64,u64,str,str) {
+    let block=scope.index
+    if !t.name.is_empty() {
+        let (at,bad)=fp_find_block(doc,t.name)
+        if !bad.is_empty() { return (0,0,"",bad) }
+        block=at
+    }
+    if !t.slug.is_empty() {
+        if doc.blocks[block].text.len()>FOLIO_MAX_SOURCE { return (0,0,"","The linked block is too large") }
+        if block==scope.index { return fp_heading_at(scope.heads,block,t.slug) }
+        let cached=fp_linked_scope(doc,block,mut d)
+        if cached<d.linked.len() { return fp_heading_at(d.linked[cached].heads,block,t.slug) }
+        return fp_heading_at(fp_heads(std.text.lines(doc.blocks[block].text)),block,t.slug)
+    }
+    let line:u64=1
+    if !t.field.is_empty() && doc.blocks[block].lang=="JSON" && doc.blocks[block].text.len()<=FOLIO_MAX_SOURCE {
+        line=fp_record(doc.blocks[block].text,t.field,t.value)
+    }
+    (block,line,t.detail.clone(),"")
+}
+
+/// Expand references and substitutions in one line of prose.
+priv fn fp_inline(doc:Document,scope:FolioScope,line:str,row:u64,mut d:FolioDraft)->str {
+    let out=""
+    let n=line.len()
+    let i=0u64
+    let cell=line.trim().starts_with("|")
+    let valued=false
+    while i<n {
+        if out.len()>FOLIO_MAX_BYTES { fp_stop(mut d); return "" }
+        let b=line.byte(i)
+        let fresh=valued
+        valued=false
+        if b==92 && i+1<n {
+            std.text.push_byte(mut out,92)
+            i=linked_copy_char(mut out,line,i+1)
+            continue
+        }
+        if b=='`' {
+            let ticks=0u64
+            while i+ticks<n && line.byte(i+ticks)=='`' { ticks+=1 }
+            let end=i+ticks
+            let k=end
+            while k<n {
+                if line.byte(k)!='`' { k+=1; continue }
+                let run=k
+                while k<n && line.byte(k)=='`' { k+=1 }
+                if k-run==ticks { end=k; break }
+            }
+            out.push(line[i..end])
+            i=end
+            continue
+        }
+        let two=if i+1<n { line.byte(i+1) } else { 0 }
+        if b=='!' && two=='[' || b==']' && two=='(' {
+            let open=if b==']' { i } else { pg_md_find_from(line,"](",i+2) }
+            let end=if open==std.u64.MAX { open } else { md_image_end(line,open+2) }
+            if end!=std.u64.MAX {
+                out.push(line[i..end+1])
+                i=end+1
+                continue
+            }
+        }
+        if b=='<' && (line[i..].starts_with("<http://") || line[i..].starts_with("<https://")) {
+            let end=pg_md_find_from(line,">",i)
+            if end!=std.u64.MAX { out.push(line[i..end+1]); i=end+1; continue }
+        }
+        if b=='{' && two=='{' {
+            let end=fp_close(line,i+2)
+            let expr=if end==std.u64.MAX { "" } else { line[i+2..end].trim().clone() }
+            if expr.is_empty() {
+                fp_note(doc,mut d,scope.index,row,if end==std.u64.MAX { "This value needs closing braces" } else { "This value is empty" })
+                let stop=if end==std.u64.MAX { i+2 } else { end+2 }
+                out.push(line[i..stop])
+                i=stop
+                continue
+            }
+            let shown=fp_value(doc,scope,expr,row,mut d)
+            out.push(fp_escape(shown,fp_lead(out),cell))
+            valued=!shown.is_empty()
+            i=end+2
+            continue
+        }
+        if md_wiki_span(line,i) is .Some(link) {
+            let (end,_,_)=link
+            out.push(wiki_source(line[i..end].clone(),cell))
+            i=end
+            continue
+        }
+        if b=='[' && two=='[' && i+2<n && (line.byte(i+2)=='@' || line.byte(i+2)=='#') {
+            let t=fp_target(line,i)
+            let problem=t.error.clone()
+            if problem.is_empty() {
+                d.refs+=1
+                if d.refs>FOLIO_MAX_REFS { problem="This page has too many references" }
+            }
+            if problem.is_empty() {
+                let (block,at,title,bad)=fp_locate(doc,scope,t,mut d)
+                problem=bad
+                if problem.is_empty() {
+                    let label=fp_clean(if t.label.is_empty() { title } else { t.label.clone() })
+                    fp_act(mut d,FolioAction { row:fp_row(d),label:label.clone(),kind:"jump",block:block,line:at,detail:t.detail.clone() })
+                    out.push(fp_escape(label,fp_lead(out),cell))
+                    i=t.end
+                    continue
+                }
+            }
+            fp_note(doc,mut d,scope.index,row,problem)
+            let stop=if t.error.is_empty() { t.end } else { i+2 }
+            out.push(fp_escape(line[i..stop],false,cell))
+            i=stop
+            continue
+        }
+        // A value followed by `. ` would otherwise become a numbered list.
+        if fresh && (b=='.' || b==')') && linked_all_digits(out.trim()) { std.text.push_byte(mut out,92) }
+        i=linked_copy_char(mut out,line,i)
+    }
+    out
+}
+
+/// Keep an unusable directive visible exactly as written.
+priv fn fp_verbatim(doc:Document,scope:FolioScope,row:u64,why:str,mut d:FolioDraft) {
+    if !why.is_empty() { fp_note(doc,mut d,scope.index,row,why) }
+    fp_push(mut d,fp_code(scope.lines[row-1],false))
+}
+
+/// A choice button. The hidden trailing space keeps 1 distinct from 16.
+priv fn fp_button(scope:FolioScope,def:FolioDef,label:str,after:str,mut d:FolioDraft) {
+    fp_act(mut d,FolioAction {
+        row:fp_row(d),label:label.clone(),kind:"replace",block:scope.index,line:def.line,
+        before:scope.lines[def.line-1].clone(),after:after.clone(),detail:fp_prompt(def),
+    })
+}
+
+priv fn fp_swap(line:str,start:u64,end:u64,text:str)->str {
+    let out=line[0..start].clone()
+    out.push(text)
+    out.push(line[end..])
+    out
+}
+
+/// Move the brackets of a pick to another option, leaving other bytes alone.
+priv fn fp_repick(line:str,def:FolioDef,to:FolioOption)->str {
+    let open=def.start
+    while line.byte(open)!='[' { open-=1 }
+    let close=def.end
+    while line.byte(close)!=']' { close+=1 }
+    let boxed="[${to.raw}]"
+    if to.start>close {
+        let out=fp_swap(line,to.start,to.end,boxed)
+        return fp_swap(out,open,close+1,def.expr)
+    }
+    let out=fp_swap(line,open,close+1,def.expr)
+    fp_swap(out,to.start,to.end,boxed)
+}
+
+priv fn fp_control(doc:Document,scope:FolioScope,def:FolioDef,mut d:FolioDraft) {
+    let line=scope.lines[def.line-1]
+    let prompt=fp_prompt(def)
+    let out="${fp_escape(prompt,true,false)}${if prompt.ends_with("?") { "" } else { ":" }} "
+    if def.kind==5 {
+        fp_input(scope,def,"Add answer",mut d)
+        out.push("Add answer")
+        fp_push(mut d,out)
+        return
+    }
+    let current=fp_clean(fp_unquote(def.expr))
+    if def.kind==4 {
+        let n=fp_whole(def.expr) ?? def.low
+        if n<def.low || n>def.high { fp_note(doc,mut d,scope.index,def.line,"$n is outside ${def.low} to ${def.high}") }
+        if n>def.low {
+            let to=std.num.min(n-1,def.high)
+            fp_button(scope,def,"−",fp_swap(line,def.start,def.end,"$to"),mut d)
+            out.push("− ")
+        }
+        out.push("$n")
+        if n<def.high {
+            let to=std.num.max(n+1,def.low)
+            fp_button(scope,def,"+",fp_swap(line,def.start,def.end,"$to"),mut d)
+            out.push(" +")
+        }
+        out.push(" (${def.low} to ${def.high})")
+        fp_push(mut d,out)
+        return
+    }
+    if def.kind==0 {
+        out.push(fp_escape(fp_value(doc,scope,def.name,def.line,mut d),false,false))
+        fp_push(mut d,out)
+        return
+    }
+    let options:Vec<FolioOption>=[]
+    if def.kind==3 {
+        let v=fp_eval(doc,scope,def.from,mut d)
+        if v.kind!="column" {
+            fp_note(doc,mut d,scope.index,def.line,if v.text.is_empty() || v.kind!="error" { "The choices from ${def.from} are unavailable" } else { v.text.clone() })
+        }
+        let seen=Set.new<str>()
+        if v.kind=="column" {
+            for text in v.values {
+                let raw=if def.lit==2 { std.json.encode(text) } else { text.clone() }
+                let lit=fp_literal(raw,0)
+                if lit.kind!=def.lit || lit.end!=raw.len() {
+                    fp_note(doc,mut d,scope.index,def.line,"A choice from ${def.from} has a different type")
+                    continue
+                }
+                if !seen.insert(raw.clone()) { continue }
+                if options.len()>=FOLIO_MAX_OPTIONS {
+                    fp_note(doc,mut d,scope.index,def.line,"Only the first $FOLIO_MAX_OPTIONS choices are shown")
+                    break
+                }
+                options.push(FolioOption { start:0,end:0,raw:raw,shown:text.clone() })
+            }
+        }
+    } else { options=def.options.clone() }
+    let known=false
+    for o in options { if fp_unquote(o.raw)==fp_unquote(def.expr) { known=true } }
+    if !known {
+        out.push("● ${fp_escape(current,false,false)}")
+        if !options.is_empty() {
+            out.push(" (not in the list)")
+            fp_note(doc,mut d,scope.index,def.line,"${def.expr} is not one of the choices")
+        }
+    }
+    for i in 0..options.len() {
+        let o=options[i]
+        if i>0 || !known { out.push(" · ") }
+        let shown=fp_clean(o.shown)
+        if fp_unquote(o.raw)==fp_unquote(def.expr) {
+            out.push("● ${fp_escape(shown,false,false)}")
+            continue
+        }
+        let after=if def.kind==1 { fp_repick(line,def,o) } else { fp_swap(line,def.start,def.end,o.raw) }
+        fp_button(scope,def,"○ $shown\u{a0}",after,mut d)
+        out.push("○ ${fp_escape(shown,false,false)}\u{a0}")
+    }
+    fp_push(mut d,out)
+}
+
+/// Byte inside a task's brackets, or MAX when the line is not a task.
+priv fn fp_task(line:str)->u64 {
+    let item=pg_md_item(line)
+    if !item.ok || item.kind!=6 { return std.u64.MAX }
+    (line.find("[") ?? return std.u64.MAX)+1
+}
+
+priv fn fp_task_act(block:u64,line:str,row:u64,mut d:FolioDraft) {
+    let at=fp_task(line)
+    if at==std.u64.MAX { return }
+    fp_act(mut d,FolioAction {
+        row:fp_row(d),kind:"replace",block:block,line:row,before:line.clone(),
+        after:fp_swap(line,at,at+1,if line.byte(at)==' ' { "x" } else { " " }),
+    })
+}
+
+/// A visible source label that jumps to the original.
+priv fn fp_origin(block:u64,line:u64,name:str,tail:str,mut d:FolioDraft) {
+    let label="@$name"
+    fp_act(mut d,FolioAction { row:fp_row(d),label:label.clone(),kind:"jump",block:block,line:line,detail:label.clone() })
+    fp_push(mut d,"${fp_escape(label,true,false)}$tail")
+}
+
+priv fn fp_tasks(doc:Document,scope:FolioScope,row:u64,mut d:FolioDraft) {
+    let line=scope.lines[row-1]
+    let i=fp_skip(line,7)
+    let sources:Vec<u64>=[]
+    let names:Vec<str>=[]
+    loop {
+        let end=if i<line.len() && line.byte(i)=='@' { fp_name(line,i+1) } else { i+1 }
+        if end==i+1 { fp_verbatim(doc,scope,row,"Expected block names such as @studio, @travel",mut d); return }
+        let name=line[i+1..end].clone()
+        let (at,bad)=fp_find_block(doc,name)
+        if bad.is_empty() && doc.blocks[at].text.len()>FOLIO_MAX_SOURCE { bad="@$name is too large" }
+        d.refs+=1
+        if bad.is_empty() && d.refs>FOLIO_MAX_REFS { bad="This page has too many references" }
+        if !bad.is_empty() { fp_verbatim(doc,scope,row,bad,mut d); return }
+        if !sources.contains(at) { sources.push(at); names.push(name) }
+        i=fp_skip(line,end)
+        if i>=line.len() { break }
+        if line.byte(i)!=',' { fp_verbatim(doc,scope,row,"Separate block names with commas",mut d); return }
+        i=fp_skip(line,i+1)
+    }
+    for s in 0..sources.len() {
+        let text=std.text.lines(doc.blocks[sources[s]].text)
+        let rows:Vec<u64>=[]
+        let done=0u64
+        let fence=MdFence {}
+        for k in 0..text.len() {
+            if md_fence_line(text[k],mut fence) || fence.ch!=0 { continue }
+            let at=fp_task(text[k])
+            if at==std.u64.MAX { continue }
+            rows.push(k)
+            if text[k].byte(at)!=' ' { done+=1 }
+        }
+        fp_break(mut d)
+        fp_origin(sources[s],if rows.is_empty() { 1 } else { rows[0]+1 },names[s],
+            if rows.is_empty() { " · No tasks" } else { " · $done of ${rows.len()} done" },mut d)
+        if !rows.is_empty() { fp_push(mut d,"") }
+        for k in rows {
+            if d.stopped { return }
+            fp_task_act(sources[s],text[k],k+1,mut d)
+            fp_push(mut d,"- [${if text[k].byte(fp_task(text[k]))==' ' { " " } else { "x" }}] ${pg_md_item(text[k]).rest}")
+        }
+    }
+}
+
+priv fn fp_include(doc:Document,scope:FolioScope,row:u64,mut d:FolioDraft) {
+    let line=scope.lines[row-1]
+    let start=fp_skip(line,9)
+    let t=fp_target_body(line,start)
+    let bad=t.error.clone()
+    if bad.is_empty() && (t.name.is_empty() || !t.field.is_empty() || t.detail.ends_with(")") || fp_skip(line,t.end)<line.len()) {
+        bad="Include a block or a heading, such as @venue#load-in"
+    }
+    d.refs+=1
+    if bad.is_empty() && d.refs>FOLIO_MAX_REFS { bad="This page has too many references" }
+    if bad.is_empty() && d.path.len()>=FOLIO_MAX_DEPTH { bad="Included blocks are nested too deeply" }
+    if !bad.is_empty() { fp_verbatim(doc,scope,row,bad,mut d); return }
+    let (block,at,_,problem)=fp_locate(doc,scope,t,mut d)
+    if problem.is_empty() && doc.blocks[block].text.len()>FOLIO_MAX_SOURCE { problem="The included block is too large" }
+    if !problem.is_empty() { fp_verbatim(doc,scope,row,problem,mut d); return }
+    let lang=doc.blocks[block].lang.clone()
+    let from=0u64
+    let k=fp_linked_scope(doc,block,mut d)
+    let inner=if k<d.linked.len() { d.linked[k].clone() } else { fp_scope(doc,block) }
+    let lines=inner.lines
+    let to=lines.len()
+    if !t.slug.is_empty() {
+        for h in inner.heads { if h.line+1==at { from=at; to=h.end } }
+    }
+    d.path.push((scope.index,row-1))
+    for (b,l) in d.path {
+        if b==block && l>=from && l<to {
+            d.path.truncate(d.path.len()-1)
+            fp_verbatim(doc,scope,row,"This include leads back to itself",mut d)
+            return
+        }
+    }
+    if lang=="Folio" {
+        fp_render(doc,inner,from,to,mut d)
+    } else if lang=="Markdown" {
+        let fence=MdFence {}
+        for i in from..to {
+            if d.stopped { break }
+            let edge=md_fence_line(lines[i],mut fence)
+            if !edge && fence.ch==0 {
+                if pg_md_blank(lines[i]) { fp_break(mut d); continue }
+                fp_task_act(block,lines[i],i+1,mut d)
+            }
+            fp_push(mut d,lines[i])
+        }
+        fp_unfence(fence,mut d)
+    } else {
+        let count=std.num.max(3u64,fp_ticks(doc.blocks[block].text)+1)
+        fp_push(mut d,fp_ruler('`',count))
+        for i in from..to {
+            if d.stopped { break }
+            fp_push(mut d,lines[i])
+        }
+        fp_push(mut d,fp_ruler('`',count))
+    }
+    d.path.truncate(d.path.len()-1)
+    fp_break(mut d)
+    fp_origin(block,at,t.detail[1..],"",mut d)
+}
+
+priv fn fp_ruler(ch:u8,count:u64)->str {
+    std.text.repeat(if ch==126 { "~" } else { "`" },count)
+}
+
+priv fn fp_unfence(fence:MdFence,mut d:FolioDraft) {
+    if fence.ch!=0 { fp_push(mut d,fp_ruler(fence.ch,fence.count)) }
+}
+
+/// Observed operand text for a check, or "" when there is nothing to add.
+priv fn fp_observed(doc:Document,scope:FolioScope,expr:str,mut d:FolioDraft)->str {
+    let (left,right)=fp_compare(expr)
+    if left.is_empty() || right.is_empty() { return "" }
+    let a=fp_eval(doc,scope,left,mut d)
+    let b=fp_eval(doc,scope,right,mut d)
+    if !fp_scalar(a) || !fp_scalar(b) { return "" }
+    let out=" · observed ${fp_clean(a.text)}"
+    if fp_literal(right,0).end!=right.len() { out.push(" and ${fp_clean(b.text)}") }
+    out
+}
+
+/// Structured outcome for readers that should not parse the page text.
+priv fn fp_checked(scope:FolioScope,row:u64,result:str,detail:str,mut d:FolioDraft) {
+    fp_act(mut d,FolioAction { row:fp_row(d),kind:"check",block:scope.index,line:row,after:result.clone(),detail:detail.clone() })
+}
+
+/// Render a claim and its reasons. Returns the first line after it.
+priv fn fp_claim(doc:Document,scope:FolioScope,from:u64,to:u64,mut d:FolioDraft)->u64 {
+    let prose=scope.lines[from][7..].trim().clone()
+    if prose.is_empty() { fp_verbatim(doc,scope,from+1,"A claim needs a sentence",mut d) }
+    else {
+        let text="**Claim** · "
+        text.push(fp_inline(doc,scope,prose,from+1,mut d))
+        fp_push(mut d,text)
+    }
+    fp_push(mut d,"")
+    let passed=0u64
+    let failed=0u64
+    let missing=0u64
+    let reason=false
+    let i=from+1
+    while i<to && scope.lines[i].starts_with("  ") && !pg_md_blank(scope.lines[i]) {
+        if d.stopped { return to }
+        let line=scope.lines[i]
+        let row=i+1
+        i+=1
+        if reason && line.starts_with("    ") {
+            let text="  "
+            text.push(fp_inline(doc,scope,line.trim(),row,mut d))
+            fp_push(mut d,text)
+            continue
+        }
+        let sign=line.byte(2)
+        let rest=if sign>=128 { line[2..].trim().clone() } else { line[3..].trim().clone() }
+        let kind=if sign=='~' { "Assumption" } else if sign=='!' { "Objection" } else if sign=='?' { "Open question" } else { "" }
+        reason=!rest.is_empty() && (sign=='=' || !kind.is_empty())
+        if !reason {
+            fp_verbatim(doc,scope,row,"Start a reason with =, ~, ! or ?",mut d)
+            continue
+        }
+        if !kind.is_empty() {
+            let text="- **$kind** · "
+            text.push(fp_inline(doc,scope,rest,row,mut d))
+            fp_push(mut d,text)
+            continue
+        }
+        let v=fp_eval(doc,scope,rest,mut d)
+        let code=fp_code(rest,false)
+        let need=if v.kind=="bool" { Option<u64>.None } else { fp_need(scope,rest) }
+        if need is .Some(at) {
+            let label="Needs answer: ${fp_prompt(scope.defs[at])}"
+            fp_input(scope,scope.defs[at],label,mut d)
+            fp_checked(scope,row,"unavailable",rest,mut d)
+            missing+=1
+            fp_push(mut d,"- **Unavailable** · $code · ${fp_escape(label,false,false)}")
+            continue
+        }
+        fp_act(mut d,FolioAction { row:fp_row(d),kind:"trace",block:scope.index,line:row,detail:rest.clone() })
+        if v.kind=="bool" {
+            let good=v.text=="true"
+            if good { passed+=1 } else { failed+=1 }
+            let seen=fp_observed(doc,scope,rest,mut d)
+            fp_checked(scope,row,if good { "passed" } else { "failed" },"$rest$seen",mut d)
+            fp_push(mut d,"- **${if good { "✓ Passed" } else { "✗ Failed" }}** · $code${fp_escape(seen,false,false)}")
+        } else {
+            missing+=1
+            fp_note(doc,mut d,scope.index,row,if v.kind=="error" || v.kind=="missing" { if v.text.is_empty() { "$rest is unavailable" } else { "$rest: ${v.text}" } } else { "A check needs a true or false answer" })
+            fp_checked(scope,row,"unavailable",rest,mut d)
+            fp_push(mut d,"- **Unavailable** · $code")
+        }
+    }
+    if passed+failed+missing>0 {
+        fp_push(mut d,"")
+        let parts:Vec<str>=[]
+        if passed>0 { parts.push("$passed passed") }
+        if failed>0 { parts.push("$failed failed") }
+        if missing>0 { parts.push("$missing unavailable") }
+        fp_push(mut d,std.text.join(parts," · "))
+    }
+    i
+}
+
+/// Hand a view line over and place its rows after what is already drawn.
+priv fn fp_delegate(doc:Document,scope:FolioScope,row:u64,word:str,mut d:FolioDraft) {
+    let line=scope.lines[row-1]
+    let used=0u64
+    let page=fv_view(doc,scope.index,scope.bindings,line,row,0,mut used,mut d.evaluator)
+    for note in page.diagnostics {
+        if d.diagnostics.len()<FOLIO_MAX_DIAGNOSTICS && !d.diagnostics.contains(note) { d.diagnostics.push(note.clone()) }
+    }
+    let footer=word=="sum" && row>1 && fp_word(scope.lines[row-2])=="table"
+    if page.text.trim().is_empty() {
+        // A total drawn inside the table above it has nothing to add here.
+        if !footer || !page.diagnostics.is_empty() { fp_break(mut d); fp_verbatim(doc,scope,row,"",mut d) }
+        return
+    }
+    if !(footer && page.text.starts_with("|")) { fp_break(mut d) }
+    let base=d.lines.len()
+    for figure in mut page.figures {
+        figure.row+=base
+        if d.figures.len()<32 { d.figures.push(figure.clone()) }
+    }
+    for a in page.actions {
+        let moved=a.clone()
+        moved.row+=base
+        fp_act(mut d,move moved)
+    }
+    for text in std.text.lines(page.text) { fp_push(mut d,text) }
+}
+
+/// The section a `::show #part for row in rows` line repeats.
+priv fn fp_repeated(line:str)->str {
+    if fp_word(line)!="show" { return "" }
+    let t=fp_target_body(line,fp_skip(line,6))
+    if !t.error.is_empty() || !t.name.is_empty() || t.slug.is_empty() { return "" }
+    let at=fp_skip(line,t.end)
+    let end=fp_name(line,at)
+    if at==t.end || line[at..end]!="for" { return "" }
+    t.slug.clone()
+}
+
+/// End line of each template section, indexed by its first line.
+priv fn fp_templates(scope:FolioScope)->Map<u64,u64> {
+    let out=Map.new<u64,u64>()
+    let fence=MdFence {}
+    for i in 0..scope.lines.len() {
+        if md_fence_line(scope.lines[i],mut fence) || fence.ch!=0 { continue }
+        let slug=fp_repeated(scope.lines[i])
+        if slug.is_empty() { continue }
+        let (at,bad)=fp_find_head(scope.heads,slug)
+        if !bad.is_empty() { continue }
+        let head=scope.heads[at]
+        // Hiding a section that repeats itself would hide the mistake too.
+        if i>=head.line && i<head.end { continue }
+        out.insert(head.line,head.end)
+    }
+    out
+}
+
+priv fn fp_render(doc:Document,scope:FolioScope,from:u64,to:u64,mut d:FolioDraft) {
+    let hidden=fp_templates(scope)
+    let defs=Map.new<u64,u64>()
+    for i in 0..scope.defs.len() { defs.insert(scope.defs[i].line,i) }
+    let fence=MdFence {}
+    let i=from
+    let work=""
+    for k in from..to {
+        if md_fence_line(scope.lines[k],mut fence) || fence.ch!=0 { continue }
+        if fw_show_slug(scope.lines[k]) is .Some(slug) { if folio_work(doc,scope.index).diagnostics.is_empty() { work=slug.clone() }; break }
+    }
+    fence=MdFence {}
+    while i<to && !d.stopped {
+        if hidden.lookup(i) is .Some(end) {
+            i=std.num.min(end,to)
+            d.gap=true
+            continue
+        }
+        let line=scope.lines[i]
+        let row=i+1
+        i+=1
+        let inside=fence.ch!=0
+        if md_fence_line(line,mut fence) || inside {
+            if !inside && fm_fence(line,fence) {
+                let end=fm_fenced(doc,scope,row,to,fence,mut d)
+                if end>0 { i=end; fence=MdFence {}; continue }
+            }
+            if !inside && d.gap { fp_break(mut d) }
+            d.gap=false
+            fp_push(mut d,line)
+            continue
+        }
+        if pg_md_blank(line) { d.gap=false; fp_break(mut d); continue }
+        if !work.is_empty() && fw_heading(line)>0 && i+1<to {
+            let slug=fw_slug(line[fw_heading(line)..])
+            if slug==work || slug=="$work-ledger" {
+                let start=i
+                while start<to && pg_md_blank(scope.lines[start]) { start+=1 }
+                if start+1<to && scope.lines[start].starts_with("|") && fe_pipe_rule(scope.lines[start+1]) {
+                    if slug==work { fp_push(mut d,line) }
+                    i=start
+                    while i<to && scope.lines[i].starts_with("|") { i+=1 }
+                    d.gap=true
+                    continue
+                }
+            }
+        }
+        if !line.starts_with("::") {
+            if d.gap { fp_break(mut d) }
+            d.gap=false
+            let text=fp_inline(doc,scope,line,row,mut d)
+            fp_task_act(scope.index,line,row,mut d)
+            fp_push(mut d,text)
+            continue
+        }
+        let word=fp_word(line)
+        if word=="mermaid" {
+            i=fm_region(doc,scope,row,to,mut d)
+            continue
+        }
+        if word=="style" || word=="use" { continue }
+        if word=="solve" || word=="scenario" {
+            let end=folio_plan_end(scope.lines,row)
+            if end==0 || end>to { fp_verbatim(doc,scope,row,"A plan needs a closing ::end",mut d); continue }
+            folio_emit_plan(doc,scope,row,mut d)
+            i=end
+            continue
+        }
+        if word=="evidence" { fp_break(mut d); folio_emit_evidence(doc,scope,row,mut d); d.gap=true; continue }
+        if word=="timeline" { folio_emit_timeline(doc,scope,row,mut d); continue }
+        // Explicit data regions keep the declarations in scope while the
+        // author supplies a custom presentation. Missing ends hide nothing.
+        if word=="data" {
+            let end=i
+            while end<to {
+                let item=scope.lines[end]
+                if item.trim()=="::end" { break }
+                if !(pg_md_blank(item) || item.starts_with("|") || item.starts_with("#") || fp_word(item)=="let" || fp_word(item)=="pick") { break }
+                end+=1
+            }
+            if end==to || scope.lines[end].trim()!="::end" {
+                fp_verbatim(doc,scope,row,"A data region holds declarations and pipe tables followed by ::end",mut d)
+                continue
+            }
+            for k in i..end {
+                if defs.lookup(k+1) is .Some(n) && !scope.defs[n].error.is_empty() {
+                    fp_note(doc,mut d,scope.index,k+1,scope.defs[n].error)
+                }
+            }
+            i=end+1
+            d.gap=true
+            continue
+        }
+        if word=="ui" || word=="component" {
+            let end=std.num.min(to,folio_component_end(scope.lines,row))
+            if end<=row || fp_word(scope.lines[end-1].trim())!="end" {
+                fp_note(doc,mut d,scope.index,row,"Missing ::end")
+                for k in row-1..end { fp_push(mut d,scope.lines[k]) }
+            } else if word=="ui" { folio_emit_ui(doc,scope,row,mut d) }
+            i=end
+            continue
+        }
+        if word=="show" || word=="margin" || word=="table" || word=="sum" || word=="plot" {
+            fp_delegate(doc,scope,row,word,mut d)
+            d.gap=true
+            continue
+        }
+        d.gap=true
+        if word=="let" || word=="pick" {
+            let at=defs.get(row) ?? continue
+            let def=scope.defs[at]
+            if !def.error.is_empty() {
+                fp_break(mut d)
+                fp_verbatim(doc,scope,row,def.error,mut d)
+            } else if def.kind!=0 || !def.prompt.is_empty() {
+                fp_break(mut d)
+                fp_control(doc,scope,def,mut d)
+            }
+            continue
+        }
+        fp_break(mut d)
+        if word=="include" { fp_include(doc,scope,row,mut d) }
+        else if word=="tasks" { fp_tasks(doc,scope,row,mut d) }
+        else if word=="claim" { i=fp_claim(doc,scope,i-1,to,mut d) }
+        else { fp_verbatim(doc,scope,row,"Unknown directive",mut d) }
+        d.gap=true
+    }
+    fp_unfence(fence,mut d)
+}
+
+priv fn folio_page(doc:Document,index:u64)->FolioPage {
+    if index>=doc.blocks.len() { return FolioPage { diagnostics:["This block no longer exists"] } }
+    if doc.blocks[index].text.len()>FOLIO_MAX_SOURCE {
+        return FolioPage { text:"This note is too large to show as a page.",diagnostics:["The source is larger than 512 KiB."] }
+    }
+    let d=FolioDraft { owner:index,cache:Map.new<str,FolioValue>() }
+    let scope=fp_scope(doc,index)
+    fp_render(doc,scope,0,scope.lines.len(),mut d)
+    while !d.lines.is_empty() && d.lines[d.lines.len()-1].is_empty() { d.lines.truncate(d.lines.len()-1) }
+    let actions:Vec<FolioAction>=[]
+    for a in d.actions { if a.row<=d.lines.len() { actions.push(a.clone()) } }
+    FolioPage { figures:move d.figures,text:std.text.join(d.lines,"\n"),actions:move actions,diagnostics:d.diagnostics.clone() }
+}

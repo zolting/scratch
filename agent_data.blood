@@ -1,0 +1,795 @@
+namespace scratch
+
+// Agent data and image tools. All bitmap traffic is base64 PNG inside JSON.
+// There are no filesystem paths or network inputs here: image bytes either
+// arrive inline or come from the active/identified attachment, and new files
+// are created only inside the library attachment directory through the
+// existing helpers. Mutating actions are ordinary undoable block changes.
+
+const AG_DATA_PNG_MAX: u64 = 2097152
+const AG_DATA_B64_MAX: u64 = 3000000
+const AG_DATA_REPLY_MAX: u64 = 3000000
+const AG_DATA_STROKE_MAX: u64 = 256
+const AG_DATA_POINT_MAX: u64 = 8192
+
+priv fn ag_data_methods() -> Vec<AgentMethod> {
+    [
+        ag_method("image.insert", "png! id index",
+            "Insert a base64 PNG (max 2 MiB raw) as an Image block below the active or identified block. Returns the new block id, index and pixel size.", "write"),
+        ag_method("image.resize", "width height png id index",
+            "With png: resize pixels to width/height (one dimension keeps aspect) and return base64 PNG. Without png: set an image block's display width (0 restores automatic) undoably.", "write"),
+        ag_method("image.ocr", "png id index",
+            "Recognize text on device from a base64 PNG or the active/identified image. No network.", "read"),
+        ag_method("image.export", "png id index",
+            "Return a base64 PNG copy and pixel dimensions from a base64 PNG or the active/identified image. Never writes paths.", "read"),
+        ag_method("image.crop", "width! height! x y png id index",
+            "Crop a pixel rectangle (x, y from top-left). With png: return a base64 PNG. On an image target: save a new attachment and update the block or inline image undoably; originals stay untouched.", "write"),
+        ag_method("image.annotate", "strokes png id index x y width height color",
+            "Draw normalized freehand strokes from a JSON string on a base64 PNG or target image. With png returns base64 PNG; on a block target saves a new undoable copy. Without strokes, x/y/width/height outline a rectangle.", "write"),
+        ag_method("data.query", "query! json id index params",
+            "Run a read-only SELECT over a JSON array of objects from json or the active/identified block. Returns columns, rows, TSV and a short preview. No database or network.", "read"),
+        ag_method("data.math", "text rates id index",
+            "Evaluate calculator sheet text (or the active/identified block) with optional unit rates. Preview only.", "read"),
+        ag_method("data.transform", "steps! text id index",
+            "Preview 1–12 text transformation names over text or the active/identified block. Never edits the document.", "read"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// JSON and PNG primitives
+
+priv fn ag_data_u64(item: std.json.Value) -> Option<u64> {
+    let text = ""
+    if item is .Number { value } { text = value.text.clone() }
+    else if item is .Str { value } { text = value.trim().clone() }
+    else { return .None }
+    let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn ag_data_f64(item: std.json.Value) -> Option<f64> {
+    let text = ""
+    if item is .Number { value } { text = value.text.clone() }
+    else if item is .Str { value } { text = value.trim().clone() }
+    else { return .None }
+    let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(text)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn ag_data_num_opt(a: std.json.Value, key: str) -> Option<u64> {
+    ag_data_u64(ag_get(a, key))
+}
+
+priv fn ag_data_given_text(a: std.json.Value, key: str) -> Option<str> {
+    let item = ag_get(a, key)
+    if item is .Str { value } { return .Some(value.clone()) }
+    .None
+}
+
+priv fn ag_data_clean_b64(text: str) -> str {
+    let clean = text.trim()
+    if clean.starts_with("data:") {
+        let comma = clean.find(",") ?? return ""
+        clean = clean[comma + 1..].trim()
+    }
+    let out = std.text.with_capacity(clean.len())
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { continue }
+        if b >= 128 { return "" }
+        std.text.push_ascii(mut out, std.text.Ascii(b))
+    }
+    move out
+}
+
+priv fn ag_data_png_arg(a: std.json.Value) -> str {
+    let png = ag_str(a, "png")
+    if !png.is_empty() { return png }
+    let b64 = ag_str(a, "base64")
+    if !b64.is_empty() { return b64 }
+    ag_str(a, "data")
+}
+
+/// Decode a base64 PNG (plain or data URL) within the 2 MiB raw limit and
+/// validate it into a canonical PNG NSData through the attachment helper.
+priv fn ag_data_png_from_text(text: str) -> u64 needs { Mac } {
+    if text.is_empty() || text.len() > AG_DATA_B64_MAX { return 0 }
+    let b64 = ag_data_clean_b64(text)
+    if b64.is_empty() || b64.len() > AG_DATA_B64_MAX { return 0 }
+    if !b64.starts_with("iVBORw0KGgo") { return 0 }
+    let alloc = Mac.get(Mac.cls(c"NSData"), Mac.sel(c"alloc"))
+    let data = Mac.pair(alloc, Mac.sel(c"initWithBase64EncodedString:options:"), ns(b64), 0)
+    if data == 0 { return 0 }
+    let length = Mac.get(data, Mac.sel(c"length"))
+    if length == 0 || length > AG_DATA_PNG_MAX {
+        call(data, c"release")
+        return 0
+    }
+    let png = attachment_png_data(data)
+    call(data, c"release")
+    if png == 0 { return 0 }
+    if Mac.get(png, Mac.sel(c"length")) > AG_DATA_PNG_MAX { return 0 }
+    png
+}
+
+priv fn ag_data_png_dims(png: u64) -> (u64, u64) needs { Mac } {
+    if png == 0 { return (0, 0) }
+    let rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), png)
+    if rep == 0 { return (0, 0) }
+    (get(rep, c"pixelsWide"), get(rep, c"pixelsHigh"))
+}
+
+priv fn ag_data_png_text(png: u64) -> str needs { Mac } {
+    if png == 0 { return "" }
+    let length = Mac.get(png, Mac.sel(c"length"))
+    if length == 0 || length > AG_DATA_PNG_MAX { return "" }
+    let encoded = Mac.one(png, Mac.sel(c"base64EncodedStringWithOptions:"), 0u64)
+    if encoded == 0 { return "" }
+    let out = read_string(encoded)
+    if out.len() > AG_DATA_B64_MAX { return "" }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Image target resolution
+
+priv fn ag_data_explicit_target(a: std.json.Value) -> bool {
+    if !ag_str(a, "id").is_empty() { return true }
+    let item = ag_get(a, "index")
+    if item is .Number { return true }
+    if item is .Str { return true }
+    false
+}
+
+priv fn ag_data_block_index(d: Desk, s: Session, a: std.json.Value) -> Option<u64> {
+    let id = ag_str(a, "id")
+    if !id.is_empty() {
+        return ag_index(s.doc, id)
+    }
+    let item = ag_get(a, "index")
+    if item is .Number { value } {
+        let n = std.num.parse_u64(value.text) ?? return .None
+        if n < s.doc.blocks.len() { return .Some(n) }
+        return .None
+    }
+    if item is .Str { value } {
+        let n = std.num.parse_u64(value.trim()) ?? return .None
+        if n < s.doc.blocks.len() { return .Some(n) }
+        return .None
+    }
+    if d.active < s.doc.blocks.len() { return .Some(d.active) }
+    .None
+}
+
+priv fn ag_data_source_at(d: Desk, s: Session, i: u64) -> Option<VisionSource> needs { Mac, std.sys.Fs } {
+    if i >= s.doc.blocks.len() { return .None }
+    let block = s.doc.blocks[i].clone()
+    if block.lang == "Image" {
+        if !attach_safe_leaf(block.text) { return .None }
+        let path = attach_read_path(d.base, block.text)
+        if path.is_empty() { return .None }
+        return .Some(VisionSource { index: i, inline_pos: .None, leaf: block.text.clone(), path })
+    }
+    if i == d.active && i < d.panes.len() && d.panes[i].editor != 0 {
+        let active = vision_active_source(d, s)
+        if active is .Some(found) && found.index == i { return .Some(found) }
+    }
+    let .Some(files) = block.images.clone() else { return .None }
+    if files.is_empty() { return .None }
+    let chosen: u64 = 0
+    let selected = false
+    for j in 0..files.len() {
+        if !files[j].is_empty() {
+            chosen = j
+            selected = true
+            break
+        }
+    }
+    if !selected { return .None }
+    let leaf = inline_file(files[chosen]).clone()
+    if !attach_safe_leaf(leaf) { return .None }
+    let pos: u64 = 0
+    let slot: u64 = 0
+    let found_pos: u64 = 0
+    let found = false
+    for c in block.text.chars() {
+        if c == 65532 {
+            if slot == chosen {
+                found_pos = pos
+                found = true
+                break
+            }
+            slot += 1
+        }
+        pos += if c > 65535 { 2 } else { 1 }
+    }
+    if !found { return .None }
+    let path = attach_read_path(d.base, leaf)
+    if path.is_empty() { return .None }
+    .Some(VisionSource { index: i, inline_pos: .Some(found_pos), leaf, path })
+}
+
+priv fn ag_data_source(d: Desk, s: Session, a: std.json.Value) -> Option<VisionSource> needs { Mac, std.sys.Fs } {
+    if ag_data_explicit_target(a) {
+        let .Some(i) = ag_data_block_index(d, s, a) else { return .None }
+        return ag_data_source_at(d, s, i)
+    }
+    vision_active_source(d, s)
+}
+
+// ---------------------------------------------------------------------------
+// In-memory image transforms using the same rendering helpers as the app.
+
+priv fn ag_data_draw_scaled(png: u64, w: u64, h: u64, strokes: Vec<PictureStroke>, scale: f64) -> u64 needs { Mac } {
+    if png == 0 || w == 0 || h == 0 || scale <= 0.0 || !std.f64.is_finite(scale) { return 0 }
+    let rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), png)
+    if rep == 0 { return 0 }
+    let pw = w.to_f64() / scale
+    let ph = h.to_f64() / scale
+    if pw <= 0.0 || ph <= 0.0 { return 0 }
+    let alloc = Mac.get(Mac.cls(c"NSImage"), Mac.sel(c"alloc"))
+    let image = Mac.rgba(alloc, Mac.sel(c"initWithSize:"), pw, ph, 0.0, 0.0)
+    if image == 0 { return 0 }
+    call(image, c"lockFocus")
+    Mac.frame(rep, Mac.sel(c"drawInRect:"), 0.0, 0.0, pw, ph)
+    for stroke in strokes {
+        picture_stroke_draw(stroke.color, stroke.width, stroke.points, pw, ph, w.to_f64())
+    }
+    call(image, c"unlockFocus")
+    let tiff = get(image, c"TIFFRepresentation")
+    call(image, c"release")
+    if tiff == 0 { return 0 }
+    attachment_png_data(tiff)
+}
+
+priv fn ag_data_render_png(d: Desk, png: u64, w: u64, h: u64, strokes: Vec<PictureStroke>) -> u64 needs { Mac } {
+    if png == 0 || w == 0 || h == 0 { return 0 }
+    let scale = picture_scale(d)
+    let first = ag_data_draw_scaled(png, w, h, strokes.clone(), scale)
+    if first == 0 { return 0 }
+    let (gw, gh) = ag_data_png_dims(first)
+    if gw == w && gh == h { return first }
+    let pw = w.to_f64() / std.num.max(0.0001, scale)
+    if gw == 0 || pw <= 0.0 { return 0 }
+    let actual = gw.to_f64() / pw
+    if actual <= 0.0 || actual > 8.0 || picture_abs(actual - scale) < 0.0001 { return 0 }
+    let second = ag_data_draw_scaled(png, w, h, strokes, actual)
+    if second == 0 { return 0 }
+    let (sw, sh) = ag_data_png_dims(second)
+    if sw != w || sh != h { return 0 }
+    second
+}
+
+priv fn ag_data_crop_png(png: u64, x: u64, y: u64, w: u64, h: u64) -> u64 needs { Mac } {
+    if png == 0 || w == 0 || h == 0 { return 0 }
+    let source_rep = Mac.one(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), png)
+    if source_rep == 0 { return 0 }
+    let source_w = get(source_rep, c"pixelsWide")
+    let source_h = get(source_rep, c"pixelsHigh")
+    if source_w == 0 || source_h == 0 || x >= source_w || y >= source_h ||
+        w > source_w - x || h > source_h - y {
+        return 0
+    }
+    let ci_cls = Mac.cls(c"CIImage")
+    let context_cls = Mac.cls(c"CIContext")
+    if ci_cls == 0 || context_cls == 0 { return 0 }
+    let full = Mac.one(Mac.get(ci_cls, Mac.sel(c"alloc")), Mac.sel(c"initWithData:"), png)
+    if full == 0 { return 0 }
+    let rx = x.to_f64()
+    let ry = (source_h - y - h).to_f64()
+    let rw = w.to_f64()
+    let rh = h.to_f64()
+    let cropped = Mac.rgba(full, Mac.sel(c"imageByCroppingToRect:"), rx, ry, rw, rh)
+    if cropped == 0 {
+        call(full, c"release")
+        return 0
+    }
+    let context = Mac.get(context_cls, Mac.sel(c"context"))
+    if context == 0 {
+        call(full, c"release")
+        return 0
+    }
+    let cg = Mac.init_window(context, Mac.sel(c"createCGImage:fromRect:"), rx, ry, rw, rh, cropped, 0u64, false)
+    call(full, c"release")
+    if cg == 0 { return 0 }
+    defer Mac.release_image(cg)
+    let rep_alloc = Mac.get(Mac.cls(c"NSBitmapImageRep"), Mac.sel(c"alloc"))
+    let out_rep = Mac.one(rep_alloc, Mac.sel(c"initWithCGImage:"), cg)
+    if out_rep == 0 { return 0 }
+    let out = Mac.pair(out_rep, Mac.sel(c"representationUsingType:properties:"), 4, 0)
+    call(out_rep, c"release")
+    if out == 0 { return 0 }
+    let canonical = attachment_png_data(out)
+    if canonical == 0 { return 0 }
+    let (cw, ch) = ag_data_png_dims(canonical)
+    if cw != w || ch != h { return 0 }
+    canonical
+}
+
+// ---------------------------------------------------------------------------
+// Stroke parsing
+
+priv fn ag_data_color(v: std.json.Value, fallback: u64) -> u64 {
+    if v is .Str { value } {
+        let text = value.trim()
+        if text.is_empty() { return fallback }
+        if text == "red" { return 0xF42525 }
+        if text == "black" { return 0x111111 }
+        if text == "blue" { return 0x1E6FD9 }
+        if text == "green" { return 0x1F9D55 }
+        if text == "yellow" { return 0xF5C518 }
+        if text == "white" { return 0xFFFFFF }
+        let c = cv_parse_hex_color(text) ?? return fallback
+        return (c.r.to_u64() << 16) | (c.g.to_u64() << 8) | c.b.to_u64()
+    }
+    if v is .Number { value } {
+        let n = std.num.parse_u64(value.text) ?? return fallback
+        return n & 0xFFFFFF
+    }
+    fallback
+}
+
+priv fn ag_data_point(item: std.json.Value) -> Option<(f64, f64)> {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if item is .List { items } {
+        if items.len() < 2 { return .None }
+        x = ag_data_f64(items[0]) ?? return .None
+        y = ag_data_f64(items[1]) ?? return .None
+    } else if item is .Object { .. } {
+        x = ag_data_f64(ag_get(item, "x")) ?? return .None
+        y = ag_data_f64(ag_get(item, "y")) ?? return .None
+    } else {
+        return .None
+    }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    .Some((x, y))
+}
+
+priv fn ag_data_parse_strokes(v: std.json.Value) -> Option<Vec<PictureStroke>> {
+    let root = if v is .Str { value } {
+        std.json.Value.parse(value) ?? return .None
+    } else { v }
+    let stroke_values: Vec<std.json.Value> = []
+    if root is .List { items } {
+        for j in 0..items.len() { stroke_values.push(items[j].clone()) }
+    } else { return .None }
+    if stroke_values.len() > AG_DATA_STROKE_MAX { return .None }
+    let out: Vec<PictureStroke> = []
+    let total_points: u64 = 0
+    for item in stroke_values {
+        let pts_value = ag_get(item, "points")
+        let raw_points: Vec<std.json.Value> = []
+        if pts_value is .List { items } {
+            for j in 0..items.len() { raw_points.push(items[j].clone()) }
+        } else { return .None }
+        if raw_points.is_empty() || raw_points.len() > 4096 { return .None }
+        let points: Vec<f64> = []
+        for raw in raw_points {
+            let parsed = ag_data_point(raw) ?? return .None
+            let (x, y) = parsed
+            points.push(std.num.clamp(x, 0.0, 1.0))
+            points.push(std.num.clamp(y, 0.0, 1.0))
+            total_points += 1
+            if total_points > AG_DATA_POINT_MAX { return .None }
+        }
+        let color = ag_data_color(ag_get(item, "color"), 0xF42525)
+        let raw_width = ag_data_f64(ag_get(item, "width")) ?? 4.0
+        let width = std.num.clamp(if std.f64.is_finite(raw_width) && raw_width > 0.0 { raw_width } else { 4.0 }, 0.5, 64.0)
+        out.push(PictureStroke { color, width, points })
+    }
+    .Some(move out)
+}
+
+priv fn ag_data_rect_stroke(sw: u64, sh: u64, x: u64, y: u64, w: u64, h: u64, color: u64) -> Option<PictureStroke> {
+    if sw == 0 || sh == 0 || w == 0 || h == 0 || x >= sw || y >= sh || w > sw - x || h > sh - y {
+        return .None
+    }
+    let x0 = x.to_f64() / sw.to_f64()
+    let y0 = y.to_f64() / sh.to_f64()
+    let x1 = (x + w).to_f64() / sw.to_f64()
+    let y1 = (y + h).to_f64() / sh.to_f64()
+    let points: Vec<f64> = [x0, y0, x1, y0, x1, y1, x0, y1, x0, y0]
+    .Some(PictureStroke { color, width: 4.0, points })
+}
+
+// ---------------------------------------------------------------------------
+// Image handlers
+
+priv fn ag_data_patch_insert_uid(mut s: Session, at: u64, id: str) {
+    if s.history.undo.is_empty() { return }
+    let last = s.history.undo.len() - 1
+    let start = s.history.undo[last].index
+    let count = s.history.undo[last].after.len()
+    if at >= start && at - start < count {
+        s.history.undo[last].after[at - start].uid = .Some(id.clone())
+    }
+}
+
+priv fn ag_data_image_insert(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let b64 = ag_data_png_arg(a)
+    if b64.is_empty() { return ag_err("png is required (base64 PNG)") }
+    let png = ag_data_png_from_text(b64)
+    if png == 0 { return ag_err("png must be a valid base64 PNG up to 2 MiB") }
+    if !s.loaded { return ag_err("Scratchpad unavailable") }
+    if d.base.is_empty() || has_nul(d.base) { return ag_err("Open a library buffer before inserting an image") }
+    let explicit = ag_data_explicit_target(a)
+    let .Some(target) = ag_data_block_index(d, s, a) else {
+        return ag_err(if explicit { "Unknown target block ID or index" } else { "No active block" })
+    }
+    if target >= s.doc.blocks.len() { return ag_err("Unknown target block") }
+    sync_edit(mut d, mut s)
+    let (pw, ph) = ag_data_png_dims(png)
+    let leaf = attachment_save_png(d.base, png)
+    if leaf.is_empty() { return ag_err("Cannot save image attachment") }
+    command(mut d, mut s, "image", target, leaf)
+    let at = target + 1
+    let inserted = at < s.doc.blocks.len() && s.doc.blocks[at].lang == "Image" &&
+        s.doc.blocks[at].text == leaf && d.active == at
+    if !inserted {
+        let path = attachment_path(d.base, leaf)
+        if !path.is_empty() { let _ = attach_remove(path) }
+        return ag_err("Cannot insert image block")
+    }
+    ag_ensure(mut s.doc)
+    let id = s.doc.blocks[at].uid ?? ""
+    ag_data_patch_insert_uid(mut s, at, id)
+    let display = s.doc.blocks[at].width ?? 0
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":$at,\"leaf\":${std.json.encode(leaf)},\"width\":$pw,\"height\":$ph,\"display_width\":$display}")
+}
+
+priv fn ag_data_image_resize(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let b64 = ag_data_png_arg(a)
+    if !b64.is_empty() {
+        let png = ag_data_png_from_text(b64)
+        if png == 0 { return ag_err("png must be a valid base64 PNG up to 2 MiB") }
+        let (sw, sh) = ag_data_png_dims(png)
+        if sw == 0 || sh == 0 { return ag_err("Cannot read image dimensions") }
+        let wo = ag_data_num_opt(a, "width")
+        let ho = ag_data_num_opt(a, "height")
+        let has_w = if wo is .Some(w) && w > 0 { true } else { false }
+        let has_h = if ho is .Some(h) && h > 0 { true } else { false }
+        if !has_w && !has_h { return ag_err("width or height is required") }
+        let tw: u64 = 0
+        let th: u64 = 0
+        if has_w && has_h {
+            tw = wo ?? 0
+            th = ho ?? 0
+        } else if has_w {
+            tw = wo ?? 0
+            th = std.num.max(1u64, (sh.to_f64() * tw.to_f64() / sw.to_f64() + 0.5).to_u64())
+        } else {
+            th = ho ?? 0
+            tw = std.num.max(1u64, (sw.to_f64() * th.to_f64() / sh.to_f64() + 0.5).to_u64())
+        }
+        if tw == 0 || th == 0 || tw > 16384u64 || th > 16384u64 || tw > 40000000u64 / th {
+            return ag_err("Target dimensions exceed image limits")
+        }
+        let out_png = if tw == sw && th == sh { png } else { ag_data_render_png(d, png, tw, th, []) }
+        if out_png == 0 { return ag_err("Cannot resize image") }
+        let out_b64 = ag_data_png_text(out_png)
+        if out_b64.is_empty() { return ag_err("Resized image exceeds the 2 MiB PNG limit") }
+        return ag_ok("{\"png\":${std.json.encode(out_b64)},\"width\":$tw,\"height\":$th,\"source_width\":$sw,\"source_height\":$sh}")
+    }
+    let width_arg = ag_data_num_opt(a, "width")
+    let .Some(requested) = width_arg else { return ag_err("width is required") }
+    let explicit = ag_data_explicit_target(a)
+    let .Some(source) = ag_data_source(d, s, a) else {
+        return ag_err(if explicit { "Unknown block or no image selected" } else { "Select an image to resize" })
+    }
+    let current_png = read_picture(source.path)
+    if current_png == 0 { return ag_err("Cannot read image") }
+    let dims = ag_data_png_dims(current_png)
+    let (pixel_w, pixel_h) = dims
+    let target: Option<u64> = if requested == 0 { .None } else { .Some(std.num.clamp(requested, 40u64, 16384u64)) }
+    let stored: u64 = 0
+    if source.inline_pos is .Some(pos) {
+        let editor = if source.index < d.panes.len() { d.panes[source.index].editor } else { 0 }
+        if editor == 0 { return ag_err("Image is not open for editing") }
+        let old_ref = inline_ref_at(editor, pos)
+        if inline_file(old_ref) != source.leaf { return ag_err("The selected image changed") }
+        set_inline_at(editor, pos, d.base, inline_ref(source.leaf, target))
+        call(editor, c"didChangeText")
+        changed(mut d, mut s)
+        sync_edit(mut d, mut s)
+        focus(mut d, source.index, pos + 1, 0)
+        stored = target ?? 0
+    } else {
+        if s.doc.blocks[source.index].lang != "Image" { return ag_err("Select a standalone image block") }
+        picture_apply_width(mut d, mut s, source.index, if requested == 0 { 0.0 } else { requested.to_f64() })
+        stored = s.doc.blocks[source.index].width ?? 0
+    }
+    ag_ensure(mut s.doc)
+    let id = s.doc.blocks[source.index].uid ?? ""
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":${source.index},\"leaf\":${std.json.encode(source.leaf)},\"width\":$pixel_w,\"height\":$pixel_h,\"display_width\":$stored}")
+}
+
+priv fn ag_data_image_ocr(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let b64 = ag_data_png_arg(a)
+    let png: u64 = 0
+    if !b64.is_empty() {
+        png = ag_data_png_from_text(b64)
+        if png == 0 { return ag_err("png must be a valid base64 PNG up to 2 MiB") }
+    } else {
+        let explicit = ag_data_explicit_target(a)
+        let .Some(source) = ag_data_source(d, s, a) else {
+            return ag_err(if explicit { "Unknown block or no image selected" } else { "Select an image to read" })
+        }
+        png = read_picture(source.path)
+        if png == 0 { return ag_err("Cannot read image") }
+    }
+    let .Some(text) = vision_ocr_data(png) else { return ag_err("No text found in image") }
+    if text.trim().is_empty() { return ag_err("No text found in image") }
+    ag_ok("{\"text\":${std.json.encode(text)}}")
+}
+
+priv fn ag_data_image_export(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let b64 = ag_data_png_arg(a)
+    if !b64.is_empty() {
+        let png = ag_data_png_from_text(b64)
+        if png == 0 { return ag_err("png must be a valid base64 PNG up to 2 MiB") }
+        let out_b64 = ag_data_png_text(png)
+        if out_b64.is_empty() { return ag_err("Image exceeds the 2 MiB PNG limit") }
+        let (w, h) = ag_data_png_dims(png)
+        return ag_ok("{\"png\":${std.json.encode(out_b64)},\"width\":$w,\"height\":$h}")
+    }
+    let explicit = ag_data_explicit_target(a)
+    let .Some(source) = ag_data_source(d, s, a) else {
+        return ag_err(if explicit { "Unknown block or no image selected" } else { "Select an image to export" })
+    }
+    let png = read_picture(source.path)
+    if png == 0 { return ag_err("Image is unavailable") }
+    let out_b64 = ag_data_png_text(png)
+    if out_b64.is_empty() { return ag_err("Image exceeds the 2 MiB PNG limit") }
+    let (w, h) = ag_data_png_dims(png)
+    let id = s.doc.blocks[source.index].uid ?? ""
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":${source.index},\"leaf\":${std.json.encode(source.leaf)},\"png\":${std.json.encode(out_b64)},\"width\":$w,\"height\":$h}")
+}
+
+priv fn ag_data_image_crop(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let width_arg = ag_data_num_opt(a, "width")
+    let height_arg = ag_data_num_opt(a, "height")
+    let .Some(w) = width_arg else { return ag_err("width is required") }
+    let .Some(h) = height_arg else { return ag_err("height is required") }
+    if w == 0 || h == 0 { return ag_err("Crop width and height must be positive") }
+    let x = ag_num(a, "x", 0)
+    let y = ag_num(a, "y", 0)
+    let b64 = ag_data_png_arg(a)
+    if !b64.is_empty() {
+        let png = ag_data_png_from_text(b64)
+        if png == 0 { return ag_err("png must be a valid base64 PNG up to 2 MiB") }
+        let (sw, sh) = ag_data_png_dims(png)
+        if x >= sw || y >= sh || w > sw - x || h > sh - y {
+            return ag_err("Crop rectangle is outside the image bounds")
+        }
+        let cropped = ag_data_crop_png(png, x, y, w, h)
+        if cropped == 0 { return ag_err("Cannot crop image") }
+        let out_b64 = ag_data_png_text(cropped)
+        if out_b64.is_empty() { return ag_err("Cropped image exceeds the 2 MiB PNG limit") }
+        return ag_ok("{\"png\":${std.json.encode(out_b64)},\"width\":$w,\"height\":$h}")
+    }
+    let explicit = ag_data_explicit_target(a)
+    let .Some(source) = ag_data_source(d, s, a) else {
+        return ag_err(if explicit { "Unknown block or no image selected" } else { "Select an image to crop" })
+    }
+    let png = read_picture(source.path)
+    if png == 0 { return ag_err("Cannot open image for cropping") }
+    let (sw, sh) = ag_data_png_dims(png)
+    if x >= sw || y >= sh || w > sw - x || h > sh - y {
+        return ag_err("Crop rectangle is outside the image bounds")
+    }
+    let cropped = ag_data_crop_png(png, x, y, w, h)
+    if cropped == 0 { return ag_err("Cannot crop image") }
+    let out_b64 = ag_data_png_text(cropped)
+    if out_b64.is_empty() { return ag_err("Cropped image exceeds the 2 MiB PNG limit") }
+    if d.base.is_empty() || has_nul(d.base) { return ag_err("Open a library buffer before cropping into it") }
+    let new_leaf = attachment_save_png(d.base, cropped)
+    if new_leaf.is_empty() { return ag_err("Cannot save cropped image") }
+    if !vision_apply_crop(mut d, mut s, source, new_leaf) {
+        let path = attachment_path(d.base, new_leaf)
+        if !path.is_empty() { let _ = attach_remove(path) }
+        return ag_err("The selected image changed before the crop was saved")
+    }
+    ag_ensure(mut s.doc)
+    let id = s.doc.blocks[source.index].uid ?? ""
+    let display = s.doc.blocks[source.index].width ?? 0
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":${source.index},\"leaf\":${std.json.encode(new_leaf)},\"width\":$w,\"height\":$h,\"display_width\":$display,\"png\":${std.json.encode(out_b64)}}")
+}
+
+priv fn ag_data_image_annotate(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let strokes_field = ag_get(a, "strokes")
+    let strokes: Vec<PictureStroke> = []
+    let has_strokes = !(strokes_field is .Null)
+    if has_strokes {
+        let .Some(parsed) = ag_data_parse_strokes(strokes_field) else {
+            return ag_err("strokes must be a JSON string array of {points:[[x,y],...], color, width} within limits")
+        }
+        strokes = move parsed
+    }
+    let b64 = ag_data_png_arg(a)
+    let pure = !b64.is_empty()
+    let png: u64 = 0
+    let source: VisionSource = VisionSource { index: 0, inline_pos: .None, leaf: "", path: "" }
+    if pure {
+        png = ag_data_png_from_text(b64)
+        if png == 0 { return ag_err("png must be a valid base64 PNG up to 2 MiB") }
+    } else {
+        let explicit = ag_data_explicit_target(a)
+        let .Some(found) = ag_data_source(d, s, a) else {
+            return ag_err(if explicit { "Unknown block or no image selected" } else { "Select an image to annotate" })
+        }
+        source = found
+        png = read_picture(source.path)
+        if png == 0 { return ag_err("Cannot read image for annotation") }
+    }
+    let (sw, sh) = ag_data_png_dims(png)
+    if sw == 0 || sh == 0 { return ag_err("Cannot read image dimensions") }
+    if strokes.is_empty() {
+        let wo = ag_data_num_opt(a, "width")
+        let ho = ag_data_num_opt(a, "height")
+        if wo is .Some(w) && ho is .Some(h) && w > 0 && h > 0 {
+            let x = ag_num(a, "x", 0)
+            let y = ag_num(a, "y", 0)
+            let color = ag_data_color(ag_get(a, "color"), 0xF42525)
+            let .Some(stroke) = ag_data_rect_stroke(sw, sh, x, y, w, h, color) else {
+                return ag_err("Annotation rectangle is outside the image bounds")
+            }
+            strokes.push(move stroke)
+        } else {
+            return ag_err("Provide strokes JSON or a positive x/y/width/height rectangle")
+        }
+    }
+    let annotated = ag_data_render_png(d, png, sw, sh, strokes)
+    if annotated == 0 { return ag_err("Cannot annotate image") }
+    let out_b64 = ag_data_png_text(annotated)
+    if out_b64.is_empty() { return ag_err("Annotated image exceeds the 2 MiB PNG limit") }
+    if pure {
+        return ag_ok("{\"png\":${std.json.encode(out_b64)},\"width\":$sw,\"height\":$sh}")
+    }
+    if d.base.is_empty() || has_nul(d.base) { return ag_err("Open a library buffer before annotating into it") }
+    let new_leaf = attachment_save_png(d.base, annotated)
+    if new_leaf.is_empty() { return ag_err("Cannot save annotated image") }
+    if !vision_apply_crop(mut d, mut s, source, new_leaf) {
+        let path = attachment_path(d.base, new_leaf)
+        if !path.is_empty() { let _ = attach_remove(path) }
+        return ag_err("The selected image changed before the annotation was saved")
+    }
+    ag_ensure(mut s.doc)
+    let id = s.doc.blocks[source.index].uid ?? ""
+    let display = s.doc.blocks[source.index].width ?? 0
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":${source.index},\"leaf\":${std.json.encode(new_leaf)},\"width\":$sw,\"height\":$sh,\"display_width\":$display,\"png\":${std.json.encode(out_b64)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Data handlers
+
+priv fn ag_data_cell_json(cell: QCell) -> str {
+    match cell {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Num { value, .. } => if std.f64.is_finite(value) { querypad_format_number(value) } else { "null" },
+        .Str { value } => std.json.encode(value),
+    }
+}
+
+priv fn ag_data_query(mut d: Desk, s: Session, a: std.json.Value) -> str needs { Mac } {
+    let query = ag_str(a, "query")
+    if query.trim().is_empty() { return ag_err("query is required") }
+    let params = ag_str(a, "params")
+    let source_text = ""
+    let json_field = ag_get(a, "json")
+    if json_field is .Str { value } {
+        source_text = value.clone()
+    } else {
+        let explicit = ag_data_explicit_target(a)
+        let .Some(i) = ag_data_block_index(d, s, a) else {
+            return ag_err(if explicit { "Unknown block ID or index" } else { "No active block" })
+        }
+        if s.doc.blocks[i].lang == "Image" { return ag_err("Select a JSON or text block") }
+        source_text = s.doc.blocks[i].text.clone()
+    }
+    let outcome = querypad_run(source_text, query, params)
+    if !outcome.ok { return ag_err(outcome.error) }
+    let tsv = try {
+        querypad_to_tsv(outcome.table)?
+    } catch {
+        QuerypadError { message } => return ag_err(message),
+    }
+    let preview = querypad_preview(outcome.table)
+    let columns: Vec<str> = []
+    for col in outcome.table.columns { columns.push(std.json.encode(col)) }
+    let rows: Vec<str> = []
+    for row in outcome.table.rows {
+        let cells: Vec<str> = []
+        for cell in row { cells.push(ag_data_cell_json(cell)) }
+        rows.push("[${std.text.join(cells, ",")}]")
+    }
+    let result = "{\"columns\":[${std.text.join(columns, ",")}],\"rows\":[${std.text.join(rows, ",")}],\"row_count\":${outcome.table.rows.len()},\"column_count\":${outcome.table.columns.len()},\"tsv\":${std.json.encode(tsv)},\"preview\":${std.json.encode(preview)}}"
+    if result.len() > AG_DATA_REPLY_MAX {
+        return ag_err("Query result is too large. Add LIMIT or select fewer columns.")
+    }
+    ag_ok(result)
+}
+
+priv fn ag_data_math(mut d: Desk, s: Session, a: std.json.Value) -> str needs { Mac } {
+    let text_opt = ag_data_given_text(a, "text")
+    let text = ""
+    if text_opt is .Some(value) {
+        text = value.clone()
+    } else {
+        let explicit = ag_data_explicit_target(a)
+        let .Some(i) = ag_data_block_index(d, s, a) else {
+            return ag_err(if explicit { "Unknown block ID or index" } else { "Pass text or select a block" })
+        }
+        if s.doc.blocks[i].lang == "Image" { return ag_err("Select a text or Math block") }
+        text = s.doc.blocks[i].text.clone()
+    }
+    if text.trim().is_empty() { return ag_err("Expression is empty") }
+    let rates = ag_str(a, "rates")
+    let out = calculate_with_rates(text, rates)
+    if out.starts_with("line ") || out.starts_with("rates: ") || out.starts_with("Expression sheet exceeds") {
+        return ag_err(out)
+    }
+    let encoded = std.json.encode(out)
+    ag_ok("{\"text\":$encoded,\"result\":$encoded}")
+}
+
+priv fn ag_data_transform(mut d: Desk, mut s: Session, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let steps_field = ag_get(a, "steps")
+    let root = if steps_field is .Str { value } {
+        std.json.Value.parse(value) ?? return ag_err("steps must be a JSON array of operation names")
+    } else { steps_field }
+    let step_values: Vec<std.json.Value> = []
+    if root is .List { items } {
+        for j in 0..items.len() { step_values.push(items[j].clone()) }
+    } else { return ag_err("steps must be a JSON array of operation names") }
+    if step_values.is_empty() || step_values.len() > 12 { return ag_err("Use 1–12 transformation steps") }
+    let steps: Vec<str> = []
+    for item in step_values {
+        if item is .Str { value } { steps.push(value.clone()) }
+        else { return ag_err("Each step must be an operation name") }
+    }
+    let text_opt = ag_data_given_text(a, "text")
+    let input = ""
+    if text_opt is .Some(value) {
+        input = value.clone()
+    } else {
+        let explicit = ag_data_explicit_target(a)
+        let .Some(i) = ag_data_block_index(d, s, a) else {
+            return ag_err(if explicit { "Unknown block ID or index" } else { "Pass text or select a block" })
+        }
+        if s.doc.blocks[i].lang == "Image" { return ag_err("Select a text block to transform") }
+        input = s.doc.blocks[i].text.clone()
+    }
+    if input.len() > 262144 { return ag_err("Input exceeds 256 KiB") }
+    let .Some(output) = transform_run(steps, input) else {
+        return ag_err("This step cannot process the current input.")
+    }
+    let encoded = std.json.encode(output)
+    ag_ok("{\"text\":$encoded,\"result\":$encoded,\"input_bytes\":${input.len()},\"output_bytes\":${output.len()}}")
+}
+
+// ---------------------------------------------------------------------------
+// Entry point used by the parent agent router.
+
+priv fn ag_data(mut d: Desk, mut s: Session, method: str, a: std.json.Value) -> str needs { Mac, std.sys.Fs } {
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    match method {
+        "image.insert" => ag_data_image_insert(mut d, mut s, a),
+        "image.resize" => ag_data_image_resize(mut d, mut s, a),
+        "image.ocr" => ag_data_image_ocr(mut d, mut s, a),
+        "image.export" => ag_data_image_export(mut d, mut s, a),
+        "image.crop" => ag_data_image_crop(mut d, mut s, a),
+        "image.annotate" => ag_data_image_annotate(mut d, mut s, a),
+        "data.query" => ag_data_query(mut d, s, a),
+        "data.math" => ag_data_math(mut d, s, a),
+        "data.transform" => ag_data_transform(mut d, mut s, a),
+        _ => ag_err("Unknown method"),
+    }
+}

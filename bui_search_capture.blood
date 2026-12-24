@@ -1,0 +1,549 @@
+namespace scratch
+
+// Quick Capture: a small plain-text editor and where to put what it holds.
+// The draft lives here until it is safely in a note, so closing the panel or
+// a failed save never loses it. Notes other than the open one are written
+// directly, and the open note stays as it is.
+
+const BSD_LINE:f32 = 20.0
+const BSD_TAB:u64 = 4
+const BSD_UNDO:u64 = 200
+const BSD_RECENT:u64 = 6
+const BSD_NONE:u64 = std.u64.MAX
+
+priv struct BSearchPlace {
+    title:str
+    detail:str = ""
+    icon:str = "doc.text"
+    name:str
+    /// May be created by the capture.
+    make:bool = false
+    /// The project whose inbox this is.
+    project:str = ""
+}
+
+priv struct BSearchPast { text:str, anchor:u64, caret:u64 }
+
+priv struct BSearchDraft {
+    text:str = ""
+    anchor:u64 = 0
+    caret:u64 = 0
+    /// Column that Up and Down keep to, or BSD_NONE.
+    goal:u64 = BSD_NONE
+    /// First line shown.
+    top:u64 = 0
+    /// Composition not yet committed, shown at the caret.
+    mark:str = ""
+    images:Vec<str> = []
+    undo:Vec<BSearchPast> = []
+    redo:Vec<BSearchPast> = []
+    typing:bool = false
+    places:Vec<BSearchPlace> = []
+    place:str = ""
+    /// The language the text would get.
+    lang:str = "Text"
+    why:str = ""
+}
+
+// ---- Lines -----------------------------------------------------------------
+
+/// Cells a character takes in a monospaced line.
+priv fn bsd_cells(c:u32)->u64 {
+    if c==9 { return BSD_TAB }
+    if c<0x300 { return 1 }
+    if c<0x370 || c==0x200D || c==0x200B || (c>=0xFE00 && c<=0xFE0F) || (c>=0x1F3FB && c<=0x1F3FF) { return 0 }
+    if (c>=0x1100 && c<=0x115F) || (c>=0x2E80 && c<=0xA4CF) || (c>=0xAC00 && c<=0xD7A3) || (c>=0xF900 && c<=0xFAFF)
+        || (c>=0xFE30 && c<=0xFE6F) || (c>=0xFF00 && c<=0xFF60) || (c>=0x1F300 && c<=0x1FAFF) || (c>=0x20000 && c<=0x3FFFD) { return 2 }
+    1
+}
+
+/// Byte ranges of the wrapped lines. Long lines break after a space where
+/// there is one.
+priv fn bsd_lines(text:str,cols:u64)->Vec<(u64,u64)> {
+    let out:Vec<(u64,u64)> = []
+    let start=0u64
+    let at=0u64
+    let used=0u64
+    let gap=0u64
+    for c in text.chars() {
+        let next=at+scalar_bytes(c)
+        if c==10 {
+            out.push((start,at))
+            start=next; at=next; used=0; gap=0
+            continue
+        }
+        let wide=bsd_cells(c)
+        // A space may hang past the edge, as it does in any editor.
+        if used+wide>cols && at>start && c!=32 {
+            let cut=if gap>start {gap} else {at}
+            out.push((start,cut))
+            start=cut
+            used=0
+            for d in text[cut..at].chars() { used+=bsd_cells(d) }
+            gap=0
+        }
+        used+=wide
+        at=next
+        if c==32 || c==9 { gap=at }
+    }
+    out.push((start,at))
+    out
+}
+
+/// The line a caret is on. At a soft break it belongs to the later line.
+priv fn bsd_line_of(lines:Vec<(u64,u64)>,at:u64)->u64 {
+    let i=lines.len()
+    while i>1 { i-=1; let (start,_)=lines[i]; if start<=at { return i } }
+    0
+}
+
+priv fn bsd_column(text:str,start:u64,at:u64)->u64 {
+    let used=0u64
+    for c in text[start..at].chars() { used+=bsd_cells(c) }
+    used
+}
+
+/// The byte nearest a column, on a character boundary.
+priv fn bsd_byte(text:str,line:(u64,u64),column:u64)->u64 {
+    let (start,end)=line
+    let at=start
+    let used=0u64
+    while at<end {
+        let next=std.num.min(std.text.next_grapheme(text,at),end)
+        let wide=bsd_column(text,at,next)
+        if used+(wide+1)/2>column { break }
+        if used+wide>column+wide/2 { break }
+        used+=wide
+        at=next
+    }
+    at
+}
+
+priv fn bsd_prev(text:str,at:u64)->u64 { if at==0 {0} else {std.text.prev_grapheme(text,at)} }
+priv fn bsd_next(text:str,at:u64)->u64 { if at>=text.len() {text.len()} else {std.text.next_grapheme(text,at)} }
+priv fn bsd_word_left(text:str,at:u64)->u64 {
+    let i=at
+    while i>0 && !word_byte(text.byte(i-1)) { i-=1 }
+    while i>0 && word_byte(text.byte(i-1)) { i-=1 }
+    i
+}
+priv fn bsd_word_right(text:str,at:u64)->u64 {
+    let i=at
+    while i<text.len() && !word_byte(text.byte(i)) { i+=1 }
+    while i<text.len() && word_byte(text.byte(i)) { i+=1 }
+    i
+}
+
+// ---- Editing ---------------------------------------------------------------
+
+priv fn bsd_range(d:BSearchDraft)->(u64,u64) { (std.num.min(d.anchor,d.caret),std.num.max(d.anchor,d.caret)) }
+
+priv fn bsd_remember(mut d:BSearchDraft,typing:bool) {
+    if typing && d.typing { return }
+    d.typing=typing
+    d.redo=[]
+    if d.undo.len()>=BSD_UNDO { let _=d.undo.try_remove(0) }
+    d.undo.push(BSearchPast {text:d.text.clone(),anchor:d.anchor,caret:d.caret})
+}
+
+/// Replace a range. Every edit comes through here.
+priv fn bsd_edit(mut d:BSearchDraft,from:u64,to:u64,text:str,typing:bool) {
+    if from==to && text.is_empty() { return }
+    bsd_remember(mut d,typing)
+    let out=d.text[0..from].clone()
+    out.push(text)
+    d.caret=out.len()
+    out.push(d.text[to..])
+    d.text=move out
+    d.anchor=d.caret
+    d.goal=BSD_NONE
+    d.why=""
+    bsd_language(mut d)
+}
+
+/// Detecting reads the text, so a long paste is judged by its beginning.
+priv fn bsd_language(mut d:BSearchDraft) {
+    d.lang=capture_language(d.text[0..d.text.floor_char_boundary(std.num.min(d.text.len(),65536))].clone())
+}
+
+priv fn bsd_insert(mut d:BSearchDraft,text:str,typing:bool) {
+    let (from,to)=bsd_range(d)
+    bsd_edit(mut d,from,to,text,typing)
+}
+
+priv fn bsd_history(mut d:BSearchDraft,redo:bool) {
+    let now=BSearchPast {text:d.text.clone(),anchor:d.anchor,caret:d.caret}
+    let .Some(past)=(if redo {d.redo.try_pop()} else {d.undo.try_pop()}) else { return }
+    if redo { d.undo.push(move now) } else { d.redo.push(move now) }
+    d.text=past.text.clone()
+    d.anchor=past.anchor
+    d.caret=past.caret
+    d.typing=false
+    d.goal=BSD_NONE
+    bsd_language(mut d)
+}
+
+priv fn bsd_go(mut d:BSearchDraft,to:u64,extend:bool) {
+    d.caret=to
+    if !extend { d.anchor=to }
+    d.typing=false
+    d.goal=BSD_NONE
+}
+
+/// Keep the caret's line among the `rows` in view.
+priv fn bsd_show(mut d:BSearchDraft,cols:u64,rows:u64) {
+    let lines=bsd_lines(d.text,cols)
+    let at=bsd_line_of(lines,d.caret)
+    let most=if lines.len()>rows {lines.len()-rows} else {0}
+    if at<d.top { d.top=at }
+    if at>=d.top+rows { d.top=at+1-rows }
+    if d.top>most { d.top=most }
+}
+
+priv fn bsd_vertical(mut d:BSearchDraft,cols:u64,by:u64,up:bool,extend:bool) {
+    let lines=bsd_lines(d.text,cols)
+    let at=bsd_line_of(lines,d.caret)
+    let (start,_)=lines[at]
+    let goal=if d.goal==BSD_NONE {bsd_column(d.text,start,d.caret)} else {d.goal}
+    let to=if up && at==0 {0}
+        else if !up && at+1>=lines.len() {d.text.len()}
+        else {
+            let line=if up {at-std.num.min(at,by)} else {std.num.min(at+by,lines.len()-1)}
+            let (_,end)=lines[line]
+            let byte=bsd_byte(d.text,lines[line],goal)
+            // The end of a wrapped line is drawn at the start of the next.
+            if line+1<lines.len() && byte==end && end>0 && d.text.byte(end-1)!=10 && lines[line+1].0==end {bsd_prev(d.text,end)} else {byte}
+        }
+    bsd_go(mut d,to,extend)
+    d.goal=goal
+}
+
+// ---- Input -----------------------------------------------------------------
+
+/// What one event in the draft means. The size of the text area comes along,
+/// because wrapping depends on it.
+priv fn bsd_message(what:str,text:str,cols:u64,rows:u64,mods:ui.Mods)->BMsg {
+    let flags=(if mods.shift {1u64} else {0})+(if mods.opt {2u64} else {0})+(if mods.cmd {4u64} else {0})
+    BMsg {op:"search-draft",text:text.clone(),value:what.clone(),i:cols*4096+rows,j:flags}
+}
+
+priv fn bsd_key(key:ui.KeyIn,mods:ui.Mods)->str {
+    match key {
+        .Left => "left"
+        .Right => "right"
+        .Up => "up"
+        .Down => "down"
+        .Home => "top"
+        .End => "bottom"
+        .PageUp => "page-up"
+        .PageDown => "page-down"
+        .Backspace => "back"
+        .Delete => "delete"
+        .Tab => if mods.shift || mods.cmd || mods.ctrl {""} else {"tab"}
+        .Enter => if mods.shift || mods.opt {"line"} else {"save"}
+        .Char {ch} => if mods.cmd && !mods.ctrl && !mods.opt {
+            match ch {
+                97 => "all"
+                99 => "copy"
+                120 => "cut"
+                118 => "paste"
+                122 => if mods.shift {"redo"} else {"undo"}
+                100 => if mods.shift {"place-back"} else {"place"}
+                _ => ""
+            }
+        } else if mods.ctrl && !mods.cmd && !mods.opt {
+            match ch { 97 => "line-start", 101 => "line-end", _ => "" }
+        } else {""}
+        _ => ""
+    }
+}
+
+/// A pointer position as "line:column".
+priv fn bsd_place(x:f32,y:f32,cell:f32,pad:f32,top:u64)->str {
+    let row=std.num.max<f32>((y-pad)/BSD_LINE,0.0).to_u64()+top
+    let col=std.num.max<f32>((x-pad)/cell+0.5,0.0).to_u64()
+    "$row:$col"
+}
+
+priv fn bsd_event(move e:ui.InputEvent,cols:u64,rows:u64,cell:f32,pad:f32,top:u64)->ui.Reply<BMsg> {
+    let place=bsd_place(e.x,e.y,cell,pad,top)
+    match e.kind {
+        .Down {button,clicks} => {
+            if !(button is .Left) { return .Pass }
+            let what=if clicks>=3 {"triple"} else if clicks==2 {"double"} else {"click"}
+            .Send(bsd_message(what,place,cols,rows,e.mods))
+        }
+        .Move => .Send(bsd_message("drag",place,cols,rows,e.mods))
+        .Wheel {dy,..} => .Send(bsd_message("wheel","${bui_lib_pack(dy)}",cols,rows,e.mods))
+        .Text {text} => .Send(bsd_message("text",text,cols,rows,e.mods))
+        .Composing {text,..} => .Send(bsd_message("mark",text,cols,rows,e.mods))
+        .Key {key,..} => {
+            let what=bsd_key(key,e.mods)
+            if what.is_empty() {.Pass} else {.Send(bsd_message(what,"",cols,rows,e.mods))}
+        }
+        _ => .Pass
+    }
+}
+
+priv fn bsd_point(text:str,lines:Vec<(u64,u64)>,at:str)->u64 {
+    let parts=at.split(":")
+    if parts.len()!=2 { return text.len() }
+    let row=std.num.parse_u64(parts[0]) ?? 0
+    if row>=lines.len() { return text.len() }
+    bsd_byte(text,lines[row],std.num.parse_u64(parts[1]) ?? 0)
+}
+
+priv fn bsd_clipboard(text:str) needs {Mac} {
+    let board=get(Mac.cls(c"NSPasteboard"),c"generalPasteboard")
+    if board==0 { return }
+    let _=get(board,c"clearContents")
+    let _=Mac.pair(board,Mac.sel(c"setString:forType:"),ns(text),ns("public.utf8-plain-text"))
+}
+
+/// Text first. An image on the clipboard becomes its own block.
+priv fn bsd_paste(mut b:Bui,board:u64) needs {Mac,std.sys.Fs} {
+    let text=capture_pasteboard_text(board).replace("\r\n","\n").replace("\r","\n")
+    if !text.is_empty() { bsd_insert(mut b.search.draft,text,false); return }
+    let leaf=capture_pasteboard_image(b.base,board)
+    if leaf.is_empty() { b.search.draft.why="Nothing on the clipboard to paste"; return }
+    b.search.draft.images.push(move leaf)
+    b.search.draft.why=""
+}
+
+priv fn bsr_draft_on(mut b:Bui,m:BMsg) needs {Mac,std.sys.Fs} {
+    let cols=std.num.max(m.i/4096,1)
+    let rows=std.num.max(m.i%4096,1)
+    let shift=m.j&1!=0
+    let opt=m.j&2!=0
+    let cmd=m.j&4!=0
+    match m.value {
+        "save" => { bsr_draft_save(mut b); return }
+        "place" | "place-back" => { bsr_draft_next(mut b,m.value=="place-back"); return }
+        "paste" => { bsd_paste(mut b,get(Mac.cls(c"NSPasteboard"),c"generalPasteboard")); bsd_show(mut b.search.draft,cols,rows); return }
+        "copy" | "cut" => {
+            let (from,to)=bsd_range(b.search.draft)
+            if from==to { return }
+            bsd_clipboard(b.search.draft.text[from..to].clone())
+            if m.value=="cut" { bsd_edit(mut b.search.draft,from,to,"",false); bsd_show(mut b.search.draft,cols,rows) }
+            return
+        }
+        "wheel" => {
+            let count=bsd_lines(b.search.draft.text,cols).len()
+            let most=if count>rows {count-rows} else {0}
+            let by=bui_lib_unpack(std.num.parse_u64(m.text) ?? return)/BSD_LINE
+            let to=std.num.clamp<f32>(b.search.draft.top.to_f32()+(if by>0.0 {std.num.max<f32>(by,1.0)} else {std.num.min<f32>(by,-1.0)}),0.0,most.to_f32())
+            b.search.draft.top=to.to_u64()
+            return
+        }
+        _ => ()
+    }
+    let d=std.mem.replace(mut b.search.draft,BSearchDraft {})
+    bsd_apply(mut d,m,cols,rows,shift,opt,cmd)
+    bsd_show(mut d,cols,rows)
+    b.search.draft=move d
+}
+
+priv fn bsd_apply(mut d:BSearchDraft,m:BMsg,cols:u64,rows:u64,shift:bool,opt:bool,cmd:bool) {
+    let (from,to)=bsd_range(d)
+    let size=d.text.len()
+    let lines=bsd_lines(d.text,cols)
+    let (start,end)=lines[bsd_line_of(lines,d.caret)]
+    if m.value!="mark" { d.mark="" }
+    match m.value {
+        "text" => bsd_insert(mut d,m.text,true)
+        "mark" => d.mark=m.text.clone()
+        "line" => bsd_insert(mut d,"\n",false)
+        "tab" => bsd_insert(mut d,"\t",false)
+        "all" => { d.anchor=0; d.caret=size; d.typing=false }
+        "undo" => bsd_history(mut d,false)
+        "redo" => bsd_history(mut d,true)
+        "left" => {
+            let next=if cmd {start} else if opt {bsd_word_left(d.text,d.caret)} else if from!=to && !shift {from} else {bsd_prev(d.text,d.caret)}
+            bsd_go(mut d,next,shift)
+        }
+        "right" => {
+            let next=if cmd {end} else if opt {bsd_word_right(d.text,d.caret)} else if from!=to && !shift {to} else {bsd_next(d.text,d.caret)}
+            bsd_go(mut d,next,shift)
+        }
+        "line-start" => bsd_go(mut d,start,shift)
+        "line-end" => bsd_go(mut d,end,shift)
+        "top" => bsd_go(mut d,0,shift)
+        "bottom" => bsd_go(mut d,size,shift)
+        "up" => if cmd { bsd_go(mut d,0,shift) } else { bsd_vertical(mut d,cols,1,true,shift) }
+        "down" => if cmd { bsd_go(mut d,size,shift) } else { bsd_vertical(mut d,cols,1,false,shift) }
+        "page-up" => bsd_vertical(mut d,cols,rows,true,shift)
+        "page-down" => bsd_vertical(mut d,cols,rows,false,shift)
+        "back" => {
+            let cut=if from!=to {from} else if cmd {start} else if opt {bsd_word_left(d.text,to)} else {bsd_prev(d.text,to)}
+            bsd_edit(mut d,if cut==to && from==to {bsd_prev(d.text,to)} else {cut},to,"",from==to && !cmd && !opt)
+        }
+        "delete" => {
+            let cut=if from!=to {to} else if opt {bsd_word_right(d.text,from)} else {bsd_next(d.text,from)}
+            bsd_edit(mut d,from,cut,"",from==to && !opt)
+        }
+        "click" => bsd_go(mut d,bsd_point(d.text,lines,m.text),shift)
+        "drag" => { let at=bsd_point(d.text,lines,m.text); d.caret=at; d.typing=false; d.goal=BSD_NONE }
+        "double" => {
+            let at=bsd_point(d.text,lines,m.text)
+            let a=at
+            while a>0 && word_byte(d.text.byte(a-1)) { a-=1 }
+            let z=at
+            while z<size && word_byte(d.text.byte(z)) { z+=1 }
+            if a==z { z=bsd_next(d.text,z) }
+            bsd_go(mut d,a,false)
+            d.caret=z
+        }
+        "triple" => {
+            let at=bsd_point(d.text,lines,m.text)
+            let a=at
+            while a>0 && d.text.byte(a-1)!=10 { a-=1 }
+            let z=at
+            while z<size && d.text.byte(z)!=10 { z+=1 }
+            bsd_go(mut d,a,false)
+            d.caret=z
+        }
+        _ => ()
+    }
+}
+
+// ---- Destinations ----------------------------------------------------------
+
+/// The open note first, then the active project's inbox, the fixed places,
+/// other inboxes and open tabs.
+priv fn bsr_places(b:Bui)->Vec<BSearchPlace> needs {Mac} {
+    let out:Vec<BSearchPlace> = []
+    let used:Set<str> = Set.new()
+    let _=used.insert(b.name.clone())
+    let home=bsr_project(b) ?? std.u64.MAX
+    out.push(BSearchPlace {title:leaf_name(b.name),detail:"Open now",name:b.name.clone()})
+    for turn in 0u64..2 {
+        if turn==1 {
+            let today=capture_daily_name()
+            if used.insert("Scratchpad") { out.push(BSearchPlace {title:"Scratchpad",icon:"note.text",name:"Scratchpad",make:true}) }
+            if used.insert(today.clone()) { out.push(BSearchPlace {title:"Today",detail:leaf_name(today),icon:"calendar",name:move today,make:true}) }
+        }
+        for i in 0..b.book.items.len() {
+            let p=b.book.items[i]
+            if p.archived || (i==home)!=(turn==0) { continue }
+            let name="${p.folder}/Inbox"
+            for other in b.names { if std.text.eq_ignore_ascii_case(other,name) { name=other.clone(); break } }
+            if used.insert(name.clone()) { out.push(BSearchPlace {title:"Inbox",detail:p.folder.clone(),icon:"tray",name:move name,make:true,project:p.id.clone()}) }
+        }
+    }
+    let recent=0u64
+    for name in b.tabs {
+        if recent>=BSD_RECENT { break }
+        if !used.insert(name.clone()) { continue }
+        out.push(BSearchPlace {title:leaf_name(name),detail:tree_parent(name),name:name.clone()})
+        recent+=1
+    }
+    out
+}
+
+priv fn bsr_draft_begin(mut b:Bui) needs {Mac,std.sys.Fs} {
+    b.search.draft.why=""
+    b.search.draft.mark=""
+    b.search.draft.places=bsr_places(b)
+    let row=for i in 0..b.search.draft.places.len() { if b.search.draft.places[i].name==b.search.draft.place { break i } } else {0}
+    b.search.rows=[]
+    b.search.heads=[]
+    for i in 0..b.search.draft.places.len() { b.search.rows.push(BSearchRow {kind:BSR_PLACE,at:i}) }
+    bsr_rows_done(mut b,row)
+    if !b.search.seed.is_empty() { bsd_insert(mut b.search.draft,b.search.seed.clone(),false); b.search.seed="" }
+}
+
+priv fn bsr_draft_place(mut b:Bui) {
+    if b.search.row>=b.search.draft.places.len() { return }
+    b.search.draft.place=if b.search.row==0 {""} else {b.search.draft.places[b.search.row].name.clone()}
+    b.search.draft.why=""
+}
+
+priv fn bsr_draft_next(mut b:Bui,back:bool) {
+    bsr_step(mut b,if back {"up"} else {"down"})
+    bsr_draft_place(mut b)
+}
+
+priv fn bsr_draft_drop(mut b:Bui,i:u64) {
+    if i<b.search.draft.images.len() { let _=b.search.draft.images.try_remove(i) }
+    b.focus=bui_search_focus(b)
+}
+
+priv fn bsr_draft_ready(b:Bui)->bool { !capture_text_empty(b.search.draft.text) || !b.search.draft.images.is_empty() }
+
+// ---- Saving ----------------------------------------------------------------
+
+priv fn bsr_draft_blocks(b:Bui)->Vec<Block> needs {Mac} {
+    let out:Vec<Block> = []
+    if !capture_text_empty(b.search.draft.text) { out.push(capture_make_text_block(b.search.draft.text)) }
+    for leaf in b.search.draft.images { out.push(capture_make_image_block(leaf)) }
+    for block in mut out { block.uid=.Some("b_${ag_uuid()}") }
+    out
+}
+
+/// Append to a note that isn't open. Returns its document ID, or sets `why`.
+/// Another program can save the file in between, so look again if it did.
+priv fn bsr_append(mut b:Bui,place:BSearchPlace,blocks:Vec<Block>,mut why:str)->str needs {Mac,std.sys.Fs} {
+    let path=buffer_path(b.base,place.name)
+    if path.is_empty() { why="That note name can’t be used."; return "" }
+    let there=place.name=="Scratchpad" || library_buffer_file_path(b.base,place.name).is_some()
+    if !there {
+        if !place.make { why="“${place.name}” was moved or deleted. Choose another note."; return "" }
+        let doc=blank()
+        doc.blocks=blocks.clone()
+        ag_ensure(mut doc)
+        let problem=create_buffer(b.base,place.name,doc)
+        if !problem.is_empty() { why=bui_store_words(problem); return "" }
+        return doc.uid.clone() ?? ""
+    }
+    for _ in 0..3 {
+        let .Some(file)=bui_store_read(b.base,place.name,mut why) else { return "" }
+        let before=file.disk
+        ag_ensure(mut file.doc)
+        let first=file.doc.blocks.len()
+        for block in blocks { let _=capture_append_block(mut file,block.clone()) }
+        let saved=save(mut file)
+        if saved.ok {
+            why=""
+            // A tab's undo history has to match its file.
+            for held in mut b.store.places {
+                if held.name!=place.name { continue }
+                if held.disk!=before { held.history=History {} }
+                else { record_owned_blocks(mut held.history,first,[],file.doc.blocks.slice(first,file.doc.blocks.len())) }
+                held.disk=file.disk
+            }
+            return file.doc.uid.clone() ?? ""
+        }
+        why=saved.error.clone()
+        if !disk_changed(file) { break }
+    }
+    ""
+}
+
+priv fn bsr_draft_save(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if !bsr_draft_ready(b) { b.search.draft.why="Nothing to capture yet"; return }
+    if b.search.row>=b.search.draft.places.len() { return }
+    let place=b.search.draft.places[b.search.row].clone()
+    let blocks=bsr_draft_blocks(b)
+    let uid=""
+    if place.name==b.name {
+        if !b.s.loaded { b.search.draft.why="This note didn’t load, so nothing can be added to it."; return }
+        ag_ensure(mut b.s.doc)
+        let at=0u64
+        for block in blocks { at=capture_append_block(mut b.s,block.clone()) }
+        bui_changed(mut b,at)
+        uid=b.s.doc.uid.clone() ?? ""
+    } else {
+        let why=""
+        uid=bsr_append(mut b,place,blocks,mut why)
+        if !why.is_empty() { b.search.draft.why=move why; return }
+        b.notice="Saved to ${if place.project.is_empty() {place.title.clone()} else {"${leaf_name(place.detail)} inbox"}}"
+    }
+    if !place.project.is_empty() && !uid.is_empty() {
+        for p in mut b.book.items { if p.id==place.project { p.inbox=uid.clone() } }
+        let _=bui_store_book(mut b)
+    }
+    let kept=b.search.draft.place.clone()
+    b.search.draft=BSearchDraft {place:move kept}
+    b.pending.push(BMsg {op:"panel"})
+    if place.name!=b.name && !b.names.contains(place.name) { b.pending.push(BMsg {op:"refresh"}) }
+}

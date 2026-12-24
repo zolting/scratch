@@ -1,0 +1,396 @@
+namespace scratch
+
+/// Painted color of a byte range. Ranges are sorted and never overlap.
+@derive(Copy)
+priv struct BEdTok { start:u64, end:u64, kind:TokenKind }
+
+/// One block's editor. `book` is the framework's shared document; its session
+/// holds the selection. `serial` keys the field, so a new book is a new field.
+priv struct BEdRow {
+    serial:u64
+    key:str
+    lang:str
+    book:ui.SharedDocument
+    pane:ui.authority.Owner
+    /// The displayed field, or none while folded, previewed or not yet drawn.
+    field:ui.Id = ui.Id.none()
+    font:BEdFont = BEdFont {}
+    width:f32 = 0.0
+    /// The column for line numbers, when they are on.
+    gutter:f32 = 0.0
+    lines:Vec<BEdLine> = []
+    pics:Vec<BEdPic> = []
+    pic_key:Option<u64> = .None
+    pic_pending:bool=false
+    fenced:bool=false
+    tops:Vec<f32> = []
+    expanded:Option<u64> = .None
+    /// Lines to paint, with a screen to spare on either side.
+    from:u64 = 0
+    to:u64 = 120
+    toks:Vec<BEdTok> = []
+    /// Colors are from before the last edit. `seen` waits for a pause in large text.
+    stale:bool = true
+    seen:u64 = 0
+    /// The block was changed elsewhere, for example by undo.
+    behind:bool = false
+    /// The caret sits at the end of a wrapped line, not the start of the next.
+    trail:bool = false
+}
+
+priv struct BEditor {
+    many:BOccurrences = BOccurrences {}
+    rows:Vec<BEdRow> = []
+    /// The note the rows belong to, and its block with the caret.
+    note:str = ""
+    block:str = ""
+    serial:u64 = 0
+    font:BEdFont = BEdFont {}
+    /// Whether a window has measured `font`.
+    measured:bool = false
+    width:f32 = 0.0
+    /// Input that arrived before its field was on screen, in order.
+    held:Vec<BMsg> = []
+    want:bool = true
+    reveal:bool = true
+    tries:u64 = 0
+    focused:bool = false
+    goal:Option<f32> = .None
+    /// 0 none, 1 by character, 2 by word, 3 by line, from `drag_a..drag_b`.
+    drag:u64 = 0
+    drag_a:u64 = 0
+    drag_b:u64 = 0
+    mark:str = ""
+    mark_caret:u64 = 0
+    mark_w:f32 = 0.0
+    /// A composition was abandoned; the system still has to be told.
+    unmark:bool = false
+    /// The undo entry still being typed: 0 none, 1 typing, 2 backspace, 3 delete.
+    group:u64 = 0
+    group_at:u64 = 0
+    group_block:u64 = 0
+    group_gen:u64 = 0
+    group_ns:u64 = 0
+    /// A pasteboard other than the general one, for tests.
+    board:u64 = 0
+    ime:bool = false
+}
+
+priv const BED_WINDOW:u64 = 1
+priv const BED_COLOR_MAX:u64 = 262144
+priv const BED_DETECT_MAX:u64 = 16384
+priv const BED_GROUP_NS:u64 = 1000000000
+
+priv fn bed_sel(r:BEdRow)->ui.doc.Selection {
+    if r.book.session(r.pane) is .Some(s) { s.selection } else { ui.doc.Selection {} }
+}
+priv fn bed_low(s:ui.doc.Selection)->u64 { std.num.min(s.anchor,s.caret) }
+priv fn bed_high(s:ui.doc.Selection)->u64 { std.num.max(s.anchor,s.caret) }
+
+priv fn bed_font(b:Bui)->BEdFont {
+    let size=std.num.clamp(b.prefs.font_size,8.0,40.0).to_f32()
+    let face:u8=if b.prefs.font.is_empty() { 4 } else { 16 }
+    let tab=std.num.clamp(b.prefs.tab_width,1,16)
+    let old=b.editor.font
+    let kept=old.size==size && old.face==face
+    BEdFont {size,face,tab,adv:if kept { old.adv } else { size*0.6 },mono:!kept || old.mono,line:std.f32.round(size*1.5)}
+}
+
+priv fn bed_row(serial:u64,key:str,block:Block,f:BEdFont,width:f32)->Option<BEdRow> {
+    let id=ui.key("scratch-editor").child("$serial")
+    let book=ui.SharedDocument.new(id,block.text.clone(),ui.doc.HistoryLimit {edits:0,bytes:0},1)?
+    let pane=book.mount(id.child("pane"),BED_WINDOW)?
+    let row=BEdRow {serial,key:key.clone(),lang:block.lang.clone(),book:move book,pane,font:f,width}
+    bed_reflow(mut row)
+    .Some(move row)
+}
+
+/// Width left for text once line numbers have their column.
+priv fn bed_inner(r:BEdRow,width:f32)->f32 {
+    if width<=0.0 { return 0.0 }
+    let room=std.num.max(r.font.adv*4.0,width-r.gutter)
+    // bm_room includes two points for the card border. The actual field
+    // includes the border and already excludes 12 pt of padding per side.
+    if r.lang=="Markdown" { std.num.min(BM_PROSE,std.f32.floor(std.num.max(r.font.adv*4.0,room-(BM_GAP-24.0)))) } else { room }
+}
+priv fn bed_gutter(b:Bui,r:BEdRow)->f32 {
+    if !b.prefs.line_numbers { return 0.0 }
+    let n:u64=0
+    for line in r.lines { if line.hard { n+=1 } }
+    let digits:u64=2
+    let top:u64=100
+    while n>=top { digits+=1; top*=10 }
+    std.f32.ceil(digits.to_f32()*r.font.adv+14.0)
+}
+
+/// Give a row a new document with the block's current text. Its field changes
+/// identity, so it needs focus again.
+priv fn bed_rebuild(mut b:Bui,i:u64)->bool {
+    let key=b.editor.rows[i].key.clone()
+    let caret=std.num.min(bed_sel(b.editor.rows[i]).caret,b.s.doc.blocks[i].text.len())
+    b.editor.serial+=1
+    let .Some(row)=bed_row(b.editor.serial,key,b.s.doc.blocks[i],b.editor.font,b.editor.rows[i].width) else { return false }
+    let _=row.book.position(row.pane,0,ui.doc.Selection {anchor:caret,caret},0.0)
+    b.editor.rows[i]=move row
+    if i==b.active { b.editor.want=true; b.editor.tries=0 }
+    true
+}
+
+/// Match the editors to the open note. Rows follow their block's identity, so
+/// a caret survives reordering, undo and edits made elsewhere.
+priv fn bui_editor_sync(mut b:Bui) {
+    let note="${b.s.path}\n${b.name}"
+    let fresh=note!=b.editor.note
+    if fresh {
+        b.editor.rows=[]
+        b.editor.held=[]
+        bed_unmark(mut b)
+        b.editor.drag=0
+        b.editor.note=move note
+    }
+    let f=bed_font(b)
+    if f!=b.editor.font { b.editor.font=f; b.editor.measured=false }
+    let keys=tile_ids(b.s.doc)
+    let same=keys.len()==b.editor.rows.len()
+    if same { for i in 0..keys.len() { if b.editor.rows[i].key!=keys[i] { same=false; break } } }
+    if !same {
+        let at:Map<str,u64> = Map.new()
+        let pool:Vec<Option<BEdRow>> = []
+        for row in move std.mem.take(mut b.editor.rows) { at.insert(row.key.clone(),pool.len()); pool.push(.Some(move row)) }
+        for i in 0..keys.len() {
+            if at.contains(keys[i]) {
+                let j=at.get(keys[i]) ?? 0
+                if std.mem.take(mut pool[j]) is .Some(row) { b.editor.rows.push(move row); continue }
+            }
+            b.editor.serial+=1
+            let .Some(row)=bed_row(b.editor.serial,keys[i],b.s.doc.blocks[i],b.editor.font,b.editor.width) else {
+                b.editor.rows=[]
+                b.error="This note could not be opened for editing."
+                return
+            }
+            b.editor.rows.push(move row)
+        }
+    }
+    for i in 0..keys.len() {
+        if b.editor.rows[i].lang!=b.s.doc.blocks[i].lang {
+            b.editor.rows[i].lang=b.s.doc.blocks[i].lang.clone()
+            b.editor.rows[i].pic_pending=true
+            b.editor.rows[i].toks=[]
+            b.editor.rows[i].stale=true
+        }
+        b.editor.rows[i].behind=b.editor.rows[i].book.doc.text!=b.s.doc.blocks[i].text
+        // Nothing on screen to keep, so start over with the new text.
+        if b.editor.rows[i].behind && b.editor.rows[i].field.is_none() { let _=bed_rebuild(mut b,i) }
+    }
+    if keys.is_empty() { return }
+    if b.active>=keys.len() { b.active=keys.len()-1 }
+    if fresh {
+        let at=byte_at_utf16(b.s.doc.blocks[b.active].text,b.store.cursor)
+        let row=b.active
+        let _=bed_place(mut b,row,at,at,false)
+    }
+    if fresh || b.editor.block!=keys[b.active] { bui_editor_focus(mut b) }
+    b.editor.block=keys[b.active].clone()
+}
+
+/// Put the keyboard in the active block at the next frame.
+priv fn bui_editor_focus(mut b:Bui) {
+    b.editor.want=true
+    b.editor.reveal=true
+    b.editor.tries=0
+}
+
+/// Abandon a composition that a click, a shortcut or undo interrupted.
+priv fn bed_unmark(mut b:Bui) {
+    if !b.editor.mark.is_empty() { b.editor.unmark=true }
+    b.editor.mark=""
+}
+
+/// Whether input is half done: composing, dragging, or waiting for its field.
+priv fn bui_editor_busy(b:Bui)->bool {
+    !b.editor.mark.is_empty() || b.editor.drag!=0 || !b.editor.held.is_empty()
+}
+
+/// The displayed field for block `i`, if its editor is on screen.
+priv fn bui_editor_focus_id(b:Bui,w:ui.Scene<BMsg>,i:u64)->Option<ui.Id> {
+    if i>=b.editor.rows.len() { return .None }
+    let id=b.editor.rows[i].field
+    if id.is_none() || w.control(id) is .None { .None } else { .Some(id) }
+}
+
+/// Select UTF-8 bytes `start..end` of a block, then focus and reveal it.
+priv fn bui_editor_select(mut b:Bui,i:u64,start:u64,end:u64) {
+    if b.reset || b.editor.rows.len()!=b.s.doc.blocks.len() { bui_editor_sync(mut b) }
+    if i>=b.editor.rows.len() || b.s.doc.blocks[i].lang=="Image" { return }
+    if b.editor.rows[i].behind { let _=bed_rebuild(mut b,i) }
+    b.active=i
+    b.editor.block=b.editor.rows[i].key.clone()
+    let _=bed_place(mut b,i,start,end,false)
+    bui_editor_focus(mut b)
+}
+
+/// Move the selection. Ends any run of typing, so undo stops here.
+priv fn bed_place(mut b:Bui,i:u64,anchor:u64,caret:u64,trail:bool)->bool {
+    let n=b.editor.rows[i].book.doc.text.len()
+    let rev=b.editor.rows[i].book.doc.rev()
+    let pane=b.editor.rows[i].pane
+    let to=ui.doc.Selection {anchor:std.num.min(anchor,n),caret:std.num.min(caret,n)}
+    if !b.editor.rows[i].book.position(pane,rev,to,0.0) { return false }
+    b.editor.rows[i].trail=trail
+    b.editor.group=0
+    b.editor.reveal=true
+    if i==b.active { bed_store_cursor(mut b,i) }
+    true
+}
+
+priv fn bed_store_cursor(mut b:Bui,i:u64) {
+    let caret=bed_sel(b.editor.rows[i]).caret
+    b.store.cursor=utf16_width(b.editor.rows[i].book.doc.text[0..caret])
+}
+
+/// Carry colors across an edit until the block is highlighted again.
+priv fn bed_shift(mut toks:Vec<BEdTok>,at:u64,deleted:u64,inserted:u64) {
+    let keep:Vec<BEdTok> = Vec.with_capacity(toks.len())
+    for t in toks {
+        let s=t.start
+        let e=t.end
+        if e>=at+deleted && s<=at { e=e-deleted+inserted }
+        else if s>=at+deleted { s=s-deleted+inserted; e=e-deleted+inserted }
+        else if e>at { continue }
+        if e>s { keep.push(BEdTok {start:s,end:e,kind:t.kind}) }
+    }
+    toks=move keep
+}
+
+/// Write to the framework's document and bring the row's layout along. This is
+/// the only path that changes a row's text.
+priv fn bed_commit(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str)->Option<ui.doc.EditDelta> {
+    let field=b.editor.rows[i].field
+    if field.is_none() { return .None }
+    let rev=b.editor.rows[i].book.doc.rev()
+    let range=ui.doc.Selection {anchor:lo,caret:hi}
+    let delta=w.edit_document(mut b.editor.rows[i].book,field,rev,.Replace {selection:range,text:text.clone()})?
+    let row=std.mem.take(mut b.editor.rows[i].lines)
+    let width=bed_inner(b.editor.rows[i],b.editor.rows[i].width)
+    bed_relayout_mode(mut row,b.editor.rows[i].book.doc.text,delta.at,delta.deleted_len,delta.inserted_len,width,b.editor.rows[i].font,b.editor.rows[i].lang=="Markdown")
+    b.editor.rows[i].tops=[]
+    b.editor.rows[i].lines=move row
+    bed_shift(mut b.editor.rows[i].toks,delta.at,delta.deleted_len,delta.inserted_len)
+    b.editor.rows[i].stale=true
+    b.editor.rows[i].seen=0
+    b.editor.rows[i].trail=false
+    .Some(delta)
+}
+
+/// Take a change made to the block elsewhere, keeping the field and its focus.
+/// Edits work on whole characters, so the range is widened the same way first.
+priv fn bed_settle(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64)->bool {
+    if !b.editor.rows[i].behind { return true }
+    let next=b.s.doc.blocks[i].text.clone()
+    let old=b.editor.rows[i].book.doc.text.clone()
+    let (prefix,suffix)=common_affixes(old,next)
+    let lo=ui.doc.boundary(old,prefix,.Before)
+    let hi=if old.len()-suffix==lo { lo } else { ui.doc.boundary(old,old.len()-suffix,.After) }
+    let end=next.len()+hi-old.len()
+    if next.is_char_boundary(lo) && next.is_char_boundary(end) && lo<=end
+        && bed_commit(mut b,mut w,i,lo,hi,next[lo..end]) is .Some(_) && b.editor.rows[i].book.doc.text==next {
+        b.editor.rows[i].behind=false
+        // Undo leaves the caret where the text changed.
+        if i==b.active { let _=bed_place(mut b,i,end,end,false) }
+        return true
+    }
+    bed_rebuild(mut b,i)
+}
+
+/// Replace `lo..hi` of a block with `text`: the document, the note, its undo
+/// history, its language and its inline pictures. `group` joins a run of typing.
+priv fn bed_replace(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str,group:u64)->bool needs {Mac} {
+    let from=ui.doc.boundary(b.editor.rows[i].book.doc.text,lo,.Before)
+    let to=if hi<=lo { from } else { ui.doc.boundary(b.editor.rows[i].book.doc.text,hi,.After) }
+    let removed=b.editor.rows[i].book.doc.text[from..to].clone()
+    let .Some(delta)=bed_commit(mut b,mut w,i,from,to,text) else { return false }
+    let caret=delta.at+delta.inserted_len
+    let next=b.editor.rows[i].book.doc.text.clone()
+    let was=b.s.doc.blocks[i].text.len()
+
+    let pictures=removed.contains("\u{FFFC}") && b.s.doc.blocks[i].images.is_some()
+    let stamp=was==0 && !next.is_empty()
+    let auto=b.s.doc.blocks[i].automatic ?? (b.s.doc.blocks[i].lang=="Text")
+    let look=auto && (next.len()<=BED_DETECT_MAX || (next.len()<=BED_COLOR_MAX && text.len()>64))
+    let found=if look { detect(next) } else { b.s.doc.blocks[i].lang.clone() }
+    let switched=look && found!=b.s.doc.blocks[i].lang && (found!="Text" || next.is_empty())
+
+    let joined=group!=0 && group==b.editor.group && i==b.editor.group_block
+        && b.s.history.generation==b.editor.group_gen && b.s.history.redo.is_empty() && !b.s.history.undo.is_empty()
+        && w.now_ns-std.num.min(w.now_ns,b.editor.group_ns)<BED_GROUP_NS
+        && (if group==1 { delta.deleted_len==0 && delta.at==b.editor.group_at && !text.contains("\n") }
+            else if group==2 { delta.at+delta.deleted_len==b.editor.group_at } else { delta.at==b.editor.group_at })
+    let last=if joined { b.s.history.undo.len()-1 } else { 0 }
+    // A block's first character also stamps it, which records whole blocks.
+    // Keep typing in that entry while it is cheap to copy.
+    let whole=joined && b.s.history.undo[last].kind==1 && next.len()<=4096
+    if switched || stamp || pictures || whole {
+        let before=if whole { [] } else { b.s.doc.blocks.slice(i,i+1) }
+        if pictures {
+            let first=image_slots(b.editor.rows[i].book.doc.text[0..delta.at])
+            let gone=image_slots(removed)
+            let leaves:Vec<str> = []
+            let k:u64=0
+            for leaf in inline_leaves(b.s.doc.blocks[i]) { if k<first || k>=first+gone { leaves.push(leaf.clone()) }; k+=1 }
+            b.s.doc.blocks[i].images=pack_leaves(move leaves)
+        }
+        if switched {
+            b.s.doc.blocks[i].lang=found.clone()
+            b.s.doc.blocks[i].automatic=.Some(true)
+            b.editor.rows[i].lang=move found
+            b.editor.rows[i].toks=[]
+        }
+        if stamp { b.s.doc.blocks[i].created=.Some(creation_time()) }
+        b.s.doc.blocks[i].text=move next
+        if whole {
+            let after=b.s.doc.blocks.slice(i,i+1)
+            let size=HISTORY_ENTRY_OVERHEAD+blocks_size(b.s.history.undo[last].before)+blocks_size(after)
+            b.s.history.bytes=b.s.history.bytes-b.s.history.undo[last].bytes+size
+            b.s.history.undo[last].bytes=size
+            b.s.history.undo[last].after=move after
+            b.s.history.generation+=1
+        } else { record_owned_blocks(mut b.s.history,i,move before,b.s.doc.blocks.slice(i,i+1)) }
+    } else {
+        b.s.doc.blocks[i].text=move next
+        if joined && b.s.history.undo[last].kind==0 && b.s.history.undo[last].bytes<65536 {
+            let grown=delta.deleted_len+delta.inserted_len
+            if group==1 { b.s.history.undo[last].inserted.push(text) }
+            else if group==2 {
+                b.s.history.undo[last].removed="$removed${b.s.history.undo[last].removed}"
+                b.s.history.undo[last].prefix=delta.at
+            } else {
+                b.s.history.undo[last].removed.push(removed)
+                b.s.history.undo[last].suffix-=delta.deleted_len
+            }
+            b.s.history.undo[last].bytes+=grown
+            b.s.history.bytes+=grown
+            b.s.history.generation+=1
+        } else {
+            let size=HISTORY_ENTRY_OVERHEAD+removed.len()+text.len()
+            if size>HISTORY_MAX_BYTES { clear_history(mut b.s.history) } else {
+                discard_redo(mut b.s.history)
+                push_change(mut b.s.history,Change {
+                    index:i,kind:0,prefix:delta.at,suffix:was-delta.at-delta.deleted_len
+                    removed:move removed,inserted:text.clone(),before:[],after:[],bytes:size
+                })
+            }
+        }
+    }
+    b.active=i
+    b.editor.block=b.editor.rows[i].key.clone()
+    let _=bed_place(mut b,i,caret,caret,false)
+    b.editor.group=group
+    b.editor.group_at=caret
+    b.editor.group_block=i
+    b.editor.group_gen=b.s.history.generation
+    b.editor.group_ns=w.now_ns
+    b.editor.goal=.None
+    b.s.dirty=true
+    b.generation+=1
+    true
+}

@@ -1,0 +1,304 @@
+namespace scratch
+
+const TMT_PLAN:str = "{\"table\":\"trace\",\"run\":\"r1\",\"steps\":[{\"step\":\"plan\",\"label\":\"Plan\"},{\"step\":\"fetch\",\"label\":\"Fetch data\",\"after\":\"plan\"}]}"
+
+priv fn tmt_call(mut d:Desk,mut s:Session,name:str,method:str,raw:str)->std.json.Value needs { Mac,std.sys.Fs } {
+    std.json.Value.parse(agct_call(mut d,mut s,name,method,raw)) ?? .Null
+}
+priv fn tmt_ok(v:std.json.Value)->bool { if ag_get(v,"ok") is .Bool {value} { value } else { false } }
+priv fn tmt_num(v:std.json.Value,key:str)->u64 { ag_num(ag_get(v,"result"),key,999999) }
+priv fn tmt_ev(raw:str)->TmEvent { tm_event(std.json.Value.parse(raw) ?? .Null,[]) }
+priv fn tmt_merge(mut t:TmTable,raw:str)->str { let n=TmTally {}; tm_merge(mut t,"r",tmt_ev(raw),mut n) }
+
+test "telemetry rows keep one schema, order late events and leave other data alone" {
+    let t=tm_table("[{\"id\":\"plan\",\"owner\":{\"n\":1.50},\"status\":\"todo\"},{\"note\":7}]")
+    assert t.error.is_empty() && t.rows.len()==2
+    assert tmt_merge(mut t,"{\"step\":\"plan\",\"status\":\"RUNNING\",\"seq\":5,\"tool\":\"rg\",\"error\":null}").is_empty()
+    assert tmt_merge(mut t,"{\"step\":\"plan\",\"status\":\"pending\",\"seq\":4}").is_empty()
+    assert tmt_merge(mut t,"{\"step\":\"fetch\",\"status\":\"failed\",\"seq\":3,\"after\":\"plan; plan\",\"latency_ms\":12.6,\"tokens\":\"90\",\"error\":\"line one\\nline two\"}").is_empty()
+    let out=tm_encode(t.rows)
+    assert out.contains("{\"id\":\"plan\",\"owner\":{\"n\":1.50},\"status\":\"running\"") && out.contains("{\"note\":7}")
+    assert out.contains("{\"id\":\"fetch\",\"status\":\"failed\",\"label\":\"\",\"after\":\"plan\",\"tool\":\"\",\"latency_ms\":13,\"tokens\":90,\"error\":\"line one line two\",\"run\":\"r\",\"seq\":3}")
+    // Going on clears the old failure. Repeating the same state changes nothing.
+    assert tmt_merge(mut t,"{\"step\":\"fetch\",\"status\":\"ok\"}").is_empty()
+    assert tm_cell(t.rows[2],"error").is_empty() && t.seq==6
+    assert tmt_merge(mut t,"{\"step\":\"fetch\",\"status\":\"done\"}").is_empty() && t.seq==6
+    assert tm_table(tm_encode(t.rows)).seq==6
+    for bad in ["{}","{\"step\":7}","{\"step\":\"a\",\"status\":\"maybe\"}","{\"step\":\"a\",\"tokens\":-1}","{\"step\":\"a\",\"seq\":0}","{\"step\":\"a\",\"tokens\":1000000000001}","{\"step\":\"a\",\"cmd\":\"rm\"}","{\"step\":\"a\",\"after\":[\"b\"]}","[]"] { assert !tmt_ev(bad).bad.is_empty() }
+    for bad in ["a,b","a\\nb","a\\\"b"," a","${std.text.repeat("x",65)}"] { assert !tmt_merge(mut t,"{\"step\":\"$bad\"}").is_empty() }
+    let long=tm_text(std.text.repeat("é ",4000),TM_ERROR)
+    assert long.len()<=TM_ERROR && long.ends_with("…")
+    for bad in ["{","{}","[1]","[{\"id\":\"a\"},{\"id\":\"a\"}]","[{\"id\":1}]","[{\"a\":1,\"a\":2}]","[{\"id\":\"a\",\"run\":\"x\"},{\"id\":\"b\",\"run\":\"y\"}]"] { assert !tm_table(bad).error.is_empty() }
+}
+
+test "telemetry reaches a workflow diagram, keeps redo and adds no undo steps" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("pad.json",2)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Ada","edit")
+        assert !tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.report","{\"table\":\"trace\",\"run\":\"r1\",\"step\":\"plan\"}"))
+        assert tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.start",TMT_PLAN))
+        assert s.doc.blocks.len()==3 && s.doc.blocks[2].alias==.Some("trace") && s.doc.blocks[2].lang=="JSON"
+        // A person edits, then undoes, so there is something to redo.
+        assert ag_good(agct_call(mut d,mut s,"Ada","block.replace",agct_replace(s,0,"typed")))
+        undo(mut d,mut s,false)
+        let steps=s.history.undo.len()
+        assert s.history.redo.len()==1
+        d.active=1
+        for i in 1..60 {
+            let r=tmt_call(mut d,mut s,"Ada","telemetry.report","{\"table\":\"@trace\",\"run\":\"r1\",\"step\":\"fetch\",\"status\":\"running\",\"latency_ms\":$i,\"tokens\":${i*10}}")
+            assert tmt_ok(r) && tmt_num(r,"applied")==1 && tmt_num(r,"seq")==i
+        }
+        assert s.history.undo.len()==steps && s.history.redo.len()==1 && d.active==1
+        assert read_string(get(d.panes[2].editor,c"string"))==s.doc.blocks[2].text
+        let done=tmt_call(mut d,mut s,"Ada","telemetry.report","{\"table\":\"trace\",\"run\":\"r1\",\"events\":[{\"step\":\"plan\",\"status\":\"done\"},{\"step\":\"fetch\",\"status\":\"failed\",\"error\":\"HTTP 503\"},{\"step\":\"write\",\"after\":\"fetch\",\"status\":\"skipped\"}]}")
+        assert tmt_ok(done) && tmt_num(done,"applied")==3
+        let read=agct_call(mut d,mut s,"Ada","telemetry.read","{\"table\":\"trace\"}")
+        assert read.contains("\"ended\":true") && read.contains("\"failed\":1") && read.contains("\"error\":\"HTTP 503\"") && read.contains("\"tokens\":590")
+        let page=s.doc.clone()
+        page.blocks.insert(0,Block {lang:"Folio",text:""})?
+        let seen=fmd_try_in(page,"@trace workflow")
+        assert seen.error.is_empty() && seen.nodes>0 && seen.source.contains("Fetch data") && seen.source.contains("failed")
+        // One line of activity and one of events, however many reports.
+        let acts=0u64
+        for e in d.agents.acts { if e.kind=="telemetry.report" { acts+=1; assert e.repeats==62 } }
+        let logged=0u64
+        for e in d.agents.log { if e.method=="telemetry.report" { logged+=1 } }
+        assert acts==1 && logged==1
+        // Redo still works, and undoing everything removes the table.
+        undo(mut d,mut s,true)
+        assert s.doc.blocks[0].text=="typed" && s.doc.blocks[2].text.contains("HTTP 503")
+        undo(mut d,mut s,false)
+        undo(mut d,mut s,false)
+        assert s.doc.blocks.len()==2 && s.doc.blocks[0].text.starts_with("block 0")
+        undo(mut d,mut s,true)
+        assert s.doc.blocks.len()==3 && s.doc.blocks[2].text.contains("HTTP 503")
+    }
+}
+
+test "telemetry refuses other runs, other blocks, other buffers and propose grants" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("pad.json",1)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Ada","edit")
+        agct_join(mut d,s,"Bob","propose")
+        s.doc.blocks.push(Block {lang:"JSON",alias:.Some("half"),text:"[{\"id\":"})
+        s.doc.blocks.push(Block {lang:"Text",alias:.Some("prose"),text:"[]"})
+        reset_views(mut d,s.doc,0,0)
+        assert !tmt_ok(tmt_call(mut d,mut s,"Bob","telemetry.start",TMT_PLAN))
+        assert tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.start",TMT_PLAN))
+        let before=ag_revision(s.doc)
+        let one="\"step\":\"plan\",\"status\":\"done\""
+        for raw in ["{\"table\":\"trace\",\"run\":\"r2\",$one}","{\"table\":\"half\",\"run\":\"r1\",$one}","{\"table\":\"prose\",\"run\":\"r1\",$one}","{\"table\":\"trace\",\"run\":\"r1\",\"target\":\"Else\",$one}",
+            "{\"table\":\"trace\",\"run\":\"r1\",\"revision\":\"old\",$one}","{\"table\":\"trace\",\"run\":\"r1\",\"events\":[{$one},{\"step\":\"a,b\"}]}","{\"table\":\"trace\",\"run\":\"r1\",$one,\"events\":[{$one}]}","{\"table\":\"trace\",\"run\":\"r1\",\"step\":\"plan\",\"shell\":\"ls\"}"] {
+            assert !tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.report",raw))
+        }
+        assert !tmt_ok(tmt_call(mut d,mut s,"Bob","telemetry.report","{\"table\":\"trace\",\"run\":\"r1\",$one}"))
+        assert tmt_ok(tmt_call(mut d,mut s,"Bob","telemetry.read","{\"table\":\"trace\",\"run\":\"r1\"}"))
+        assert ag_revision(s.doc)==before
+        // The error text stays in the note. Events and activity never repeat it.
+        assert tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.report","{\"table\":\"trace\",\"run\":\"r1\",\"step\":\"plan\",\"status\":\"failed\",\"error\":\"HUSH\"}"))
+        assert !std.json.encode(d.agents.log).contains("HUSH") && !agct_call(mut d,mut s,"Ada","events","{\"since\":0}").contains("HUSH")
+        // Without steps, the same plan starts over.
+        assert tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.start","{\"table\":\"trace\",\"run\":\"r2\"}"))
+        let read=agct_call(mut d,mut s,"Ada","telemetry.read","{\"table\":\"trace\"}")
+        assert read.contains("\"run\":\"r2\",\"seq\":0") && read.contains("\"pending\":2") && read.contains("Fetch data") && !read.contains("HUSH")
+    }
+}
+
+test "telemetry updates a closed buffer on disk without opening it" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d=build_desk()
+        defer agct_shut(d)
+        let s=Session {path:"pad.json",doc:blank(),loaded:true}
+        tabtest_fixture(mut d,mut s,"pad.json",["Work"])
+        agct_join(mut d,s,"Ada","library")
+        let plan=TMT_PLAN.replace("{\"table\"","{\"target\":\"Work\",\"table\"")
+        assert tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.start",plan))
+        for i in 1..5 { assert tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.report","{\"target\":\"Work\",\"table\":\"trace\",\"run\":\"r1\",\"step\":\"plan\",\"tokens\":$i}")) }
+        let .Some(doc)=ag_lib_read_document(d.base,"Work") else { assert false; return }
+        assert d.name=="Scratchpad" && doc.blocks[doc.blocks.len()-1].text.contains("\"tokens\":4")
+        let .Some(tab)=tab_index(d,"Work") else { assert false; return }
+        assert d.tabs[tab].history.undo.len()==1
+    }
+}
+
+test "telemetry over the socket is authenticated and wakes a follower" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("pad.json",1)
+        defer { ag_stop(mut d.agents.server); agct_shut(d) }
+        agct_join(mut d,s,"Ada","edit")
+        assert tmt_ok(tmt_call(mut d,mut s,"Ada","telemetry.start",TMT_PLAN))
+        let base=ag_uuid()
+        d.agents.server=ag_listen(base)
+        let tail=ag_dial(base,false)
+        assert tail>=0
+        defer { let _=Mac.ag_close(tail) }
+        assert ag_send_all(tail,"{\"method\":\"events.subscribe\",\"args\":{},\"token\":\"token-Ada\"}\n")
+        ag_tick(mut d,mut s)
+        assert ag_good(ag_receive(tail))
+        for token in ["stolen","token-Ada"] {
+            let fd=ag_dial(base,false)
+            assert ag_send_all(fd,"{\"method\":\"telemetry.report\",\"token\":\"$token\",\"args\":{\"table\":\"trace\",\"run\":\"r1\",\"step\":\"plan\",\"status\":\"done\"}}\n")
+            ag_tick(mut d,mut s)
+            assert ag_good(ag_receive(fd))==(token=="token-Ada")
+            let _=Mac.ag_close(fd)
+        }
+        ag_tick(mut d,mut s)
+        let line=ag_receive(tail)
+        assert line.contains("telemetry.report") && tm_touches(line,"Scratchpad") && !tm_touches(line,"Else")
+        assert tm_cell(tm_table(s.doc.blocks[1].text).rows[0],"status")=="done"
+    }
+}
+
+test "telemetry carries undo history through any mix of edits" (seed:u64) {
+    provide { Mac } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=seed*7919+17
+        let live=Session {path:"a",doc:Document {uid:.Some("d_x"),blocks:[]},loaded:true}
+        for i in 0..5 { live.doc.blocks.push(Block {uid:.Some("b_$i"),lang:"Text",text:"text $i é"}) }
+        let twin=Session {path:"b",doc:live.doc.clone(),loaded:true}
+        for step in 0..150 {
+            r=(r*48271+11)%2147483647
+            let op=(r/64)%8
+            let n=live.doc.blocks.len()
+            let i=(r/1024)%n
+            let j=(r/8192)%n
+            if ag_index(live.doc,"b_2") is .Some(k) {
+                let size=live.history.undo.len()+live.history.redo.len()
+                tm_store(mut live,k,"live $step é ${r%977}")
+                assert live.history.undo.len()+live.history.redo.len()==size
+            }
+            if op<3 && live.doc.blocks[i].uid!=.Some("b_2") {
+                let text="e$step ${twin.doc.blocks[i].text}"
+                for s in 0..2 {
+                    let next=if s==0 { live.doc.clone() } else { twin.doc.clone() }
+                    next.blocks[i].text=text.clone()
+                    // Every third edit spans two blocks, which records a sparse batch.
+                    if op==2 && n>2 { let far=(i+2)%n; if next.blocks[far].uid!=.Some("b_2") { next.blocks[far].text="f$step" } }
+                    assert (if s==0 { ag_commit(mut live,move next).ok } else { ag_commit(mut twin,move next).ok })
+                }
+            } else if op==3 {
+                for s in 0..2 {
+                    let next=if s==0 { live.doc.clone() } else { twin.doc.clone() }
+                    next.blocks.insert(i,Block {uid:.Some("n_$step"),lang:"Text",text:"new"})?
+                    assert (if s==0 { ag_commit(mut live,move next).ok } else { ag_commit(mut twin,move next).ok })
+                }
+            } else if op==4 && n>2 {
+                for s in 0..2 {
+                    let next=if s==0 { live.doc.clone() } else { twin.doc.clone() }
+                    let _=next.blocks.try_remove(i)
+                    assert (if s==0 { ag_commit(mut live,move next).ok } else { ag_commit(mut twin,move next).ok })
+                }
+            } else if op==5 && i!=j {
+                for s in 0..2 {
+                    let next=if s==0 { live.doc.clone() } else { twin.doc.clone() }
+                    assert move_document_block(mut next,i,j)
+                    assert (if s==0 { ag_commit(mut live,move next).ok } else { ag_commit(mut twin,move next).ok })
+                }
+            } else if op>5 {
+                assert undo_change(mut live.history,mut live.doc,op==7)==undo_change(mut twin.history,mut twin.doc,op==7)
+            }
+            tmt_same(live,twin)
+        }
+        while !twin.history.undo.is_empty() {
+            assert undo_change(mut live.history,mut live.doc,false)==undo_change(mut twin.history,mut twin.doc,false)
+            tmt_same(live,twin)
+        }
+        assert live.history.undo.is_empty() && live.doc.blocks.len()==5
+        while !twin.history.redo.is_empty() {
+            assert undo_change(mut live.history,mut live.doc,true)==undo_change(mut twin.history,mut twin.doc,true)
+            tmt_same(live,twin)
+        }
+    }
+}
+priv fn tmt_same(a:Session,b:Session) {
+    assert a.doc.blocks.len()==b.doc.blocks.len() && a.history.undo.len()==b.history.undo.len() && a.history.redo.len()==b.history.redo.len()
+    let bytes=0u64
+    for c in a.history.undo { bytes+=c.bytes }
+    for c in a.history.redo { bytes+=c.bytes }
+    assert a.history.bytes==bytes
+    for i in 0..a.doc.blocks.len() {
+        assert a.doc.blocks[i].uid==b.doc.blocks[i].uid
+        if a.doc.blocks[i].uid!=.Some("b_2") { assert a.doc.blocks[i].text==b.doc.blocks[i].text }
+    }
+}
+
+test "telemetry and a person's edit of the same table both survive undo" {
+    let s=Session {path:"a",doc:Document {uid:.Some("d_x"),blocks:[Block {uid:.Some("b_0"),lang:"JSON",text:"[1, 2]"}]},loaded:true}
+    let next=s.doc.clone()
+    next.blocks[0].text="[1, 22]"
+    assert ag_commit(mut s,move next).ok
+    tm_store(mut s,0,"[1, 22, 3]")
+    // Undo takes the person's edit back to the exact text before it.
+    assert undo_change(mut s.history,mut s.doc,false).is_some() && s.doc.blocks[0].text=="[1, 2]"
+    assert undo_change(mut s.history,mut s.doc,true).is_some() && s.doc.blocks[0].text=="[1, 22, 3]"
+}
+
+test "telemetry commands and MCP tools describe themselves offline" {
+    provide { Mac,std.sys.MemFs,std.sys.Env.Test,std.sys.Stdio.Capture } {
+        let r=agc_resolve(ag_methods(),["telemetry","report","trace"])
+        assert agc_test_name(r)=="telemetry.report" && r.consumed==2
+        let .Some(m)=r.method else { assert false; return }
+        let inv=agc_build_invoke(agc_scan(["--latency_ms","840","--error","- timed out"]),m,["trace","r1","fetch","failed"])
+        assert inv.err.is_empty() && ag_num(inv.args,"latency_ms",0)==840 && ag_str(inv.args,"status")=="failed"
+        assert ag_check_args(m,inv.args,false).is_empty()
+        assert agc_scan(["telemetry","follow","--until-ended","trace"]).words.len()==3
+        let tools=ag_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        for name in ["telemetry.start","telemetry.report","telemetry.read"] { assert tools.contains("\"$name\"") }
+        assert ag_cli(["telemetry","stream","trace"])==2 && ag_cli(["telemetry","follow"])==2
+        assert tm_busy(ag_err("Editor busy. Retry after the current interaction.")) && !tm_busy(ag_err("Unknown"))
+        let seen:Vec<str> = []
+        let reply=ag_ok("{\"ended\":false,\"rows\":[{\"id\":\"a\"},{\"id\":\"b\"}]}")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert tm_print_new(reply,mut seen)==0 && tm_print_new(reply,mut seen)==0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "")=="{\"id\":\"a\"}\n{\"id\":\"b\"}\n"
+        assert tm_print_new(ag_ok("{\"ended\":true,\"rows\":[{\"id\":\"a\"},{\"id\":\"c\"}]}"),mut seen)==1
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").ends_with("{\"id\":\"c\"}\n")
+    }
+}
+
+test "telemetry reaches the open workflow preview through the agent socket" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("pad.json",2)
+        defer { ag_stop(mut d.agents.server); agct_shut(d) }
+        s.doc.blocks[0].lang="Folio"
+        s.doc.blocks[0].preview=.Some(true)
+        s.doc.blocks[0].text="::mermaid from @trace workflow TD"
+        s.doc.blocks[1].lang="JSON"
+        s.doc.blocks[1].alias=.Some("trace")
+        s.doc.blocks[1].text="[{\"id\":\"scan\",\"status\":\"pending\"}]"
+        s.dirty=true
+        assert save(mut s).ok
+        reset_views(mut d,s.doc,0,0)
+        assert d.panes[0].reader_photos.len()==1
+        agct_join(mut d,s,"Ada","edit")
+        let base=ag_uuid()
+        d.agents.server=ag_listen(base)
+        let fd=ag_dial(base,false)
+        defer { let _=Mac.ag_close(fd) }
+        assert ag_send_all(fd,"{\"method\":\"telemetry.report\",\"token\":\"token-Ada\",\"args\":{\"table\":\"trace\",\"run\":\"r1\",\"step\":\"scan\",\"status\":\"running\",\"tool\":\"reader\",\"tokens\":123}}\n")
+        ag_tick(mut d,mut s)
+        assert ag_good(ag_receive(fd))
+        assert d.panes[0].reader_photos.len()==1
+        let .Some(ui)=d.panes[0].reader_photos[0].ui else { assert false; return }
+        let shown=std.json.encode(ui)
+        assert shown.contains("123 tokens") && shown.contains("reader") && shown.contains("running")
+    }
+}

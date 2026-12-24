@@ -1,0 +1,173 @@
+namespace scratch
+
+/// Copy only referenced attachments. Do not export deleted buffers, old
+/// image revisions, session state or machine-specific preferences.
+priv fn portable_asset(base: str, target: str, leaf: str, mut copied: Set<str>) -> bool needs { Mac, std.sys.Fs } {
+    if leaf.is_empty() || copied.contains(leaf) { return true }
+    let path = attach_read_path(base,leaf)
+    if path.is_empty() || !attach_dir_ready(target) { return false }
+    let manager = get(Mac.cls(c"NSFileManager"),c"defaultManager")
+    if Mac.three(manager,Mac.sel(c"copyItemAtPath:toPath:error:"),ns(path),ns(attachment_path(target,leaf)),0) & 1 == 0 { return false }
+    let _ = copied.insert(leaf.clone())
+    true
+}
+
+priv fn portable_copy(base: str, folder: str) -> str needs { Mac, std.sys.Fs } {
+    let manager = get(Mac.cls(c"NSFileManager"),c"defaultManager")
+    if folder.is_empty() || base.is_empty() || folder == base || folder.starts_with("$base.") { return "Choose a folder outside the current library." }
+    let id = read_string(get(make(c"NSUUID"),c"UUIDString"))
+    let stage = "$folder/.Scratch-$id"
+    let target = "$stage/Scratchpad.json"
+    if !Mac.create_dir(manager,Mac.sel(c"createDirectoryAtPath:withIntermediateDirectories:attributes:error:"),ns(stage),false,0,0) { return "Cannot create the staging folder." }
+    defer { let _ = Mac.pair(manager,Mac.sel(c"removeItemAtPath:error:"),ns(stage),0) }
+    let copied: Set<str> = Set.new()
+    for name in buffer_names(base) {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let s = Session { path: buffer_path(base,name), doc: blank() }
+        let reply = read_snapshot(mut s)
+        if !reply.ok || (name != "Scratchpad" && s.disk.is_none()) { return "Cannot read $name." }
+        for b in s.doc.blocks {
+            if b.lang == "Image" && !portable_asset(base,target,b.text,mut copied) { return "Missing image in $name." }
+            if b.assets is .Some(assets) {
+                for asset in assets {
+                    if b.text.contains(asset.path) && !portable_asset(base,target,asset.leaf,mut copied) { return "Cannot copy a Markdown image from $name." }
+                }
+            }
+            if b.images is .Some(leaves) {
+                for ref in leaves {
+                    if !portable_asset(base,target,inline_file(ref),mut copied) { return "Cannot copy an image from $name." }
+                }
+            }
+        }
+        if name == "Scratchpad" {
+            std.sys.Fs.write_atomic(target,encode_document(s.doc)) ?? return "Cannot write the scratchpad."
+        } else {
+            let issue = create_buffer(target,name,s.doc)
+            if !issue.is_empty() { return issue }
+        }
+        if disk_changed(s) { return "Buffer changed during export. Try again." }
+    }
+    let destination = "$folder/Scratch Library"
+    if Mac.three(manager,Mac.sel(c"moveItemAtPath:toPath:error:"),ns(stage),ns(destination),0) & 1 == 0 {
+        return "Choose a writable folder without an existing Scratch Library."
+    }
+    ""
+}
+
+/// Open another library with independent document locks and a native event loop.
+priv fn portable_open(path: str) -> bool needs { Mac, std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return false
+    if !(info.kind is .File) { return false }
+    let task = make(c"NSTask")
+    let executable = get(get(Mac.cls(c"NSBundle"),c"mainBundle"),c"executableURL")
+    if executable == 0 { return false }
+    set(task,c"setExecutableURL:",executable)
+    let env = get(get(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"environment"),c"mutableCopy")
+    defer call(env,c"release")
+    Mac.two(env,Mac.sel(c"setObject:forKey:"),ns(path),ns("SCRATCH_FILE"))
+    set(task,c"setEnvironment:",env)
+    Mac.one(task,Mac.sel(c"launchAndReturnError:"),0) & 1 == 1
+}
+
+priv fn portable_action(mut d: Desk,mut s: Session,tag: u64) needs { Mac, std.sys.Fs } {
+    if !flush(mut d,mut s) { return }
+    let panel = get(Mac.cls(c"NSOpenPanel"),c"openPanel")
+    set(panel,c"setCanChooseDirectories:",1)
+    set(panel,c"setCanChooseFiles:",0)
+    set(panel,c"setCanCreateDirectories:",if tag == 1095 { 1 } else { 0 })
+    set(panel,c"setPrompt:",ns(if tag == 1095 { "Export Library" } else { "Open Library" }))
+    set(panel,c"setMessage:",ns(if tag == 1095 {
+        "Save a new Scratch Library folder with active buffers and their images. Settings, history and deleted buffers stay here."
+    } else { "Select the library folder containing Scratchpad.json." }))
+    if get(panel,c"runModal") != 1 { return }
+    let folder = read_string(get(get(panel,c"URL"),c"path"))
+    if tag == 1095 {
+        let error = portable_copy(d.base,folder)
+        if !error.is_empty() { alert("Library export failed",error); return }
+        status(d,"Exported Scratch Library")
+    } else {
+        if !portable_open("$folder/Scratchpad.json") { alert("Cannot open library","Choose a folder containing Scratchpad.json.") }
+    }
+}
+
+
+priv fn flat_image(base: str, leaf: str, md: bool) -> Option<str> needs { Mac } {
+    if !md { return .Some("[Image: $leaf]") }
+    let path = attach_read_path(base,leaf)
+    if path.is_empty() { return .None }
+    let data = Mac.one(Mac.cls(c"NSData"),Mac.sel(c"dataWithContentsOfFile:"),ns(path))
+    if data == 0 || get(data,c"length") > 26214400 { return .None }
+    let png = read_string(Mac.one(data,Mac.sel(c"base64EncodedStringWithOptions:"),0))
+    if png.is_empty() { return .None }
+    .Some("![Image](data:image/png;base64,$png)")
+}
+
+priv fn flat_export(doc: Document, base: str, md: bool) -> Option<str> needs { Mac } {
+    let out = ""
+    for i in 0..doc.blocks.len() {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let b = doc.blocks[i]
+        if i != 0 { out.push("\n\n") }
+        if b.lang == "Image" {
+            let .Some(image) = flat_image(base,b.text,md) else { return .None }
+            out.push(image)
+        } else if md && b.lang == "Folio" {
+            let .Some(page) = folio_frozen(doc,i,base,true) else { return .None }
+            out.push(page)
+        } else {
+            let fence = ""
+            if md && b.lang != "Markdown" && b.lang != "Text" && b.images.is_none() {
+                let width: u64 = 3
+                let run: u64 = 0
+                for j in 0..b.text.len() {
+                    if b.text.byte(j) == 96 { run += 1; width = std.num.max(width,run + 1) }
+                    else { run = 0 }
+                }
+                fence = std.text.repeat("`",width)
+                out.push(fence)
+                if !b.lang.contains("\n") && !b.lang.contains("`") && !b.lang.contains("\r") { out.push(b.lang) }
+                out.push("\n")
+            }
+            let pos: u64 = 0
+            if b.images is .Some(files) {
+                for file in files {
+                    let at = b.text.find_from("\u{FFFC}",pos) ?? return .None
+                    out.push(b.text[pos..at])
+                    if file.is_empty() { out.push("\u{FFFC}") }
+                    else {
+                        let .Some(image) = flat_image(base,inline_file(file),md) else { return .None }
+                        out.push(image)
+                    }
+                    pos = at + 3
+                    if out.len() > 134217728 { return .None }
+                }
+            }
+            out.push(b.text[pos..])
+            if !fence.is_empty() {
+                if !b.text.ends_with("\n") { out.push("\n") }
+                out.push(fence)
+            }
+        }
+        if out.len() > 134217728 { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn export_flat(mut d: Desk, mut s: Session, md: bool) needs { Mac, std.sys.Fs } {
+    sync_edit(mut d,mut s)
+    let panel = get(Mac.cls(c"NSSavePanel"), c"savePanel")
+    let ext = if md { "md" } else { "txt" }
+    set(panel,c"setNameFieldStringValue:",ns("${leaf_name(d.name)}.$ext"))
+    set(panel,c"setMessage:",ns(if md { "Images are embedded as PNG data URLs." } else { "Images are represented by their file names." }))
+    if get(panel,c"runModal") != 1 { return }
+    let path = read_string(get(get(panel,c"URL"),c"path"))
+    if path == d.base || path.starts_with("${d.base}.") { alert("Choose another destination","Export outside your Scratch library."); return }
+    let .Some(result) = flat_export(s.doc,d.base,md) else {
+        alert("Could not export","Check for missing images or an export larger than 128 MiB.")
+        return
+    }
+    std.sys.Fs.write_atomic(path,result) ?? return alert("Cannot save export","Choose a writable destination.")
+    status(d,"Exported ${d.name}")
+}

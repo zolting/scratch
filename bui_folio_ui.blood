@@ -1,0 +1,473 @@
+namespace scratch
+
+// Folio components as real controls. Every box has its size and place from
+// bui_folio_layout, so each becomes one layer of a fixed stack, in document
+// order: what is written later sits on top.
+
+priv fn bui_fo_theme(b:Bui,i:u64)->FudTheme {
+    let night=fud_dark(bui_fo_rgb(b.t.surface))
+    let paper=if i==b.active { b.t.surface } else { ui.Color.mix_srgb(b.t.surface,b.t.bg,1.0-std.num.clamp(b.prefs.inactive_contrast,40,100).to_f32()/100.0) }
+    FudTheme { ink:bui_fo_rgb(b.t.text),paper:bui_fo_rgb(paper),accent:bui_fo_rgb(b.t.accent),positive:if night { 0x87DCC0 } else { 0x176E58 } }
+}
+priv fn bui_fo_theme_mix(h:u64,t:FudTheme)->u64 {
+    let out=h
+    for n in [t.ink,t.paper,t.accent,t.positive] { out=(out ^ n).wrapping_mul(0x100000001B3) }
+    out
+}
+
+/// A layer whose content starts at (x, y).
+priv fn bui_fo_place(x:f64,y:f64,w:f64,h:f64)->ui.Box {
+    ui.Box { w:.Fixed { pt:(x+w).to_f32() },h:.Fixed { pt:(y+h).to_f32() },pad:ui.Insets { left:x.to_f32(),top:y.to_f32(),right:0.0,bottom:0.0 } }
+}
+priv fn bui_fo_fixed(n:f64)->ui.Sizing { .Fixed { pt:n.to_f32() } }
+
+priv fn bui_fo_text_style(t:BFoText)->ui.Style {
+    ui.Style { font:bui_fo_font(t),color:.Some(bui_fo_color(t.color,t.fade)),pad:ui.Insets.zero(),skip_text_measure:true }
+}
+/// Measured lines, each exactly where the layout put it.
+priv fn bui_fo_lines(mut v:ui.View<BMsg>,key:str,t:BFoText,w:f64) {
+    if t.lines.is_empty() { return }
+    let face=v.style(bui_fo_text_style(t))
+    v.col(key,ui.Box { w:bui_fo_fixed(w),h:.Hug,gap:bui_fo_lead(t).to_f32() },|mut v| {
+        for n in 0..t.lines.len() { v.text_box("$n",t.lines[n],bui_fo_fixed(w),bui_fo_fixed(t.line),face) }
+    })
+}
+
+priv fn bui_fo_radius(b:FudBox)->f64 {
+    let r=if b.style.radius>=0.0 { b.style.radius } else {
+        match b.kind {
+            .Card | .Stack | .Row | .Grid | .Layers | .Canvas | .Plot => 12.0,.Badge => 999.0,
+            .Text | .Title | .Caption | .Metric => 8.0,_ => 7.0,
+        }
+    }
+    std.num.clamp(r,0.0,std.num.max(0.0,std.num.min(b.w,b.h)*0.5))
+}
+
+/// Background, edge, gradient and shadow of a box.
+priv fn bui_fo_ground(mut v:ui.View<BMsg>,b:FudBox,ix:u64,w:f64,h:f64) {
+    let fade=b.type.fade
+    if b.w<=0.0 || b.h<=0.0 || b.kind is .Divider | .Spacer { return }
+    let filled=b.fill.is_some() || b.gradient.is_some()
+    if !filled && b.stroke.is_none() { return }
+    let at=Rect { x:b.x,y:b.y,w:b.w,h:b.h }
+    let radius=bui_fo_radius(b)
+    v.stack_at("bg",ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+        if filled { if b.shadow is .Some(drop) { bui_fo_glow(mut v,at,radius,drop,b.t,b.under,fade) } }
+        let line=if b.stroke is .Some(c) { bui_fo_color(c,b.stroke_a*fade) } else { ui.Color.clear() }
+        if b.gradient.is_none() {
+            let fill=if b.fill is .Some(c) { bui_fo_color(c,b.fill_a*fade) } else { ui.Color.clear() }
+            let _=v.paint_rect(ui.PaintRect { at:bui_fo_rect(at),fill:fill,radius:radius.to_f32(),border_w:if b.stroke.is_some() { 1.0 } else { 0.0 },border_color:line })
+        }
+    })
+    if b.gradient is .Some(g) {
+        let tris:Vec<ui.engine.TriInst>=[]
+        bui_fo_fill_gradient(bui_fo_round(b.x,b.y,b.w,b.h,radius),g,at,b.t,b.under,fade,false,mut tris)
+        bui_fo_tris(mut v,"gr",ix,w,h,tris)
+        if b.stroke is .Some(c) {
+            v.stack_at("ge",ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+                let _=v.paint_rect(ui.PaintRect { at:bui_fo_rect(at),fill:ui.Color.clear(),radius:radius.to_f32(),border_w:1.0,border_color:bui_fo_color(c,b.stroke_a*fade) })
+            })
+        }
+    }
+}
+
+/// Values a control needs to talk back.
+@derive(Copy)
+priv struct BFoSite { i:u64,part:u64,stamp:u64 }
+priv fn bui_fo_press(s:BFoSite,j:u64)->BMsg { BMsg { op:"folio-act",i:s.i,j:j,text:"${s.stamp}",value:"${s.part}" } }
+priv fn bui_fo_nudge(s:BFoSite,j:u64,to:str)->BMsg { BMsg { op:"folio-step",i:s.i,j:j,text:"${s.stamp}",value:to.clone() } }
+
+/// One pointer event on something that sets a ranged value. `slope` is the
+/// change in position per point for relative dragging; 0 maps the box itself.
+priv fn bui_fo_drag(s:BFoSite,j:u64,e:ui.DragEvent,inset:f64,from:f64,sx:f64,sy:f64)->Option<BMsg> {
+    let kind=match e.kind { .Start => "start",.Move => "move",.End => "end",_ => "cancel" }
+    let relative=sx!=0.0 || sy!=0.0
+    let far=std.num.max(std.f64.abs(e.dx.to_f64()),std.f64.abs(e.dy.to_f64()))
+    let at=if relative { from+e.dx.to_f64()*sx+e.dy.to_f64()*sy }
+        else { (e.x.to_f64()-e.rect.x.to_f64()-inset)/std.num.max(1.0,e.rect.w.to_f64()-inset*2.0) }
+    if !std.f64.is_finite(at) { return .None }
+    let place=(std.num.clamp(at,0.0,1.0)*1000000.0+0.5).floor()/1000000.0
+    .Some(BMsg { op:"folio-drag",i:s.i,j:j,text:"${s.stamp} $place ${if relative && far<0.5 { 0u64 } else { 1u64 }}",value:kind.clone() })
+}
+
+/// An invisible control over a drawn one: pointer, keyboard and VoiceOver.
+priv fn bui_fo_slider(mut v:ui.View<BMsg>,key:str,s:BFoSite,j:u64,a:FolioAction,w:f64,h:f64,inset:f64,t:FudTheme) {
+    let def=fp_def(a.before,a.line)
+    let name=if a.detail.is_empty() { a.label.clone() } else { a.detail.clone() }
+    let face=v.style(ui.Style {
+        bg:.Some(ui.Color.clear()),hover_bg:.Some(ui.Color.clear()),pressed_bg:.Some(ui.Color.clear()),font:ui.Font.sized(0.0,0),
+        pad:ui.Insets.zero(),radius:6.0,
+    })
+    v.button_box(key,name,bui_fo_fixed(w),bui_fo_fixed(h),face,BMsg { op:"folio-none" })
+    v.describe(0,"${def.expr}, ${def.low} to ${def.high}")
+    let none=ui.Mods {}
+    let shift=ui.Mods { shift:true }
+    v.on_key(.Left,none,bui_fo_nudge(s,j,"-1"))
+    v.on_key(.Down,none,bui_fo_nudge(s,j,"-1"))
+    v.on_key(.Right,none,bui_fo_nudge(s,j,"1"))
+    v.on_key(.Up,none,bui_fo_nudge(s,j,"1"))
+    v.on_key(.Left,shift,bui_fo_nudge(s,j,"-10"))
+    v.on_key(.Right,shift,bui_fo_nudge(s,j,"10"))
+    v.on_key(.Home,none,bui_fo_nudge(s,j,"min"))
+    v.on_key(.End,none,bui_fo_nudge(s,j,"max"))
+    v.on_drag(|e| bui_fo_drag(s,j,e,inset,0.0,0.0,0.0))
+}
+
+/// Track, filled part and knob, painted on the open box.
+priv fn bui_fo_track(mut v:ui.View<BMsg>,x:f64,y:f64,w:f64,value:f64,track:u64,on:u64,fade:f64) {
+    let knob=x+9.0+std.num.max(0.0,w-18.0)*value
+    let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new(x.to_f32(),(y-2.0).to_f32(),w.to_f32(),4.0),fill:bui_fo_color(track,fade),radius:2.0 })
+    let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new(x.to_f32(),(y-2.0).to_f32(),(knob-x).to_f32(),4.0),fill:bui_fo_color(on,fade),radius:2.0 })
+    bui_fo_knob(mut v,knob,y,18.0,fade)
+}
+priv fn bui_fo_knob(mut v:ui.View<BMsg>,cx:f64,cy:f64,size:f64,fade:f64) {
+    let r=size*0.5
+    let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new((cx-r-0.5).to_f32(),(cy-r+0.25).to_f32(),(size+1.0).to_f32(),(size+1.0).to_f32()),fill:bui_fo_color(0,0.2*fade),radius:(r+0.5).to_f32() })
+    let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new((cx-r).to_f32(),(cy-r).to_f32(),size.to_f32(),size.to_f32()),fill:bui_fo_color(0xFFFFFF,fade),radius:r.to_f32() })
+}
+
+/// A text field over `text`. Return saves, Escape puts the saved value back.
+priv fn bui_fo_field(b:Bui,mut v:ui.View<BMsg>,key:str,s:BFoSite,j:u64,a:FolioAction,saved:str,w:f64,h:f64,size:f64,t:FudTheme,paper:u64,edge:u64) {
+    let draft=bui_fo_draft(b,s.i,a.line)
+    let value=if draft is .Some(k) { b.folio.drafts[k].text.clone() } else { saved.clone() }
+    let bad=if draft is .Some(k) { !b.folio.drafts[k].problem.is_empty() } else { false }
+    let name=if a.detail.is_empty() { a.label.clone() } else { a.detail.clone() }
+    let line=if bad { fg_hue_rgb(.Red,fud_dark(paper)) } else { edge }
+    let face=v.style(ui.Style {
+        bg:.Some(bui_fo_color(paper,1.0)),border:.Some(bui_fo_color(line,1.0)),border_w:1.0,radius:7.0,
+        pressed_border:.Some(bui_fo_color(if bad { line } else { t.accent },1.0)),
+        color:.Some(bui_fo_color(fud_fore(t,if value.is_empty() { .Muted } else { .Text },paper),1.0)),pad:ui.Insets.xy(10.0,std.num.max(0.0f64,((h-bui_fo_line(size))*0.5).floor()).to_f32()),font:ui.Font.sized(size.to_f32(),0),
+    })
+    let i=s.i
+    let at=a.line
+    v.stack("$key-box",ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+        // An empty field shows its label.
+        v.field(key,if value.is_empty() && !a.label.is_empty() { a.label } else { name },value,ui.FieldSpec { w:bui_fo_fixed(w),h:bui_fo_fixed(h),style:face },|move text| BMsg { op:"folio-text",i:i,j:at,text:move text })
+        v.on_key(.Enter,ui.Mods {},BMsg { op:"folio-commit",i:i,j:j,text:"${s.stamp}" })
+        v.on_key(.Escape,ui.Mods {},BMsg { op:"folio-revert",i:i,j:at })
+    })
+}
+
+/// One laid-out box as a control or as text.
+priv fn bui_fo_box(b:Bui,mut v:ui.View<BMsg>,l:BFoLayout,ix:u64,node:FolioNode,s:BFoSite,j:u64,key:str,w:f64,h:f64) {
+    let x=l.boxes[ix]
+    let t=x.t
+    let fade=x.type.fade
+    let label=l.texts[x.label]
+    let extra=l.texts[x.extra]
+    let inner=std.num.max(1.0,x.w-x.px*2.0)
+    let act=node.action
+    let tone=if x.kind is .Progress | .Slider | .Toggle { fud_back(t,if x.style.color is .Unset { .Accent } else { x.style.color },x.ground) ?? t.accent } else { t.accent }
+    let ink=fud_ink_on(t,x.ground)
+    let track=fud_mix(x.ground,ink,0.13)
+    let value=std.num.clamp(x.style.value,0.0,1.0)
+    match x.kind {
+        .Spacer => {}
+        .Divider => {
+            if x.w<=0.0 { return }
+            v.stack_at("n",ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+                let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new(x.x.to_f32(),x.y.to_f32(),x.w.to_f32(),x.h.to_f32()),fill:bui_fo_color(if x.style.color is .Unset { track } else { x.fg },fade) })
+            })
+        }
+        .Button => {
+            let fill=x.fill ?? x.ground
+            let on=x.style.value==1.0
+            let face=ui.Style {
+                bg:.Some(if x.fill.is_some() { bui_fo_color(fill,x.fill_a*fade) } else { ui.Color.clear() }),
+                border_w:if x.stroke.is_some() { 1.0 } else { 0.0 },border:.Some(bui_fo_color(x.stroke ?? 0,x.stroke_a*fade)),
+                radius:bui_fo_radius(x).to_f32(),text_trim:.Cap,text_align:.Some(ui.TextAlign.Center),
+                opacity:if act.is_none() && !on && x.style.value<0.0 { 0.45 } else { 1.0 },..bui_fo_text_style(label)
+            }
+            let words=if label.lines.is_empty() { node.text.clone() } else { label.lines[0].clone() }
+            v.col(key,bui_fo_place(x.x,x.y,x.w,x.h),|mut v| {
+                if act.is_some() {
+                    let wide=ui.Style { hover_bg:.Some(bui_fo_color(fud_mix(fill,ink,0.08),1.0)),pressed_bg:.Some(bui_fo_color(fud_mix(fill,ink,0.15),1.0)),..face }
+                    let id=v.style(wide)
+                    v.button_box("press",words,bui_fo_fixed(x.w),bui_fo_fixed(x.h),id,bui_fo_press(s,j))
+                    if x.style.value>=0.0 { v.describe(ui.SELECTABLE,"") }
+                } else {
+                    bui_fo_plate(mut v,"press",words,x.w,x.h,face)
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.DISABLED },"")
+                }
+            })
+        }
+        .Toggle => {
+            let lit=value>=0.5
+            let mid=x.h*0.5
+            v.col(key,bui_fo_place(x.x,x.y,x.w,x.h),|mut v| {
+                v.stack("box",ui.Box.fixed(x.w.to_f32(),x.h.to_f32()),|mut v| {
+                    let left=x.w-x.px-36.0
+                    let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new(left.to_f32(),(mid-10.0).to_f32(),36.0,20.0),fill:bui_fo_color(if lit { tone } else { fud_mix(x.ground,ink,0.3) },fade),radius:10.0 })
+                    bui_fo_knob(mut v,left+(if lit { 26.0 } else { 10.0 }),mid,16.0,fade)
+                    v.col("words",bui_fo_place(x.px,((x.h-x.label_h)*0.5).floor(),inner-46.0,x.label_h),|mut v| {
+                        v.decorative()
+                        bui_fo_lines(mut v,"text",label,std.num.max(1.0,inner-46.0))
+                    })
+                    if act.is_some() {
+                        let face=v.style(ui.Style { bg:.Some(ui.Color.clear()),hover_bg:.Some(ui.Color.clear()),pressed_bg:.Some(ui.Color.clear()),font:ui.Font.sized(0.0,0),pad:ui.Insets.zero(),radius:7.0 })
+                        v.toggle_on_styled("press",node.text,lit,face,|_on| bui_fo_press(s,j))
+                    }
+                })
+            })
+        }
+        .Slider | .Progress => {
+            let wide=if extra.text.is_empty() { 0.0 } else { extra.natural.ceil()+1.0 }
+            v.col(key,bui_fo_place(x.x,x.y,x.w,x.h),|mut v| {
+                v.stack("box",ui.Box.fixed(x.w.to_f32(),x.h.to_f32()),|mut v| {
+                    if x.kind is .Slider { bui_fo_track(mut v,x.px,x.h-x.py-10.0,inner,value,track,tone,fade) }
+                    else {
+                        let thick=std.num.min(if x.style.height>0.0 { 8.0 } else { 5.0 },x.h)
+                        let y=x.h-x.py-thick
+                        let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new(x.px.to_f32(),y.to_f32(),inner.to_f32(),thick.to_f32()),fill:bui_fo_color(track,fade),radius:(thick*0.5).to_f32() })
+                        if value>0.0 {
+                            let _=v.paint_rect(ui.PaintRect { at:ui.Rect.new(x.px.to_f32(),y.to_f32(),std.num.min(inner,std.num.max(thick,inner*value)).to_f32(),thick.to_f32()),fill:bui_fo_color(tone,fade),radius:(thick*0.5).to_f32() })
+                        }
+                    }
+                    if !label.lines.is_empty() { v.col("words",bui_fo_place(x.px,x.py,inner,x.label_h),|mut v| bui_fo_lines(mut v,"text",label,std.num.max(1.0,inner-(if wide>0.0 { wide+8.0 } else { 0.0 })))) }
+                    if wide>0.0 { v.col("part",bui_fo_place(x.px+inner-wide,x.py+(x.label_h-x.extra_h)*0.5,wide,x.extra_h),|mut v| bui_fo_lines(mut v,"text",extra,wide)) }
+                    if act is .Some(a) { bui_fo_slider(mut v,"press",s,j,a,x.w,x.h,x.px+(if x.kind is .Slider { 9.0 } else { 0.0 }),t) }
+                })
+            })
+        }
+        .Input => {
+            let .Some(a)=act else {
+                v.col(key,bui_fo_place(x.x+x.px,x.y+((x.h-x.label_h)*0.5).floor(),inner,x.label_h),|mut v| bui_fo_lines(mut v,"text",label,inner))
+                return
+            }
+            let def=fp_def(a.before,a.line)
+            let saved=if def.kind==5 { "" } else { fp_unquote(def.expr) }
+            v.col(key,bui_fo_place(x.x,x.y,x.w,x.h),|mut v| {
+                bui_fo_field(b,mut v,"field",s,j,a,saved,x.w,x.h,label.size,t,x.fill ?? x.ground,x.stroke ?? x.ground)
+            })
+        }
+        .Metric => {
+            v.stack_at("n",ix,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+                v.col("value",bui_fo_place(x.x+x.px,x.y+x.py,inner,x.label_h),|mut v| bui_fo_lines(mut v,"text",label,inner))
+                if !extra.lines.is_empty() { v.col("note",bui_fo_place(x.x+x.px,x.y+x.py+x.label_h+4.0,inner,x.extra_h),|mut v| bui_fo_lines(mut v,"text",extra,inner)) }
+            })
+            if act is .Some(a) { v.col(key,bui_fo_place(x.x,x.y,x.w,x.h),|mut v| bui_fo_slider(mut v,"press",s,j,a,x.w,x.h,0.0,t)) }
+        }
+        .Badge => {
+            v.col_at("n",ix,bui_fo_place(x.x+x.px,x.y+((x.h-x.label_h)*0.5).floor(),inner,x.label_h),|mut v| bui_fo_lines(mut v,"text",label,inner))
+        }
+        .Canvas | .Plot => {
+            let .Some(a)=act else { return }
+            let hit=fud_uncovered(l.boxes,ix,if x.kind is .Plot { x.clip } else { Rect { x:x.x,y:x.y,w:x.w,h:x.h } })
+            if hit.w<=1.0 || hit.h<=0.0 { return }
+            v.col(key,bui_fo_place(hit.x,hit.y,hit.w,hit.h),|mut v| {
+                if a.kind=="input" { bui_fo_slider(mut v,"press",s,j,a,hit.w,hit.h,0.0,t) }
+                else { bui_fo_hit(mut v,"press",a,bui_fo_press(s,j),hit.w,hit.h,0.0) }
+            })
+        }
+        _ => {
+            if !label.lines.is_empty() { v.col_at("n",ix,bui_fo_place(x.x+x.px,x.y+x.py,inner,x.label_h),|mut v| bui_fo_lines(mut v,"text",label,inner)) }
+            if act is .Some(a) {
+                v.col(key,bui_fo_place(x.x,x.y,x.w,x.h),|mut v| bui_fo_hit(mut v,"press",a,bui_fo_press(s,j),x.w,x.h,bui_fo_radius(x)))
+            }
+        }
+    }
+}
+/// Words on a filled shape. Text nodes do not draw their own background.
+priv fn bui_fo_plate(mut v:ui.View<BMsg>,key:str,words:str,w:f64,h:f64,face:ui.Style) {
+    let back=v.style(ui.Style { bg:face.bg,border:face.border,border_w:face.border_w,radius:face.radius,opacity:face.opacity,shadow_blur:face.shadow_blur,shadow_dy:face.shadow_dy,shadow_alpha:face.shadow_alpha })
+    let text=v.style(ui.Style { font:face.font,color:face.color,text_align:.Some(ui.TextAlign.Center),text_trim:.Cap,pad:ui.Insets.zero() })
+    v.stack(key,ui.Box { style:back,..ui.Box.fixed(w.to_f32(),h.to_f32()) },|mut v| v.text_box("words",words,bui_fo_fixed(w),bui_fo_fixed(h),text))
+}
+/// A quiet button over something already drawn.
+priv fn bui_fo_hit(mut v:ui.View<BMsg>,key:str,a:FolioAction,move msg:BMsg,w:f64,h:f64,radius:f64) {
+    let face=v.style(ui.Style { bg:.Some(ui.Color.clear()),hover_bg:.Some(bui_fo_color(0x808080,0.10)),pressed_bg:.Some(bui_fo_color(0x808080,0.18)),font:ui.Font.sized(0.0,0),pad:ui.Insets.zero(),radius:radius.to_f32() })
+    v.button_box(key,if a.label.is_empty() { a.detail } else { a.label },bui_fo_fixed(w),bui_fo_fixed(h),face,move msg)
+}
+
+/// Everything drawn on one canvas between two of its pinned controls.
+priv fn bui_fo_drawing(mut v:ui.View<BMsg>,l:BFoLayout,from:u64,to:u64) {
+    let host=l.boxes[l.boxes[from].canvas]
+    if host.w<=0.0 || host.h<=0.0 { return }
+    let radius=if host.style.radius>=0.0 { host.style.radius } else if host.fill.is_some() || host.gradient.is_some() || host.stroke.is_some() { 12.0 } else { 0.0 }
+    let clip=v.style(ui.Style { clip_children:true,radius:radius.to_f32() })
+    v.col_at("draw",from,bui_fo_place(host.x,host.y,host.w,host.h),|mut v| {
+        v.stack("clip",ui.Box { style:clip,..ui.Box.fixed(host.w.to_f32(),host.h.to_f32()) },|mut v| {
+            for i in from..to {
+                let x=l.boxes[i]
+                if x.hidden || x.type.fade<=0.0 { continue }
+                match x.kind {
+                    .Axis => { v.stack_at("axis",i,ui.Box.fixed(host.w.to_f32(),host.h.to_f32()),|mut v| bui_fo_axis(mut v,x,l.texts,host)) }
+                    .Label => bui_fo_label(mut v,x,l.texts[x.label],i,host)
+                    .Shape => {
+                        // Data stops at the axes and at the time cursor. Markers may straddle them.
+                        if !(host.kind is .Plot) && x.spec.reveal>=1.0 { bui_fo_shape(mut v,x,i,host.x,host.y,host.w,host.h); continue }
+                        let more=if !(host.kind is .Plot) { 0.0 } else if x.spec.kind is .Dot { std.num.max(4.0,x.spec.r)+1.0 } else { 1.0 }
+                        let c=Rect { x:host.clip.x-more,y:host.clip.y-more,w:host.clip.w+more*2.0,h:host.clip.h+more*2.0 }
+                        if x.spec.reveal<1.0 { c.w=more+host.clip.w*x.spec.reveal }
+                        if c.w<=0.0 || c.h<=0.0 { continue }
+                        let edge=v.style(ui.Style { clip_children:true })
+                        v.col_at("data",i,bui_fo_place(std.num.max(0.0,c.x-host.x),std.num.max(0.0,c.y-host.y),c.w,c.h),|mut v| {
+                            let ox=std.num.max(host.x,c.x)
+                            let oy=std.num.max(host.y,c.y)
+                            v.stack("clip",ui.Box { style:edge,..ui.Box.fixed(c.w.to_f32(),c.h.to_f32()) },|mut v| bui_fo_shape(mut v,x,i,ox,oy,c.w,c.h))
+                        })
+                    }
+                    _ => {}
+                }
+            }
+        })
+    })
+}
+
+priv fn bui_fo_label(mut v:ui.View<BMsg>,x:FudBox,t:BFoText,ix:u64,host:FudBox) {
+    if t.lines.is_empty() { return }
+    let w=x.natural+2.0
+    // Text can't be turned here. It stays level, centred on where it would sit.
+    let left=(if x.need!=0.0 { x.clip.w-w*0.5 } else { x.clip.x })-host.x
+    let top=(if x.need!=0.0 { x.clip.h-x.label_h*0.5 } else { x.clip.y })-host.y
+    let color=bui_fo_color(t.color,t.fade)
+    let ground=bui_fo_color(x.ground,t.fade)
+    let font=bui_fo_font(t)
+    v.stack_at("label",ix,ui.Box.fixed(host.w.to_f32(),host.h.to_f32()),|mut v| {
+        let y=top
+        for line in t.lines {
+            if x.spec.halo {
+                for k in 0..8 {
+                    let a=k.to_f64()*std.f64.PI/4.0
+                    let _=v.paint_text(line,ui.PaintText { at:ui.Rect.new((left+2.0*std.f64.cos(a)).to_f32(),(y+2.0*std.f64.sin(a)).to_f32(),w.to_f32(),t.line.to_f32()),color:ground,font:font })
+                }
+            }
+            let _=v.paint_text(line,ui.PaintText { at:ui.Rect.new(left.to_f32(),y.to_f32(),w.to_f32(),t.line.to_f32()),color:color,font:font })
+            y+=t.line+bui_fo_lead(t)
+        }
+        v.describe(0,t.text)
+    })
+}
+
+/// A dot bound to a value moves along its axis in the plot's own units.
+priv fn bui_fo_handle(mut v:ui.View<BMsg>,l:BFoLayout,i:u64,node:FolioNode,a:FolioAction,s:BFoSite,j:u64,key:str) {
+    let x=l.boxes[i]
+    let host=l.boxes[x.canvas]
+    if x.w<=0.0 || x.h<=0.0 { return }
+    let pad=std.num.max(0.0,11.0-x.w*0.5)
+    let x0=std.num.max(host.x,x.x-pad)
+    let y0=std.num.max(host.y,x.y-pad)
+    let w=std.num.min(host.x+host.w,x.x+x.w+pad)-x0
+    let h=std.num.min(host.y+host.h,x.y+x.h+pad)-y0
+    let def=fp_def(a.before,a.line)
+    let upright=node.style.contains("drag=y")
+    let scale=if upright { x.m.d } else { x.m.a }
+    if def.kind!=4 || def.high<=def.low || !std.f64.is_finite(scale) || std.f64.abs(scale)<0.000000001 || w<=0.0 || h<=0.0 { return }
+    let span=(def.high-def.low).to_f64()
+    let from=((if upright { x.spec.y } else { x.spec.x })-def.low.to_f64())/span
+    let slope=1.0/(scale*span)
+    v.col(key,bui_fo_place(x0,y0,w,h),|mut v| {
+        bui_fo_slider_at(mut v,s,j,a,w,h,from,if upright { 0.0 } else { slope },if upright { slope } else { 0.0 })
+    })
+}
+priv fn bui_fo_slider_at(mut v:ui.View<BMsg>,s:BFoSite,j:u64,a:FolioAction,w:f64,h:f64,from:f64,sx:f64,sy:f64) {
+    let def=fp_def(a.before,a.line)
+    let face=v.style(ui.Style { bg:.Some(ui.Color.clear()),hover_bg:.Some(bui_fo_color(0x808080,0.16)),pressed_bg:.Some(bui_fo_color(0x808080,0.22)),font:ui.Font.sized(0.0,0),pad:ui.Insets.zero(),radius:(std.num.min(w,h)*0.5).to_f32() })
+    v.button_box("press",if a.detail.is_empty() { a.label } else { a.detail },bui_fo_fixed(w),bui_fo_fixed(h),face,BMsg { op:"folio-none" })
+    v.describe(0,"${def.expr}, ${def.low} to ${def.high}")
+    v.on_key(.Left,ui.Mods {},bui_fo_nudge(s,j,"-1"))
+    v.on_key(.Down,ui.Mods {},bui_fo_nudge(s,j,"-1"))
+    v.on_key(.Right,ui.Mods {},bui_fo_nudge(s,j,"1"))
+    v.on_key(.Up,ui.Mods {},bui_fo_nudge(s,j,"1"))
+    v.on_drag(|e| bui_fo_drag(s,j,e,0.0,from,sx,sy))
+}
+
+/// Draw nodes `first..last` of a component at `width`. Returns nothing: the
+/// box it opens has the component's exact size.
+priv fn bui_fo_tree(b:Bui,mut v:ui.View<BMsg>,key:str,tree:FolioComponent,first:u64,last:u64,acts:Vec<u64>,s:BFoSite,width:f64,t:FudTheme) {
+    let part=if first==0 && last==tree.nodes.len() { FolioComponent { nodes:tree.nodes.clone() } } else { fm_panel_slice(tree,first,last) }
+    let l=bui_fo_layout(mut v,part,width,t)
+    if l.boxes.is_empty() { return }
+    let w=width
+    let h=std.num.max(1.0,l.boxes[0].h)
+    let seen=Map.new<u64,u64>()
+    v.stack(key,ui.Box.fixed(w.to_f32(),h.to_f32()),|mut v| {
+        let i=0u64
+        while i<l.boxes.len() {
+            let x=l.boxes[i]
+            if x.hidden { i+=1; continue }
+            if fud_graphic(x.kind) {
+                let to=i
+                while to<l.boxes.len() && (l.boxes[to].hidden || fud_graphic(l.boxes[to].kind) && l.boxes[to].canvas==x.canvas) { to+=1 }
+                bui_fo_drawing(mut v,l,i,to)
+                for k in i..to {
+                    if l.boxes[k].hidden { continue }
+                    let .Some(a)=part.nodes[k].action else { continue }
+                    let at=bui_fo_key(mut seen,a.line)
+                    if part.nodes[k].kind=="dot" && a.kind=="input" { bui_fo_handle(mut v,l,k,part.nodes[k],a,s,acts[first+k],at) }
+                    else if l.boxes[k].w>0.0 && l.boxes[k].h>0.0 {
+                        let g=l.boxes[k]
+                        v.col(at,bui_fo_place(g.x,g.y,g.w,g.h),|mut v| bui_fo_hit(mut v,"press",a,bui_fo_press(s,acts[first+k]),g.w,g.h,std.num.min(8.0,std.num.min(g.w,g.h)*0.5)))
+                    }
+                }
+                i=to
+                continue
+            }
+            if x.type.fade>0.0 {
+                if !(x.kind is .Button | .Input) || part.nodes[i].action.is_none() && !(x.kind is .Button) { bui_fo_ground(mut v,x,i,w,h) }
+                let at=if part.nodes[i].action is .Some(a) { bui_fo_key(mut seen,a.line) } else { "n$i" }
+                bui_fo_box(b,mut v,l,i,part.nodes[i],s,acts[first+i],at,w,h)
+            }
+            i+=1
+        }
+        if first==0 && last<tree.nodes.len() && l.boxes.len()>=2 { bui_fo_panels(b,mut v,tree,last,l.boxes[1],acts,s) }
+    })
+}
+/// Controls keep their identity by source line, so one being dragged survives
+/// a page that grows or shrinks around it.
+priv fn bui_fo_key(mut seen:Map<u64,u64>,line:u64)->str {
+    let n=seen.lookup(line) ?? 0
+    seen.insert(line,n+1)
+    "c$line-$n"
+}
+
+/// Components, diagrams and pictures embedded in the nodes of a flowchart.
+priv fn bui_fo_panels(b:Bui,mut v:ui.View<BMsg>,tree:FolioComponent,from:u64,host:FudBox,acts:Vec<u64>,s:BFoSite) {
+    let start=from
+    let clip=v.style(ui.Style { clip_children:true })
+    while start<tree.nodes.len() {
+        let root=tree.nodes[start]
+        let end=start+1
+        while end<tree.nodes.len() && tree.nodes[end].parent>=start { end+=1 }
+        let at=root.style.find(" fmembed=") ?? break
+        let r=fg_floats(mer_first_word(root.style[at+9..]))
+        if r.len()!=4 || r[2]<120.0 || r[3]<64.0 { break }
+        let x=host.m.e+host.m.a*(r[0]+9.0)
+        let y=host.m.f+host.m.d*(r[1]+9.0)
+        let w=host.m.a*(r[2]-18.0)
+        let h=host.m.d*(r[3]-18.0)
+        if w>=1.0 && h>=1.0 && x>=0.0 && y>=0.0 {
+            v.col_at("panel",start,bui_fo_place(x,y,w,h),|mut v| {
+                v.stack("clip",ui.Box { style:clip,..ui.Box.fixed(w.to_f32(),h.to_f32()) },|mut v| {
+                    if root.kind=="fmimage" {
+                        if fv_image_block(b.s.doc,0,root.text) is .Some(k) { bui_fo_shot(b,mut v,"image",k,root.text,w,h,[],[],host.t) }
+                    } else { bui_fo_tree(b,mut v,"tree",tree,start,end,acts,s,w,host.t) }
+                })
+            })
+        }
+        start=end
+    }
+}
+
+/// Holds a control whose pointer handling must run on every draw.
+priv fn bui_fo_moving(tree:FolioComponent)->bool {
+    for n in tree.nodes {
+        if n.kind=="fmimage" { return true }
+        if n.action is .Some(a) { if a.kind=="input" { return true } }
+    }
+    false
+}
+
+priv fn bui_fo_component(b:Bui,mut v:ui.View<BMsg>,page:BFoPage,k:u64,width:f64) {
+    let part=page.parts[k]
+    let .Some(tree)=page.figures[part.fig].ui else { return }
+    if tree.nodes.is_empty() { return }
+    let t=bui_fo_theme(b,page.index)
+    let s=BFoSite { i:page.index,part:k,stamp:page.stamp }
+    let last=tree.nodes.len()
+    if tree.nodes[0].style.contains(" fmpanels=") { for i in 2..last { if tree.nodes[i].style.contains(" fmembed=") { last=i; break } } }
+    if bui_fo_moving(tree) { bui_fo_tree(b,mut v,"ui",tree,0,last,part.acts,s,width,t); return }
+    // Nothing here follows the pointer, so an unchanged page replays its nodes.
+    let stamp=bui_fo_theme_mix(page.stamp ^ (width*16.0).to_u64() ^ (k<<40),t)
+    v.memo("ui",stamp,|mut v| bui_fo_tree(b,mut v,"ui",tree,0,last,part.acts,s,width,t))
+}

@@ -1,0 +1,222 @@
+namespace scratch
+
+test "lens log parses severity, continuations, filters and folds" {
+    let src = "2024-01-01 10:00:00 INFO started\n2024-01-01 10:00:01 ERROR boom\n    at app.main (app.js:10)\n    at run (runner.js:2)\n2024-01-01 10:00:02 WARN slow [ok]\nDEBUG details\nplain line\n"
+    let (entries, truncated) = lens_log_parse(src)
+    assert !truncated && entries.len() == 5
+    assert entries[0].level == LensLogLevel.Info
+    assert entries[1].level == LensLogLevel.Error && entries[1].lines.len() == 3
+    assert entries[2].level == LensLogLevel.Warn
+    assert entries[3].level == LensLogLevel.Debug
+    assert entries[4].level == LensLogLevel.Other
+    assert entries[1].search.contains("at app.main")
+    let counts = lens_log_counts(entries)
+    assert counts[0] == 0 && counts[1] == 1 && counts[2] == 1 && counts[3] == 1 && counts[4] == 1 && counts[5] == 1
+    let folded: Vec<bool> = Vec.filled(entries.len(), false)
+    let rows = lens_log_rows(entries, 63, "", folded)
+    assert rows.len() == 7
+    folded[1] = true
+    let folded_rows = lens_log_rows(entries, 63, "", folded)
+    assert folded_rows.len() == 5
+    let search_rows = lens_log_rows(entries, 63, "boom", folded)
+    assert search_rows.len() == 1 && search_rows[0].entry == 1
+    let hidden = lens_log_rows(entries, 63 ^ 2, "", folded)
+    assert hidden.len() == 4
+    assert entries[1].lines[1].start > entries[1].lines[0].start
+    assert src[entries[1].lines[2].start..entries[1].lines[2].end].trim() == "at run (runner.js:2)"
+}
+
+test "lens URL finds, decodes, edits and rebuilds query items" {
+    let src = "see https://user@Example.com:8443/a/b?x=one%20two&flag&z=%E2%9C%93#frag."
+    let url = lens_url_parse(src) ?? { assert false; return }
+    assert url.scheme == "https" && url.userinfo == "user" && url.host == "Example.com"
+    assert url.port is .Some(8443) && url.path == "/a/b" && url.has_fragment && url.fragment == "frag"
+    assert url.items.len() == 3
+    assert url.items[0].key == "x" && url.items[0].value == "one two" && url.items[0].has_equal
+    assert url.items[1].key == "flag" && !url.items[1].has_equal
+    assert url.items[2].key == "z" && url.items[2].value == "✓"
+    assert src[url.start..url.start + 5] == "https"
+    let rebuilt = lens_url_build(url)
+    assert rebuilt.contains("x=one%20two")
+    assert rebuilt.contains("flag")
+    assert rebuilt.contains("z=%E2%9C%93")
+    assert rebuilt.ends_with("#frag")
+    url.items[0].value = "three & four"
+    let (next, cursor) = lens_url_replace(src, url)
+    assert next.contains("x=three%20%26%20four")
+    assert cursor == lens_utf16_at(next, url.start + lens_url_build(url).len())
+    assert lens_url_encode("a b/c?d") == "a%20b%2Fc%3Fd"
+    assert lens_url_decode("a%20b%2fc%2") == "a b/c%2"
+}
+
+test "lens colors extract tokens, group palette and parse hex" {
+    let src = "#fff #FFFFFF rgba(255, 0, 128, 0.5) hsl(120deg 100% 25%) #11223344 rgb(1 2 3 / 50%)"
+    let tokens = lens_color_extract(src)
+    assert tokens.len() == 6
+    assert tokens[0].rgba.r == 255 && tokens[0].rgba.g == 255 && tokens[0].rgba.b == 255
+    let groups = lens_color_groups(tokens)
+    assert groups.len() == 5
+    assert groups[0].count == 2 && groups[0].first == 0
+    assert groups[3].rgba.a == 68 && groups[3].display == "#11223344"
+    let c = lens_parse_hex_color("#0f8") ?? { assert false; return }
+    assert c.r == 0 && c.g == 255 && c.b == 136 && c.a == 255
+    let c2 = lens_parse_hex_color("11223380") ?? { assert false; return }
+    assert c2.a == 128
+    assert lens_parse_hex_color("#12") is .None
+    assert lens_color_hex(c, false) == "#00FF88"
+    assert lens_color_hex(c2, true) == "#11223380"
+    let visible = lens_color_visible(groups, "ffffff")
+    assert visible == [0u64]
+}
+
+test "lens hex offset, byte edit and UTF-8 validation" {
+    assert lens_hex_parse_offset("0x1f") is .Some(31)
+    assert lens_hex_parse_offset("31") is .Some(31)
+    assert lens_hex_parse_offset("1Fh") is .Some(31)
+    assert lens_hex_parse_offset("xyz") is .None
+    assert lens_hex_parse_byte("ff") is .Some(255)
+    assert lens_hex_parse_byte("100") is .None
+    let raw = "Aé😀"
+    // bytes: 41 c3 a9 f0 9f 98 80
+    assert raw.len() == 7
+    let changed = lens_hex_replace_byte(raw, 0, 66) ?? { assert false; return }
+    assert changed == "Bé😀"
+    assert lens_hex_replace_byte(raw, 1, 0xff) is .None
+    assert lens_hex_replace_byte(raw, 6, 0) is .None
+    assert lens_hex_hexline("AB", 0).starts_with("41 42 ")
+    assert lens_hex_asciiline("Aé", 0).starts_with("A.")
+    assert lens_hex_chars(31, 4) == "001F"
+}
+
+test "lens timestamps parse ISO and epoch, format offsets and scan" {
+    let src = "a 2024-02-29T23:30:15+02:00 b 2024-03-01T00:00:00.250Z c 1700000000 d 1700000000123 e 123"
+    let stamps = lens_time_scan(src)
+    assert stamps.len() == 4
+    assert stamps[0].token == "2024-02-29T23:30:15+02:00"
+    assert stamps[0].seconds == 1709242215
+    assert stamps[0].millis == 0 && !stamps[0].show_ms
+    assert stamps[1].token == "2024-03-01T00:00:00.250Z"
+    assert stamps[1].seconds == 1709251200 && stamps[1].millis == 250 && stamps[1].show_ms
+    assert stamps[2].token == "1700000000" && stamps[2].seconds == 1700000000
+    assert stamps[3].token == "1700000000123" && stamps[3].seconds == 1700000000 && stamps[3].millis == 123
+    let utc = lens_time_format_offset(stamps[0], 0, false)
+    assert utc == "2024-02-29 21:30:15 UTC"
+    let plus2 = lens_time_format_offset(stamps[0], 7200, true)
+    assert plus2 == "2024-02-29T23:30:15+02:00"
+    let ms = lens_time_format_offset(stamps[1], 0, true)
+    assert ms == "2024-03-01T00:00:00.250Z"
+    let epoch_iso = lens_time_format_offset(stamps[2], -18000, false)
+    assert epoch_iso == "2023-11-14 17:13:20 UTC-05:00"
+    let (next, cursor) = lens_time_replace_text(src, stamps[0], "X")
+    assert next.starts_with("a X b")
+    assert cursor == 3
+}
+
+test "lens explicit commit records one undo and restores redo" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let s = Session { path: "pad", doc: Document { blocks: [Block { lang: "Text", text: "hello" }] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        assert lens_commit(mut d, mut s, "hello world", 11)
+        assert s.doc.blocks[0].text == "hello world" && s.history.undo.len() == 1 && s.dirty
+        assert !lens_commit(mut d, mut s, "hello world", 11)
+        assert s.history.undo.len() == 1
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].text == "hello"
+        undo(mut d, mut s, true)
+        assert s.doc.blocks[0].text == "hello world"
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "lens timezone offsets resolve named zones" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        // 2024-01-15 12:00:00 UTC: New York is UTC-5 (winter), Tokyo UTC+9.
+        let stamp = LensStamp {
+            start: 0, end: 20, token: "2024-01-15T12:00:00Z", seconds: 1705320000,
+            millis: 0, show_ms: false, naive: false, epoch: false
+        }
+        assert lens_time_raw_offset("UTC", stamp.seconds) == 0
+        assert lens_time_raw_offset("America/New_York", stamp.seconds) == -18000
+        assert lens_time_raw_offset("Asia/Tokyo", stamp.seconds) == 32400
+        assert lens_time_format_zone(stamp, "America/New_York", false) == "2024-01-15 07:00:00 UTC-05:00"
+        assert lens_time_format_zone(stamp, "Asia/Tokyo", true) == "2024-01-15T21:00:00+09:00"
+        assert lens_time_format_zone(stamp, "UTC", true) == "2024-01-15T12:00:00Z"
+    }
+}
+
+test "lens actions build and close native panels on a hidden desk without editing" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let src = "2024-01-15T12:00:00Z ERROR failed https://example.com/a?x=1&y=2 #ff00aa\n    at app.main (app.js:1)\n2023-11-14 22:13:20 INFO ok\n"
+        let s = Session { path: "pad", doc: Document { blocks: [Block { lang: "Text", text: src.clone() }] }, loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        for tag in [LENS_LOG_TAG, LENS_URL_TAG, LENS_COLOR_TAG, LENS_HEX_TAG, LENS_TIME_TAG] {
+            lens_action(mut d, mut s, tag)
+            assert Mac.assoc_get(d.window, Mac.sel(c"scratchLensRoot")) == 0
+            assert s.doc.blocks[0].text == src
+            assert s.history.undo.is_empty() && !s.dirty
+        }
+        lens_action(mut d, mut s, 9999)
+        assert s.doc.blocks[0].text == src
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "lens URL handles IPv6, fragments and added query items" {
+    let src = "prefix http://[::1]:8080/path#top suffix"
+    let url = lens_url_parse(src) ?? { assert false; return }
+    assert url.host == "[::1]" && url.port is .Some(8080) && url.path == "/path"
+    assert url.has_fragment && url.fragment == "top" && url.items.is_empty()
+    url.items.push(LensQueryItem { key: "q", value: "two words", has_equal: true })
+    let built = lens_url_build(url)
+    assert built == "http://[::1]:8080/path?q=two%20words#top"
+    let (next, cursor) = lens_url_replace(src, url)
+    assert next == "prefix $built suffix"
+    assert cursor == lens_utf16_at(next, 7 + built.len())
+    assert lens_url_find("no url here") is .None
+    assert lens_url_parse("plain text") is .None
+}
+
+test "lens log handles CRLF, blank lines and continuation folding" {
+    let src = "line one\r\n\r\nERROR bad\r\n\tat x (f:1)\r\ninfo ok"
+    let (entries, truncated) = lens_log_parse(src)
+    assert !truncated
+    assert entries.len() == 3
+    assert entries[0].level == LensLogLevel.Other && entries[0].line_no == 0
+    assert entries[1].level == LensLogLevel.Error && entries[1].line_no == 2 && entries[1].lines.len() == 2
+    assert entries[2].level == LensLogLevel.Info && entries[2].line_no == 4
+    let rows = lens_log_rows(entries, 63, "bad", Vec.filled(entries.len(), false))
+    assert rows.len() == 2 && rows[1].continuation
+}
+
+test "lens hex selected attributed row and empty block actions" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let attr = lens_hex_attributed("41 C3 A9 ", 1, 3, 2, false, Mac.number(ink(c"redColor"), Mac.sel(c"colorWithAlphaComponent:"), 0.3))
+        assert get(attr, c"length") == 9
+        let d = build_desk()
+        let s = Session { path: "pad", doc: blank(), loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        for tag in [LENS_LOG_TAG, LENS_URL_TAG, LENS_COLOR_TAG, LENS_HEX_TAG, LENS_TIME_TAG] {
+            lens_action(mut d, mut s, tag)
+            assert Mac.assoc_get(d.window, Mac.sel(c"scratchLensRoot")) == 0
+        }
+        assert s.doc.blocks[0].text == "" && s.history.undo.is_empty()
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

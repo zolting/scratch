@@ -1,0 +1,635 @@
+namespace scratch
+
+// The data panel: a CSV grid, a JSON tree and a SQL query pad over one block.
+// Parsing, filtering, sorting and queries come from the inspector and querypad
+// engines. This file holds the panel's state and everything that needs neither
+// a window nor the pasteboard. Only a cell edit ever changes the block.
+
+const BDATA_ROW: f32 = 30.0
+const BDATA_HEAD: f32 = 32.0
+const BDATA_TREE_ROW: f32 = 26.0
+const BDATA_PAD: f32 = 16.0
+const BDATA_COL_MIN: f32 = 72.0
+const BDATA_COL_MAX: f32 = 320.0
+/// A cell's text past this many bytes cannot fit in the widest column.
+const BDATA_CELL: u64 = 160
+/// Below this many cells a query runs as you type. Above it, on Return.
+const BDATA_LIVE: u64 = 20000
+
+/// The open cell. `old` is what it held when it opened, so a change made
+/// elsewhere is noticed. `coded` text writes line breaks as \n, because the
+/// field holds a single line.
+priv struct BDataEdit {
+    on: bool = false
+    row: u64 = 0
+    col: u64 = 0
+    text: str = ""
+    old: str = ""
+    coded: bool = false
+}
+
+/// A block offered in the source menu.
+priv struct BDataSource {
+    uid: str
+    at: u64
+    lang: str
+    title: str
+}
+
+priv struct BData {
+    /// "table", "tree" or "query". Empty without a source.
+    mode: str = ""
+    csv: bool = false
+    uid: str = ""
+    at: u64 = 0
+    /// The block's text that everything below was read from.
+    source: str = ""
+    lang: str = ""
+    seen: u64 = 0
+    gone: bool = false
+    /// Why the source cannot be shown, and a second line about it.
+    problem: str = ""
+    detail: str = ""
+
+    /// Table rows map to `view`, which holds model rows.
+    table: IcTable = IcTable {}
+    header: bool = false
+    view: Vec<u64> = []
+    find: str = ""
+    sort: u64 = std.u64.MAX
+    down: bool = false
+    edit: BDataEdit = BDataEdit {}
+    /// Edits made here that ⌘Z can still take back, valid while the note's
+    /// history is at `stamp`.
+    undo: u64 = 0
+    redo: u64 = 0
+    stamp: u64 = 0
+
+    tree: IjDoc = IjDoc {}
+    open: Vec<u8> = []
+    rows: IjVisible = IjVisible {}
+
+    sql: str = ""
+    /// The query `result` or `fault` belongs to.
+    ran: str = ""
+    names: Vec<str> = []
+    values: Map<str, str> = Map.new()
+    data: QTable = QTable {}
+    result: QTable = QTable {}
+    fault: str = ""
+    sums: str = ""
+
+    /// The grid on screen, and its selection as a place in the view.
+    widths: Vec<f32> = []
+    numeric: Vec<bool> = []
+    x: f32 = 0.0
+    y: f32 = 0.0
+    row: u64 = 0
+    col: u64 = 0
+    grab: f32 = 0.0
+
+    sources: Vec<BDataSource> = []
+    menu: bool = false
+    pick: u64 = 0
+    status: str = ""
+    bad: bool = false
+    /// A pasteboard other than the general one, for tests.
+    board: u64 = 0
+}
+
+// Sources
+
+priv fn bui_data_csv(block: Block) -> bool {
+    block.lang == "CSV" || (block.lang == "Text" && csv_detect(block.text))
+}
+
+priv fn bui_data_json(block: Block) -> bool {
+    if block.lang == "JSON" { return true }
+    if block.lang != "Text" { return false }
+    let at = querypad_next_byte(block.text, 0)
+    at < block.text.len() && (block.text.byte(at) == '{' || querypad_candidate(block))
+}
+
+/// Whether the source menu lists a block. It reads leading bytes only.
+priv fn bui_data_listed(block: Block) -> bool {
+    if block.images.is_some() { return false }
+    block.lang == "CSV" || bui_data_json(block)
+}
+
+/// The active block, or the nearest one that holds data. Above wins a tie.
+priv fn bui_data_near(doc: Document, index: u64) -> Option<u64> {
+    let n = doc.blocks.len()
+    if index >= n { return .None }
+    if doc.blocks[index].images.is_none() && bui_data_csv(doc.blocks[index]) { return .Some(index) }
+    for step in 0..std.num.max(index + 1, n - index) {
+        if step <= index && bui_data_listed(doc.blocks[index - step]) { return .Some(index - step) }
+        if index + step < n && bui_data_listed(doc.blocks[index + step]) { return .Some(index + step) }
+    }
+    .None
+}
+
+/// A block's own name, or what tells it apart: the columns of a table.
+/// It reads the first line only, so it is cheap enough to draw with.
+priv fn bui_data_title(block: Block) -> str {
+    if block.alias is .Some(name) && !name.is_empty() { return name.clone() }
+    if bui_data_json(block) {
+        let at = querypad_next_byte(block.text, 0)
+        return if at >= block.text.len() { "Empty JSON" } else if block.text.byte(at) == '[' { "JSON list" } else if block.text.byte(at) == '{' { "JSON object" } else { "JSON" }
+    }
+    let from = querypad_next_byte(block.text, 0)
+    let end = block.text.floor_char_boundary(std.num.min(from + 400, block.text.len()))
+    let head = block.text[from..end]
+    let cut = head.find("\n") ?? head.len()
+    let first = ic_parse(head[0..cut].trim())
+    if first.empty { return "Empty table" }
+    if !first.ok || first.table.rows.is_empty() { return "Table" }
+    let out = ""
+    for cell in first.table.rows[0] {
+        let name = cell.trim()
+        // A number here means the first line is a row, not a header.
+        if ic_parse_num(name).is_some() { return "Table" }
+        if name.is_empty() { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push(name)
+    }
+    if out.is_empty() { "Table" } else { out }
+}
+
+priv fn bui_data_sources(b: Bui) -> Vec<BDataSource> {
+    let out: Vec<BDataSource> = []
+    for i in 0..b.s.doc.blocks.len() {
+        let block: view Block = b.s.doc.blocks[i]
+        let uid = (block.uid ?? "").clone()
+        if uid.is_empty() || (uid != b.data.uid && !bui_data_listed(block)) { continue }
+        out.push(BDataSource { uid, at: i, lang: block.lang.clone(), title: bui_data_title(block) })
+    }
+    out
+}
+
+/// The panel's modes for the current source, in tab order.
+priv fn bui_data_modes(d: BData) -> [str; 2] { [if d.csv { "table" } else { "tree" }, "query"] }
+
+// Loading
+
+/// Point the panel at a block. The query text stays with its source.
+priv fn bui_data_bind(mut b: Bui, i: u64, mode: str) {
+    let block: view Block = b.s.doc.blocks[i]
+    let uid = (block.uid ?? "").clone()
+    let old = std.mem.replace(mut b.data, BData {})
+    let same = !uid.is_empty() && uid == old.uid
+    let csv = bui_data_csv(block)
+    b.data = BData {
+        csv, uid, at: i, source: block.text.clone(), lang: block.lang.clone(), seen: b.generation, board: old.board
+        sql: if same && !old.sql.is_empty() { old.sql.clone() } else { QUERYPAD_DEFAULT }
+        values: if same { old.values.clone() } else { Map.new() }
+        // A mode the source cannot show falls back to its own.
+        mode: if mode == "query" || (mode.is_empty() && same && old.mode == "query") { "query" } else if csv { "table" } else { "tree" }
+    }
+    bui_data_read(mut b.data)
+}
+
+/// Read the source for the current mode, keeping the filter, sort and place.
+priv fn bui_data_read(mut d: BData) {
+    d.problem = ""
+    d.detail = ""
+    match d.mode {
+        "table" => {
+            let p = ic_parse(d.source)
+            if p.empty { d.problem = "No rows yet"; d.detail = "Add comma, semicolon or tab separated rows to this block." }
+            else if !p.ok {
+                d.problem = "This CSV cannot be read"
+                d.detail = if p.error_line > 0 { "Line ${p.error_line}, column ${p.error_col}: ${p.error}" } else { p.error.clone() }
+            }
+            let first = d.view.is_empty() && d.widths.is_empty()
+            d.table = move p.table
+            if first { d.header = d.table.header }
+            if d.table.rows.len() < 2 { d.header = false }
+            bui_data_measure(mut d)
+            bui_data_filter(mut d)
+        }
+        "tree" => {
+            let kept: Set<str> = Set.new()
+            for i in 0..std.num.min(d.open.len(), d.tree.nodes.len()) { if d.open[i] == 1 { let _ = kept.insert(d.tree.nodes[i].path.clone()) } }
+            d.tree = ij_parse(d.source)
+            if d.tree.empty { d.problem = "No JSON yet"; d.detail = "Add an object or an array to this block." }
+            else if !d.tree.valid {
+                d.problem = "This JSON cannot be read"
+                d.detail = if d.tree.error_line > 0 { "Line ${d.tree.error_line}, column ${d.tree.error_col}: ${d.tree.error}" } else { d.tree.error.clone() }
+            }
+            d.open = ij_expanded_default(d.tree)
+            if !kept.is_empty() { for i in 0..d.open.len() { if kept.contains(d.tree.nodes[i].path) { d.open[i] = 1 } } }
+            bui_data_filter(mut d)
+        }
+        _ => {
+            d.data = QTable {}
+            d.result = QTable {}
+            try { d.data = if d.csv { querypad_csv_table(d.source)? } else { querypad_load_table(d.source)? } }
+            catch { QuerypadError { message } => { d.problem = "This block cannot be queried"; d.detail = bui_data_sentence(message) } }
+            bui_data_run(mut d)
+        }
+    }
+}
+
+/// Follow the block after a change made anywhere. Returns whether the text
+/// under the panel was replaced.
+priv fn bui_data_sync(mut b: Bui) -> bool {
+    if b.data.mode.is_empty() || b.data.seen == b.generation { return false }
+    b.data.seen = b.generation
+    let .Some(i) = ag_index(b.s.doc, b.data.uid) else { b.data.gone = true; return false }
+    b.data.gone = false
+    b.data.at = i
+    let block = b.s.doc.blocks[i]
+    if block.text == b.data.source && block.lang == b.data.lang { return false }
+    let csv = if block.lang == b.data.lang { b.data.csv } else { bui_data_csv(block) }
+    b.data.source = block.text.clone()
+    b.data.lang = block.lang.clone()
+    if csv != b.data.csv {
+        b.data.csv = csv
+        b.data.edit = BDataEdit {}
+        if b.data.mode != "query" { b.data.mode = if csv { "table" } else { "tree" } }
+    }
+    bui_data_read(mut b.data)
+    true
+}
+
+// Grid model
+
+priv fn bui_data_grid(d: BData) -> bool { d.mode == "table" || d.mode == "query" }
+
+priv fn bui_data_count(d: BData) -> u64 {
+    match d.mode {
+        "table" => d.view.len()
+        "tree" => d.rows.rows.len()
+        _ => d.result.rows.len()
+    }
+}
+
+priv fn bui_data_pitch(d: BData) -> f32 { if d.mode == "tree" { BDATA_TREE_ROW } else { BDATA_ROW } }
+
+priv fn bui_data_label(d: BData, c: u64) -> str {
+    if d.mode == "table" { return ic_header_label(d.table, d.header, c) }
+    if c < d.result.columns.len() { d.result.columns[c].clone() } else { "" }
+}
+
+/// A cell of the grid on screen, `r` counted in its view.
+priv fn bui_data_value(d: BData, r: u64, c: u64) -> str {
+    if d.mode == "table" { return if r < d.view.len() { ic_cell(d.table, d.view[r], c) } else { "" } }
+    if r >= d.result.rows.len() || c >= d.result.rows[r].len() { return "" }
+    querypad_cell_value_text(d.result.rows[r][c])
+}
+
+/// One line that fits a cell. The full text is only cloned when it is short.
+priv fn bui_data_short(d: BData, r: u64, c: u64) -> str {
+    if d.mode == "table" {
+        if r >= d.view.len() || c >= d.table.rows[d.view[r]].len() { return "" }
+        return ic_display_cell(ij_truncate(d.table.rows[d.view[r]][c], BDATA_CELL))
+    }
+    if r >= d.result.rows.len() || c >= d.result.rows[r].len() { return "" }
+    match d.result.rows[r][c] {
+        .Str { value } => ic_display_cell(ij_truncate(value, BDATA_CELL))
+        _ => querypad_cell_value_text(d.result.rows[r][c])
+    }
+}
+
+/// NULL is shown apart from an empty string.
+priv fn bui_data_null(d: BData, r: u64, c: u64) -> bool {
+    if d.mode == "table" || r >= d.result.rows.len() || c >= d.result.rows[r].len() { return false }
+    d.result.rows[r][c] is .Null
+}
+
+priv fn bui_data_width(chars: u64) -> f32 {
+    std.num.clamp<f32>(std.num.min(chars, 48).to_f32() * 7.3 + 26.0, BDATA_COL_MIN, BDATA_COL_MAX)
+}
+
+/// Column widths and alignment for the grid on screen.
+priv fn bui_data_measure(mut d: BData) {
+    let longest: Vec<u64> = []
+    let numeric: Vec<bool> = []
+    if d.mode == "table" {
+        if !d.problem.is_empty() { d.widths = []; d.numeric = []; return }
+        longest = Vec.filled(ic_col_count(d.table), 0u64)
+        for r in ic_data_start(d.table, d.header)..d.table.rows.len() {
+            for c in 0..d.table.rows[r].len() { longest[c] = std.num.max(longest[c], d.table.rows[r][c].len()) }
+        }
+        for c in 0..longest.len() { numeric.push(ic_number_column(d.table, d.header, c)) }
+    } else {
+        longest = Vec.filled(d.result.columns.len(), 0u64)
+        numeric = Vec.filled(d.result.columns.len(), false)
+        for row in d.result.rows {
+            for c in 0..std.num.min(row.len(), longest.len()) {
+                match row[c] {
+                    .Null => ()
+                    .Bool { .. } => { longest[c] = std.num.max(longest[c], 5) }
+                    .Num { text, .. } => { longest[c] = std.num.max(longest[c], text.len()); numeric[c] = true }
+                    .Str { value } => { longest[c] = std.num.max(longest[c], value.len()) }
+                }
+            }
+        }
+        for c in 0..numeric.len() {
+            if numeric[c] { for row in d.result.rows { if c < row.len() && row[c] is .Str { .. } { numeric[c] = false; break } } }
+        }
+    }
+    let widths: Vec<f32> = []
+    // A heading leaves room for its sort mark.
+    for c in 0..longest.len() { widths.push(std.num.max<f32>(bui_data_width(longest[c]), bui_data_width(bui_data_label(d, c).len() + 2))) }
+    d.widths = move widths
+    d.numeric = move numeric
+}
+
+/// Rebuild the rows on screen, following the selected row or value.
+priv fn bui_data_filter(mut d: BData) {
+    if d.mode == "tree" {
+        let held = if d.row < d.rows.rows.len() { d.rows.rows[d.row].node } else { std.u64.MAX }
+        d.rows = ij_visible(d.tree, d.open, d.find)
+        d.row = for i in 0..d.rows.rows.len() { if d.rows.rows[i].node == held { break i } } else { 0 }
+        return
+    }
+    if d.mode != "table" { return }
+    let held = if d.row < d.view.len() { d.view[d.row] } else { std.u64.MAX }
+    if !d.problem.is_empty() { d.view = []; d.row = 0; d.col = 0; return }
+    if d.sort >= d.widths.len() { d.sort = std.u64.MAX }
+    d.view = ic_view_rows(d.table, d.header, d.find, d.sort, !d.down)
+    d.row = for i in 0..d.view.len() { if d.view[i] == held { break i } } else { 0 }
+    d.col = std.num.min(d.col, if d.widths.is_empty() { 0 } else { d.widths.len() - 1 })
+}
+
+// Geometry
+
+/// Digits decide the room for row numbers.
+priv fn bui_data_gutter(d: BData) -> f32 {
+    let n = if d.mode == "table" { d.table.rows.len() } else { d.result.rows.len() }
+    let digits: u64 = 1
+    while n >= 10 { n /= 10; digits += 1 }
+    std.num.max<f32>(digits.to_f32() * 7.5 + 20.0, 40.0)
+}
+
+/// Room for columns, right of the row numbers and inside the border.
+priv fn bui_data_across(b: Bui) -> f32 { std.num.max<f32>(b.width - 2.0 * BDATA_PAD - 2.0 - bui_data_gutter(b.data), 40.0) }
+
+priv fn bui_data_param_rows(b: Bui) -> u64 {
+    if b.data.mode != "query" || b.data.names.is_empty() { return 0 }
+    (b.data.names.len() + bui_data_param_across(b) - 1) / bui_data_param_across(b)
+}
+priv fn bui_data_param_across(b: Bui) -> u64 { std.num.max(((b.width - 2.0 * BDATA_PAD + 8.0) / 228.0).to_u64(), 1) }
+
+/// Height of the rows, from the fixed parts around them.
+priv fn bui_data_down(b: Bui) -> f32 {
+    let around: f32 = 52.0 + 34.0 + 10.0 + 2.0 + 44.0
+    if bui_data_grid(b.data) { around += BDATA_HEAD } else { around += 8.0 }
+    if b.data.mode == "query" { around += 24.0 + bui_data_param_rows(b).to_f32() * 42.0 }
+    if !b.error.is_empty() || !b.notice.is_empty() { around += 42.0 }
+    std.num.max<f32>(b.height - around, bui_data_pitch(b.data))
+}
+
+priv fn bui_data_total(d: BData) -> f32 {
+    let w: f32 = 0.0
+    for x in d.widths { w += x }
+    w
+}
+
+priv fn bui_data_limit(at: f32, total: f32, view: f32) -> f32 {
+    let most = std.num.max<f32>(total - view, 0.0)
+    if !(at > 0.0) { 0.0 } else if at > most { most } else { at }
+}
+
+priv fn bui_data_top(b: Bui) -> f32 { bui_data_limit(b.data.y, bui_data_count(b.data).to_f32() * bui_data_pitch(b.data), bui_data_down(b)) }
+priv fn bui_data_left(b: Bui) -> f32 { bui_data_limit(b.data.x, bui_data_total(b.data), bui_data_across(b)) }
+
+/// Columns in view as (column, x from the row numbers, width). The first keeps
+/// its text at the edge as it scrolls away, and the last ends with the grid.
+priv fn bui_data_columns(b: Bui) -> Vec<(u64, f32, f32)> {
+    let out: Vec<(u64, f32, f32)> = []
+    let left = bui_data_left(b)
+    let room = bui_data_across(b)
+    let x: f32 = -left
+    for c in 0..b.data.widths.len() {
+        let end = x + b.data.widths[c]
+        if end > 0.0 {
+            let from = std.num.max<f32>(x, 0.0)
+            out.push((c, from, std.num.min<f32>(end, room) - from))
+        }
+        x = end
+        if x >= room { break }
+    }
+    out
+}
+
+/// Scroll just far enough to show the selection.
+priv fn bui_data_reveal(mut b: Bui) {
+    let pitch = bui_data_pitch(b.data)
+    b.data.y = bui_lib_reveal(bui_data_top(b), b.data.row, pitch, bui_data_down(b))
+    b.data.y = bui_data_top(b)
+    if !bui_data_grid(b.data) || b.data.col >= b.data.widths.len() { return }
+    let from: f32 = 0.0
+    for c in 0..b.data.col { from += b.data.widths[c] }
+    let room = bui_data_across(b)
+    let at = bui_data_left(b)
+    if from + b.data.widths[b.data.col] > at + room { at = from + b.data.widths[b.data.col] - room }
+    if from < at { at = from }
+    b.data.x = at
+    b.data.x = bui_data_left(b)
+}
+
+// Editing
+
+/// Whether a one-line field would change this text.
+priv fn bui_data_coded(text: str) -> bool { ui.field_single_line(text) != text }
+
+priv fn bui_data_encode(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 16)
+    for c in text.chars() {
+        if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 { out.push("\\u${bui_data_hex(c)}") }
+        else { out.push_char(c) }
+    }
+    out
+}
+
+priv fn bui_data_hex(c: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(4)
+    for k in 0..4 { out.push_byte(cv_hex_digit(((c >> (12 - 4 * k).to_u32()) & 15).to_u8())) }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// The reverse of `bui_data_encode`. An unknown escape is kept as typed.
+priv fn bui_data_decode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let next = if text.byte(i) == 92 && i + 1 < text.len() { text.byte(i + 1) } else { 0 }
+        let plain: u8 = match next { 92 => 92, 110 => 10, 114 => 13, 116 => 9, _ => 0 }
+        if plain != 0 { out.push_byte(plain); i += 2; continue }
+        if next == 117 && ij_parse_hex4(text, i + 2) is .Some(cp) && (cp < 0xD800 || cp > 0xDFFF) { ij_push_utf8(mut out, cp); i += 6; continue }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.bytes.Bytes.into_str(move out) ?? text.clone()
+}
+
+/// Where a field is in the source, read the way `ic_parse` reads it. `short` is
+/// how many separators the record lacks before this column.
+@derive(Copy)
+priv struct BDataSpan { start: u64, end: u64, short: u64, alone: bool }
+
+priv fn bui_data_span(src: str, delim: u8, row: u64, col: u64) -> Option<BDataSpan> {
+    let n = src.len()
+    let i: u64 = if n >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF { 3 } else { 0 }
+    let r: u64 = 0
+    while i < n {
+        // Blank lines are not records.
+        if src.byte(i) == 10 || src.byte(i) == 13 { i += 1; continue }
+        let c: u64 = 0
+        loop {
+            let start = i
+            if i < n && src.byte(i) == 34 {
+                i += 1
+                while i < n {
+                    if src.byte(i) != 34 { i += 1; continue }
+                    if i + 1 < n && src.byte(i + 1) == 34 { i += 2; continue }
+                    i += 1
+                    break
+                }
+            }
+            while i < n && src.byte(i) != delim && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            let more = i < n && src.byte(i) == delim
+            if r == row && c == col { return .Some(BDataSpan { start, end: i, short: 0, alone: c == 0 && !more }) }
+            if !more { break }
+            i += 1
+            c += 1
+        }
+        if r == row { return .Some(BDataSpan { start: i, end: i, short: col - c, alone: false }) }
+        r += 1
+    }
+    .None
+}
+
+priv struct BDataPatch {
+    text: str = ""
+    table: IcTable = IcTable {}
+    error: str = ""
+}
+
+/// Replace one cell in the source and leave every other byte alone. The result
+/// is read back, so an edit that would change another cell is refused.
+priv fn bui_data_patch(src: str, table: IcTable, row: u64, col: u64, value: str) -> BDataPatch {
+    let out = BDataPatch { error: "This cell could not be changed safely" }
+    if col >= IC_MAX_COLS { return out }
+    let .Some(at) = bui_data_span(src, table.delimiter, row, col) else { return out }
+    // A record of one empty field needs quotes, or it reads as a blank line.
+    let quoted = ic_needs_quote(value, table.delimiter) || (value.is_empty() && at.alone)
+    for _ in 0..2 {
+        let next = std.bytes.Bytes.with_capacity(src.len() + value.len() + 16)
+        next.push_str(src[0..at.start])
+        for _ in 0..at.short { next.push_byte(table.delimiter) }
+        if quoted { next.push_byte(34); next.push_str(value.replace("\"", "\"\"")); next.push_byte(34) } else { next.push_str(value) }
+        next.push_str(src[at.end..src.len()])
+        let text = std.bytes.Bytes.into_str(move next) ?? return out
+        let read = ic_parse(text)
+        if !read.ok { out.error = if read.error.is_empty() { out.error.clone() } else { read.error.clone() } }
+        else if read.table.rows.len() == table.rows.len() && read.table.delimiter == table.delimiter
+            && read.table.rows[row].len() == std.num.max(table.rows[row].len(), col + 1) && read.table.rows[row][col] == value {
+            return BDataPatch { text: move text, table: move read.table }
+        }
+        // A bare value can pass for the separator of a one-column table.
+        if quoted { break }
+        quoted = true
+    }
+    out
+}
+
+/// The note's number for a row: 1 is the first row under the headings.
+priv fn bui_data_number(d: BData, r: u64) -> u64 {
+    if d.mode == "table" && r < d.view.len() { d.view[r] + 1 - ic_data_start(d.table, d.header) } else { r + 1 }
+}
+
+// Queries
+
+/// One line of SQL from a block: no comments, and single spaces between words.
+priv fn bui_data_sql(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    let quote: u8 = 0
+    let gap = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if quote == 0 && c == 45 && i + 1 < text.len() && text.byte(i + 1) == 45 {
+            while i < text.len() && text.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if quote == 0 && (c == 32 || (c >= 9 && c <= 13)) { gap = true; i += 1; continue }
+        if gap && out.len() > 0 { out.push_byte(32) }
+        gap = false
+        if quote == 0 && (c == 39 || c == 34) { quote = c } else if c == quote { quote = 0 }
+        out.push_byte(c)
+        i += 1
+    }
+    std.bytes.Bytes.into_str(move out) ?? text.clone()
+}
+
+/// The :names a query uses outside its strings, in order.
+priv fn bui_data_names(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < sql.len() {
+        let c = sql.byte(i)
+        if quote != 0 { if c == quote { quote = 0 }; i += 1; continue }
+        if c == 39 || c == 34 { quote = c; i += 1; continue }
+        if c == ':' && i + 1 < sql.len() && querypad_is_ident_start(sql.byte(i + 1)) {
+            let end = i + 1
+            while end < sql.len() && querypad_is_ident_part(sql.byte(end)) { end += 1 }
+            let name = sql[i + 1..end].clone()
+            if out.len() < QUERYPAD_MAX_PARAMS && !out.contains(name) { out.push(move name) }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn bui_data_params(d: BData) -> str {
+    let lines: Vec<str> = []
+    for name in d.names {
+        let value = d.values.lookup(name) ?? ""
+        if !value.trim().is_empty() { lines.push("$name = ${value.trim()}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn bui_data_live(d: BData) -> bool { d.data.rows.len() * std.num.max(d.data.columns.len(), 1) <= BDATA_LIVE }
+
+/// Run the query. A half-typed one reports its fault over the last good rows.
+priv fn bui_data_run(mut d: BData) {
+    d.names = bui_data_names(d.sql)
+    d.ran = "${d.sql}\n${bui_data_params(d)}"
+    d.fault = ""
+    if !d.problem.is_empty() { return }
+    let out = querypad_query_table(d.data, d.sql, bui_data_params(d))
+    if !out.ok { d.fault = bui_data_sentence(query_problem(out.error)); return }
+    d.result = move out.table
+    d.sums = querypad_totals(d.result)
+    d.row = 0
+    d.col = 0
+    d.x = 0.0
+    d.y = 0.0
+    bui_data_measure(mut d)
+}
+
+priv fn bui_data_waiting(d: BData) -> bool { d.mode == "query" && d.problem.is_empty() && d.ran != "${d.sql}\n${bui_data_params(d)}" }
+
+/// Engine messages start in lower case, and give SQL positions in bytes.
+priv fn bui_data_sentence(text: str) -> str {
+    let out = text.clone()
+    let mark = "SQL error at byte "
+    let at = text.find(": ") ?? 0
+    if text.starts_with(mark) && at > mark.len() {
+        let place = std.num.parse_u64(text[mark.len()..at]) ?? 0
+        out = "${text[at + 2..text.len()]} · character ${place + 1}"
+    }
+    if out.is_empty() || out.byte(0) < 97 || out.byte(0) > 122 { return out }
+    "${std.text.upper(out[0..1])}${out[1..out.len()]}"
+}

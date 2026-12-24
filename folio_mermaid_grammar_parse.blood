@@ -1,0 +1,492 @@
+namespace scratch
+
+// Mermaid railroad reader. Four notations (constructors, EBNF, ABNF and PEG)
+// become one flat list of parts, drawn by folio_mermaid_grammar.blood.
+
+const FMG_MAX_SOURCE:u64 = 65536
+const FMG_MAX_WORDS:u64 = 8192
+const FMG_MAX_PARTS:u64 = 1024
+const FMG_MAX_RULES:u64 = 64
+const FMG_MAX_DEPTH:u64 = 24
+const FMG_MAX_TEXT:u64 = 400
+const FMG_ENDLESS:u64 = 0xFFFFFFFF
+
+@derive(Copy, Eq)
+priv enum FmgNotation { Calls, Ebnf, Abnf, Peg }
+@derive(Copy, Eq)
+priv enum FmgWord { Name, Text, Special, Value, Repeat, Sign, End }
+priv struct FmgToken { kind:FmgWord, text:str = "", at:u64 = 0, end:u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum FmgKind { Terminal, Reference, Special, Row, Choice, Skip, Loop }
+priv struct FmgPart {
+    kind:FmgKind
+    // A leaf's words, or how often a loop runs.
+    text:str = ""
+    kids:Vec<u64> = []
+    depth:u64 = 1
+    // Layout. The track enters and leaves on one line, `up` and `down` from the edges.
+    w:f64 = 0.0
+    up:f64 = 0.0
+    down:f64 = 0.0
+    // How far a bypass rises or a loop drops.
+    reach:f64 = 0.0
+    // Where each branch, or each folded row, sits below the line.
+    drops:Vec<f64> = []
+    // First kid of each folded row. Empty when a row fits.
+    rows:Vec<u64> = []
+}
+priv struct FmgRule { name:str, part:u64 }
+priv struct FmgModel {
+    notation:FmgNotation = .Calls
+    source:str = ""
+    words:Vec<FmgToken> = []
+    next:u64 = 0
+    parts:Vec<FmgPart> = []
+    rules:Vec<FmgRule> = []
+    title:str = ""
+    // accDescr, read aloud with the title.
+    about:str = ""
+    error:str = ""
+}
+
+priv fn fmg_line(s:str,at:u64)->u64 {
+    let n=1u64
+    for i in 0..std.num.min(at,s.len()) { if s.byte(i)==10 { n+=1 } }
+    n
+}
+priv fn fmg_error(mut m:FmgModel,at:u64,message:str) {
+    if m.error.is_empty() { m.error="Line ${fmg_line(m.source,at)}: $message" }
+}
+/// Every run of blanks becomes one space.
+priv fn fmg_squeeze(raw:str)->str {
+    let out:Vec<str>=[]
+    for word in raw.replace("\n"," ").replace("\t"," ").split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    std.text.join(out," ")
+}
+priv fn fmg_digit(c:u8)->bool { c>=48 && c<=57 }
+priv fn fmg_letter(c:u8)->bool { (c>=65 && c<=90) || (c>=97 && c<=122) }
+
+/// `#35;` and `#quot;` stand for characters, as everywhere in Mermaid.
+priv fn fmg_codes(raw:str)->str {
+    if !raw.contains("#") { return raw.clone() }
+    let out=""
+    let from=0u64
+    for i in 0..raw.len() {
+        if raw.byte(i)!=59 { continue }
+        let at=fms_code_start(raw,i)
+        if at==i || at<from || !raw[at..i].contains("#") { continue }
+        let code=fms_code(raw[at..i])
+        if code.is_empty() { continue }
+        out.push(raw[from..at])
+        out.push(code)
+        from=i+1
+    }
+    out.push(raw[from..raw.len()])
+    out
+}
+priv fn fmg_unquote(raw:str,escapes:bool)->str {
+    let inner=raw[1..raw.len()-1].clone()
+    if !escapes || !inner.contains("\\") { return inner }
+    let out=""
+    let i=0u64
+    let from=0u64
+    while i<inner.len() {
+        if inner.byte(i)!=92 || i+1>=inner.len() { i+=1; continue }
+        out.push(inner[from..i])
+        let c=inner.byte(i+1)
+        from=i+1
+        if c==110 { out.push("\n"); from=i+2 } else if c==114 { out.push("\r"); from=i+2 } else if c==116 { out.push("\t"); from=i+2 }
+        i+=2
+    }
+    out.push(inner[from..inner.len()])
+    out
+}
+/// Words that can be seen: codes resolved, escapes and outer blanks written out.
+priv fn fmg_shown(raw:str)->str {
+    let s=fmg_codes(raw).replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")
+    if s.is_empty() { return "ε" }
+    let a=0u64
+    while a<s.len() && s.byte(a)==32 { a+=1 }
+    let b=s.len()
+    while b>a && s.byte(b-1)==32 { b-=1 }
+    let out=""
+    for _ in 0..a { out.push("␣") }
+    out.push(s[a..b])
+    for _ in b..s.len() { out.push("␣") }
+    out
+}
+
+// ---- Words ----
+
+/// End of a quoted string, or 0 when it never closes.
+priv fn fmg_quote_end(s:str,at:u64,escapes:bool)->u64 {
+    let q=s.byte(at)
+    let i=at+1
+    while i<s.len() {
+        if escapes && s.byte(i)==92 { i+=2; continue }
+        if s.byte(i)==q { return i+1 }
+        i+=1
+    }
+    0
+}
+/// End of a comment that starts here, `at` when there is none, or 0 when it never closes.
+priv fn fmg_comment_end(s:str,at:u64,n:FmgNotation)->u64 {
+    if mer_at(s,at,"%%") || (n is .Peg && s.byte(at)==35) { return s.find_from("\n",at) ?? s.len() }
+    if (n is .Calls | .Ebnf) && mer_at(s,at,"/*") { return (s.find_from("*/",at+2) ?? return 0)+2 }
+    if n is .Ebnf && mer_at(s,at,"(*") { return (s.find_from("*)",at+2) ?? return 0)+2 }
+    if n is .Abnf && s.byte(at)==59 {
+        // Only a `;` that closes its line ends a rule.
+        let end=s.find_from("\n",at) ?? s.len()
+        let rest=s[at+1..end].trim()
+        if !rest.is_empty() && !rest.starts_with("%%") { return end }
+    }
+    at
+}
+/// End of `? words ?`, or `at` for a plain question mark.
+priv fn fmg_special_end(m:FmgModel,at:u64)->u64 {
+    // `a?` straight after an element is always the optional mark.
+    if !m.words.is_empty() {
+        let k=m.words.len()-1
+        if m.words[k].end==at && (!(m.words[k].kind is .Sign) || ")]}?*+".contains(m.words[k].text)) { return at }
+    }
+    let i=at+1
+    let some=false
+    while i<m.source.len() {
+        let c=m.source.byte(i)
+        if c==59 { return at }
+        if c==63 { return if some { i+1 } else { at } }
+        if c>32 { some=true }
+        i+=1
+    }
+    at
+}
+
+priv fn fmg_sign(s:str,at:u64,n:FmgNotation)->str {
+    let list=match n { .Calls => "= ; ( ) ,", .Ebnf => "::= = ; | , ( ) [ ] { } ? * + -", .Abnf => "= ; / ( ) [ ]", .Peg => "<- ; / & ! ? * + ( ) ." }
+    for sign in list.split(" ") { if mer_at(s,at,sign) { return sign.clone() } }
+    ""
+}
+priv fn fmg_hint(c:u8,n:FmgNotation)->str {
+    if n is .Peg && c==91 { return " Character classes such as [a-z] aren't supported. List the choices instead." }
+    if n is .Peg && c==61 { return " Write a PEG rule as Name <- definition ;" }
+    if n is .Abnf && c==39 { return " ABNF text goes in double quotes." }
+    if n is .Abnf && c==95 { return " ABNF names hold letters, digits and hyphens." }
+    if n is .Abnf && c==60 { return " Prose values in < > aren't supported." }
+    if n is .Abnf && c==124 { return " ABNF separates choices with /." }
+    ""
+}
+
+priv fn fmg_scan(mut m:FmgModel,from:u64) {
+    let s=m.source.clone()
+    let n=m.notation
+    let escapes=!(n is .Abnf)
+    let i=from
+    while i<s.len() {
+        let c=s.byte(i)
+        if c<=32 { i+=1; continue }
+        if mer_at(s,i,"%%{") { fmg_error(mut m,i,"Mermaid theme settings aren't supported. Diagrams use the page's colors."); return }
+        let past=fmg_comment_end(s,i,n)
+        if past==0 { fmg_error(mut m,i,"This comment never closes."); return }
+        if past>i { i=past; continue }
+        if m.words.len()>=FMG_MAX_WORDS { fmg_error(mut m,i,"Grammar too long. Split it into smaller diagrams."); return }
+        let end=i
+        let kind:FmgWord=.Sign
+        if c==34 || (c==39 && escapes) {
+            end=fmg_quote_end(s,i,escapes)
+            if end==0 { fmg_error(mut m,i,"This quoted text never closes."); return }
+            let text=fmg_unquote(s[i..end],escapes)
+            if text.len()>FMG_MAX_TEXT { fmg_error(mut m,i,"This text is too long. Keep it under $FMG_MAX_TEXT characters."); return }
+            m.words.push(FmgToken { kind:.Text,text:text,at:i,end:end })
+            i=end
+            continue
+        }
+        if fmg_letter(c) || (c==95 && escapes) {
+            kind=.Name
+            while end<s.len() && (fmg_letter(s.byte(end)) || fmg_digit(s.byte(end)) || s.byte(end)==45 || (s.byte(end)==95 && escapes)) { end+=1 }
+        } else if n is .Abnf && (fmg_digit(c) || c==42) {
+            kind=.Repeat
+            while end<s.len() && fmg_digit(s.byte(end)) { end+=1 }
+            if end<s.len() && s.byte(end)==42 { end+=1; while end<s.len() && fmg_digit(s.byte(end)) { end+=1 } }
+        } else if n is .Abnf && c==37 {
+            kind=.Value
+            end=fmg_value_end(s,i)
+            if end==i { fmg_error(mut m,i,"Write a character value as %x41, %d65, %b1000001 or a range such as %x30-39."); return }
+        } else if n is .Ebnf && c==63 { end=fmg_special_end(m,i); if end>i { kind=.Special } }
+        if end==i { end=i+fmg_sign(s,i,n).len() }
+        if end==i {
+            let stop=i+1
+            while !s.is_char_boundary(stop) { stop+=1 }
+            fmg_error(mut m,i,"\"${s[i..stop]}\" doesn't belong here.${fmg_hint(c,n)}")
+            return
+        }
+        if end-i>FMG_MAX_TEXT { fmg_error(mut m,i,"This text is too long. Keep it under $FMG_MAX_TEXT characters."); return }
+        let text=if kind is .Special { s[i+1..end-1].trim() } else { s[i..end].clone() }
+        m.words.push(FmgToken { kind:kind,text:text,at:i,end:end })
+        i=end
+    }
+    m.words.push(FmgToken { kind:.End,at:s.len(),end:s.len() })
+}
+priv fn fmg_hex(c:u8)->bool { fmg_digit(c) || (c>=65 && c<=70) || (c>=97 && c<=102) }
+priv fn fmg_value_end(s:str,at:u64)->u64 {
+    if at+2>=s.len() || !"xXdDbB".contains(s[at+1..std.num.min(at+2,s.floor_char_boundary(at+2))]) || !fmg_hex(s.byte(at+2)) { return at }
+    let i=at+2
+    while i<s.len() && (fmg_hex(s.byte(i)) || ((s.byte(i)==45 || s.byte(i)==46) && i+1<s.len() && fmg_hex(s.byte(i+1)))) { i+=1 }
+    i
+}
+
+// ---- Parts ----
+
+priv fn fmg_is(m:FmgModel,sign:str)->bool { m.words[m.next].kind is .Sign && m.words[m.next].text==sign }
+priv fn fmg_take(mut m:FmgModel,sign:str)->bool {
+    if !fmg_is(m,sign) { return false }
+    m.next+=1
+    true
+}
+priv fn fmg_found(m:FmgModel)->str {
+    let t=m.words[m.next].clone()
+    if t.kind is .End { "the end of the diagram" } else { let words=m.source[t.at..t.end].clone(); "\"${fms_clip(words)}\"" }
+}
+priv fn fmg_here(mut m:FmgModel,message:str) { let at=m.words[m.next].at; fmg_error(mut m,at,message) }
+
+priv fn fmg_part(mut m:FmgModel,kind:FmgKind,text:str,kids:Vec<u64>)->u64 {
+    let depth=1u64
+    for k in kids { depth=std.num.max(depth,m.parts[k].depth+1) }
+    if depth>FMG_MAX_DEPTH*2 { fmg_here(mut m,"This rule nests too deeply. Move part of it into its own rule.") }
+    if m.parts.len()>=FMG_MAX_PARTS { fmg_here(mut m,"Grammar too large. Split it into smaller diagrams."); return 0 }
+    m.parts.push(FmgPart { kind:kind,text:text.clone(),kids:kids.clone(),depth:depth })
+    m.parts.len()-1
+}
+/// A row or choice of several parts. One part is itself, and like joins like.
+priv fn fmg_many(mut m:FmgModel,kind:FmgKind,list:Vec<u64>)->u64 {
+    if list.len()==1 { return list[0] }
+    let kids:Vec<u64>=[]
+    for k in list {
+        if m.parts[k].kind==kind { for inner in m.parts[k].kids { kids.push(inner) } } else { kids.push(k) }
+    }
+    fmg_part(mut m,kind,"",kids)
+}
+/// `most` is FMG_ENDLESS for no upper bound.
+priv fn fmg_repeat(mut m:FmgModel,inner:u64,least:u64,most:u64)->u64 {
+    if least==1 && most==1 { return inner }
+    if least==0 && most==1 { return fmg_part(mut m,.Skip,"",[inner]) }
+    let text=if least==most { "$least×" } else if most==FMG_ENDLESS { if least<=1 { "" } else { "≥$least×" } } else if least==0 { "≤$most×" } else { "$least–$most×" }
+    let loops=fmg_part(mut m,.Loop,text,[inner])
+    if least==0 { fmg_part(mut m,.Skip,"",[loops]) } else { loops }
+}
+
+priv fn fmg_assign(n:FmgNotation,t:FmgToken)->bool {
+    t.kind is .Sign && (if n is .Peg { t.text=="<-" } else { t.text=="=" || t.text=="::=" })
+}
+/// Whether an element starts here, rather than the next rule or a closer.
+priv fn fmg_starts(m:FmgModel)->bool {
+    let t=m.words[m.next].clone()
+    match t.kind {
+        .End => false,
+        .Name => !fmg_assign(m.notation,m.words[m.next+1]),
+        .Sign => t.text=="(" || t.text=="[" || t.text=="{" || t.text=="." || t.text=="&" || t.text=="!",
+        .Text | .Special | .Value | .Repeat => true,
+    }
+}
+
+priv fn fmg_choice(mut m:FmgModel,depth:u64)->u64 {
+    if depth>FMG_MAX_DEPTH { fmg_here(mut m,"This rule nests too deeply. Move part of it into its own rule."); return 0 }
+    let bar=if m.notation is .Ebnf { "|" } else { "/" }
+    let list:Vec<u64>=[]
+    while m.error.is_empty() {
+        let row:Vec<u64>=[]
+        while m.error.is_empty() {
+            if !fmg_starts(m) { fmg_here(mut m,"Expected something to match, but found ${fmg_found(m)}."); return 0 }
+            fmg_item(mut m,depth,mut row)
+            if m.notation is .Ebnf && fmg_take(mut m,",") { continue }
+            if !fmg_starts(m) { break }
+        }
+        if !m.error.is_empty() { return 0 }
+        list.push(fmg_many(mut m,.Row,row))
+        if !fmg_take(mut m,bar) { break }
+    }
+    if m.error.is_empty() { fmg_many(mut m,.Choice,list) } else { 0 }
+}
+
+priv fn fmg_suffix(mut m:FmgModel,inner:u64)->Option<u64> {
+    if fmg_take(mut m,"?") { return .Some(fmg_repeat(mut m,inner,0,1)) }
+    if fmg_take(mut m,"*") { return .Some(fmg_repeat(mut m,inner,0,FMG_ENDLESS)) }
+    if fmg_take(mut m,"+") { return .Some(fmg_repeat(mut m,inner,1,FMG_ENDLESS)) }
+    .None
+}
+
+priv fn fmg_item(mut m:FmgModel,depth:u64,mut row:Vec<u64>) {
+    let t=m.words[m.next].clone()
+    match m.notation {
+        .Ebnf => {
+            let part=fmg_primary(mut m,depth)
+            while m.error.is_empty() {
+                if fmg_suffix(mut m,part) is .Some(next) { part=next; continue }
+                if !fmg_take(mut m,"-") { break }
+                let but=fmg_part(mut m,.Special,"except",[])
+                let other=fmg_primary(mut m,depth)
+                if !m.error.is_empty() { return }
+                part=fmg_many(mut m,.Row,[part,but,other])
+            }
+            row.push(part)
+        }
+        .Abnf => {
+            if !(t.kind is .Repeat) { row.push(fmg_primary(mut m,depth)); return }
+            m.next+=1
+            let star=t.text.find("*") ?? t.text.len()
+            let bad="Repeat counts go up to 999999."
+            let least=if star==0 { 0u64 } else { std.num.parse_u64(t.text[0..star]) ?? FMG_ENDLESS }
+            let most=if star==t.text.len() { least } else if star+1==t.text.len() { FMG_ENDLESS } else { std.num.parse_u64(t.text[star+1..t.text.len()]) ?? 1000000 }
+            if least>999999 || (most>999999 && most!=FMG_ENDLESS) { fmg_error(mut m,t.at,bad); return }
+            if least>most { fmg_error(mut m,t.at,"\"${t.text}\" asks for at least $least and at most $most."); return }
+            let inner=fmg_primary(mut m,depth)
+            if m.error.is_empty() { row.push(fmg_repeat(mut m,inner,least,most)) }
+        }
+        .Peg => {
+            let look=fmg_take(mut m,"&") || fmg_take(mut m,"!")
+            let part=fmg_primary(mut m,depth)
+            if m.error.is_empty() { if fmg_suffix(mut m,part) is .Some(next) { part=next } }
+            if !m.error.is_empty() { return }
+            if look {
+                // A predicate reads nothing, so it shows as written.
+                let raw=m.source[t.at..m.words[m.next-1].end].clone()
+                let text=fmg_squeeze(raw)
+                if text.len()>FMG_MAX_TEXT { fmg_error(mut m,t.at,"This predicate is too long. Move it into its own rule."); return }
+                part=fmg_part(mut m,.Special,text,[])
+            }
+            row.push(part)
+        }
+        .Calls => { row.push(fmg_call(mut m,depth)) }
+    }
+}
+
+priv fn fmg_primary(mut m:FmgModel,depth:u64)->u64 {
+    let t=m.words[m.next].clone()
+    if t.kind is .Text | .Value { m.next+=1; return fmg_part(mut m,.Terminal,fmg_shown(t.text),[]) }
+    if t.kind is .Special { m.next+=1; return fmg_part(mut m,.Special,fmg_squeeze(fmg_codes(t.text)),[]) }
+    if t.kind is .Name && fmg_starts(m) { m.next+=1; return fmg_part(mut m,.Reference,t.text,[]) }
+    if fmg_take(mut m,".") { return fmg_part(mut m,.Special,"any character",[]) }
+    let close=if fmg_is(m,"(") { ")" } else if fmg_is(m,"[") { "]" } else if fmg_is(m,"{") { "}" } else { "" }
+    if close.is_empty() { fmg_here(mut m,"Expected something to match, but found ${fmg_found(m)}."); return 0 }
+    m.next+=1
+    let inner=fmg_choice(mut m,depth+1)
+    if !m.error.is_empty() { return 0 }
+    if !fmg_take(mut m,close) { fmg_here(mut m,"Expected $close to close the ${t.text} on line ${fmg_line(m.source,t.at)}, but found ${fmg_found(m)}."); return 0 }
+    if close=="]" { fmg_repeat(mut m,inner,0,1) } else if close=="}" { fmg_repeat(mut m,inner,0,FMG_ENDLESS) } else { inner }
+}
+
+/// `sequence(…)`, `choice(…)`, `terminal("…")` and the other constructors.
+priv fn fmg_call(mut m:FmgModel,depth:u64)->u64 {
+    if depth>FMG_MAX_DEPTH { fmg_here(mut m,"This rule nests too deeply. Move part of it into its own rule."); return 0 }
+    let t=m.words[m.next].clone()
+    let leaf=t.text=="terminal" || t.text=="nonterminal" || t.text=="special"
+    let list=t.text=="sequence" || t.text=="choice"
+    if !(t.kind is .Name) || !(leaf || list || t.text=="optional" || t.text=="zeroOrMore" || t.text=="oneOrMore") {
+        fmg_here(mut m,"Expected sequence, choice, optional, zeroOrMore, oneOrMore, terminal, nonterminal or special, but found ${fmg_found(m)}.")
+        return 0
+    }
+    m.next+=1
+    if !fmg_take(mut m,"(") { fmg_here(mut m,"${t.text} needs its contents in parentheses."); return 0 }
+    let kids:Vec<u64>=[]
+    let text=""
+    if leaf {
+        if !(m.words[m.next].kind is .Text) { fmg_here(mut m,"${t.text} takes one quoted text."); return 0 }
+        text=m.words[m.next].text.clone()
+        m.next+=1
+    } else {
+        while m.error.is_empty() {
+            kids.push(fmg_call(mut m,depth+1))
+            if !list || !fmg_take(mut m,",") { break }
+        }
+    }
+    if !m.error.is_empty() { return 0 }
+    if !fmg_take(mut m,")") { fmg_here(mut m,"Expected ) to close ${t.text}, but found ${fmg_found(m)}."); return 0 }
+    match t.text {
+        "terminal" => fmg_part(mut m,.Terminal,fmg_shown(text),[]),
+        "nonterminal" => fmg_part(mut m,.Reference,fmg_shown(text),[]),
+        "special" => fmg_part(mut m,.Special,fmg_shown(text),[]),
+        "sequence" => fmg_many(mut m,.Row,kids),
+        "choice" => fmg_many(mut m,.Choice,kids),
+        "optional" => fmg_repeat(mut m,kids[0],0,1),
+        "zeroOrMore" => fmg_repeat(mut m,kids[0],0,FMG_ENDLESS),
+        _ => fmg_repeat(mut m,kids[0],1,FMG_ENDLESS),
+    }
+}
+
+// ---- Diagram ----
+
+/// Title and accessibility lines come before the first rule. Returns where the rules start.
+priv fn fmg_opening(mut m:FmgModel,from:u64)->u64 {
+    let s=m.source.clone()
+    let i=from
+    let named=""
+    while i<s.len() {
+        if s.byte(i)<=32 { i+=1; continue }
+        if mer_at(s,i,"%%{") { return i }
+        let past=fmg_comment_end(s,i,m.notation)
+        if past>i { i=past; continue }
+        let end=s.find_from("\n",i) ?? s.len()
+        let line=s[i..end].clone()
+        if line.starts_with("accDescr") && line[8..line.len()].trim().starts_with("{") {
+            let close=s.find_from("}",i) ?? s.len()
+            if close==s.len() { fmg_error(mut m,i,"accDescr needs a closing }."); return s.len() }
+            m.about=fmg_squeeze(fmg_codes(s[(s.find_from("{",i) ?? i)+1..close].clone()))
+            i=close+1
+            continue
+        }
+        let stop=line.find("%%") ?? line.len()
+        if line.starts_with("accDescr") && line[8..line.len()].trim().starts_with(":") { m.about=fmg_codes(line[(line.find(":") ?? 0)+1..stop].trim()); i+=stop; continue }
+        if line.starts_with("accTitle") && line[8..line.len()].trim().starts_with(":") {
+            named=line[(line.find(":") ?? 0)+1..stop].trim()
+            i+=stop
+            continue
+        }
+        if !line.starts_with("title") || (line.len()>5 && line.byte(5)>32) { break }
+        let text=line[5..stop].trim()
+        // A rule may be called title too.
+        if text.starts_with("=") || text.starts_with("::=") || text.starts_with("<-") { break }
+        if text.len()>1 && (text.starts_with("\"") || text.starts_with("'")) && text.byte(0)==text.byte(text.len()-1) { text=fmg_unquote(text,!(m.notation is .Abnf)) }
+        m.title=fmg_codes(text)
+        i+=stop
+    }
+    if m.title.is_empty() { m.title=fmg_codes(named) }
+    i
+}
+
+priv fn fmg_parse(source:str)->FmgModel {
+    let m=FmgModel { source:source.replace("\r\n","\n").replace("\r","\n") }
+    if source.len()>FMG_MAX_SOURCE { m.error="Grammar too long. Split it into smaller diagrams."; return m }
+    let at=0u64
+    while at<m.source.len() && m.source.byte(at)>32 && !mer_at(m.source,at,"%%") { at+=1 }
+    let head=m.source[0..at].clone()
+    m.notation=match head {
+        "railroad" | "railroad-beta" => .Calls, "railroad-ebnf" | "railroad-ebnf-beta" => .Ebnf,
+        "railroad-abnf" | "railroad-abnf-beta" => .Abnf, "railroad-peg" | "railroad-peg-beta" => .Peg,
+        _ => { m.error="Line 1: Start with railroad, railroad-ebnf, railroad-abnf or railroad-peg on its own line."; return m }
+    }
+    let from=fmg_opening(mut m,at)
+    if m.error.is_empty() { fmg_scan(mut m,from) }
+    let sign=if m.notation is .Peg { "<-" } else { "=" }
+    while m.error.is_empty() && !(m.words[m.next].kind is .End) {
+        let t=m.words[m.next].clone()
+        if !(t.kind is .Name) { fmg_here(mut m,"Expected a rule such as name $sign definition ; but found ${fmg_found(m)}."); break }
+        m.next+=1
+        if !fmg_assign(m.notation,m.words[m.next]) {
+            fmg_here(mut m,if t.text=="title" { "Put the title before the first rule." } else { "Expected $sign after \"${fms_clip(t.text)}\", but found ${fmg_found(m)}." })
+            break
+        }
+        m.next+=1
+        if m.rules.len()>=FMG_MAX_RULES { fmg_here(mut m,"Too many rules. A diagram holds up to $FMG_MAX_RULES."); break }
+        let part=if m.notation is .Calls { fmg_call(mut m,1) } else { fmg_choice(mut m,1) }
+        if !m.error.is_empty() { break }
+        if !fmg_take(mut m,";") {
+            let tail=if m.notation is .Abnf { " at the end of its line. Text after ; is a comment." } else { "." }
+            let why=if m.words[m.next].kind is .Name | .End { "The rule \"${fms_clip(t.text)}\" needs a closing ;$tail" } else { "\"${fms_clip(t.text)}\" can't continue with ${fmg_found(m)}." }
+            fmg_here(mut m,why)
+            break
+        }
+        m.rules.push(FmgRule { name:t.text,part:part })
+    }
+    if m.error.is_empty() && m.rules.is_empty() { m.error="Empty grammar. Add a rule such as digit $sign ${if m.notation is .Calls { "terminal(\"0\")" } else { "\"0\"" }} ;" }
+    m
+}

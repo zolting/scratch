@@ -1,0 +1,574 @@
+namespace scratch
+
+// Outlines for Folio drawings. Pure geometry: every curve is flattened to
+// points on the page, so transforms, trimming, arrows and `along` all share one
+// representation. Page points run right and down.
+
+const FG_MAX_SHAPE:u64 = 16384
+/// Page points one interface may use in all its shapes.
+const FG_MAX_INK:u64 = 120000
+const FG_FAR:f64 = 100000.0
+
+/// X = a·x + c·y + e, Y = b·x + d·y + f
+@derive(Copy)
+priv struct FgMat { a:f64 = 1.0, b:f64 = 0.0, c:f64 = 0.0, d:f64 = 1.0, e:f64 = 0.0, f:f64 = 0.0 }
+
+priv fn fg_map(m:FgMat,x:f64,y:f64)->(f64,f64) { (m.a*x+m.c*y+m.e,m.b*x+m.d*y+m.f) }
+/// `n` first, then `m`.
+priv fn fg_mul(m:FgMat,n:FgMat)->FgMat {
+    let (e,f)=fg_map(m,n.e,n.f)
+    FgMat { a:m.a*n.a+m.c*n.b,b:m.b*n.a+m.d*n.b,c:m.a*n.c+m.c*n.d,d:m.b*n.c+m.d*n.d,e:e,f:f }
+}
+priv fn fg_rad(deg:f64)->f64 { std.f64.rem_euclid(deg,360.0)*std.f64.PI/180.0 }
+/// Move, then turn, then scale. Positive degrees are clockwise on the page.
+priv fn fg_group(m:FgMat,x:f64,y:f64,deg:f64,sx:f64,sy:f64)->FgMat {
+    let turn=fg_rad(if fg_flips(m) { -deg } else { deg })
+    let s=std.f64.sin(turn)
+    let c=std.f64.cos(turn)
+    fg_mul(m,FgMat { a:c*sx,b:s*sx,c: -s*sy,d:c*sy,e:x,f:y })
+}
+/// True when local y points up, as in a plot.
+priv fn fg_flips(m:FgMat)->bool { m.a*m.d-m.b*m.c<0.0 }
+
+/// Coordinates, x and y in turn.
+priv struct FgRun { pts:Vec<f64> = [], closed:bool = false }
+priv struct FgPen {
+    m:FgMat
+    runs:Vec<FgRun> = []
+    // Current point and start of the run, local.
+    x:f64 = 0.0
+    y:f64 = 0.0
+    sx:f64 = 0.0
+    sy:f64 = 0.0
+    open:bool = false
+    count:u64 = 0
+}
+
+priv fn fg_push(mut p:FgPen,x:f64,y:f64) {
+    if p.count>=FG_MAX_SHAPE || p.runs.is_empty() { return }
+    // Far-off points only need to be off the page.
+    let px=std.num.clamp(if std.f64.is_nan(x) { 0.0 } else { x },-FG_FAR,FG_FAR)
+    let py=std.num.clamp(if std.f64.is_nan(y) { 0.0 } else { y },-FG_FAR,FG_FAR)
+    let at=p.runs.len()-1
+    let n=p.runs[at].pts.len()
+    if n>=2 && std.f64.abs(p.runs[at].pts[n-2]-px)<0.0001 && std.f64.abs(p.runs[at].pts[n-1]-py)<0.0001 { return }
+    p.runs[at].pts.push(px)
+    p.runs[at].pts.push(py)
+    p.count+=1
+}
+priv fn fg_move(mut p:FgPen,x:f64,y:f64) { p.x=x; p.y=y; p.sx=x; p.sy=y; p.open=false }
+priv fn fg_begin(mut p:FgPen) {
+    if p.open { return }
+    p.open=true
+    p.sx=p.x
+    p.sy=p.y
+    p.runs.push(FgRun {})
+    let (x,y)=fg_map(p.m,p.x,p.y)
+    fg_push(mut p,x,y)
+}
+priv fn fg_to(mut p:FgPen,x:f64,y:f64) {
+    fg_begin(mut p)
+    let (px,py)=fg_map(p.m,x,y)
+    fg_push(mut p,px,py)
+    p.x=x
+    p.y=y
+}
+priv fn fg_cubic(mut p:FgPen,x1:f64,y1:f64,x2:f64,y2:f64,x:f64,y:f64) {
+    fg_begin(mut p)
+    let (ax,ay)=fg_map(p.m,p.x,p.y)
+    let (bx,by)=fg_map(p.m,x1,y1)
+    let (cx,cy)=fg_map(p.m,x2,y2)
+    let (dx,dy)=fg_map(p.m,x,y)
+    let hull=std.f64.hypot(bx-ax,by-ay)+std.f64.hypot(cx-bx,cy-by)+std.f64.hypot(dx-cx,dy-cy)
+    let n=if std.f64.is_finite(hull) { std.num.clamp(std.f64.sqrt(hull*2.5).ceil(),3.0,96.0).to_u64() } else { 3 }
+    for i in 1..n+1 {
+        let t=i.to_f64()/n.to_f64()
+        let u=1.0-t
+        let k0=u*u*u
+        let k1=3.0*u*u*t
+        let k2=3.0*u*t*t
+        let k3=t*t*t
+        fg_push(mut p,k0*ax+k1*bx+k2*cx+k3*dx,k0*ay+k1*by+k2*cy+k3*dy)
+    }
+    p.x=x
+    p.y=y
+}
+priv fn fg_close(mut p:FgPen) {
+    if !p.runs.is_empty() && p.open { let n=p.runs.len()-1; p.runs[n].closed=true }
+    p.x=p.sx
+    p.y=p.sy
+    p.open=false
+}
+/// Part of an ellipse: angles in radians, x = cx+rx·cos, y = cy+ry·sin, turned by `tilt`.
+priv fn fg_sweep(mut p:FgPen,cx:f64,cy:f64,rx:f64,ry:f64,tilt:f64,from:f64,sweep:f64) {
+    let size=std.num.max(std.f64.hypot(p.m.a,p.m.b),std.f64.hypot(p.m.c,p.m.d))*std.num.max(std.f64.abs(rx),std.f64.abs(ry))
+    let steps=std.f64.abs(sweep)*std.f64.sqrt(std.num.max(1.0,size)/0.32)
+    let n=if std.f64.is_finite(steps) { std.num.clamp((steps*0.25).ceil()*4.0,4.0,720.0).to_u64() } else { 4 }
+    // Multiples of four land exactly on the extremes of a full turn.
+    let ct=std.f64.cos(tilt)
+    let st=std.f64.sin(tilt)
+    for i in 0..n+1 {
+        let a=from+sweep*i.to_f64()/n.to_f64()
+        let u=rx*std.f64.cos(a)
+        let v=ry*std.f64.sin(a)
+        let x=cx+u*ct-v*st
+        let y=cy+u*st+v*ct
+        if i==0 && !p.open { fg_move(mut p,x,y); fg_begin(mut p) } else { fg_to(mut p,x,y) }
+    }
+}
+
+// ---- SVG path data ----
+
+@derive(Copy)
+priv struct FgScan { at:u64 = 0, bad:bool = false }
+
+priv fn fg_gap(d:str,mut s:FgScan) {
+    while s.at<d.len() && (d.byte(s.at)==' ' || d.byte(s.at)==',' || d.byte(s.at)=='\t' || d.byte(s.at)=='\n') { s.at+=1 }
+}
+priv fn fg_more(d:str,mut s:FgScan)->bool {
+    fg_gap(d,mut s)
+    if s.bad || s.at>=d.len() { return false }
+    let b=d.byte(s.at)
+    fp_digit(b) || b=='-' || b=='+' || b=='.'
+}
+/// The next number. Signs and second decimal points start a new one.
+priv fn fg_next(d:str,mut s:FgScan)->f64 {
+    fg_gap(d,mut s)
+    let from=s.at
+    let i=from
+    if i<d.len() && (d.byte(i)=='-' || d.byte(i)=='+') { i+=1 }
+    let start=i
+    let dot=false
+    while i<d.len() && (fp_digit(d.byte(i)) || d.byte(i)=='.' && !dot) { if d.byte(i)=='.' { dot=true }; i+=1 }
+    if i>start && i<d.len() && (d.byte(i)=='e' || d.byte(i)=='E') {
+        let j=i+1
+        if j<d.len() && (d.byte(j)=='-' || d.byte(j)=='+') { j+=1 }
+        if j<d.len() && fp_digit(d.byte(j)) { while j<d.len() && fp_digit(d.byte(j)) { j+=1 }; i=j }
+    }
+    let skip=if from<i && d.byte(from)=='+' { from+1 } else { from }
+    let text=d[skip..i].clone()
+    // ".5" and "5." are fine in SVG but not everywhere.
+    if text.starts_with(".") { text="0$text" } else if text.starts_with("-.") { text="-0${text[1..text.len()]}" }
+    if text.ends_with(".") { text.push("0") }
+    if i==start { s.bad=true; return 0.0 }
+    s.at=i
+    if fg_float(text) is .Some(n) { return n }
+    s.bad=true
+    0.0
+}
+priv fn fg_flag(d:str,mut s:FgScan)->bool {
+    fg_gap(d,mut s)
+    if s.at>=d.len() || d.byte(s.at)!='0' && d.byte(s.at)!='1' { s.bad=true; return false }
+    s.at+=1
+    d.byte(s.at-1)=='1'
+}
+
+/// Draw path data. False when it can't be read; what came before stays drawn.
+priv fn fg_path(d:str,mut p:FgPen)->bool {
+    let s=FgScan {}
+    let last:u8=0
+    let hx=0.0
+    let hy=0.0
+    let steps=0u64
+    fg_gap(d,mut s)
+    if s.at>=d.len() || d.byte(s.at)!='M' && d.byte(s.at)!='m' { return false }
+    while true {
+        fg_gap(d,mut s)
+        if s.bad { return false }
+        if s.at>=d.len() { return true }
+        let c=d.byte(s.at)
+        s.at+=1
+        let rel=c>='a' && c<='z'
+        let k=if rel { c-32 } else { c }
+        if k=='Z' { fg_close(mut p); last=k; continue }
+        let first=true
+        while first || fg_more(d,mut s) {
+            steps+=1
+            if steps>FG_MAX_LIST { return false }
+            let ox=if rel { p.x } else { 0.0 }
+            let oy=if rel { p.y } else { 0.0 }
+            if k=='M' || k=='L' || k=='T' {
+                let x=ox+fg_next(d,mut s)
+                let y=oy+fg_next(d,mut s)
+                if s.bad { return false }
+                if k=='M' && first { fg_move(mut p,x,y) }
+                else if k=='T' {
+                    let qx=if last=='Q' || last=='T' { 2.0*p.x-hx } else { p.x }
+                    let qy=if last=='Q' || last=='T' { 2.0*p.y-hy } else { p.y }
+                    fg_quad(mut p,qx,qy,x,y)
+                    hx=qx
+                    hy=qy
+                } else { fg_to(mut p,x,y) }
+            } else if k=='H' {
+                let x=ox+fg_next(d,mut s)
+                let y=p.y
+                if s.bad { return false }
+                fg_to(mut p,x,y)
+            } else if k=='V' {
+                let x=p.x
+                let y=oy+fg_next(d,mut s)
+                if s.bad { return false }
+                fg_to(mut p,x,y)
+            } else if k=='C' || k=='S' {
+                let x1=if last=='C' || last=='S' { 2.0*p.x-hx } else { p.x }
+                let y1=if last=='C' || last=='S' { 2.0*p.y-hy } else { p.y }
+                if k=='C' { x1=ox+fg_next(d,mut s); y1=oy+fg_next(d,mut s) }
+                let x2=ox+fg_next(d,mut s)
+                let y2=oy+fg_next(d,mut s)
+                let x=ox+fg_next(d,mut s)
+                let y=oy+fg_next(d,mut s)
+                if s.bad { return false }
+                fg_cubic(mut p,x1,y1,x2,y2,x,y)
+                hx=x2
+                hy=y2
+            } else if k=='Q' {
+                hx=ox+fg_next(d,mut s)
+                hy=oy+fg_next(d,mut s)
+                let x=ox+fg_next(d,mut s)
+                let y=oy+fg_next(d,mut s)
+                if s.bad { return false }
+                fg_quad(mut p,hx,hy,x,y)
+            } else if k=='A' {
+                let rx=std.f64.abs(fg_next(d,mut s))
+                let ry=std.f64.abs(fg_next(d,mut s))
+                let tilt=fg_rad(fg_next(d,mut s))
+                let big=fg_flag(d,mut s)
+                let clockwise=fg_flag(d,mut s)
+                let x=ox+fg_next(d,mut s)
+                let y=oy+fg_next(d,mut s)
+                if s.bad { return false }
+                fg_elbow(mut p,rx,ry,tilt,big,clockwise,x,y)
+            } else { return false }
+            first=false
+            last=k
+        }
+        if s.bad { return false }
+    }
+    true
+}
+priv fn fg_quad(mut p:FgPen,qx:f64,qy:f64,x:f64,y:f64) {
+    let ax=p.x
+    let ay=p.y
+    fg_cubic(mut p,ax+(qx-ax)*2.0/3.0,ay+(qy-ay)*2.0/3.0,x+(qx-x)*2.0/3.0,y+(qy-y)*2.0/3.0,x,y)
+}
+/// SVG elliptical arc, from its end points to its centre.
+priv fn fg_elbow(mut p:FgPen,rx0:f64,ry0:f64,tilt:f64,big:bool,clockwise:bool,x:f64,y:f64) {
+    let ax=p.x
+    let ay=p.y
+    if ax==x && ay==y { return }
+    if rx0==0.0 || ry0==0.0 { fg_to(mut p,x,y); return }
+    let c=std.f64.cos(tilt)
+    let s=std.f64.sin(tilt)
+    let mx=(ax-x)*0.5
+    let my=(ay-y)*0.5
+    let u=c*mx+s*my
+    let v=c*my-s*mx
+    let rx=rx0
+    let ry=ry0
+    let over=u*u/(rx*rx)+v*v/(ry*ry)
+    if over>1.0 { rx*=std.f64.sqrt(over); ry*=std.f64.sqrt(over) }
+    let den=rx*rx*v*v+ry*ry*u*u
+    let k=if den>0.0 { std.f64.sqrt(std.num.max(0.0,(rx*rx*ry*ry-den)/den)) } else { 0.0 }
+    if big==clockwise { k= -k }
+    let cu=k*rx*v/ry
+    let cv= -k*ry*u/rx
+    let from=std.f64.atan2((v-cv)/ry,(u-cu)/rx)
+    let sweep=std.f64.atan2((-v-cv)/ry,(-u-cu)/rx)-from
+    if clockwise && sweep<0.0 { sweep+=std.f64.TAU }
+    if !clockwise && sweep>0.0 { sweep-=std.f64.TAU }
+    fg_sweep(mut p,c*cu-s*cv+(ax+x)*0.5,s*cu+c*cv+(ay+y)*0.5,rx,ry,tilt,from,sweep)
+    fg_to(mut p,x,y)
+}
+priv fn fg_path_text(raw:str)->str {
+    if raw.len()>65536 { return "" }
+    let p=FgPen { m:FgMat {} }
+    if !fg_path(raw,mut p) || p.runs.is_empty() { return "" }
+    raw.replace(" ",",").replace("\t",",").replace("\n",",")
+}
+
+// ---- Points ----
+
+/// Draw a list of points. A NaN starts a new piece.
+priv fn fg_trace(mut p:FgPen,pts:Vec<f64>,smooth:bool,closed:bool) {
+    let piece:Vec<f64>=[]
+    let n=pts.len()/2
+    for i in 0..n+1 {
+        if i<n && std.f64.is_finite(pts[i*2]) && std.f64.is_finite(pts[i*2+1]) { piece.push(pts[i*2]); piece.push(pts[i*2+1]); continue }
+        if piece.len()>=4 { fg_piece(mut p,piece,smooth,closed) }
+        piece.clear()
+    }
+}
+priv fn fg_piece(mut p:FgPen,q:Vec<f64>,smooth:bool,closed:bool) {
+    let n=q.len()/2
+    fg_move(mut p,q[0],q[1])
+    if !smooth || n<3 {
+        for i in 1..n { fg_to(mut p,q[i*2],q[i*2+1]) }
+        if closed { fg_close(mut p) }
+        return
+    }
+    let rising=true
+    for i in 1..n { if q[i*2]<=q[i*2-2] { rising=false } }
+    if rising && !closed {
+        // Data against x: never overshoots its own points.
+        let slope:Vec<f64>=[]
+        for i in 1..n { slope.push((q[i*2+1]-q[i*2-1])/(q[i*2]-q[i*2-2])) }
+        let lean:Vec<f64>=[]
+        for i in 0..n {
+            if i==0 { lean.push(slope[0]); continue }
+            if i==n-1 { lean.push(slope[n-2]); continue }
+            let a=slope[i-1]
+            let b=slope[i]
+            lean.push(if a*b<=0.0 { 0.0 } else { 2.0*a*b/(a+b) })
+        }
+        for i in 1..n {
+            let step=(q[i*2]-q[i*2-2])/3.0
+            fg_cubic(mut p,q[i*2-2]+step,q[i*2-1]+lean[i-1]*step,q[i*2]-step,q[i*2+1]-lean[i]*step,q[i*2],q[i*2+1])
+        }
+        return
+    }
+    let last=if closed { n } else { n-1 }
+    for i in 0..last {
+        let a=if i>0 { i-1 } else if closed { n-1 } else { 0 }
+        let b=(i+1)%n
+        let c=if i+2<n { i+2 } else if closed { (i+2)%n } else { n-1 }
+        fg_cubic(mut p,q[i*2]+(q[b*2]-q[a*2])/6.0,q[i*2+1]+(q[b*2+1]-q[a*2+1])/6.0,
+            q[b*2]-(q[c*2]-q[i*2])/6.0,q[b*2+1]-(q[c*2+1]-q[i*2+1])/6.0,q[b*2],q[b*2+1])
+    }
+    if closed { fg_close(mut p) }
+}
+
+/// The points of a path given as `points`, or `xs` and `ys`.
+priv fn fg_points(s:FgSpec)->Vec<f64> {
+    let out:Vec<f64>=[]
+    if s.ys.is_empty() && s.xs.is_empty() { return s.points.clone() }
+    let n=if s.xs.is_empty() { s.ys.len() } else if s.ys.is_empty() { s.xs.len() } else { std.num.min(s.xs.len(),s.ys.len()) }
+    for i in 0..n {
+        out.push(if s.xs.is_empty() { i.to_f64() } else { s.xs[i] })
+        out.push(if s.ys.is_empty() { i.to_f64() } else { s.ys[i] })
+    }
+    out
+}
+
+// ---- Shapes ----
+
+priv struct FgShape {
+    // What a stroke follows, and what a fill covers when it differs.
+    line:Vec<FgRun> = []
+    area:Vec<FgRun> = []
+    closed:bool = false
+    count:u64 = 0
+}
+
+/// Outline of a shape on the page. `pie` closes a filled arc through its centre.
+priv fn fg_shape(s:FgSpec,m:FgMat,pie:bool)->FgShape {
+    let p=FgPen { m:m }
+    let up=if fg_flips(m) { -1.0 } else { 1.0 }
+    let q=std.f64.HALF_PI
+    let shape=FgShape {}
+    match s.kind {
+        .Line => { fg_move(mut p,s.x+s.x1,s.y+s.y1); fg_to(mut p,s.x+s.x2,s.y+s.y2) }
+        .Circle => {
+            let r=if s.r>=0.0 { s.r } else { std.num.max(s.rx,s.ry) }
+            let rx=if s.rx>=0.0 { s.rx } else { r }
+            let ry=if s.ry>=0.0 { s.ry } else { r }
+            if rx>0.0 && ry>0.0 { fg_sweep(mut p,s.x,s.y,rx,ry*up,0.0,-q,std.f64.TAU); fg_close(mut p) }
+        }
+        .Arc => {
+            let r=std.num.max(0.0,s.r)
+            let sweep=std.num.clamp(s.to-s.from,-360.0,360.0)
+            let a=fg_rad(s.from)-q
+            let turn=sweep*std.f64.PI/180.0
+            let inner=std.num.min(s.inner,r)
+            let whole=std.f64.abs(sweep)>=359.999
+            if r>0.0 && sweep!=0.0 {
+                fg_sweep(mut p,s.x,s.y,r,r*up,0.0,a,turn)
+                if whole { fg_close(mut p) }
+                if inner>0.0 {
+                    if whole { fg_move(mut p,s.x+inner*std.f64.cos(a),s.y+inner*up*std.f64.sin(a)) }
+                    fg_sweep(mut p,s.x,s.y,inner,inner*up,0.0,a+turn,-turn)
+                    fg_close(mut p)
+                } else if pie && !whole { fg_to(mut p,s.x,s.y); fg_close(mut p) }
+            }
+        }
+        .Rect => {
+            let x=if s.w<0.0 { s.x+s.w } else { s.x }
+            let y=if s.h<0.0 { s.y+s.h } else { s.y }
+            let w=std.f64.abs(s.w)
+            let h=std.f64.abs(s.h)
+            let kx=std.f64.hypot(m.a,m.b)
+            let ky=std.f64.hypot(m.c,m.d)
+            let most=std.num.min(w*kx,h*ky)*0.5
+            let r=std.num.min(s.radius,most)
+            if w>0.0 && h>0.0 {
+                if r>0.0 && kx>0.0 && ky>0.0 {
+                    let rx=r/kx
+                    let ry=r/ky
+                    fg_move(mut p,x+rx,y)
+                    fg_sweep(mut p,x+w-rx,y+ry,rx,ry,0.0,-q,q)
+                    fg_sweep(mut p,x+w-rx,y+h-ry,rx,ry,0.0,0.0,q)
+                    fg_sweep(mut p,x+rx,y+h-ry,rx,ry,0.0,q,q)
+                    fg_sweep(mut p,x+rx,y+ry,rx,ry,0.0,2.0*q,q)
+                } else { fg_move(mut p,x,y); fg_to(mut p,x+w,y); fg_to(mut p,x+w,y+h); fg_to(mut p,x,y+h) }
+                fg_close(mut p)
+            }
+        }
+        .Dot => {
+            let (x,y)=fg_map(m,s.x,s.y)
+            p.m=FgMat {}
+            let r=if s.r>=0.0 { std.num.min(s.r,400.0) } else { 4.0 }
+            if r>0.0 { fg_sweep(mut p,x,y,r,r,0.0,-q,std.f64.TAU); fg_close(mut p) }
+        }
+        .Path => {
+            let shift=fg_mul(m,FgMat { e:s.x,f:s.y })
+            p.m=shift
+            if !s.d.is_empty() { let _=fg_path(s.d,mut p) }
+            else {
+                let pts=fg_points(s)
+                fg_trace(mut p,pts,s.smooth,s.closed)
+                if s.base is .Some(base) {
+                    // Drop each piece to the base line.
+                    for run in p.runs {
+                        let n=run.pts.len()
+                        if n<4 { continue }
+                        let (x0,y0)=fg_drop(shift,run.pts[0],run.pts[1],base)
+                        let (x1,y1)=fg_drop(shift,run.pts[n-2],run.pts[n-1],base)
+                        let a=run.pts.clone()
+                        a.push(x1); a.push(y1); a.push(x0); a.push(y0)
+                        shape.area.push(FgRun { pts:a,closed:true })
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    shape.closed=!p.runs.is_empty()
+    for run in p.runs { if !run.closed { shape.closed=false } }
+    shape.count=p.count
+    shape.line=move p.runs
+    if s.rotate!=0.0 && !(s.kind is .Dot) {
+        let (x,y)=if s.kind is .Circle | .Arc { fg_map(m,s.x,s.y) } else {
+            let b=fg_bounds(shape.line)
+            (b.x+b.w*0.5,b.y+b.h*0.5)
+        }
+        fg_spin(mut shape.line,x,y,s.rotate)
+        fg_spin(mut shape.area,x,y,s.rotate)
+    }
+    shape
+}
+/// The page point under (x, y) whose local height is `base`.
+priv fn fg_drop(m:FgMat,x:f64,y:f64,base:f64)->(f64,f64) {
+    let det=m.a*m.d-m.b*m.c
+    if det==0.0 { return (x,y) }
+    let local=((x-m.e)*m.d-(y-m.f)*m.c)/det
+    fg_map(m,local,base)
+}
+priv fn fg_spin(mut runs:Vec<FgRun>,cx:f64,cy:f64,deg:f64) {
+    let c=std.f64.cos(fg_rad(deg))
+    let s=std.f64.sin(fg_rad(deg))
+    for run in mut runs {
+        let i=0u64
+        while i+1<run.pts.len() {
+            let x=run.pts[i]-cx
+            let y=run.pts[i+1]-cy
+            run.pts[i]=cx+x*c-y*s
+            run.pts[i+1]=cy+x*s+y*c
+            i+=2
+        }
+    }
+}
+priv fn fg_bounds(runs:Vec<FgRun>)->Rect {
+    let x0=0.0
+    let y0=0.0
+    let x1=0.0
+    let y1=0.0
+    let any=false
+    for run in runs {
+        let i=0u64
+        while i+1<run.pts.len() {
+            let x=run.pts[i]
+            let y=run.pts[i+1]
+            if !any { x0=x; x1=x; y0=y; y1=y; any=true }
+            x0=std.num.min(x0,x)
+            x1=std.num.max(x1,x)
+            y0=std.num.min(y0,y)
+            y1=std.num.max(y1,y)
+            i+=2
+        }
+    }
+    Rect { x:x0,y:y0,w:x1-x0,h:y1-y0 }
+}
+
+// ---- Length ----
+
+priv fn fg_length(runs:Vec<FgRun>)->f64 {
+    let sum=0.0
+    for run in runs { sum+=fg_run_length(run) }
+    sum
+}
+priv fn fg_run_length(run:FgRun)->f64 {
+    let sum=0.0
+    let n=run.pts.len()/2
+    for i in 1..n { sum+=std.f64.hypot(run.pts[i*2]-run.pts[i*2-2],run.pts[i*2+1]-run.pts[i*2-1]) }
+    if run.closed && n>1 { sum+=std.f64.hypot(run.pts[0]-run.pts[n*2-2],run.pts[1]-run.pts[n*2-1]) }
+    sum
+}
+/// Page point and heading, in degrees clockwise from rightward, at part `t`.
+priv fn fg_along(runs:Vec<FgRun>,t:f64)->Option<(f64,f64,f64)> {
+    let left=fg_length(runs)*std.num.clamp(t,0.0,1.0)
+    let found=Option<(f64,f64,f64)>.None
+    for run in runs {
+        let n=run.pts.len()/2
+        let ends=if run.closed { n } else { n-std.num.min(n,1u64) }
+        if n==1 && found.is_none() { found=.Some((run.pts[0],run.pts[1],0.0)) }
+        for i in 0..ends {
+            let j=(i+1)%n
+            let dx=run.pts[j*2]-run.pts[i*2]
+            let dy=run.pts[j*2+1]-run.pts[i*2+1]
+            let size=std.f64.hypot(dx,dy)
+            if size<=0.0 { continue }
+            let part=std.num.min(1.0,left/size)
+            found=.Some((run.pts[i*2]+dx*part,run.pts[i*2+1]+dy*part,std.f64.atan2(dy,dx)*180.0/std.f64.PI))
+            if left<=size { return found }
+            left-=size
+        }
+    }
+    found
+}
+/// The part of an outline between two lengths, open.
+priv fn fg_cut(runs:Vec<FgRun>,from:f64,to:f64)->Vec<FgRun> {
+    let out:Vec<FgRun>=[]
+    let done=0.0
+    for run in runs {
+        let n=run.pts.len()/2
+        let ends=if run.closed { n } else { n-std.num.min(n,1u64) }
+        let piece:Vec<f64>=[]
+        for i in 0..ends {
+            let j=(i+1)%n
+            let dx=run.pts[j*2]-run.pts[i*2]
+            let dy=run.pts[j*2+1]-run.pts[i*2+1]
+            let size=std.f64.hypot(dx,dy)
+            let a=std.num.max(0.0,from-done)
+            let b=std.num.min(size,to-done)
+            done+=size
+            if size<=0.0 || a>=b { continue }
+            if piece.is_empty() { piece.push(run.pts[i*2]+dx*a/size); piece.push(run.pts[i*2+1]+dy*a/size) }
+            piece.push(run.pts[i*2]+dx*b/size)
+            piece.push(run.pts[i*2+1]+dy*b/size)
+        }
+        if piece.len()>=4 { out.push(FgRun { pts:move piece }) }
+    }
+    out
+}
+/// `trim`. When it ends before it starts it runs over the start point.
+priv fn fg_trim(runs:Vec<FgRun>,a:f64,b:f64)->Vec<FgRun> {
+    let whole=fg_length(runs)
+    if a<=b { return fg_cut(runs,a*whole,b*whole) }
+    let out=fg_cut(runs,a*whole,whole)
+    let rest=fg_cut(runs,0.0,b*whole)
+    if runs.len()==1 && runs[0].closed && out.len()==1 && rest.len()==1 {
+        for i in 2..rest[0].pts.len() { out[0].pts.push(rest[0].pts[i]) }
+        return out
+    }
+    for r in move rest { out.push(move r) }
+    out
+}

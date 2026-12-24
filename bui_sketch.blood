@@ -1,0 +1,222 @@
+namespace scratch
+
+// Drawing on a new sheet or on a copy of an image. Strokes stay vectors until
+// they are saved, so the note and the original file never change while drawing.
+
+const BUI_SKETCH_W:u64 = 1000
+const BUI_SKETCH_H:u64 = 700
+const BUI_SKETCH_POINTS:u64 = 32768
+const BUI_SKETCH_STROKES:u64 = 512
+/// Pointer positions travel as whole numbers inside a message.
+const BUI_SKETCH_UNIT:f64 = 10000000.0
+
+priv struct BSketch {
+    open:bool = false
+    // A blank sheet has no source block or file.
+    fresh:bool = false
+    note:str = ""
+    doc:str = ""
+    block:str = ""
+    leaf:str = ""
+    w:f64 = 1.0
+    h:f64 = 1.0
+    color:u64 = 0
+    brush:u64 = 1
+    // Points are 0..1 across the image with y up, as the PNG backend draws them.
+    strokes:Vec<PictureStroke> = []
+    redo:Vec<PictureStroke> = []
+    points:Vec<f64> = []
+    width:f64 = 1.0
+    drawing:bool = false
+    total:u64 = 0
+    /// Changes whenever finished strokes do, so an unchanged drawing is not rebuilt.
+    rev:u64 = 0
+    asking:bool = false
+    issue:str = ""
+    // The preview texture, and the file it was made from.
+    image:ui.ImageId = ui.ImageId.none()
+    shown:str = ""
+}
+
+priv fn bui_sketch_unsaved(s:BSketch)->bool { s.open && (s.drawing || !s.strokes.is_empty()) }
+
+/// Ask before losing strokes. True means the caller must not leave the panel.
+priv fn bui_sketch_hold(mut b:Bui)->bool {
+    if !bui_sketch_unsaved(b.sketch) { return false }
+    bui_sketch_lift(mut b.sketch)
+    b.sketch.asking=true
+    true
+}
+
+/// Forget the drawing. The pen and the texture handle outlive it: the handle
+/// is released by the next sync, which has the window.
+priv fn bui_sketch_reset(mut s:BSketch) {
+    s=BSketch {color:s.color,brush:s.brush,rev:s.rev+1,image:s.image,shown:s.shown.clone()}
+}
+
+/// The "sketch" panel: draw on the selected image, or on a new sheet.
+priv fn bui_sketch_begin(mut b:Bui) needs {Mac,std.sys.Fs} {
+    let i=b.active
+    let image=i<b.s.doc.blocks.len() && b.s.doc.blocks[i].lang=="Image"
+    bui_sketch_open(mut b,if image {i} else {std.u64.MAX})
+}
+
+/// Open block `i`, or a blank sheet for u64 MAX.
+priv fn bui_sketch_open(mut b:Bui,i:u64) needs {Mac,std.sys.Fs} {
+    if bui_sketch_hold(mut b) { b.panel="sketch"; return }
+    bui_sketch_reset(mut b.sketch)
+    b.panel="sketch"
+    b.query=""
+    b.selected=0
+    b.focus=ui.Id.none()
+    let w=BUI_SKETCH_W
+    let h=BUI_SKETCH_H
+    if i!=std.u64.MAX {
+        if i>=b.s.doc.blocks.len() || b.s.doc.blocks[i].lang!="Image" {
+            b.panel=""
+            b.error="Select an image to draw on"
+            return
+        }
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let rep=bui_sketch_source(b.base,b.s.doc.blocks[i].text)
+        if rep==0 { b.panel=""; b.error="This image could not be opened for drawing"; return }
+        w=get(rep,c"pixelsWide")
+        h=get(rep,c"pixelsHigh")
+        b.sketch.leaf=b.s.doc.blocks[i].text.clone()
+        b.sketch.block=b.s.doc.blocks[i].uid.clone() ?? ""
+    } else { b.sketch.fresh=true }
+    b.sketch.note=b.name.clone()
+    b.sketch.doc=b.s.doc.uid.clone() ?? ""
+    b.sketch.w=w.to_f64()
+    b.sketch.h=h.to_f64()
+    b.sketch.open=true
+}
+
+/// Where the saved copy goes. Blocks can move or change under an open drawing,
+/// so find the source again instead of trusting the index it had.
+priv fn bui_sketch_target(b:Bui)->Option<u64> {
+    let s=b.sketch
+    let doc=b.s.doc.uid.clone() ?? ""
+    if s.doc!=doc || (doc.is_empty() && s.note!=b.name) { return .None }
+    if s.fresh { return .Some(std.u64.MAX) }
+    for i in 0..b.s.doc.blocks.len() {
+        let block=b.s.doc.blocks[i]
+        if block.lang=="Image" && block.text==s.leaf && (s.block.is_empty() || (block.uid ?? "")==s.block) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bui_sketch_down(mut s:BSketch,x:f64,y:f64,across:f64) {
+    bui_sketch_lift(mut s)
+    s.asking=false
+    if s.total>=BUI_SKETCH_POINTS || s.strokes.len()>=BUI_SKETCH_STROKES {
+        s.issue="Drawing limit reached. Save or undo first."
+        return
+    }
+    s.issue=""
+    s.drawing=true
+    // Brushes keep their size on screen, whatever the image's resolution.
+    s.width=std.num.max(1.0,picture_brush_points(s.brush)*s.w/std.num.max(1.0,across))
+    s.points=[x,y]
+}
+
+priv fn bui_sketch_move(mut s:BSketch,x:f64,y:f64) {
+    let n=s.points.len()
+    if !s.drawing || n<2 || n>=8192 || s.total+n/2>=BUI_SKETCH_POINTS { return }
+    let dx=x-s.points[n-2]
+    let dy=y-s.points[n-1]
+    if dx*dx+dy*dy<0.000002 { return }
+    s.points.push(x)
+    s.points.push(y)
+}
+
+priv fn bui_sketch_lift(mut s:BSketch) {
+    if !s.drawing { return }
+    s.drawing=false
+    let points=std.mem.take(mut s.points)
+    if points.len()<2 { return }
+    s.total+=points.len()/2
+    s.strokes.push(PictureStroke {color:picture_color_at(s.color),width:s.width,points:move points})
+    s.redo.clear()
+    s.rev+=1
+}
+
+priv fn bui_sketch_step(mut s:BSketch,redo:bool) {
+    if s.drawing { return }
+    s.issue=""
+    s.asking=false
+    if redo {
+        let item=s.redo.pop() catch { std.NotFound { .. } => return }
+        s.total+=item.points.len()/2
+        s.strokes.push(move item)
+    } else {
+        let item=s.strokes.pop() catch { std.NotFound { .. } => return }
+        s.total-=item.points.len()/2
+        s.redo.push(move item)
+    }
+    s.rev+=1
+}
+
+priv fn bui_sketch_save(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if !b.sketch.open { return }
+    bui_sketch_lift(mut b.sketch)
+    b.sketch.asking=false
+    if b.sketch.strokes.is_empty() {
+        let fresh=b.sketch.fresh
+        bui_sketch_close(mut b)
+        b.notice=if fresh {"Nothing was drawn"} else {"Image unchanged"}
+        return
+    }
+    let .Some(i)=bui_sketch_target(b) else {
+        b.sketch.issue=if b.sketch.fresh {"Open “${b.sketch.note}” to save this drawing."} else {"The source image changed. Your drawing is still open."}
+        return
+    }
+    let leaf=bui_sketch_write(b)
+    if leaf.is_empty() { b.sketch.issue="The drawing could not be saved. It is still open."; return }
+    b.sketch.issue=""
+    b.pending.push(BMsg {op:"sketch-result",i,text:leaf.clone()})
+    // The strokes are kept until the note really holds the new image.
+    b.pending.push(BMsg {op:"sketch-done",text:move leaf})
+}
+
+priv fn bui_sketch_done(mut b:Bui,leaf:str) needs {std.sys.Fs} {
+    let kept=false
+    for block in b.s.doc.blocks { if block.lang=="Image" && block.text==leaf { kept=true } }
+    if kept { bui_sketch_close(mut b); return }
+    let path=attachment_path(b.base,leaf)
+    if !path.is_empty() { let _=attach_remove(path) }
+    b.sketch.issue="The drawing could not be added to the note. It is still open."
+}
+
+priv fn bui_sketch_close(mut b:Bui) {
+    bui_sketch_reset(mut b.sketch)
+    if b.panel=="sketch" { b.pending.push(BMsg {op:"panel"}) }
+}
+
+/// sketch-new and sketch-edit (i) open the panel. The rest come from it.
+priv fn bui_sketch_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs} {
+    match m.op {
+        "sketch-new" => { bui_sketch_open(mut b,std.u64.MAX); return }
+        "sketch-edit" => { bui_sketch_open(mut b,m.i); return }
+        "sketch-done" => { bui_sketch_done(mut b,m.text); return }
+        _ => ()
+    }
+    if !b.sketch.open { return }
+    let x=std.num.clamp(m.i.to_f64()/BUI_SKETCH_UNIT,0.0,1.0)
+    let y=1.0-std.num.clamp(m.j.to_f64()/BUI_SKETCH_UNIT,0.0,1.0)
+    match m.op {
+        "sketch-down" => bui_sketch_down(mut b.sketch,x,y,(std.num.parse_u64(m.value) ?? 1).to_f64())
+        "sketch-move" => bui_sketch_move(mut b.sketch,x,y)
+        "sketch-up" => bui_sketch_lift(mut b.sketch)
+        "sketch-color" => if m.i<PICTURE_COLORS { b.sketch.color=m.i }
+        "sketch-brush" => if m.i<PICTURE_BRUSHES { b.sketch.brush=m.i }
+        "sketch-undo" => bui_sketch_step(mut b.sketch,false)
+        "sketch-redo" => bui_sketch_step(mut b.sketch,true)
+        "sketch-save" => bui_sketch_save(mut b)
+        "sketch-cancel" => if !bui_sketch_hold(mut b) { bui_sketch_close(mut b) }
+        "sketch-keep" => b.sketch.asking=false
+        "sketch-discard" => bui_sketch_close(mut b)
+        _ => ()
+    }
+}

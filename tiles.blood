@@ -1,0 +1,257 @@
+namespace scratch
+
+const TILE_MAX:u64 = 32
+priv struct Tiling {
+    zoom:TileZoom = TileZoom {}
+    tokens:Vec<str> = []
+    indices:Vec<u64> = []
+    boxes:Vec<Rect> = []
+    axes:Vec<str> = []
+    movable:Vec<bool> = []
+    hand:u64 = 0
+    first:Vec<u64> = []
+    divider:u64 = std.u64.MAX
+    moving:u64 = std.u64.MAX
+    marker:u64 = 0
+}
+priv fn tile_ids(doc:Document)->Vec<str> {
+    let ids:Vec<str> = []
+    let seen:Set<str> = Set.new()
+    for i in 0..doc.blocks.len() {
+        let key=doc.blocks[i].uid.clone() ?? ""
+        if !tile_leaf_valid(key) || !seen.insert(key.clone()) {
+            key="b_pending_$i"
+            while !seen.insert(key.clone()) { key.push("_") }
+        }
+        ids.push(move key)
+    }
+    move ids
+}
+priv fn tile_tokens(doc:Document,ids:Vec<str>)->Vec<str> {
+    if doc.tiles is .Some(saved) && !saved.is_empty() && saved.len()<=64 {
+        if saved[0]=="list" { return tile_reconcile(saved.slice(1,saved.len()),ids) }
+        return tile_reconcile(saved,ids)
+    }
+    tile_preset(ids,"grid")
+}
+priv fn tile_wrap(mut p:Pane) needs { Mac } {
+    let view=make(c"NSScrollView")
+    let body=make(c"NSView")
+    set(view,c"setDrawsBackground:",0)
+    set(view,c"setHasVerticalScroller:",1)
+    set(view,c"setAutohidesScrollers:",1)
+    set(view,c"setScrollerStyle:",1)
+    set(get(view,c"verticalScroller"),c"setControlSize:",1)
+    attach(p.root,view)
+    set(view,c"setDocumentView:",body)
+    for item in [p.image,p.hint,p.answers,p.editor] { attach(body,item) }
+    if p.reader!=0 { attach(body,p.reader); Mac.size(p.reader,Mac.sel(c"setTextContainerInset:"),15.0,6.0) }
+    tile_tool(p.up,"ellipsis.circle","Tile actions")
+    tile_zoom_button(p,false)
+    set(p.language,c"setToolTip:",ns("Drag to the center to swap, or to any edge to split"))
+    p.tile_scroll=view
+    p.tile_body=body
+    set(view,c"setWantsLayer:",1)
+    p.tile_fade=make(c"CAGradientLayer")
+    Mac.assoc_set(view,Mac.sel(c"scratchTileFade"),p.tile_fade,1)
+}
+priv fn tile_enabled(doc:Document)->bool {
+    if doc.blocks.is_empty() || doc.blocks.len()>TILE_MAX { return false }
+    let .Some(saved)=doc.tiles else { return false }
+    !saved.is_empty() && saved[0]!="list"
+}
+priv fn tile_prepare(mut d:Desk,doc:Document) needs { Mac } {
+    tile_hand(mut d.tiling,0)
+    if d.tiling.marker!=0 { call(d.tiling.marker,c"removeFromSuperview") }
+    d.tiling=Tiling {}
+    set(d.layout_button,c"setContentTintColor:",role(T_MUTED,ink(c"secondaryLabelColor")))
+    if !tile_enabled(doc) { return }
+    let ids=tile_ids(doc)
+    let tokens=tile_tokens(doc,ids)
+    let indices:Vec<u64> = []
+    for token in tokens {
+        let idx=for j in 0..ids.len() { if ids[j]==token { break j } } else { std.u64.MAX }
+        indices.push(idx)
+    }
+    if tokens.len()!=ids.len()*2-1 { return }
+    for i in 0..ids.len() {
+        if !indices.contains(i) { return }
+    }
+    let .Some(nodes)=tile_nodes(tokens) else { return }
+    for node in nodes { d.tiling.first.push(node.left) }
+    for i in 0..ids.len() {
+        if d.panes[i].tile_scroll!=0 { continue }
+        mount(mut d,doc,i)
+        tile_wrap(mut d.panes[i])
+        set(d.panes[i].editor,c"setAccessibilityLabel:",ns("Tile ${i+1}"))
+    }
+    set(d.layout_button,c"setContentTintColor:",accent(d.night))
+    d.tiling.tokens=move tokens
+    d.tiling.indices=move indices
+    d.tops=Vec.filled(ids.len(),0.0)
+    linked_refresh(d,doc)
+}
+priv fn tile_frame(mut d:Desk,i:u64,r:Rect,full:f64,live:bool) needs { Mac } {
+    let p=d.panes[i]
+    let w=r.w
+    let h=r.h
+    let top=h-37.0
+    frame(p.root,r.x,full-r.y-h,w,h)
+    frame(p.surface,6.0,4.0,w-12.0,h-8.0)
+    frame(p.rim,15.0,h-5.0,w-30.0,0.5)
+    frame(p.fold,w-48.0,top-2.0,30.0,30.0)
+    frame(p.up,w-104.0,top-2.0,30.0,30.0)
+    frame(p.down,w-76.0,top-2.0,30.0,30.0)
+    if p.presence!=0 { frame(p.presence,11.5,top+10.0,6.0,6.0) }
+    block_header(p,top,w)
+    let clip=get(p.tile_scroll,c"contentView")
+    let old=bounds(clip)
+    let offset=std.num.max(0.0,bounds(p.tile_body).h-old.y-old.h)
+    frame(p.tile_scroll,8.0,8.0,w-16.0,top-8.0)
+    set(p.tile_scroll,c"setHidden:",if p.folded {1} else {0})
+    let changed=bounds(p.editor).w!=bounds(clip).w
+    let v=bounds(clip)
+    if changed || (p.tile_settle && !live) {
+        Mac.size(p.editor,Mac.sel(c"setFrameSize:"),v.w,bounds(p.editor).h)
+        let quick=heavy(p) && !p.folded
+        let interim=live && p.reader==0 && !p.folded && get(get(p.editor,c"string"),c"length")>4096
+        let height=if quick || interim { estimated(p) } else { pane_height(p) }
+        d.panes[i].tile_settle=interim || (quick && live)
+        d.panes[i].tile_last=-1.0
+        d.panes[i].height=height
+        if live { d.panes[i].layout_next=0 }
+        if quick && !live {
+            d.panes[i].layout_next=1
+            d.measuring=true
+        }
+    }
+    let area=std.num.max(v.h,d.panes[i].height-37.0)
+    let cell=d.panes[i]
+    frame(cell.tile_body,0.0,0.0,v.w,area)
+    frame(cell.editor,0.0,0.0,v.w,area)
+    if cell.reader!=0 { frame(cell.reader,0.0,0.0,v.w,area) }
+    frame(cell.hint,if d.settings.line_numbers {57.0} else {24.0},area-d.point_size*1.4-8.0,v.w-48.0,d.point_size*1.4)
+    if get(cell.image,c"image")!=0 {
+        // A tile has its own viewport. Use its full height for proportional
+        // scaling instead of inheriting the list's 480-point height cap.
+        let image_h=std.num.max(0.0,area-29.0)
+        frame(cell.image,24.0,21.0,image_width(cell,v.w),image_h)
+        picture_grip(cell)
+    }
+    Mac.size(clip,Mac.sel(c"scrollToPoint:"),0.0,std.num.max(0.0,area-v.h-offset))
+    set(cell.tile_scroll,c"reflectScrolledClipView:",clip)
+    tile_fade_size(cell)
+    tile_cue(cell)
+    if !live { position_answers(cell) }
+}
+priv fn tile_draw(mut d:Desk,offset:f64,live:bool) needs { Mac } {
+    if d.tiling.tokens.is_empty() { return }
+    let clip=get(d.scroll,c"contentView")
+    let v=bounds(clip)
+    let plan=tile_place(d.tiling.tokens,std.num.max(v.w,200.0),v.h)
+    let h=plan.height
+    d.tiling.boxes=move plan.boxes
+    d.tiling.axes=move plan.axes
+    d.tiling.movable=move plan.movable
+    if tile_zoomed(d) { tile_zoom_draw(mut d,live); return }
+    frame(d.paper,0.0,0.0,v.w,h)
+    for j in 0..d.tiling.tokens.len() {
+        let i=d.tiling.indices[j]
+        let rect=d.tiling.boxes[j]
+        if i<d.panes.len() {
+            d.tops[i]=rect.y
+            if live && d.tiling.divider!=std.u64.MAX {
+                let old=Mac.rect(d.panes[i].root,Mac.sel(c"frame"))
+                if old.x==rect.x && old.y==h-rect.y-rect.h && old.w==rect.w && old.h==rect.h { continue }
+            }
+            tile_frame(mut d,i,rect,h,live)
+        }
+    }
+    d.unsettled=live
+    Mac.size(clip,Mac.sel(c"scrollToPoint:"),0.0,std.num.clamp(h-v.h-offset,0.0,std.num.max(0.0,h-v.h)))
+    set(d.scroll,c"reflectScrolledClipView:",clip)
+    d.last_y=scroll_offset(d)
+    if d.tiling.divider==std.u64.MAX { mark(d) }
+}
+priv fn tile_visible(mut d:Desk,doc:Document) needs { Mac } {
+    for i in d.live {
+        if tile_zoomed(d) && i!=d.tiling.zoom.index { continue }
+        tile_cue(d.panes[i])
+        if d.panes[i].folded || d.pending==.Some(i) { continue }
+        let rect=Mac.rect(d.panes[i].editor,Mac.sel(c"visibleRect"))
+        if rect.h<=0.0 { continue }
+        if rect.y==d.panes[i].tile_last && rect.h==d.panes[i].tile_extent { continue }
+        d.panes[i].tile_last=rect.y
+        d.panes[i].tile_extent=rect.h
+        color_viewport(mut d.panes[i])
+        if d.settings.line_numbers { line_gutter(mut d.panes[i]) }
+        if !d.panes[i].math_rows.is_empty() { position_answers(d.panes[i]) }
+        if doc.blocks[i].text.len()>MD_STYLE_BYTES { viewport_markup(mut d.panes[i],doc.blocks[i],false) }
+    }
+}
+priv fn tile_idle(mut d:Desk,i:u64) needs { Mac } {
+    let e=d.panes[i].editor
+    let raw=get(e,c"string")
+    let count=get(raw,c"length")
+    let start=std.num.min(count,d.panes[i].layout_next-1)
+    let end=std.num.min(count,start+12288)
+    let pin=d.panes[i].tile_pin
+    let follow=pin.seen>=0.0 && pin.seen==tile_offset(d.panes[i])
+    if !follow { d.panes[i].tile_pin=TilePin {} }
+    if end<count && code_unit(raw,end)>=0xDC00 && code_unit(raw,end)<=0xDFFF { end+=1 }
+    if end>start { Mac.two(get(e,c"layoutManager"),Mac.sel(c"ensureLayoutForCharacterRange:"),start,end-start) }
+    if end<count {
+        d.panes[i].layout_next=end+1
+        if follow { tile_land(mut d,i,pin) }
+        return
+    }
+    d.panes[i].layout_next=0
+    d.panes[i].height=pane_height(d.panes[i])
+    d.panes[i].tile_last=-1.0
+    tile_reframe(mut d,i)
+    if follow { tile_land(mut d,i,pin) }
+}
+
+priv fn tile_reframe(mut d:Desk,i:u64) needs { Mac } {
+    let .Some(j)=tile_leaf(d.tiling,i) else { return }
+    if j>=d.tiling.boxes.len() { return }
+    if tile_zoomed(d) {
+        // Restoring the layout frames hidden tiles with their latest height.
+        if i==d.tiling.zoom.index {
+            let full=tile_zoom_rect(d)
+            tile_frame(mut d,i,full,full.h,false)
+        }
+        return
+    }
+    let rect=d.tiling.boxes[j]
+    let height=bounds(d.paper).h
+    tile_frame(mut d,i,rect,height,false)
+}
+
+priv fn tile_scroll_outer(mut d:Desk,offset:f64) needs { Mac } {
+    let clip=get(d.scroll,c"contentView")
+    let v=bounds(clip)
+    let limit=std.num.max(0.0,bounds(d.paper).h-v.h)
+    let top=std.num.clamp(offset,0.0,limit)
+    if v.y!=limit-top {
+        Mac.size(clip,Mac.sel(c"scrollToPoint:"),0.0,limit-top)
+        set(d.scroll,c"reflectScrolledClipView:",clip)
+    }
+    d.last_y=scroll_offset(d)
+}
+
+priv fn tile_reveal(mut d:Desk,i:u64) needs { Mac } {
+    if d.tiling.tokens.is_empty() { return }
+    if tile_zoomed(d) {
+        if i==d.tiling.zoom.index { return }
+        // Find, undo and block navigation can target a hidden tile.
+        tile_unzoom(mut d)
+    }
+    let .Some(j)=tile_leaf(d.tiling,i) else { return }
+    if j>=d.tiling.boxes.len() { return }
+    let r=d.tiling.boxes[j]
+    let y=scroll_offset(d)
+    let h=bounds(get(d.scroll,c"contentView")).h
+    if r.y<y { tile_scroll_outer(mut d,r.y) }
+    else if r.y+r.h>y+h { tile_scroll_outer(mut d,std.num.min(r.y,r.y+r.h-h)) }
+}

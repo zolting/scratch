@@ -1,0 +1,793 @@
+namespace scratch
+
+const AGCT_SECRET:str = "PRIVATE-NOTE-TEXT"
+
+priv fn agct_doc(n:u64)->Document needs { Mac } {
+    let doc=Document {blocks:[]}
+    for i in 0..n { doc.blocks.push(Block {lang:"Text",text:"block $i $AGCT_SECRET"}) }
+    ag_ensure(mut doc)
+    move doc
+}
+priv fn agct_open(base:str,n:u64)->(Desk,Session) needs { Mac,std.sys.Fs } {
+    let d=build_desk()
+    let s=Session {path:base.clone(),doc:agct_doc(n),loaded:true,dirty:true}
+    d.base=base.clone()
+    assert save(mut s).ok
+    reload_buffers(mut d)
+    reset_views(mut d,s.doc,0,0)
+    (move d,move s)
+}
+priv fn agct_reopen(base:str)->(Desk,Session) needs { Mac,std.sys.Fs } {
+    let d=build_desk()
+    let s=Session {path:base.clone(),doc:blank()}
+    d.base=base.clone()
+    assert load(mut s).ok
+    reload_buffers(mut d)
+    reset_views(mut d,s.doc,0,0)
+    ag_collab_start(mut d,s)
+    (move d,move s)
+}
+priv fn agct_shut(d:Desk) needs { Mac } { call(d.window,c"close"); call(d.window,c"release") }
+priv fn agct_join(mut d:Desk,s:Session,name:str,scope:str) {
+    d.agents.grants.push(AgGrant {label:name.clone(),token:"token-$name",scope:scope.clone(),buffer:d.name.clone(),uid:s.doc.uid.clone() ?? ""})
+}
+priv fn agct_call(mut d:Desk,mut s:Session,name:str,method:str,raw:str)->str needs { Mac,std.sys.Fs } {
+    let args=std.json.Value.parse(raw) ?? { return "bad JSON" }
+    ag_dispatch(mut d,mut s,"token-$name",method,args)
+}
+priv fn agct_uid(s:Session,i:u64)->str { s.doc.blocks[i].uid.clone() ?? "" }
+priv fn agct_replace(s:Session,i:u64,text:str)->str {
+    "{\"revision\":\"${ag_revision(s.doc)}\",\"id\":\"${agct_uid(s,i)}\",\"text\":${std.json.encode(text)}}"
+}
+priv fn agct_propose(s:Session,i:u64,text:str)->str {
+    "{\"title\":\"Tidy up\",\"revision\":\"${ag_revision(s.doc)}\",\"steps\":[{\"method\":\"block.replace\",\"id\":\"${agct_uid(s,i)}\",\"text\":${std.json.encode(text)}}]}"
+}
+priv fn agct_agents(base:str)->Agents needs { Mac,std.sys.Fs } {
+    let doc=agct_doc(3)
+    let next=doc.clone()
+    next.blocks[1].text="after"
+    let a=Agents {}
+    a.pending.push(AgProposal {id:"p-1",title:"Tidy up",agent:"Codex",buffer:"Scratchpad",uid:doc.uid.clone() ?? "",revision:"r",at:5,delta:ag_delta(doc,next)})
+    a.grants.push(AgGrant {label:"Codex",token:"SECRET-TOKEN",scope:"edit",buffer:"Scratchpad",uid:doc.uid.clone() ?? ""})
+    assert ag_store_keep(mut a,base,true)
+    assert ag_remember(mut a,base,a.grants[0],9)
+    move a
+}
+
+test "agent reviews are saved only after opting in and turning it off deletes them" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let base="lib.json"
+        let doc=agct_doc(2)
+        let next=doc.clone()
+        next.blocks[0].text="after"
+        let a=Agents {}
+        a.pending.push(AgProposal {id:"p-1",title:"Tidy up",agent:"Codex",buffer:"Scratchpad",uid:doc.uid.clone() ?? "",revision:"r",delta:ag_delta(doc,next)})
+        assert ag_store_reviews(mut a,base) && ag_store_setup(mut a,base)
+        assert revision_kind(ag_store_dir(base))==0
+        assert ag_store_keep(mut a,base,true)
+        assert revision_kind(ag_store_path(base,"reviews"))==2
+        let b=Agents {}
+        ag_store_load(mut b,base)
+        assert b.keep && !b.trouble && b.pending.len()==1 && b.grants.is_empty() && b.server.fd<0
+        assert ag_revision(ag_merge(b.pending[0].delta,doc).doc)==ag_revision(next)
+        // Loading twice does not repeat a review.
+        ag_store_load(mut b,base)
+        assert b.pending.len()==1
+        assert ag_store_keep(mut b,base,false)
+        assert b.pending.len()==1 && revision_kind(ag_store_dir(base))==0
+        let c=Agents {}
+        ag_store_load(mut c,base)
+        assert !c.keep && !c.trouble && c.pending.is_empty()
+    }
+}
+
+test "agent saved state holds no token and turning reviews off keeps remembered agents" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let base="lib.json"
+        let a=agct_agents(base)
+        for leaf in ["setup","reviews"] {
+            let raw=std.sys.Fs.read_text(ag_store_path(base,leaf))?
+            assert !raw.contains("SECRET-TOKEN") && !raw.contains("token")
+        }
+        assert !std.sys.Fs.read_text(ag_store_path(base,"setup"))?.contains(AGCT_SECRET)
+        assert ag_store_keep(mut a,base,false)
+        assert revision_kind(ag_store_path(base,"reviews"))==0 && revision_kind(ag_store_path(base,"setup"))==2
+        let b=Agents {}
+        ag_store_load(mut b,base)
+        assert !b.keep && b.clients.len()==1 && b.pending.is_empty() && b.grants.is_empty() && b.server.fd<0
+        assert ag_forget(mut b,base,"Codex")
+        assert revision_kind(ag_store_dir(base))==0
+    }
+}
+
+test "agent tampered reviews are refused whole, left untouched and deleted only on request" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        for i in 0..12 {
+            let base="lib$i.json"
+            let a=agct_agents(base)
+            let leaf=if i>=8 { "setup" } else { "reviews" }
+            let path=ag_store_path(base,leaf)
+            let raw=std.sys.Fs.read_text(path)?
+            let cut=raw.find("\n")?
+            let body=raw[cut+1..].clone()
+            let signed=true
+            if i==0 { body.push(" "); signed=false }
+            if i==1 { body=body[0..body.len()/2].clone(); signed=false }
+            if i==2 { body=body.replace("\"version\":1","\"version\":2") }
+            if i==3 { body=body.replace("\"p-1\"","\"../p\"") }
+            if i==4 { body=body.replace("\"Scratchpad\"","\"../../etc\"") }
+            if i==5 { body="" ; for _ in 0..4000 { body.push("[") } }
+            if i==6 { body=body.replace("\"lang\":\"Text\"","\"lang\":\"Exploit\"") }
+            if i==7 { body="{\"version\":1,\"items\":[{}]}" }
+            if i==8 { body=body.replace("\"edit\"","\"root\"") }
+            if i==9 { body=body.replace("\"Codex\"","\"Co\\ndex\"") }
+            if i==10 { body="not json" }
+            if i==11 { signed=false; body=body.replace("\"edit\"","\"library\"") }
+            let bad=if signed { "scratch-agents 1 ${revision_signature(body)}\n$body" } else { "${raw[0..cut]}\n$body" }
+            assert bad!=raw
+            std.sys.write_text(path,bad)?
+            let b=Agents {}
+            ag_store_load(mut b,base)
+            assert b.trouble && b.pending.is_empty() && b.grants.is_empty()
+            // Nothing the app does afterwards replaces the evidence.
+            b.pending=a.pending.clone()
+            assert !ag_store_setup(mut b,base) && !ag_store_keep(mut b,base,true) && !ag_remember(mut b,base,a.grants[0],1)
+            let _=ag_store_reviews(mut b,base)
+            assert std.sys.Fs.read_text(path)?==bad
+            assert ag_store_reset(mut b,base) && !b.trouble
+            assert revision_kind(ag_store_dir(base))==0
+        }
+    }
+}
+
+test "agent store ignores links, folders in the way and oversized files" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-agents-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/lib.json"
+        let a=agct_agents(base)
+        let path=ag_store_path(base,"reviews")
+        let outside="${dir.path()}/outside.json"
+        std.sys.write_text(outside,std.sys.Fs.read_text(path)?)?
+        std.sys.Fs.remove(path)?
+        let manager=get(Mac.cls(c"NSFileManager"),c"defaultManager")
+        assert Mac.three(manager,Mac.sel(c"createSymbolicLinkAtPath:withDestinationPath:error:"),ns(path),ns(outside),0)&1==1
+        let b=Agents {}
+        ag_store_load(mut b,base)
+        assert b.trouble && b.pending.is_empty()
+        let fresh=Agents {}
+        assert !ag_store_write(mut fresh,base,"reviews","{}") && fresh.trouble
+        // Scratch did not make the link, so even an explicit delete leaves it.
+        assert !ag_store_reset(mut b,base) && b.trouble
+        assert revision_kind(path)==3 && revision_kind(ag_store_path(base,"setup"))==2
+        assert std.sys.Fs.read_text(outside)?.starts_with("scratch-agents 1 ")
+        std.sys.Fs.remove(path)?
+        assert ag_store_reset(mut b,base) && revision_kind(ag_store_dir(base))==0
+        let c=agct_agents(base)
+        let big=""
+        for _ in 0..70000 { big.push("x") }
+        std.sys.write_text(ag_store_path(base,"setup"),big)?
+        ag_store_load(mut c,base)
+        assert c.trouble && c.clients.is_empty()
+        assert ag_store_reset(mut c,base)
+        std.sys.write_text(ag_store_dir(base),"a file in the way")?
+        ag_store_load(mut c,base)
+        assert c.trouble && !ag_store_reset(mut c,base)
+        assert std.sys.Fs.read_text(ag_store_dir(base))?=="a file in the way"
+        assert a.pending.len()==1
+    }
+}
+
+test "agent proposal survives relaunch and merges with newer edits as one undo step" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let base="lib.json"
+        let (d,s)=agct_open(base,4)
+        assert ag_store_keep(mut d.agents,base,true)
+        agct_join(mut d,s,"Codex","propose")
+        assert !ag_good(agct_call(mut d,mut s,"Codex","block.replace",agct_replace(s,0,"no")))
+        let reply=agct_call(mut d,mut s,"Codex","proposal.new",agct_propose(s,1,"improved"))
+        assert ag_good(reply) && reply.contains("\"saved\":true")
+        agct_shut(d)
+
+        let (e,t)=agct_reopen(base)
+        defer agct_shut(e)
+        assert e.agents.pending.len()==1 && e.agents.grants.is_empty() && e.agents.server.fd<0
+        assert e.agents.last_badge=="Review proposals (1)" || e.agents.last_badge=="Review proposal"
+        assert !ag_good(agct_call(mut e,mut t,"Codex","block.ls","{}"))
+        t.doc.blocks[3].text="typed after relaunch"
+        t.doc.blocks.insert(0,Block {lang:"Text",text:"new first"})?
+        ag_ensure(mut t.doc)
+        reset_views(mut e,t.doc,0,0)
+        t.dirty=true
+        let live=ag_revision(t.doc)
+        let steps=t.history.undo.len()
+        let accepted=ag_accept_proposal(mut e,mut t,0)
+        assert accepted.error.is_empty() && accepted.saved
+        assert t.doc.blocks.len()==5 && t.doc.blocks[2].text=="improved"
+        assert t.doc.blocks[0].text=="new first" && t.doc.blocks[4].text=="typed after relaunch"
+        assert t.history.undo.len()==steps+1
+        assert e.agents.pending.is_empty() && revision_kind(ag_store_path(base,"reviews"))==0
+        assert undo_change(mut t.history,mut t.doc,false).is_some()
+        assert ag_revision(t.doc)==live
+    }
+}
+
+test "agent proposal conflict names the block, applies nothing and stays pending" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("lib.json",3)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Codex","edit")
+        assert ag_good(agct_call(mut d,mut s,"Codex","proposal.new",agct_propose(s,1,"improved")))
+        let ready=agct_call(mut d,mut s,"Codex","proposal.ls","{}")
+        assert ready.contains("\"stale\":false")
+        assert ag_good(agct_call(mut d,mut s,"Codex","block.replace",agct_replace(s,0,"elsewhere")))
+        assert agct_call(mut d,mut s,"Codex","proposal.ls","{}").contains("\"stale\":false")
+        assert ag_good(agct_call(mut d,mut s,"Codex","block.replace",agct_replace(s,1,"same block")))
+        let listed=agct_call(mut d,mut s,"Codex","proposal.ls","{}")
+        assert listed.contains("\"stale\":true") && listed.contains(agct_uid(s,1)) && listed.contains("\"edited\"")
+        let before=ag_revision(s.doc)
+        let steps=s.history.undo.len()
+        assert !ag_accept_proposal(mut d,mut s,0).error.is_empty()
+        assert ag_revision(s.doc)==before && s.history.undo.len()==steps && d.agents.pending.len()==1
+        let deck=agr_deck(d.agents.pending[0].delta,d.agents.pending[0].revision,s.doc)
+        assert deck.stale && deck.conflicts.len()==1
+        let shown=agr_test_pages(deck)
+        assert shown.contains("Block 2 · conflict · Text") && shown.contains("same block") && shown.contains("improved")
+        let ui=agr_window(d.agents.pending[0],deck,false)
+        assert !flag(ui.accept,c"isEnabled") && agr_press(mut ui,deck,AGR_ACCEPT).is_empty()
+        assert agr_press(mut ui,deck,AGR_REJECT)=="reject"
+        ag_window_done(ui.window,0)
+    }
+}
+
+test "agent review window pages forward and back without skipping" {
+    provide { Mac } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let doc=agct_doc(1)
+        let next=doc.clone()
+        for i in 0..120 { next.blocks.push(Block {lang:"Text",text:"added $i."}) }
+        ag_ensure(mut next)
+        let p=AgProposal {id:"p-1",title:"Many",agent:"Codex",buffer:"Scratchpad",uid:doc.uid.clone() ?? "",revision:ag_revision(doc),delta:ag_delta(doc,next)}
+        let deck=agr_deck(p.delta,p.revision,doc)
+        assert !deck.stale && deck.pages.len()>=3
+        let ui=agr_window(p,deck,true)
+        assert agr_press(mut ui,deck,AGR_BACK).is_empty() && ui.page==0
+        for i in 1..deck.pages.len() { let _=agr_press(mut ui,deck,AGR_NEXT); assert ui.page==i }
+        assert read_string(get(ui.view,c"string")).contains("added 119.")
+        let _=agr_press(mut ui,deck,AGR_NEXT)
+        assert ui.page==deck.pages.len()-1
+        assert agr_press(mut ui,deck,AGR_ACCEPT)=="accept" && agr_press(mut ui,deck,AGR_LATER)=="later"
+        ag_window_done(ui.window,0)
+    }
+}
+
+test "agent access ends after an idle hour on either clock and keeps its proposals" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("lib.json",2)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Awake","propose")
+        agct_join(mut d,s,"Slept","propose")
+        assert ag_good(agct_call(mut d,mut s,"Awake","proposal.new",agct_propose(s,1,"improved")))
+        assert ag_good(agct_call(mut d,mut s,"Slept","block.ls","{}"))
+        let now=ag_now()
+        let wall=ag_wall()
+        ag_expire(mut d,now+3500.0,wall+3500.0)
+        assert d.agents.grants.len()==2
+        d.agents.follow="token-Awake"
+        d.agents.grants[1].used=now+3000.0
+        d.agents.grants[1].wall=wall+3000.0
+        ag_expire(mut d,now+3700.0,wall+3700.0)
+        assert d.agents.grants.len()==1 && d.agents.grants[0].label=="Slept" && d.agents.follow.is_empty()
+        // Asleep: uptime barely moves while the wall clock does.
+        ag_expire(mut d,now+3700.0,wall+9000.0)
+        assert d.agents.grants.is_empty() && d.agents.pending.len()==1
+        assert !ag_good(agct_call(mut d,mut s,"Awake","block.ls","{}"))
+        assert d.agents.acts[d.agents.acts.len()-1].kind=="expire"
+    }
+}
+
+test "agent remembered access is offered per document, needs approval and gets a new token" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let base="lib.json"
+        let (d,s)=agct_open(base,1)
+        let first=ag_approve(mut d,mut s,"Codex","edit",.None,true)
+        assert ag_good(first) && d.agents.clients.len()==1
+        let token=d.agents.grants[0].token.clone()
+        let _=ag_approve(mut d,mut s,"Guest","propose",.None,false)
+        assert d.agents.clients.len()==1 && d.agents.grants.len()==2
+        agct_shut(d)
+        let (e,t)=agct_reopen(base)
+        defer agct_shut(e)
+        assert e.agents.grants.is_empty() && e.agents.server.fd<0 && ag_previous(e,t,"Guest").is_none()
+        let .Some(old)=ag_previous(e,t,"Codex") else { assert false; return }
+        assert old.scope=="edit"
+        let _=ag_approve(mut e,mut t,"Codex","propose",.Some(old),false)
+        assert e.agents.grants[0].scope=="edit" && e.agents.grants[0].token!=token
+        // Choosing Propose again never picks up the earlier scope.
+        let _=ag_approve(mut e,mut t,"Codex","propose",.None,false)
+        assert e.agents.grants[1].scope=="propose"
+        t.doc.uid=.Some("d_replacement")
+        assert ag_previous(e,t,"Codex").is_none()
+    }
+}
+
+test "agent disconnect is per client and discarding is a separate choice" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let base="lib.json"
+        let (d,s)=agct_open(base,2)
+        defer agct_shut(d)
+        assert ag_store_keep(mut d.agents,base,true)
+        agct_join(mut d,s,"Codex","edit")
+        agct_join(mut d,s,"Claude","edit")
+        assert ag_good(agct_call(mut d,mut s,"Codex","proposal.new",agct_propose(s,1,"improved")))
+        assert ag_disconnect(mut d,0)=="Codex"
+        assert !ag_good(agct_call(mut d,mut s,"Codex","block.ls","{}"))
+        assert ag_good(agct_call(mut d,mut s,"Claude","block.ls","{}")) && d.agents.pending.len()==1
+        ag_collab_action(mut d,mut s,AGC_DISCONNECT)
+        assert d.agents.grants.is_empty() && d.agents.pending.len()==1 && d.agents.keep && d.agents.acts.len()==1
+        assert revision_kind(ag_store_path(base,"reviews"))==2
+        ag_manage(mut d,mut s,1111)
+        assert d.agents.pending.is_empty() && d.agents.keep && revision_kind(ag_store_path(base,"reviews"))==0
+        assert dispatch_tag(1400) && dispatch_tag(1404) && !dispatch_tag(1405) && !dispatch_tag(1460) && !ag_menu_tag(1399)
+    }
+}
+
+test "agent activity groups by agent and buffer and undoes only its own latest change" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("lib.json",3)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Codex","edit")
+        agct_join(mut d,s,"Claude","edit")
+        assert ag_good(agct_call(mut d,mut s,"Codex","block.replace",agct_replace(s,0,"one $AGCT_SECRET")))
+        assert ag_good(agct_call(mut d,mut s,"Codex","block.replace",agct_replace(s,0,"two $AGCT_SECRET")))
+        let start=ag_revision(s.doc)
+        assert ag_good(agct_call(mut d,mut s,"Claude","block.replace",agct_replace(s,2,"three $AGCT_SECRET")))
+        assert d.agents.acts.len()==2 && d.agents.acts[0].repeats==2
+        let groups=ag_timeline(d,s,ag_wall())
+        assert groups.len()==2 && groups[0].agent=="Claude" && groups[1].agent=="Codex"
+        assert groups[0].rows[0].undo && !groups[1].rows[0].undo
+        assert groups[0].rows[0].chips[0].title=="Block 3 · Text"
+        for g in groups { for r in g.rows { assert !r.text.contains("PRIVATE"); for c in r.chips { assert !c.title.contains("PRIVATE") } } }
+        for a in d.agents.acts { assert !a.before.contains("PRIVATE") && !a.after.contains("PRIVATE"); for t in a.touches { assert !t.id.contains("PRIVATE") && !t.lang.contains("PRIVATE") } }
+        // A newer edit by the user comes first, so nothing is offered.
+        let mine=s.doc.clone()
+        mine.blocks[1].text="mine"
+        assert ag_commit(mut s,move mine).ok
+        reset_views(mut d,s.doc,0,0)
+        assert ag_undo_act(d.agents,s).is_none() && !ag_undo_latest(mut d,mut s)
+        assert s.doc.blocks[1].text=="mine"
+        assert undo_change(mut s.history,mut s.doc,false).is_some()
+        reset_views(mut d,s.doc,0,0)
+        assert ag_undo_latest(mut d,mut s) && ag_revision(s.doc)==start
+        assert d.agents.acts[2].kind=="undo"
+        // Codex's entry covers two updates. Undo takes them back one by one.
+        assert ag_undo_latest(mut d,mut s) && s.doc.blocks[0].text.starts_with("one")
+        assert ag_undo_latest(mut d,mut s) && s.doc.blocks[0].text.starts_with("block 0")
+        assert !ag_undo_latest(mut d,mut s)
+        // A redo brings back the same entry, so it can be undone again.
+        undo(mut d,mut s,true)
+        assert s.doc.blocks[0].text.starts_with("one") && ag_undo_latest(mut d,mut s)
+    }
+}
+
+test "agent activity window jumps, marks removed blocks and controls one client" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let base="lib.json"
+        let (d,s)=agct_open(base,4)
+        defer agct_shut(d)
+        assert create_buffer(d.base,"Other",note("elsewhere"))==""
+        reload_buffers(mut d)
+        agct_join(mut d,s,"Codex","edit")
+        agct_join(mut d,s,"Claude","propose")
+        assert ag_good(agct_call(mut d,mut s,"Codex","block.replace",agct_replace(s,3,"changed")))
+        let gone=agct_uid(s,1)
+        assert ag_good(agct_call(mut d,mut s,"Codex","block.delete","{\"revision\":\"${ag_revision(s.doc)}\",\"id\":\"$gone\"}"))
+        let uid=s.doc.uid.clone() ?? ""
+        let ui=agt_window(d)
+        defer ag_window_done(ui.window,0)
+        agt_fill(mut ui,d,s)
+        let jumps=0u64
+        let undos=0u64
+        for h in ui.hits { if h.tag==AGT_JUMP { jumps+=1 }; if h.tag==AGT_UNDO { undos+=1 } }
+        assert jumps==1 && undos==1
+        let chips=ag_timeline(d,s,ag_wall())[0].rows[0].chips.clone()
+        assert chips[0].gone && chips[0].title=="Block 2 · Removed"
+        assert !ag_jump(mut d,mut s,"Scratchpad",uid,gone)
+        // Unknown senders and stale tags do nothing.
+        assert !agt_press(mut ui,mut d,mut s,AGT_DISCONNECT,12345) && d.agents.grants.len()==2
+        let stop=0u64
+        for h in ui.hits { if h.tag==AGT_DISCONNECT && h.index==1 { stop=h.view } }
+        assert !agt_press(mut ui,mut d,mut s,AGT_DISCONNECT,stop)
+        assert d.agents.grants.len()==1 && d.agents.grants[0].label=="Codex"
+        assert switch_to(mut d,mut s,"Other")
+        agt_fill(mut ui,d,s)
+        let chip=0u64
+        for h in ui.hits { if h.tag==AGT_JUMP { chip=h.view }; assert h.tag!=AGT_UNDO }
+        assert agt_press(mut ui,mut d,mut s,AGT_JUMP,chip)
+        assert d.name=="Scratchpad" && d.active==2 && s.doc.blocks[2].text=="changed"
+        assert agt_press(mut ui,mut d,mut s,AGT_DONE,0)
+        assert !ag_jump(mut d,mut s,"Scratchpad","d_other",gone)
+    }
+}
+
+test "agent reviews, activity and remembered access follow a renamed buffer" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let base="lib.json"
+        let (d,s)=agct_open(base,1)
+        assert create_buffer(d.base,"Plan",agct_doc(2))==""
+        reload_buffers(mut d)
+        assert switch_to(mut d,mut s,"Plan")
+        assert ag_store_keep(mut d.agents,base,true)
+        assert ag_good(ag_approve(mut d,mut s,"Codex","propose",.None,true))
+        d.agents.grants[0].token="token-Codex"
+        assert ag_good(agct_call(mut d,mut s,"Codex","proposal.new",agct_propose(s,1,"improved")))
+        ag_buffer_moved(mut d,"Plan","Launch")
+        assert d.agents.grants[0].buffer=="Plan"
+        let b=Agents {}
+        ag_store_load(mut b,base)
+        assert b.pending[0].buffer=="Launch" && b.clients[0].buffer=="Launch" && d.agents.acts[0].buffer=="Launch"
+        agct_shut(d)
+    }
+}
+
+test "agent start stays quiet without saved state and warns when it cannot be read" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let base="lib.json"
+        let (d,s)=agct_open(base,1)
+        agct_shut(d)
+        let (e,t)=agct_reopen(base)
+        assert !e.agents.keep && !e.agents.trouble && e.agents.server.fd<0 && revision_kind(ag_store_dir(base))==0
+        agct_shut(e)
+        let _=agct_agents(base)
+        std.sys.write_text(ag_store_path(base,"setup"),"{}")?
+        let (f,u)=agct_reopen(base)
+        defer agct_shut(f)
+        assert f.agents.trouble && f.agents.clients.is_empty() && f.agents.pending.is_empty()
+        let ui=agt_window(f)
+        defer ag_window_done(ui.window,0)
+        agt_fill(mut ui,f,u)
+        assert !flag(ui.reset,c"isHidden") && flag(ui.keep,c"isHidden")
+        assert s.loaded && t.loaded
+    }
+}
+
+priv fn agct_event(kind:u64)->u64 needs { Mac } {
+    let n:i16=if kind==320 { 320 } else if kind==318 { 318 } else if kind==322 { 322 } else { 317 }
+    Mac.wake(Mac.cls(c"NSEvent"),Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        15,0.0,0.0,0,0.0,0,0,n,0,0)
+}
+
+test "agent windows give Quit, shortcuts and finished work back to the app" {
+    provide { Mac } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let held:Vec<u64> = []
+        assert ag_window_claim(mut held,agct_event(317))==0 && held.is_empty()
+        assert ag_window_claim(mut held,agct_event(322))==1
+        assert ag_window_claim(mut held,agct_event(320))==2
+        assert ag_window_claim(mut held,agct_event(318))==2
+        assert held.len()==3
+        for ev in held { call(ev,c"release") }
+    }
+}
+
+test "agent windows post a held Quit back to the queue" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let app=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("lib.json",2)
+        defer agct_shut(d)
+        Mac.two(app,Mac.sel(c"postEvent:atStart:"),agct_event(320),1)
+        let held:Vec<u64> = []
+        let closing=false
+        for _ in 0..20 {
+            let ev=ag_window_event(app)
+            if ev!=0 && ag_window_claim(mut held,ev)==2 { closing=true; break }
+        }
+        assert closing
+        ag_window_hand_back(app,held)
+        let again=false
+        for _ in 0..20 {
+            let ev=ag_window_event(app)
+            if ev!=0 && get(ev,c"type")==15 && get(ev,c"subtype")&65535==320 { again=true; break }
+        }
+        assert again && s.loaded
+    }
+}
+
+test "agent store never deletes files, folders or links it did not write" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-agents-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/lib.json"
+        let a=agct_agents(base)
+        let folder=ag_store_dir(base)
+        let foreign:Vec<str> = ["README.txt","reviews.json.bak","reviews.json.tmp1",".reviews.json.blood-tmp-12",".reviews.json.blood-tmp-12-x",".other.json.blood-tmp-1-2"]
+        for name in foreign { std.sys.write_text("$folder/$name","scratch-agents 1 not yours")? }
+        // The right name without the header is not proof enough.
+        std.sys.write_text("$folder/.reviews.json.blood-tmp-7-7","something else")?
+        std.sys.Fs.create_dir_mode("$folder/sub",448)?
+        std.sys.write_text("$folder/sub/keep.txt","nested")?
+        std.sys.Fs.symlink("sub/keep.txt","$folder/.setup.json.blood-tmp-8-8")?
+        std.sys.write_text("$folder/.reviews.json.blood-tmp-91-3","scratch-agents 1 cut sho")?
+        assert ag_store_keep(mut a,base,false) && ag_forget(mut a,base,"")
+        assert revision_kind(ag_store_path(base,"setup"))==0 && revision_kind(ag_store_path(base,"reviews"))==0
+        assert revision_kind("$folder/.reviews.json.blood-tmp-91-3")==0
+        for name in foreign { assert std.sys.Fs.read_text("$folder/$name")?=="scratch-agents 1 not yours" }
+        assert std.sys.Fs.read_text("$folder/.reviews.json.blood-tmp-7-7")?=="something else"
+        assert std.sys.Fs.read_text("$folder/sub/keep.txt")?=="nested" && revision_kind("$folder/.setup.json.blood-tmp-8-8")==3
+        // Saving works beside them, and so does an explicit delete.
+        assert ag_store_keep(mut a,base,true) && revision_kind(ag_store_path(base,"setup"))==2
+        assert ag_store_reset(mut a,base) && revision_kind(ag_store_path(base,"setup"))==0
+        assert std.sys.Fs.read_text("$folder/README.txt")?=="scratch-agents 1 not yours"
+    }
+}
+
+test "agent store keeps an unrelated file in memory-backed libraries too" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let base="my-lib.json"
+        let a=agct_agents(base)
+        std.sys.write_text("my-lib.json.agents/README.txt","do not remove")?
+        assert ag_store_keep(mut a,base,false) && ag_forget(mut a,base,"")
+        assert std.sys.Fs.read_text("my-lib.json.agents/README.txt")?=="do not remove"
+    }
+}
+
+test "agent saved files changed during a session are neither overwritten nor deleted" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        for i in 0..6 {
+            let base="lib$i.json"
+            let a=agct_agents(base)
+            let leaf=if i%2==0 { "reviews" } else { "setup" }
+            let path=ag_store_path(base,leaf)
+            // A valid file written by someone else counts as well.
+            let body="{\"version\":1}"
+            let changed=if i<2 { "changed" } else { "scratch-agents 1 ${revision_signature(body)}\n$body" }
+            std.sys.write_text(path,changed)?
+            let ok=if i==0 || i==2 { a.pending=[]; ag_store_reviews(mut a,base) }
+                else if i==1 || i==3 { ag_forget(mut a,base,"Codex") }
+                else { ag_store_keep(mut a,base,false) }
+            assert !ok && a.trouble
+            assert std.sys.Fs.read_text(path)?==changed
+            assert ag_store_why(a).contains("changed outside Scratch")
+            if i>=4 { assert a.keep && revision_kind(ag_store_path(base,"setup"))==2 && revision_kind(ag_store_path(base,"reviews"))==2 }
+            if i==1 || i==3 { assert a.clients.len()==1 }
+            assert ag_store_reset(mut a,base) && revision_kind(ag_store_dir(base))==0
+            assert ag_store_keep(mut a,base,true) && !a.trouble
+        }
+        // Removed outside: do not quietly write private text again.
+        let base="gone.json"
+        let a=agct_agents(base)
+        std.sys.Fs.remove(ag_store_path(base,"reviews"))?
+        assert !ag_store_reviews(mut a,base) && a.trouble && revision_kind(ag_store_path(base,"reviews"))==0
+        // Reviews left by an interrupted opt-out are reported, not ignored.
+        let other="left.json"
+        let b=agct_agents(other)
+        let kept=std.sys.Fs.read_text(ag_store_path(other,"reviews"))?
+        assert ag_store_keep(mut b,other,false)
+        std.sys.write_text(ag_store_path(other,"reviews"),kept)?
+        let c=Agents {}
+        ag_store_load(mut c,other)
+        assert c.trouble && c.pending.is_empty() && !c.keep
+    }
+}
+
+test "agent store failures leave the old file whole and are not called a conflict" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-agents-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/lib.json"
+        let a=agct_agents(base)
+        let before=std.sys.Fs.read_text(ag_store_path(base,"reviews"))?
+        assert agct_mode(ag_store_dir(base),320)
+        a.pending=[]
+        assert !ag_store_reviews(mut a,base) && !a.trouble && ag_store_why(a).contains("couldn’t update")
+        assert std.sys.Fs.read_text(ag_store_path(base,"reviews"))?==before
+        assert agct_mode(ag_store_dir(base),448)
+        assert ag_store_reviews(mut a,base) && revision_kind(ag_store_path(base,"reviews"))==0
+    }
+}
+priv fn agct_mode(path:str,mode:u64)->bool needs { Mac } {
+    let number=Mac.one(Mac.cls(c"NSNumber"),Mac.sel(c"numberWithUnsignedLong:"),mode)
+    let values=Mac.pair(Mac.cls(c"NSDictionary"),Mac.sel(c"dictionaryWithObject:forKey:"),number,ns("NSFilePosixPermissions"))
+    Mac.three(get(Mac.cls(c"NSFileManager"),c"defaultManager"),Mac.sel(c"setAttributes:ofItemAtPath:error:"),values,ns(path),0)&1==1
+}
+
+test "agent proposal that applies but cannot update its saved copy says both" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let base="lib.json"
+        let (d,s)=agct_open(base,2)
+        defer agct_shut(d)
+        assert ag_store_keep(mut d.agents,base,true)
+        agct_join(mut d,s,"Codex","propose")
+        assert ag_good(agct_call(mut d,mut s,"Codex","proposal.new",agct_propose(s,1,"improved")))
+        std.sys.write_text(ag_store_path(base,"reviews"),"changed elsewhere")?
+        let done=ag_accept_proposal(mut d,mut s,0)
+        assert done.error.is_empty() && !done.saved
+        assert s.doc.blocks[1].text=="improved" && d.agents.pending.is_empty()
+        let text=ag_unsaved_text(d.agents,true)
+        assert text.contains("is in your note") && text.contains("may appear again") && text.contains("changed outside Scratch")
+        assert std.sys.Fs.read_text(ag_store_path(base,"reviews"))?=="changed elsewhere"
+        assert ag_undo_latest(mut d,mut s) && s.doc.blocks[1].text!="improved"
+    }
+}
+
+priv fn agct_read(d:Desk,name:str)->Document needs { Mac,std.sys.Fs } {
+    let other=Session {path:buffer_path(d.base,name),doc:blank()}
+    assert load(mut other).ok
+    other.doc.clone()
+}
+priv fn agct_human(mut d:Desk,mut s:Session,i:u64,text:str) needs { Mac } {
+    record_edit(mut s.history,i,s.doc.blocks[i].text,text)
+    s.doc.blocks[i].text=text.clone()
+    reset_views(mut d,s.doc,0,0)
+}
+
+test "agent undo never takes an identical edit made by a person" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("my-lib.json",2)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Alice","edit")
+        let original=s.doc.blocks[0].text.clone()
+        assert ag_good(agct_call(mut d,mut s,"Alice","block.replace",agct_replace(s,0,"new text")))
+        assert ag_undo_act(d.agents,s).is_some()
+        undo(mut d,mut s,false)
+        assert s.doc.blocks[0].text==original && ag_undo_act(d.agents,s).is_none()
+        agct_human(mut d,mut s,0,"new text")
+        assert ag_undo_act(d.agents,s).is_none() && !ag_undo_latest(mut d,mut s) && s.doc.blocks[0].text=="new text"
+        for g in ag_timeline(d,s,ag_wall()) { for r in g.rows { assert !r.undo } }
+        // The agent's own later edit is offered, then the human one blocks again.
+        assert ag_good(agct_call(mut d,mut s,"Alice","block.replace",agct_replace(s,0,"agent again")))
+        assert ag_undo_latest(mut d,mut s) && s.doc.blocks[0].text=="new text"
+        assert !ag_undo_latest(mut d,mut s)
+    }
+}
+
+test "agent undo stays available beneath later edits and across tabs" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("lib.json",3)
+        defer agct_shut(d)
+        assert create_buffer(d.base,"Other",agct_doc(2))==""
+        reload_buffers(mut d)
+        agct_join(mut d,s,"Alice","library")
+        assert ag_good(agct_call(mut d,mut s,"Alice","block.replace",agct_replace(s,0,"first")))
+        assert ag_good(agct_call(mut d,mut s,"Alice","block.replace",agct_replace(s,2,"second")))
+        agct_human(mut d,mut s,1,"mine")
+        s.dirty=true
+        assert ag_undo_act(d.agents,s).is_none()
+        undo(mut d,mut s,false)
+        assert ag_undo_act(d.agents,s)==.Some(1)
+        assert switch_to(mut d,mut s,"Other")
+        assert ag_undo_act(d.agents,s).is_none()
+        assert switch_to(mut d,mut s,"Scratchpad")
+        assert ag_undo_latest(mut d,mut s) && ag_undo_latest(mut d,mut s) && !ag_undo_latest(mut d,mut s)
+        assert s.doc.blocks[0].text.starts_with("block 0") && s.doc.blocks[2].text.starts_with("block 2")
+        // An edit to a closed buffer can be undone once that buffer is open.
+        let other=agct_read(d,"Other")
+        let args="{\"target\":\"Other\",\"revision\":\"${ag_revision(other)}\",\"id\":\"${other.blocks[1].uid ?? ""}\",\"text\":\"from afar\"}"
+        assert ag_good(agct_call(mut d,mut s,"Alice","block.replace",args))
+        assert ag_undo_act(d.agents,s).is_none()
+        assert switch_to(mut d,mut s,"Other") && s.doc.blocks[1].text=="from afar"
+        assert ag_undo_latest(mut d,mut s) && s.doc.blocks[1].text.starts_with("block 1")
+    }
+}
+
+test "agent operations that record nothing cannot claim an earlier entry" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let _=get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let (d,s)=agct_open("lib.json",2)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Alice","library")
+        agct_human(mut d,mut s,0,"mine")
+        let top=s.history.undo.len()-1
+        // Same text again, a rejected edit and a layout command add no entry.
+        assert ag_good(agct_call(mut d,mut s,"Alice","block.replace",agct_replace(s,0,"mine")))
+        assert !ag_good(agct_call(mut d,mut s,"Alice","block.replace","{\"revision\":\"old\",\"id\":\"x\",\"text\":\"no\"}"))
+        assert s.history.undo.len()==top+1 && s.history.undo[top].owner==0 && ag_undo_act(d.agents,s).is_none()
+        // Stepping through history moves the person's entry without taking it.
+        assert ag_good(agct_call(mut d,mut s,"Alice","history.undo","{}"))
+        assert ag_good(agct_call(mut d,mut s,"Alice","history.redo","{}"))
+        assert s.doc.blocks[0].text=="mine" && s.history.undo[top].owner==0 && ag_undo_act(d.agents,s).is_none()
+        let h=History {}
+        assert !claim_change(mut h,0,1)
+        record_edit(mut h,0,"a","b")
+        assert !claim_change(mut h,1,1) && claim_change(mut h,0,1) && !claim_change(mut h,0,2)
+        clear_history(mut h)
+        assert !claim_change(mut h,1,3)
+        // The mark is for this session and is not part of a saved undo entry.
+        record_edit(mut h,0,"a","b")
+        h.undo[0].owner=7
+        assert !std.json.encode(revision_save_change(h.undo[0])).contains("owner")
+        assert revision_load_change(revision_save_change(h.undo[0])).owner==0
+        // Discarding every grant must not restart the numbering.
+        assert ag_good(agct_call(mut d,mut s,"Alice","block.replace",agct_replace(s,1,"agent")))
+        let used=d.agents.ops
+        ag_close_all(mut d)
+        assert d.agents.ops==used && used>0 && ag_undo_act(d.agents,s).is_some()
+    }
+}
+
+test "auxiliary resize reflows populated activity during native dispatch" {
+    provide { Mac,std.sys.MemFs } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        install_delegate(get(Mac.cls(c"NSApplication"),c"sharedApplication"))
+        let (d,s)=agct_open("lib.json",4)
+        defer agct_shut(d)
+        agct_join(mut d,s,"Codex","edit")
+        agct_join(mut d,s,"Gemini","propose")
+        agct_join(mut d,s,"Claude","propose")
+        assert ag_good(agct_call(mut d,mut s,"Codex","block.replace",agct_replace(s,3,"changed")))
+        let ui=agt_window(d)
+        defer ag_window_done(ui.window,0)
+        agt_fill(mut ui,d,s)
+        assert !ui.cards.is_empty()
+        let heading=ui.feed_heading
+        for size in ["811 532","1180 780","780 540"] {
+            let old=bounds(ui.root)
+            track_frame(ui.root,ui.window,Mac.sel(c"setFrameFromString:"),ns("10 10 $size 0 0 1440 900 ")) { _w,_h => agt_layout(ui) }
+            let area=bounds(ui.root)
+            let feed=Mac.rect(ui.feed,Mac.sel(c"frame"))
+            assert area.w!=old.w && feed.x+feed.w==area.w-12.0 && feed.h==area.h-138.0
+            assert agt_offset(ui.access,ui.access_view)==0.0 && agt_offset(ui.feed,ui.feed_view)==0.0
+            assert ui.feed_heading==heading && Mac.rect(heading,Mac.sel(c"frame")).w==feed.w-22.0
+        }
+    }
+}

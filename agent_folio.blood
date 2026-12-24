@@ -1,0 +1,368 @@
+namespace scratch
+
+// Read-only Folio inspection. folio.read describes a rendered page and where
+// each part came from. folio.try renders the same page after block commands
+// run on a copy. Neither touches the document. The commands folio.try accepts
+// are the ones proposal.new and transaction take, so a tried change is sent
+// for review unchanged.
+
+const AG_FOLIO_SOURCE:u64 = 524288   // Folio source bytes per page.
+const AG_FOLIO_ROWS:u64 = 2000       // Rows returned per request.
+const AG_FOLIO_BYTES:u64 = 262144    // Encoded bytes per reply section.
+const AG_FOLIO_DELTAS:u64 = 200
+const AG_FOLIO_PAGES:u64 = 20        // Pages in a brief unless asked for more.
+const AG_FOLIO_OPEN:u64 = 24         // Actions per page in a brief.
+const AG_FOLIO_WORK:u64 = 1048576    // Source rendered by one brief.
+
+priv fn ag_folio_methods()->Vec<AgentMethod> {
+    [
+        ag_method("folio.brief","id offset limit","Start here for Folio. In one call, list every Folio page in the buffer with its ID, checks, problems, unanswered inputs and available choices, plus the revision. Each step works in folio.try and proposal.new. Continue pages with next. Pass id with next_action to continue one page.","read"),
+        ag_method("folio.read","id! offset limit detail","Read a Folio block as its reader sees it: rendered rows, checks, diagnostics and actions with their source origins. Editable actions include a ready block.patch step with its expected text. Offset and limit count rendered rows. Set detail=full for resolved Mermaid source, navigation and trace actions.","read"),
+        ag_method("folio.try","id! steps! revision! detail offset limit","Render a Folio block as if 1–128 block commands had run. Returns changes, checks and diagnostics. Use detail=full for the trial page and actions. Nothing is saved. Send the same steps to proposal.new to suggest them.","read")
+    ]
+}
+
+// JSON items under a shared byte budget. Anything left out is counted.
+priv struct AgFolioList {
+    items:Vec<str> = []
+    bytes:u64 = 0
+    omitted:u64 = 0
+}
+priv fn ag_folio_add(mut l:AgFolioList,move item:str) {
+    // Stop at the first item that does not fit so the list stays a prefix.
+    if l.omitted>0 || l.bytes+item.len()>AG_FOLIO_BYTES { l.omitted+=1; return }
+    l.bytes+=item.len()+1
+    l.items.push(move item)
+}
+priv fn ag_folio_json(l:AgFolioList)->str { "[${std.text.join(l.items,",")}]" }
+priv fn ag_folio_strings(items:Vec<str>)->AgFolioList {
+    let out=AgFolioList {}
+    for item in items { ag_folio_add(mut out,std.json.encode(item)) }
+    out
+}
+
+@derive(Copy)
+priv struct AgFolioSpan { start:u64, length:u64 }
+/// Byte range of a one-based physical line, without its line ending.
+priv fn ag_folio_line(text:str,line:u64)->Option<AgFolioSpan> {
+    if line==0 { return .None }
+    let start=0u64
+    for _ in 1..line {
+        let at=text.find_from("\n",start) ?? return .None
+        start=at+1
+    }
+    let end=text.find_from("\n",start) ?? text.len()
+    if end>start && text.byte(end-1)==13 { end-=1 }
+    .Some(AgFolioSpan {start,length:end-start})
+}
+/// Offset of the unanswered value in `::let name "Prompt?" = ?`. Punctuation
+/// inside the quoted prompt is skipped.
+priv fn ag_folio_slot(line:str)->Option<u64> {
+    let quoted=false
+    let equals=false
+    let i=0u64
+    while i<line.len() {
+        let b=line.byte(i)
+        if quoted {
+            if b==92 { i+=2; continue }
+            if b==34 { quoted=false }
+        } else if b==34 { quoted=true }
+        else if b==61 { equals=true }
+        else if b==63 && equals { return .Some(i) }
+        i+=1
+    }
+    .None
+}
+
+/// The exact edit behind an action, or null. An origin whose text no longer
+/// matches the page never yields a step.
+priv fn ag_folio_step(doc:Document,act:FolioAction)->str {
+    if (act.kind!="replace" && act.kind!="input" && act.kind!="field") || act.block>=doc.blocks.len() { return "null" }
+    let b=doc.blocks[act.block]
+    if b.lang=="Image" { return "null" }
+    let .Some(span)=ag_folio_line(b.text,act.line) else { return "null" }
+    let line=b.text[span.start..span.start+span.length].clone()
+    if line!=act.before { return "null" }
+    let start=span.start
+    let expected=act.before.clone()
+    let text=std.json.encode(act.after)
+    if act.kind=="field" {
+        // Only the literal is editable. Keep the label and constraints intact.
+        let def=fp_def(line,act.line)
+        if !def.error.is_empty() || fc_holds(def)==0 { return "null" }
+        let end=line.len()
+        while end>0 && (line.byte(end-1)==' ' || line.byte(end-1)=='\t') { end-=1 }
+        if def.expr.len()>end { return "null" }
+        start+=if def.kind==0 { end-def.expr.len() } else { def.start }
+        expected=def.expr.clone()
+        text="null"
+    } else if act.kind=="input" {
+        let .Some(slot)=ag_folio_slot(line) else { return "null" }
+        start+=slot
+        expected="?"
+        text="null"
+    }
+    "{\"method\":\"block.patch\",\"id\":${std.json.encode(ag_uid(b))},\"start\":$start,\"length\":${expected.len()},\"expected\":${std.json.encode(expected)},\"text\":$text}"
+}
+priv fn ag_folio_action(doc:Document,act:FolioAction)->str {
+    let origin="null"
+    if act.block<doc.blocks.len() {
+        let b=doc.blocks[act.block]
+        origin="{\"id\":${std.json.encode(b.uid)},\"index\":${act.block},\"alias\":${std.json.encode(b.alias)},\"line\":${act.line}}"
+    }
+    // A concealed answer stays concealed here, as it does on the page.
+    let hidden=act.kind=="reveal"
+    // A plan's detail is its edit list. Return it as steps that can be sent.
+    let plan=act.kind=="plan"
+    let detail=if hidden || plan { "" } else { act.detail.clone() }
+    let steps=if plan { ",\"steps\":${ag_folio_plan_steps(doc,act)}" } else { "" }
+    "{\"row\":${act.row},\"kind\":${std.json.encode(act.kind)},\"label\":${std.json.encode(act.label)},\"detail\":${std.json.encode(detail)},\"hidden\":$hidden,\"origin\":$origin,\"step\":${ag_folio_step(doc,act)}$steps}"
+}
+
+// The renderer records each comparison under a claim as a check action whose
+// `after` is passed, failed or unavailable. Prose cannot produce one.
+priv fn ag_folio_checks(doc:Document,page:FolioPage)->str {
+    let out=AgFolioList {}
+    let passed=0u64
+    let failed=0u64
+    let unavailable=0u64
+    for act in page.actions {
+        if act.kind!="check" { continue }
+        if act.after=="passed" { passed+=1 } else if act.after=="failed" { failed+=1 } else { unavailable+=1 }
+        let id=if act.block<doc.blocks.len() { std.json.encode(doc.blocks[act.block].uid) } else { "null" }
+        ag_folio_add(mut out,"{\"status\":${std.json.encode(act.after)},\"detail\":${std.json.encode(act.detail)},\"row\":${act.row},\"id\":$id,\"line\":${act.line}}")
+    }
+    "{\"passed\":$passed,\"failed\":$failed,\"unavailable\":$unavailable,\"items\":${ag_folio_json(out)},\"omitted\":${out.omitted}}"
+}
+
+/// Rendered rows, diagnostics and actions for one window of a page.
+priv fn ag_folio_page(doc:Document,page:FolioPage,offset:u64,limit:u64)->str {
+    ag_folio_rows(doc,page,offset,limit,true)
+}
+priv fn ag_folio_rows(doc:Document,page:FolioPage,offset:u64,limit:u64,full:bool)->str {
+    let rows=pg_split_lines(page.text)
+    let end=std.num.min(rows.len(),offset+std.num.min(limit,AG_FOLIO_ROWS))
+    let text=""
+    let last=offset
+    let cut=false
+    while last<end {
+        let row=rows[last]
+        let room=AG_FOLIO_BYTES-std.num.min(AG_FOLIO_BYTES,text.len()+1)
+        if row.len()>room {
+            // One oversized row is shortened rather than blocking the page.
+            if last>offset { break }
+            text.push(row[0..row.floor_char_boundary(room)])
+            cut=true
+            last+=1
+            break
+        }
+        if last>offset { text.push("\n") }
+        text.push(row)
+        last+=1
+    }
+    let actions=AgFolioList {}
+    for act in page.actions {
+        if act.kind=="check" || (!full && (act.kind=="trace" || act.kind=="jump")) { continue }
+        // Row numbers start at one. Unplaced actions come with the first row.
+        let at=if act.row==0 { 0 } else { act.row-1 }
+        if at>=offset && (at<last || (last==rows.len() && at>=last)) { ag_folio_add(mut actions,ag_folio_action(doc,act)) }
+    }
+    let diagrams=AgFolioList {}
+    if full {
+        for fig in page.figures {
+            if fig.row<=offset || fig.row>last || fig.mermaid.is_empty() { continue }
+            ag_folio_add(mut diagrams,"{\"row\":${fig.row},\"caption\":${std.json.encode(fig.caption)},\"mermaid\":${std.json.encode(fig.mermaid)}}")
+        }
+    }
+    let graphics=if full { "\"diagrams\":${ag_folio_json(diagrams)},\"diagrams_omitted\":${diagrams.omitted}," } else { "" }
+    let issues=ag_folio_strings(page.diagnostics)
+    "{\"text\":${std.json.encode(text)},\"offset\":$offset,\"next\":$last,\"rows\":${rows.len()},\"clipped\":$cut,${graphics}\"checks\":${ag_folio_checks(doc,page)},\"actions\":${ag_folio_json(actions)},\"actions_omitted\":${actions.omitted},\"diagnostics\":${ag_folio_json(issues)},\"diagnostics_omitted\":${issues.omitted}}"
+}
+
+/// Rows that differ. Removed rows use the old numbering, added rows the new.
+priv fn ag_folio_deltas(before:FolioPage,after:FolioPage)->str {
+    let gone=AgFolioList {}
+    let fresh=AgFolioList {}
+    for item in before.diagnostics { if !after.diagnostics.contains(item) { ag_folio_add(mut gone,std.json.encode(item)) } }
+    for item in after.diagnostics { if !before.diagnostics.contains(item) { ag_folio_add(mut fresh,std.json.encode(item)) } }
+    let issues="\"diagnostics\":{\"added\":${ag_folio_json(fresh)},\"resolved\":${ag_folio_json(gone)},\"omitted\":${fresh.omitted+gone.omitted}}"
+    // A chart can change while its caption and the whole text projection
+    // stay identical. Report its ordinal without sending drawing geometry.
+    let a:Vec<u64>=[]
+    let b:Vec<u64>=[]
+    for i in 0..before.figures.len() { if !before.figures[i].mermaid.is_empty() { a.push(i) } }
+    for i in 0..after.figures.len() { if !after.figures[i].mermaid.is_empty() { b.push(i) } }
+    let changed:Vec<u64>=[]
+    for i in 0..std.num.max(a.len(),b.len()) {
+        if i>=a.len() || i>=b.len() || before.figures[a[i]].mermaid!=after.figures[b[i]].mermaid { changed.push(i+1) }
+    }
+    issues.push(",\"changed_diagrams\":${std.json.encode(changed)}")
+    let diff=pg_diff_compute(before.text,after.text)
+    if !diff.ok { return "{\"complete\":false,\"note\":${std.json.encode(diff.error)},\"added\":0,\"removed\":0,\"rows\":[],$issues}" }
+    let rows=AgFolioList {}
+    for op in diff.ops {
+        if op.kind==0 { continue }
+        if rows.items.len()>=AG_FOLIO_DELTAS { rows.omitted+=1; continue }
+        let row=if op.kind==1 { op.old_no } else { op.new_no }
+        let change=if op.kind==1 { "removed" } else { "added" }
+        ag_folio_add(mut rows,"{\"change\":\"$change\",\"row\":$row,\"text\":${std.json.encode(op.text)}}")
+    }
+    "{\"complete\":${rows.omitted==0},\"added\":${diff.added},\"removed\":${diff.removed},\"rows\":${ag_folio_json(rows)},$issues}"
+}
+
+/// The source blocks a trial touched. Blocks it created have no lasting ID.
+priv fn ag_folio_sources(delta:AgDelta)->str {
+    let out=AgFolioList {}
+    for e in delta.edits {
+        let made=e.before.is_none() && e.after.is_some()
+        let change=if made { "added" } else if e.before.is_some() && e.after.is_none() { "removed" } else if e.before.is_some() { "edited" } else { "moved" }
+        let id=if made { "null" } else { std.json.encode(e.id) }
+        ag_folio_add(mut out,"{\"id\":$id,\"index\":${e.index},\"change\":\"$change\"}")
+    }
+    "\"changes\":${ag_folio_json(out)},\"changes_omitted\":${out.omitted}"
+}
+
+priv fn ag_folio_target(doc:Document,id:str)->Result<u64,str> {
+    let .Some(i)=ag_index(doc,id) else { return .Err {error:"Unknown block ID"} }
+    if doc.blocks[i].lang!="Folio" { return .Err {error:"Choose a Folio block. Use block.inspect for other languages."} }
+    if doc.blocks[i].text.len()>AG_FOLIO_SOURCE { return .Err {error:"Folio source exceeds the 512 KiB page limit"} }
+    .Ok {value:i}
+}
+
+priv fn ag_folio_short(text:str)->str {
+    if text.len()<=240 { return text.clone() }
+    "${text[0..text.floor_char_boundary(240)]}…"
+}
+priv fn ag_folio_title(text:str)->str {
+    let shown=text[0..text.floor_char_boundary(std.num.min(text.len(),4096))].clone()
+    for line in shown.lines() {
+        if line.starts_with("# ") { return ag_folio_short(line[2..].trim()) }
+    }
+    ""
+}
+/// Everything a reader could answer or change. Unanswered inputs come first,
+/// and an edit shown in several places is listed once.
+priv fn ag_folio_open(page:FolioPage)->Vec<FolioAction> {
+    let out:Vec<FolioAction> = []
+    let seen:Set<str> = Set.new()
+    for kind in ["input","field","replace"] {
+        for act in page.actions {
+            if act.kind!=kind { continue }
+            if seen.insert("$kind:${act.block}:${act.line}:${act.after}") { out.push(act.clone()) }
+        }
+    }
+    move out
+}
+/// One page of a brief, without its rendered text.
+priv fn ag_folio_card(doc:Document,i:u64,offset:u64,limit:u64)->str {
+    let b=doc.blocks[i]
+    let head="\"id\":${std.json.encode(b.uid)},\"index\":$i,\"alias\":${std.json.encode(b.alias)},\"title\":${std.json.encode(ag_folio_title(b.text))}"
+    if b.text.len()>AG_FOLIO_SOURCE { return "{$head,\"error\":\"Folio source exceeds the 512 KiB page limit\"}" }
+    let page=folio_page(doc,i)
+    let open=ag_folio_open(page)
+    let inputs=0u64
+    for act in open { if act.kind=="input" { inputs+=1 } }
+    let items:Vec<str> = []
+    let bytes=0u64
+    let at=std.num.min(offset,open.len())
+    while at<open.len() && items.len()<limit {
+        let act=open[at]
+        let step=ag_folio_step(doc,act)
+        // Name a very long line instead of quoting it. folio.read has the step.
+        let large=step.len()>8192
+        if large { step="null" }
+        let item="{\"kind\":${std.json.encode(act.kind)},\"label\":${std.json.encode(ag_folio_short(act.label))},\"detail\":${std.json.encode(ag_folio_short(act.detail))},\"row\":${act.row},\"line\":${act.line},\"large\":$large,\"step\":$step}"
+        if !items.is_empty() && bytes+item.len()>AG_FOLIO_BYTES/4 { break }
+        bytes+=item.len()
+        items.push(move item)
+        at+=1
+    }
+    let next=if at<open.len() { "$at" } else { "null" }
+    let passed=0u64
+    let failed=0u64
+    let unavailable=0u64
+    let attention:Vec<str> = []
+    for act in page.actions {
+        if act.kind!="check" { continue }
+        if act.after=="passed" { passed+=1; continue }
+        if act.after=="failed" { failed+=1 } else { unavailable+=1 }
+        if attention.len()<8 { attention.push("{\"status\":${std.json.encode(act.after)},\"detail\":${std.json.encode(ag_folio_short(act.detail))},\"line\":${act.line}}") }
+    }
+    let issues:Vec<str> = []
+    for item in page.diagnostics { if issues.len()<8 { issues.push(ag_folio_short(item)) } }
+    "{$head,\"rows\":${pg_split_lines(page.text).len()},\"checks\":{\"passed\":$passed,\"failed\":$failed,\"unavailable\":$unavailable,\"attention\":[${std.text.join(attention,",")}]},\"diagnostics\":{\"total\":${page.diagnostics.len()},\"items\":${std.json.encode(issues)}},\"unanswered\":$inputs,\"plans\":${ag_folio_plans(page).len()},\"open\":${open.len()},\"actions\":[${std.text.join(items,",")}],\"next_action\":$next}"
+}
+priv fn ag_folio_brief(doc:Document,name:str,a:std.json.Value)->str {
+    let head="\"buffer\":${std.json.encode(name)},\"uid\":${std.json.encode(doc.uid)},\"revision\":${std.json.encode(ag_revision(doc))}"
+    let offset=ag_num(a,"offset",0)
+    if agb_has(a,"id") {
+        let target=ag_folio_target(doc,ag_str(a,"id"))
+        if target is .Err { error } { return ag_err(error) }
+        let .Ok {value:i}=target else { return ag_err("Unknown block ID") }
+        let limit=std.num.clamp(ag_num(a,"limit",100),1,500)
+        return ag_ok("{$head,\"total\":1,\"pages\":[${ag_folio_card(doc,i,offset,limit)}],\"next\":null}")
+    }
+    let at:Vec<u64> = []
+    for i in 0..doc.blocks.len() { if doc.blocks[i].lang=="Folio" { at.push(i) } }
+    if offset>at.len() { return ag_err("Offset past the last Folio page") }
+    let limit=std.num.clamp(ag_num(a,"limit",AG_FOLIO_PAGES),1,100)
+    let pages:Vec<str> = []
+    let bytes=0u64
+    let work=0u64
+    let k=offset
+    while k<at.len() && pages.len()<limit {
+        let size=doc.blocks[at[k]].text.len()
+        if !pages.is_empty() && work+size>AG_FOLIO_WORK { break }
+        let card=ag_folio_card(doc,at[k],0,AG_FOLIO_OPEN)
+        if !pages.is_empty() && bytes+card.len()>AG_FOLIO_BYTES { break }
+        work+=size
+        bytes+=card.len()
+        pages.push(move card)
+        k+=1
+    }
+    let next=if k<at.len() { "$k" } else { "null" }
+    ag_ok("{$head,\"total\":${at.len()},\"pages\":[${std.text.join(pages,",")}],\"next\":$next}")
+}
+priv fn ag_folio_header(doc:Document,name:str,i:u64,rev:str)->str {
+    let b=doc.blocks[i]
+    "\"buffer\":${std.json.encode(name)},\"uid\":${std.json.encode(doc.uid)},\"revision\":${std.json.encode(rev)},\"id\":${std.json.encode(b.uid)},\"index\":$i,\"alias\":${std.json.encode(b.alias)}"
+}
+
+priv fn ag_folio_read(doc:Document,name:str,a:std.json.Value)->str {
+    let target=ag_folio_target(doc,ag_str(a,"id"))
+    if target is .Err { error } { return ag_err(error) }
+    let .Ok {value:i}=target else { return ag_err("Unknown block ID") }
+    let page=folio_page(doc,i)
+    let offset=ag_num(a,"offset",0)
+    if offset>pg_count_lines(page.text) { return ag_err("Offset past the last row") }
+    let body=ag_folio_rows(doc,page,offset,std.num.clamp(ag_num(a,"limit",AG_FOLIO_ROWS),1,AG_FOLIO_ROWS),ag_str(a,"detail")=="full")
+    ag_ok("{${ag_folio_header(doc,name,i,ag_revision(doc))},\"page\":$body}")
+}
+
+/// `rev` is the revision the caller already matched against the document.
+priv fn ag_folio_try(doc:Document,name:str,rev:str,a:std.json.Value)->str needs { Mac } {
+    let id=ag_str(a,"id")
+    let target=ag_folio_target(doc,id)
+    if target is .Err { error } { return ag_err(error) }
+    let .Ok {value:i}=target else { return ag_err("Unknown block ID") }
+    let next=doc.clone()
+    let staged=ag_stage(mut next,"transaction",a)
+    if !staged.ok { return ag_err(staged.error) }
+    if !valid(next) { return ag_err("Invalid transaction") }
+    if ag_index(next,id).is_none() { return ag_err("These steps remove the Folio block being tried") }
+    let landed=ag_folio_target(next,id)
+    if landed is .Err { error } { return ag_err("After these steps: $error") }
+    let .Ok {value:j}=landed else { return ag_err("Invalid transaction") }
+    let delta=ag_delta(doc,next)
+    let before=folio_page(doc,i)
+    let after=folio_page(next,j)
+    let trial=if ag_str(a,"detail")=="full" {
+        let offset=ag_num(a,"offset",0)
+        if offset>pg_count_lines(after.text) { return ag_err("Offset past the last row") }
+        ag_folio_page(next,after,offset,std.num.clamp(ag_num(a,"limit",AG_FOLIO_ROWS),1,AG_FOLIO_ROWS))
+    } else {
+        let issues=ag_folio_strings(after.diagnostics)
+        "{\"checks\":${ag_folio_checks(next,after)},\"diagnostics\":${ag_folio_json(issues)},\"diagnostics_omitted\":${issues.omitted}}"
+    }
+    ag_ok("{${ag_folio_header(doc,name,i,rev)},\"saved\":false,${ag_folio_sources(delta)},\"deltas\":${ag_folio_deltas(before,after)},\"checks_before\":${ag_folio_checks(doc,before)},\"page\":$trial}")
+}

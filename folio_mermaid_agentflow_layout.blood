@@ -1,0 +1,691 @@
+namespace scratch
+
+// Every flow is its own layered drawing, laid out from the inside out. A link
+// that leaves a flow is cut into one leg for each frame it passes, joined at
+// gates on the borders. Each leg gets its own lane, so links go round boxes.
+//
+// Inside one drawing, positions are measured along the flow and across it.
+// Only the last step turns them into x and y.
+
+@derive(Copy, Eq)
+priv enum FmafSide { Top, Bottom, Left, Right }
+/// A corner of a link. `flat` says it runs sideways there.
+@derive(Copy)
+priv struct FmafPoint { x:f64, y:f64, flat:bool }
+
+/// The part of a link inside one frame. FMAF_NONE at an end means the border.
+priv struct FmafLeg {
+    link:u64
+    // An item, or items.len() for the whole diagram.
+    frame:u64
+    u:u64
+    v:u64
+    // The legs that carry on inside u and v.
+    into_u:u64 = std.u64.MAX
+    into_v:u64 = std.u64.MAX
+    side:FmafSide = .Bottom
+    // Drawn against the flow, to break a cycle or to reach the right border.
+    back:bool = false
+    label:bool = false
+    path:Vec<FmafPoint> = []
+    gate:FmafPoint = FmafPoint {x:0.0,y:0.0,flat:false}
+    lx:f64 = 0.0
+    ly:f64 = 0.0
+}
+
+/// A slot in a layer: an item, a gate, or the lane of a link passing through.
+@derive(Copy)
+priv struct FmafSlot { item:u64, layer:u64 = 0, along:f64 = 0.0, wide:f64 = 0.0, at:f64 = 0.0 }
+@derive(Copy)
+priv struct FmafSeg { s:u64, t:u64, so:f64, to:f64, pull:f64 }
+priv struct FmafArc { leg:u64, s:u64, t:u64, so:f64 = 0.0, to:f64 = 0.0, lane:Vec<u64> = [], label:u64 = std.u64.MAX }
+
+priv struct FmafScene { legs:Vec<FmafLeg> = [], routes:Vec<Vec<u64>> = [], w:f64 = 0.0, h:f64 = 0.0, error:str = "" }
+
+const FMAF_HEAD:f64 = 34.0
+const FMAF_PAD:f64 = 18.0
+const FMAF_MAX_SLOTS:u64 = 5000
+
+priv fn fmaf_upright(d:FmafDir)->bool { d is .Down | .Up }
+priv fn fmaf_end(d:FmafDir)->FmafSide { match d { .Down => .Bottom, .Up => .Top, .Right => .Right, .Left => .Left } }
+priv fn fmaf_start(d:FmafDir)->FmafSide { match d { .Down => .Top, .Up => .Bottom, .Right => .Left, .Left => .Right } }
+priv fn fmaf_up(d:FmafDoc,i:u64)->u64 { if d.items[i].parent==FMAF_NONE { d.items.len() } else { d.items[i].parent } }
+priv fn fmaf_flow(d:FmafDoc,frame:u64)->FmafDir {
+    let at=frame
+    while at<d.items.len() { if d.items[at].dir is .Some(dir) { return dir }; at=fmaf_up(d,at) }
+    d.dir
+}
+/// Widest text of a chip on a link, and its height.
+priv fn fmaf_chip(text:str)->FmbText {
+    let t=fmb_wrap(text,11.5,170.0)
+    FmbText {text:t.text.clone(),w:t.w+14.0,h:t.h+4.0}
+}
+
+priv fn fmaf_layout(mut d:FmafDoc)->FmafScene {
+    let scene=FmafScene {}
+    let n=d.items.len()
+    let kids:Vec<Vec<u64>>=[]
+    let held:Vec<Vec<u64>>=[]
+    for _ in 0..n+1 { kids.push([]); held.push([]) }
+    let deepest=0u64
+    let depth:Vec<u64>=[]
+    for i in 0..n {
+        let k=0u64
+        let at=i
+        while d.items[at].parent!=FMAF_NONE { at=d.items[at].parent; k+=1 }
+        depth.push(k)
+        deepest=std.num.max(deepest,k)
+        if !d.items[i].hidden { kids[fmaf_up(d,i)].push(i) }
+    }
+    for e in 0..d.links.len() {
+        scene.routes.push([])
+        let a=d.links[e].a
+        let b=d.links[e].b
+        if a==FMAF_NONE { continue }
+        if a==b {
+            let chip=if d.links[e].label.is_empty() { 0.0 } else { fmaf_chip(d.links[e].label).w+6.0 }
+            d.items[a].loops=std.num.max(d.items[a].loops,30.0+chip)
+            continue
+        }
+        fmaf_cut(d,mut scene,e)
+    }
+    for i in 0..scene.legs.len() { held[scene.legs[i].frame].push(i) }
+    for k in 0..n+1 { fmaf_untangle(mut scene.legs,kids[k],held[k]) }
+    // Which border each inner leg must reach follows from the frame that joins them.
+    for e in 0..scene.routes.len() {
+        let route=scene.routes[e].clone()
+        for k in 0..route.len() {
+            let i=route[k]
+            if !scene.legs[i].label { continue }
+            let dir=fmaf_flow(d,scene.legs[i].frame)
+            let back=scene.legs[i].back
+            let open=scene.legs[i].u==FMAF_NONE
+            scene.legs[i].side=if open==back { fmaf_end(dir) } else { fmaf_start(dir) }
+            // Outward from the join. A frame that runs crosswise passes the link on at its own end.
+            let side=if back { fmaf_start(dir) } else { fmaf_end(dir) }
+            for s in 0..k {
+                let j=route[k-1-s]
+                scene.legs[j].side=side
+                let own=fmaf_flow(d,scene.legs[j].frame)
+                if (side is .Top | .Bottom)!=fmaf_upright(own) { side=fmaf_end(own) }
+            }
+            side=if back { fmaf_end(dir) } else { fmaf_start(dir) }
+            for j in k+1..route.len() {
+                scene.legs[route[j]].side=side
+                let own=fmaf_flow(d,scene.legs[route[j]].frame)
+                if (side is .Top | .Bottom)!=fmaf_upright(own) { side=fmaf_start(own) }
+            }
+        }
+    }
+    for step in 0..deepest+1 {
+        for i in 0..n {
+            if depth[i]!=deepest-step || d.items[i].hidden { continue }
+            let framed=d.items[i].kind is .Flow && !d.items[i].collapsed
+            fmaf_measure(mut d.items[i],framed)
+            if framed { fmaf_frame(mut d,mut scene,i,kids[i],held[i]) }
+        }
+    }
+    fmaf_frame(mut d,mut scene,n,kids[n],held[n])
+    // Inner positions were relative. Outer frames settle first.
+    for k in 0..deepest+1 {
+        for i in 0..n {
+            if depth[i]!=k || d.items[i].parent==FMAF_NONE || d.items[i].hidden { continue }
+            let p=d.items[i].parent
+            d.items[i].x+=d.items[p].x
+            d.items[i].y+=d.items[p].y
+        }
+    }
+    for leg in mut scene.legs {
+        if leg.frame>=n { continue }
+        let x=d.items[leg.frame].x
+        let y=d.items[leg.frame].y
+        for p in mut leg.path { p.x+=x; p.y+=y }
+        leg.lx+=x
+        leg.ly+=y
+    }
+    scene
+}
+
+/// Splits one link at every frame between its ends.
+priv fn fmaf_cut(d:FmafDoc,mut scene:FmafScene,e:u64) {
+    let n=d.items.len()
+    let a=d.links[e].a
+    let b=d.links[e].b
+    let above:Vec<u64>=[a]
+    while above[above.len()-1]<n { above.push(fmaf_up(d,above[above.len()-1])) }
+    let join=b
+    while !above.contains(join) { join=fmaf_up(d,join) }
+    let route:Vec<u64>=[]
+    let inner=FMAF_NONE
+    let child=a
+    if join!=a {
+        while fmaf_up(d,child)!=join {
+            let frame=fmaf_up(d,child)
+            scene.legs.push(FmafLeg {link:e,frame,u:child,v:FMAF_NONE,into_u:inner})
+            inner=scene.legs.len()-1
+            route.push(inner)
+            child=frame
+        }
+    }
+    let far:Vec<u64>=[]
+    let past=FMAF_NONE
+    let other=b
+    if join!=b {
+        while fmaf_up(d,other)!=join {
+            let frame=fmaf_up(d,other)
+            scene.legs.push(FmafLeg {link:e,frame,u:FMAF_NONE,v:other,into_v:past})
+            past=scene.legs.len()-1
+            far.push(past)
+            other=frame
+        }
+    }
+    scene.legs.push(FmafLeg {link:e,frame:join,u:if join==a { FMAF_NONE } else { child },v:if join==b { FMAF_NONE } else { other },into_u:inner,into_v:past,label:true})
+    route.push(scene.legs.len()-1)
+    for k in 0..far.len() { route.push(far[far.len()-1-k]) }
+    scene.routes[e]=move route
+}
+
+/// Turns back the links that close a cycle, so that layers can be counted.
+priv fn fmaf_untangle(mut legs:Vec<FmafLeg>,kids:Vec<u64>,held:Vec<u64>) {
+    let place:Map<u64,u64>=Map.new()
+    let out:Vec<Vec<u64>>=[]
+    let fed:Vec<bool>=[]
+    for k in 0..kids.len() { place.insert(kids[k],k); out.push([]); fed.push(false) }
+    for i in held {
+        if legs[i].u==FMAF_NONE || legs[i].v==FMAF_NONE { continue }
+        out[place.lookup(legs[i].u) ?? 0].push(i)
+        fed[place.lookup(legs[i].v) ?? 0]=true
+    }
+    let color:Vec<u64>=Vec.filled(kids.len(),0)
+    // Begin where nothing arrives, then in the order written.
+    for turn in 0..2u64 {
+        for k in 0..kids.len() {
+            if color[k]!=0 || turn==0 && fed[k] { continue }
+            let stack:Vec<u64>=[k]
+            let next:Vec<u64>=[0]
+            color[k]=1
+            while !stack.is_empty() {
+                let top=stack.len()-1
+                let at=stack[top]
+                if next[top]>=out[at].len() { color[at]=2; stack.truncate(top); next.truncate(top); continue }
+                let i=out[at][next[top]]
+                next[top]+=1
+                let to=place.lookup(legs[i].v) ?? 0
+                if color[to]==1 { legs[i].back=true }
+                else if color[to]==0 { color[to]=1; stack.push(to); next.push(0) }
+            }
+        }
+    }
+}
+
+/// Lays out what a frame holds, sizes the frame, and puts the gates on its border.
+priv fn fmaf_frame(mut d:FmafDoc,mut scene:FmafScene,frame:u64,kids:Vec<u64>,held:Vec<u64>) {
+    let dir=fmaf_flow(d,frame)
+    let gated=false
+    for i in held { if scene.legs[i].u==FMAF_NONE || scene.legs[i].v==FMAF_NONE { gated=true } }
+    let (cw,ch)=if gated { fmaf_layer(mut d,mut scene,kids,held,dir) } else { fmaf_pack(mut d,mut scene,kids,held,dir) }
+    let root=frame>=d.items.len()
+    let ox=24.0f64
+    let oy=24.0f64
+    if root { scene.w=cw+48.0; scene.h=ch+48.0 }
+    else {
+        let words=d.items[frame].words
+        let title=words.w+FMAF_PAD*2.0
+        let w=std.num.max(std.num.max(cw+FMAF_PAD*2.0,title),120.0)
+        // The note under a title wraps to the frame, not the other way round.
+        let note=fmaf_note(d.items[frame],std.num.max(w-FMAF_PAD*2.0,190.0))
+        w=std.num.max(w,note.w+FMAF_PAD*2.0)
+        let head=if words.text.is_empty() && note.h==0.0 { FMAF_PAD } else { FMAF_HEAD+note.h+(if note.h>0.0 { 4.0 } else { 0.0 }) }
+        d.items[frame].note=move note
+        d.items[frame].w=w
+        d.items[frame].h=head+ch+(if kids.is_empty() { 0.0 } else { FMAF_PAD })
+        ox=(w-cw)*0.5
+        oy=head
+    }
+    for k in kids { d.items[k].x+=ox; d.items[k].y+=oy }
+    for i in held {
+        for p in mut scene.legs[i].path { p.x+=ox; p.y+=oy }
+        scene.legs[i].lx+=ox
+        scene.legs[i].ly+=oy
+        if root || scene.legs[i].u!=FMAF_NONE && scene.legs[i].v!=FMAF_NONE { continue }
+        let leaving=scene.legs[i].v==FMAF_NONE
+        let inner=scene.legs[i].path[if leaving { scene.legs[i].path.len()-1 } else { 0 }]
+        let gate=match scene.legs[i].side {
+            .Top => FmafPoint {x:inner.x,y:0.0,flat:false}, .Bottom => FmafPoint {x:inner.x,y:d.items[frame].h,flat:false},
+            .Left => FmafPoint {x:0.0,y:inner.y,flat:true}, .Right => FmafPoint {x:d.items[frame].w,y:inner.y,flat:true},
+        }
+        scene.legs[i].gate=gate
+        if leaving { scene.legs[i].path.push(gate) }
+        else {
+            let path:Vec<FmafPoint>=[gate]
+            for p in scene.legs[i].path { path.push(p) }
+            scene.legs[i].path=move path
+        }
+    }
+}
+
+priv fn fmaf_big(d:FmafDoc,piece:Vec<u64>)->bool { piece.len()>1 || d.items[piece[0]].kind is .Flow && !d.items[piece[0]].collapsed }
+
+/// Separate pieces go on shelves, loose nodes first.
+priv fn fmaf_pack(mut d:FmafDoc,mut scene:FmafScene,kids:Vec<u64>,held:Vec<u64>,dir:FmafDir)->(f64,f64) {
+    let group:Map<u64,u64>=Map.new()
+    let tied=Set.new<u64>()
+    for k in kids { group.insert(k,k) }
+    for i in held {
+        tied.insert(scene.legs[i].u)
+        tied.insert(scene.legs[i].v)
+        let a=group.lookup(scene.legs[i].u) ?? 0
+        let b=group.lookup(scene.legs[i].v) ?? 0
+        if a==b { continue }
+        for k in kids { if (group.lookup(k) ?? 0)==std.num.max(a,b) { group.insert(k,std.num.min(a,b)) } }
+    }
+    let pieces:Vec<(Vec<u64>,Vec<u64>,f64,f64)>=[]
+    for loose in [true,false] {
+        for k in kids {
+            if (group.lookup(k) ?? 0)!=k || tied.contains(k)==loose { continue }
+            let mine:Vec<u64>=[]
+            let own:Vec<u64>=[]
+            for j in kids { if (group.lookup(j) ?? 0)==k { mine.push(j) } }
+            for i in held { if (group.lookup(scene.legs[i].u) ?? 0)==k { own.push(i) } }
+            let (w,h)=fmaf_layer(mut d,mut scene,mine,own,dir)
+            pieces.push((move mine,move own,w,h))
+        }
+    }
+    let limit=760.0f64
+    for p in pieces { limit=std.num.max(limit,p.2) }
+    let rows:Vec<(u64,u64,f64,f64)>=[]
+    let widest=0.0
+    let from=0u64
+    while from<pieces.len() {
+        let end=from
+        let w=0.0
+        let h=0.0
+        while end<pieces.len() {
+            // Single nodes keep a shelf of their own, above the flows.
+            let turn=fmaf_big(d,pieces[end].0)!=fmaf_big(d,pieces[from].0)
+            let more=w+pieces[end].2+(if end>from { 36.0 } else { 0.0 })
+            if end>from && (more>limit || turn) { break }
+            w=more
+            h=std.num.max(h,pieces[end].3)
+            end+=1
+        }
+        rows.push((from,end,w,h))
+        widest=std.num.max(widest,w)
+        from=end
+    }
+    let y=0.0f64
+    for r in 0..rows.len() {
+        let (first,end,w,h)=rows[r]
+        if r>0 { y+=36.0 }
+        let x=(widest-w)*0.5
+        for k in first..end {
+            let drop=if pieces[k].1.is_empty() { (h-pieces[k].3)*0.5 } else { 0.0 }
+            for i in pieces[k].0 { d.items[i].x+=x; d.items[i].y+=y+drop }
+            for i in pieces[k].1 {
+                for p in mut scene.legs[i].path { p.x+=x; p.y+=y+drop }
+                scene.legs[i].lx+=x
+                scene.legs[i].ly+=y+drop
+            }
+            x+=pieces[k].2+36.0
+        }
+        y+=h
+    }
+    (widest,y)
+}
+
+/// How far the outline sits inside the box, `t` from the middle of a side.
+priv fn fmaf_inset(n:FmafItem,side:FmafSide,t:f64)->f64 {
+    let tall=side is .Left | .Right
+    let half=std.num.max(1.0,(if tall { n.h } else { n.w })*0.5)
+    match n.kind {
+        .Decision => (if tall { n.w } else { n.h })*0.5*std.num.min(1.0,std.f64.abs(t)/half),
+        .Action => if tall { FMAF_SLANT*std.num.min(1.0,std.f64.abs(t)/half) } else { 0.0 },
+        .Input => if side is .Right { FMAF_SLANT*(0.5+t/n.h) } else if side is .Left { FMAF_SLANT*(0.5-t/n.h) } else { 0.0 },
+        .Connector => if tall { half-std.f64.sqrt(std.num.max(0.0,half*half-t*t)) } else { 0.0 },
+        .Refdoc => if side is .Bottom { let u=0.5+t/n.w; FMAF_WAVE-FMAF_WAVE*5.0*u*(1.0-u)*(1.0-2.0*u) } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+// ---- One layered drawing ----
+
+/// From along and across the flow to x and y.
+priv fn fmaf_spin(up:bool,far:bool,run:f64,along:f64,over:f64)->FmafPoint {
+    let a=if far { run-along } else { along }
+    if up { FmafPoint {x:over,y:a,flat:false} } else { FmafPoint {x:a,y:over,flat:true} }
+}
+
+/// Lays `kids` out in layers and writes their places, and the path of each leg.
+priv fn fmaf_layer(mut d:FmafDoc,mut scene:FmafScene,kids:Vec<u64>,held:Vec<u64>,dir:FmafDir)->(f64,f64) {
+    let up=fmaf_upright(dir)
+    let slots:Vec<FmafSlot>=[]
+    let place:Map<u64,u64>=Map.new()
+    for k in kids {
+        let n=d.items[k]
+        let w=n.w+n.loops*2.0
+        place.insert(k,slots.len())
+        slots.push(FmafSlot {item:k,along:if up { n.h } else { w },wide:if up { w } else { n.h }})
+    }
+    let step=1u64
+    for i in held { if scene.legs[i].label && !d.links[scene.legs[i].link].label.is_empty() { step=2 } }
+
+    // Links as arcs that all point along the flow.
+    let arcs:Vec<FmafArc>=[]
+    let before=false
+    let after=false
+    let across=false
+    let early=Set.new<u64>()
+    for i in held {
+        let leg=scene.legs[i]
+        let s=leg.u
+        let t=leg.v
+        if s==FMAF_NONE || t==FMAF_NONE {
+            let leaving=t==FMAF_NONE
+            let along=(leg.side is .Top | .Bottom)==up
+            let late=if along { leg.side==fmaf_end(dir) } else { leaving }
+            if !along { across=true }
+            scene.legs[i].back=leaving!=late
+            let gate=slots.len()
+            slots.push(FmafSlot {item:FMAF_NONE})
+            let item=place.lookup(if leaving { s } else { t }) ?? 0
+            if late { after=true; arcs.push(FmafArc {leg:i,s:item,t:gate}) }
+            else { before=true; early.insert(gate); arcs.push(FmafArc {leg:i,s:gate,t:item}) }
+        } else {
+            let a=place.lookup(s) ?? 0
+            let b=place.lookup(t) ?? 0
+            arcs.push(if leg.back { FmafArc {leg:i,s:b,t:a} } else { FmafArc {leg:i,s:a,t:b} })
+        }
+    }
+    let count=kids.len()
+    // Longest path from the start. Loose sources then move next to what they feed.
+    let waits:Vec<u64>=Vec.filled(count,0)
+    let layer:Vec<u64>=Vec.filled(slots.len(),0)
+    for a in arcs { if a.s<count && a.t<count { waits[a.t]+=1 } }
+    let source:Vec<bool>=[]
+    let ready:Vec<u64>=[]
+    for i in 0..count { source.push(waits[i]==0); if waits[i]==0 { ready.push(i) } }
+    let out:Vec<Vec<u64>>=[]
+    for _ in 0..count { out.push([]) }
+    for a in arcs { if a.s<count && a.t<count { out[a.s].push(a.t) } }
+    let head=0u64
+    while head<ready.len() {
+        let at=ready[head]
+        head+=1
+        for t in out[at] {
+            layer[t]=std.num.max(layer[t],layer[at]+step)
+            waits[t]-=1
+            if waits[t]==0 { ready.push(t) }
+        }
+    }
+    let last=0u64
+    for i in 0..count {
+        if source[i] && !out[i].is_empty() {
+            let near=FMAF_NONE
+            for t in out[i] { near=std.num.min(near,layer[t]) }
+            layer[i]=near-step
+        }
+        last=std.num.max(last,layer[i])
+    }
+    let shift=if before { step } else { 0 }
+    for i in 0..count { layer[i]+=shift }
+    last+=shift
+    for i in count..slots.len() { layer[i]=if early.contains(i) { 0 } else { last+step } }
+    let total=last+(if after { step } else { 0 })+1
+    for i in 0..slots.len() { slots[i].layer=layer[i] }
+
+    // A lane in every layer a link passes. One of them holds its label.
+    let segs:Vec<FmafSeg>=[]
+    for a in mut arcs {
+        let leg=scene.legs[a.leg]
+        a.so=fmaf_gate(d,scene,if leg.back { leg.into_v } else { leg.into_u },up)
+        a.to=fmaf_gate(d,scene,if leg.back { leg.into_u } else { leg.into_v },up)
+        let label=if leg.label { d.links[leg.link].label.clone() } else { "" }
+        let first=slots[a.s].layer+1
+        let end=slots[a.t].layer
+        let spot=if leg.back { end-1 } else { first }
+        let prev=a.s
+        let so=a.so
+        for l in first..end {
+            if slots.len()>=FMAF_MAX_SLOTS { scene.error="This diagram is too tangled to draw. Split it into smaller diagrams."; return (0.0,0.0) }
+            let slot=FmafSlot {item:FMAF_NONE,layer:l}
+            if !label.is_empty() && l==spot {
+                let chip=fmaf_chip(label)
+                slot.along=if up { chip.h } else { chip.w }
+                slot.wide=if up { chip.w } else { chip.h }
+                a.label=slots.len()
+            }
+            slots.push(slot)
+            let at=slots.len()-1
+            segs.push(FmafSeg {s:prev,t:at,so,to:0.0,pull:if prev!=a.s { 14.0 } else { 1.5 }})
+            a.lane.push(at)
+            prev=at
+            so=0.0
+        }
+        segs.push(FmafSeg {s:prev,t:a.t,so,to:a.to,pull:if prev!=a.s { 1.5 } else { 1.0 }})
+    }
+    let rows=fmaf_order(slots,segs,total)
+    fmaf_across(mut slots,segs,rows)
+
+    // Along the flow: layers as thick as their thickest slot.
+    let thick:Vec<f64>=Vec.filled(total,0.0)
+    for s in slots { thick[s.layer]=std.num.max(thick[s.layer],s.along) }
+    if across && before { thick[0]=20.0 }
+    if across && after { thick[total-1]=20.0 }
+    let start:Vec<f64>=[]
+    let run=0.0
+    for l in 0..total {
+        start.push(run)
+        run+=thick[l]
+        if l+1<total {
+            let edge=before && l<shift || after && l>=last
+            run+=if edge { if step==2 { 12.0 } else { 20.0 } } else if step==2 { 27.0 } else { 46.0 }
+        }
+    }
+    let low=0.0f64
+    let high=0.0f64
+    for i in 0..slots.len() {
+        let s=slots[i]
+        if i==0 { low=s.at-s.wide*0.5; high=s.at+s.wide*0.5 }
+        low=std.num.min(low,s.at-s.wide*0.5)
+        high=std.num.max(high,s.at+s.wide*0.5)
+    }
+    for i in 0..slots.len() { slots[i].at-=low }
+    let far=dir is .Up | .Left
+    for i in 0..count {
+        let s=slots[i]
+        let p=fmaf_spin(up,far,run,start[s.layer]+thick[s.layer]*0.5,s.at)
+        d.items[s.item].x=p.x-d.items[s.item].w*0.5
+        d.items[s.item].y=p.y-d.items[s.item].h*0.5
+    }
+    fmaf_fan(d,scene,mut arcs,slots,up)
+    for a in arcs {
+        let path:Vec<FmafPoint>=[]
+        let s=slots[a.s]
+        let t=slots[a.t]
+        let mid=start[s.layer]+thick[s.layer]*0.5
+        if s.item!=FMAF_NONE { mid+=(if up { d.items[s.item].h } else { d.items[s.item].w })*0.5-fmaf_inset(d.items[s.item],fmaf_end(dir),a.so) }
+        path.push(fmaf_spin(up,far,run,mid,s.at+a.so))
+        path.push(fmaf_spin(up,far,run,start[s.layer]+thick[s.layer],s.at+a.so))
+        for k in 0..a.lane.len() {
+            let l=a.lane[k]
+            let slot=slots[l]
+            // One long curve is calmer than two short ones, where nothing is in the way.
+            let prior=if k==0 { s.at+a.so } else { slots[a.lane[k-1]].at }
+            let later=if k+1==a.lane.len() { t.at+a.to } else { slots[a.lane[k+1]].at }
+            if l!=a.label && (thick[slot.layer]==0.0 || thick[slot.layer]<30.0 && std.f64.abs((prior+later)*0.5-slot.at)<10.0) { continue }
+            path.push(fmaf_spin(up,far,run,start[slot.layer],slot.at))
+            path.push(fmaf_spin(up,far,run,start[slot.layer]+thick[slot.layer],slot.at))
+        }
+        path.push(fmaf_spin(up,far,run,start[t.layer],t.at+a.to))
+        mid=start[t.layer]+thick[t.layer]*0.5
+        if t.item!=FMAF_NONE { mid-=(if up { d.items[t.item].h } else { d.items[t.item].w })*0.5-fmaf_inset(d.items[t.item],fmaf_start(dir),a.to) }
+        path.push(fmaf_spin(up,far,run,mid,t.at+a.to))
+        if scene.legs[a.leg].back { for k in 0..path.len()/2 { path.swap(k,path.len()-1-k) } }
+        if a.label!=FMAF_NONE {
+            let slot=slots[a.label]
+            let p=fmaf_spin(up,far,run,start[slot.layer]+thick[slot.layer]*0.5,slot.at)
+            scene.legs[a.leg].lx=p.x
+            scene.legs[a.leg].ly=p.y
+        }
+        scene.legs[a.leg].path=move path
+    }
+    if up { (high-low,run) } else { (run,high-low) }
+}
+
+/// Where a link crosses the border of a frame, measured from the frame's middle.
+priv fn fmaf_gate(d:FmafDoc,scene:FmafScene,leg:u64,up:bool)->f64 {
+    if leg==FMAF_NONE { return 0.0 }
+    let n=d.items[scene.legs[leg].frame]
+    if up { scene.legs[leg].gate.x-n.w*0.5 } else { scene.legs[leg].gate.y-n.h*0.5 }
+}
+
+/// Several links on one side of a node share it instead of meeting at one point.
+priv fn fmaf_fan(d:FmafDoc,scene:FmafScene,mut arcs:Vec<FmafArc>,slots:Vec<FmafSlot>,up:bool) {
+    let sides:Map<u64,Vec<(u64,f64)>>=Map.new()
+    for i in 0..arcs.len() {
+        let a=arcs[i]
+        let leg=scene.legs[a.leg]
+        let s_free=slots[a.s].item!=FMAF_NONE && (if leg.back { leg.into_v } else { leg.into_u })==FMAF_NONE
+        let t_free=slots[a.t].item!=FMAF_NONE && (if leg.back { leg.into_u } else { leg.into_v })==FMAF_NONE
+        if s_free {
+            let near=if a.lane.is_empty() { slots[a.t].at+a.to } else { slots[a.lane[0]].at }
+            let list=sides.lookup(a.s*2) ?? []
+            list.push((i,near))
+            sides.insert(a.s*2,move list)
+        }
+        if t_free {
+            let near=if a.lane.is_empty() { slots[a.s].at+a.so } else { slots[a.lane[a.lane.len()-1]].at }
+            let list=sides.lookup(a.t*2+1) ?? []
+            list.push((i,near))
+            sides.insert(a.t*2+1,move list)
+        }
+    }
+    for key in 0..slots.len()*2 {
+        let list=sides.lookup(key) ?? continue
+        if list.len()<2 { continue }
+        for i in 1..list.len() { let k=i; while k>0 && list[k-1].1>list[k].1 { list.swap(k-1,k); k-=1 } }
+        let n=d.items[slots[key/2].item]
+        let room=(if up { n.w } else { n.h })*(if n.kind is .Decision { 0.4 } else { 0.52 })
+        let gap=std.num.min(26.0,room/(list.len()-1).to_f64())
+        for i in 0..list.len() {
+            let t=(i.to_f64()-(list.len()-1).to_f64()*0.5)*gap
+            if key%2==0 { arcs[list[i].0].so=t } else { arcs[list[i].0].to=t }
+        }
+    }
+}
+
+/// Order within each layer, by the mean place of the neighbours. Keeps the best try.
+priv fn fmaf_order(slots:Vec<FmafSlot>,segs:Vec<FmafSeg>,total:u64)->Vec<Vec<u64>> {
+    let rows:Vec<Vec<u64>>=[]
+    for _ in 0..total { rows.push([]) }
+    let place:Vec<f64>=[]
+    let ins:Vec<Vec<u64>>=[]
+    let outs:Vec<Vec<u64>>=[]
+    for i in 0..slots.len() { place.push(rows[slots[i].layer].len().to_f64()); rows[slots[i].layer].push(i); ins.push([]); outs.push([]) }
+    for i in 0..segs.len() { outs[segs[i].s].push(i); ins[segs[i].t].push(i) }
+    let best=rows.clone()
+    let least=fmaf_crossings(slots,segs,place,total)
+    for pass in 0..12u64 {
+        if least==0 && pass>0 { break }
+        let down=pass%2==0
+        for k in 0..total {
+            let l=if down { k } else { total-1-k }
+            let keys:Vec<f64>=[]
+            for v in rows[l] {
+                let sum=0.0
+                let list=if down { ins[v].clone() } else { outs[v].clone() }
+                for i in list {
+                    let g=segs[i]
+                    let other=if down { g.s } else { g.t }
+                    sum+=place[other]+(if down { g.so } else { g.to })/std.num.max(1.0,slots[other].wide)
+                }
+                keys.push(if list.is_empty() { place[v] } else { sum/list.len().to_f64() })
+            }
+            for i in 1..rows[l].len() {
+                let j=i
+                while j>0 && keys[j-1]>keys[j] { keys.swap(j-1,j); rows[l].swap(j-1,j); j-=1 }
+            }
+            for i in 0..rows[l].len() { place[rows[l][i]]=i.to_f64() }
+        }
+        let now=fmaf_crossings(slots,segs,place,total)
+        if now<least { least=now; best=rows.clone() }
+    }
+    move best
+}
+priv fn fmaf_crossings(slots:Vec<FmafSlot>,segs:Vec<FmafSeg>,place:Vec<f64>,total:u64)->u64 {
+    if segs.len()>1200 { return 1 }
+    let by:Vec<Vec<(f64,f64)>>=[]
+    for _ in 0..total { by.push([]) }
+    for g in segs {
+        let s=place[g.s]+g.so/std.num.max(1.0,slots[g.s].wide)
+        let t=place[g.t]+g.to/std.num.max(1.0,slots[g.t].wide)
+        by[slots[g.s].layer].push((s,t))
+    }
+    let sum=0u64
+    for row in by {
+        for i in 0..row.len() { for j in 0..i { if (row[i].0-row[j].0)*(row[i].1-row[j].1)<0.0 { sum+=1 } } }
+    }
+    sum
+}
+
+/// Places across the flow: each slot near the mean of its neighbours, none overlapping.
+priv fn fmaf_across(mut slots:Vec<FmafSlot>,segs:Vec<FmafSeg>,rows:Vec<Vec<u64>>) {
+    for row in rows {
+        let x=0.0
+        for k in 0..row.len() {
+            if k>0 { x+=fmaf_apart(slots[row[k-1]],slots[row[k]]) }
+            slots[row[k]].at=x
+        }
+        for v in row { slots[v].at-=x*0.5 }
+    }
+    let ins:Vec<Vec<u64>>=[]
+    let outs:Vec<Vec<u64>>=[]
+    for _ in 0..slots.len() { ins.push([]); outs.push([]) }
+    for i in 0..segs.len() { outs[segs[i].s].push(i); ins[segs[i].t].push(i) }
+    for pass in 0..18u64 {
+        for k in 0..rows.len() {
+            let row=rows[if pass%2==0 { k } else { rows.len()-1-k }]
+            let want:Vec<f64>=[]
+            let pull:Vec<f64>=[]
+            for v in row {
+                let sum=0.0
+                let weight=0.0
+                if pass%2==0 || pass>13 { for i in ins[v] { let g=segs[i]; sum+=(slots[g.s].at+g.so-g.to)*g.pull; weight+=g.pull } }
+                if pass%2==1 || pass>13 { for i in outs[v] { let g=segs[i]; sum+=(slots[g.t].at+g.to-g.so)*g.pull; weight+=g.pull } }
+                want.push(if weight>0.0 { sum/weight } else { slots[v].at })
+                pull.push(if weight>0.0 { weight } else { 0.05 })
+            }
+            fmaf_spread(mut slots,row,want,pull)
+        }
+    }
+}
+priv fn fmaf_apart(a:FmafSlot,b:FmafSlot)->f64 {
+    let gap=if a.item!=FMAF_NONE && b.item!=FMAF_NONE { 36.0 } else if a.item!=FMAF_NONE || b.item!=FMAF_NONE { 22.0 } else { 16.0 }
+    (a.wide+b.wide)*0.5+gap
+}
+/// The nearest places to `want` that keep the order and the gaps, by pooling neighbours.
+priv fn fmaf_spread(mut slots:Vec<FmafSlot>,row:Vec<u64>,want:Vec<f64>,pull:Vec<f64>) {
+    let base:Vec<f64>=[]
+    let mean:Vec<f64>=[]
+    let mass:Vec<f64>=[]
+    let size:Vec<u64>=[]
+    let x=0.0
+    for k in 0..row.len() {
+        if k>0 { x+=fmaf_apart(slots[row[k-1]],slots[row[k]]) }
+        base.push(x)
+        mean.push(want[k]-x)
+        mass.push(pull[k])
+        size.push(1)
+        while mean.len()>1 && mean[mean.len()-2]>mean[mean.len()-1] {
+            let e=mean.len()-1
+            mean[e-1]=(mean[e-1]*mass[e-1]+mean[e]*mass[e])/(mass[e-1]+mass[e])
+            mass[e-1]+=mass[e]
+            size[e-1]+=size[e]
+            mean.truncate(e)
+            mass.truncate(e)
+            size.truncate(e)
+        }
+    }
+    let k=0u64
+    for b in 0..mean.len() { for _ in 0..size[b] { slots[row[k]].at=mean[b]+base[k]; k+=1 } }
+}

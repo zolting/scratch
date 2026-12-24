@@ -1,0 +1,759 @@
+namespace scratch
+
+// Gantt: dates to UTC milliseconds, dependencies to start times, then bars.
+const FMC_DAY:i64 = 86400000
+const FMC_MAX_MS:i64 = 253402300800000
+const FMC_NONE:i64 = -9000000000000000
+
+priv struct FmcTask {
+    n:u64 = 0
+    name:str = ""
+    section:str = ""
+    id:str = ""
+    from:str = ""
+    to:str = ""
+    active:bool = false
+    done:bool = false
+    crit:bool = false
+    milestone:bool = false
+    vert:bool = false
+    // Set once resolved. `shown` ends the bar, `end` is where followers start.
+    start:i64 = FMC_NONE
+    end:i64 = 0
+    shown:i64 = 0
+}
+priv struct FmcPlan {
+    title:str = ""
+    format:str = "YYYY-MM-DD"
+    axis:str = ""
+    tick:u64 = 0
+    tick_unit:str = ""
+    week:i64 = 0
+    weekend:i64 = 6
+    inclusive:bool = false
+    // The axis runs below; this adds one above.
+    above:bool = false
+    // Tasks share rows and carry their own names.
+    compact:bool = false
+    skip:Vec<str> = []
+    keep:Vec<str> = []
+    // Settled from `skip` and `keep`.
+    off:[bool; 7] = [false; 7]
+    off_days:Vec<i64> = []
+    on_days:Vec<i64> = []
+    tasks:Vec<FmcTask> = []
+}
+
+// ---- Dates ----
+
+priv fn fmc_month(i:u64)->str {
+    match i { 1 => "January", 2 => "February", 3 => "March", 4 => "April", 5 => "May", 6 => "June", 7 => "July",
+        8 => "August", 9 => "September", 10 => "October", 11 => "November", _ => "December" }
+}
+/// 0 is Sunday.
+priv fn fmc_day_name(i:i64)->str {
+    match i { 0 => "Sunday", 1 => "Monday", 2 => "Tuesday", 3 => "Wednesday", 4 => "Thursday", 5 => "Friday", _ => "Saturday" }
+}
+priv fn fmc_weekday(day:i64)->i64 { let r=(day+4)%7; if r<0 { r+7 } else { r } }
+priv fn fmc_day(ms:i64)->i64 { lens_time_floor_div(ms,FMC_DAY) }
+priv fn fmc_month_days(y:i64,m:u64)->u64 {
+    if m==2 { if y%4==0 && (y%100!=0 || y%400==0) { 29 } else { 28 } } else if m==4 || m==6 || m==9 || m==11 { 30 } else { 31 }
+}
+
+/// Read a date with a dayjs format such as YYYY-MM-DD HH:mm. The whole text
+/// has to match. A date with no year lands in 2000, so 29 February works.
+priv fn fmc_date(text:str,format:str)->Option<i64> {
+    let y=2000i64
+    let mo=1u64
+    let d=1u64
+    let h=0u64
+    let mi=0u64
+    let sec=0u64
+    let ms=0u64
+    let pm=0u64
+    let at=0u64
+    let f=0u64
+    while f<format.len() {
+        let c=format.byte(f)
+        if c==91 {
+            let close=format.find_from("]",f) ?? return .None
+            let plain=format[f+1..close].clone()
+            if !fmc_at(text,at,plain) { return .None }
+            at+=plain.len()
+            f=close+1
+            continue
+        }
+        let run=1u64
+        while f+run<format.len() && format.byte(f+run)==c { run+=1 }
+        // Do is the only token of two letters.
+        let ordinal=c==68 && run==1 && f+1<format.len() && format.byte(f+1)==111
+        let low=1u64
+        let high=2u64
+        match c {
+            89 => { if run!=2 && run!=4 { return .None }; low=run; high=run }
+            77 => {
+                if run>4 { return .None }
+                if run>=3 {
+                    let found=0u64
+                    for i in 1..13u64 {
+                        let name=std.text.lower(fmc_month(i))
+                        let word=if run==3 { name[0..3].clone() } else { name }
+                        if found==0 && at+word.len()<=text.len() && std.text.lower(text)[at..text.len()].starts_with(word) { found=i; at+=word.len() }
+                    }
+                    if found==0 { return .None }
+                    mo=found
+                    f+=run
+                    continue
+                }
+            }
+            65 | 97 => {
+                let word=if at+2<=text.len() && text.is_char_boundary(at+2) { std.text.lower(text[at..at+2]) } else { "" }
+                if word=="am" { pm=1 } else if word=="pm" { pm=2 } else { return .None }
+                at+=2
+                f+=run
+                continue
+            }
+            68 | 72 | 104 | 109 | 115 => { if run>2 { return .None } }
+            83 => { if run>3 { return .None }; low=run; high=run }
+            88 | 120 => { high=14 }
+            _ => {
+                if at>=text.len() || text.byte(at)!=c { return .None }
+                at+=1
+                f+=1
+                continue
+            }
+        }
+        let v=0u64
+        let got=0u64
+        while got<high && at<text.len() && text.byte(at)>=48 && text.byte(at)<=57 { v=v*10+text.byte(at).to_u64()-48; at+=1; got+=1 }
+        if got<low { return .None }
+        match c {
+            89 => { y=if run==4 { v.to_i64() } else if v>68 { v.to_i64()+1900 } else { v.to_i64()+2000 } }
+            77 => { mo=v }
+            68 => { d=v }
+            72 => { h=v }
+            104 => { if v<1 || v>12 { return .None }; h=v; if pm==0 { pm=3 } }
+            109 => { mi=v }
+            115 => { sec=v }
+            83 => { ms=if run==1 { v*100 } else if run==2 { v*10 } else { v } }
+            _ => {
+                let whole=if c==88 { if v>253402300799 { return .None }; v*1000 } else { v }
+                if at!=text.len() || f+run!=format.len() || whole.to_i64()>=FMC_MAX_MS { return .None }
+                return .Some(whole.to_i64())
+            }
+        }
+        f+=run
+        if ordinal {
+            let tail=if at+2<=text.len() && text.is_char_boundary(at+2) { std.text.lower(text[at..at+2]) } else { "" }
+            if !(tail=="st" || tail=="nd" || tail=="rd" || tail=="th") { return .None }
+            at+=2
+            f+=1
+        }
+    }
+    if at!=text.len() || at==0 || mo<1 || mo>12 || d<1 || d>fmc_month_days(y,mo) || h>23 || mi>59 || sec>59 { return .None }
+    if pm==2 && h<12 { h+=12 } else if pm==1 && h==12 { h=0 }
+    .Some(lens_time_days_from_civil(y,mo,d)*FMC_DAY+((h*60+mi)*60+sec).to_i64()*1000+ms.to_i64())
+}
+priv fn fmc_at(text:str,at:u64,part:str)->bool {
+    if at+part.len()>text.len() { return false }
+    for i in 0..part.len() { if text.byte(at+i)!=part.byte(i) { return false } }
+    true
+}
+/// The declared format, or ISO, which Mermaid accepts under any format.
+priv fn fmc_when(text:str,format:str)->Option<i64> {
+    for f in [format.clone(),"YYYY-MM-DD","YYYY-MM-DD HH:mm","YYYY-MM-DD HH:mm:ss","YYYY-MM-DDTHH:mm","YYYY-MM-DDTHH:mm:ss"] {
+        if fmc_date(text,f) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn fmc_add_months(ms:i64,n:i64)->i64 {
+    let day=fmc_day(ms)
+    let (y,m,d)=lens_time_civil_from_days(day)
+    let total=y*12+m.to_i64()-1+n
+    let ny=lens_time_floor_div(total,12)
+    let nm=(total-ny*12+1).to_u64()
+    lens_time_days_from_civil(ny,nm,std.num.min(d,fmc_month_days(ny,nm)))*FMC_DAY+ms-day*FMC_DAY
+}
+/// Add a length such as 3d, 1.5h or 2M. Nothing when it is not a length.
+priv fn fmc_later(start:i64,text:str)->Option<i64> {
+    let n=0u64
+    while n<text.len() && (text.byte(n)>=48 && text.byte(n)<=57 || text.byte(n)==46) { n+=1 }
+    if n==0 || n>9 { return .None }
+    let v=std.num.parse_f64(text[0..n]) ?? return .None
+    let unit=text[n..text.len()].trim()
+    let size=match unit {
+        "ms" => 1.0, "s" => 1000.0, "m" => 60000.0, "h" => 3600000.0, "d" => 86400000.0, "w" => 604800000.0,
+        "M" | "y" => {
+            let months=if unit=="y" { v*12.0 } else { v }
+            if months!=months.floor() || months>120000.0 { return .None }
+            let to=fmc_add_months(start,months.to_i64())
+            return if to<FMC_MAX_MS { .Some(to) } else { .None }
+        }
+        _ => { return .None }
+    }
+    if v*size>=FMC_MAX_MS.to_f64() { return .None }
+    let to=start+(v*size+0.5).floor().to_i64()
+    if to<FMC_MAX_MS { .Some(to) } else { .None }
+}
+
+priv fn fmc_pad(v:u64,flag:u8)->str { if flag==45 || v>=10 { "$v" } else { "0$v" } }
+/// d3 time format. Nothing when it names a part this does not know.
+priv fn fmc_show(ms:i64,format:str)->Option<str> {
+    let day=fmc_day(ms)
+    let (y,m,d)=lens_time_civil_from_days(day)
+    let in_day=(ms-day*FMC_DAY).to_u64()
+    let h=in_day/3600000
+    let wd=fmc_weekday(day)
+    let yday=day-lens_time_days_from_civil(y,1,1)
+    let out=""
+    let from=0u64
+    let i=0u64
+    while i<format.len() {
+        if format.byte(i)!=37 { i+=1; continue }
+        out="$out${format[from..i]}"
+        i+=1
+        let flag=0u8
+        if i<format.len() && (format.byte(i)==45 || format.byte(i)==95 || format.byte(i)==48) { flag=format.byte(i); i+=1 }
+        if i>=format.len() { return .None }
+        let part=match format.byte(i) {
+            89 => "$y", 121 => fmc_pad((y%100).to_u64(),0), 109 => fmc_pad(m,flag), 100 => fmc_pad(d,flag), 101 => "$d",
+            98 => fmc_month(m)[0..3].clone(), 66 => fmc_month(m), 97 => fmc_day_name(wd)[0..3].clone(), 65 => fmc_day_name(wd),
+            72 => fmc_pad(h,flag), 73 => fmc_pad(if h%12==0 { 12 } else { h%12 },flag), 77 => fmc_pad(in_day/60000%60,flag), 83 => fmc_pad(in_day/1000%60,flag),
+            76 => lens_time_pad3(in_day%1000), 112 => if h<12 { "AM" } else { "PM" }, 106 => lens_time_pad3((yday+1).to_u64()),
+            85 => fmc_pad(((yday+7-wd)/7).to_u64(),flag), 87 => fmc_pad(((yday+7-(wd+6)%7)/7).to_u64(),flag),
+            86 => {
+                // The ISO week is the one that holds this week's Thursday.
+                let thu=day-(wd+6)%7+3
+                let (ty,_,_)=lens_time_civil_from_days(thu)
+                fmc_pad(((thu-lens_time_days_from_civil(ty,1,1))/7+1).to_u64(),flag)
+            }
+            // Longer forms and Unix time, as d3 writes them.
+            120 => "$m/$d/$y", 88 => fmc_show(ms,"%-I:%M:%S %p") ?? "", 99 => fmc_show(ms,"%-m/%-d/%Y, %-I:%M:%S %p") ?? "",
+            115 => "${lens_time_floor_div(ms,1000)}", 81 => "$ms", 102 => "${lens_time_pad3(in_day%1000)}000",
+            113 => "${(m+2)/3}", 117 => "${if wd==0 { 7 } else { wd }}", 119 => "$wd", 90 => "+0000",
+            37 => "%", _ => { return .None }
+        }
+        out="$out$part"
+        i+=1
+        from=i
+    }
+    .Some("$out${format[from..format.len()]}")
+}
+
+// ---- Reading ----
+
+/// Mermaid's own pattern: a whole number and one of its units, with no space.
+/// It ignores any other interval and picks the ticks itself, and so do we.
+priv fn fmc_every(mut p:FmcPlan,raw:str) {
+    let n=0u64
+    while n<raw.len() && raw.byte(n)>=48 && raw.byte(n)<=57 { n+=1 }
+    p.tick=if n>0 && n<7 { std.num.parse_u64(raw[0..n]) ?? 0 } else { 0 }
+    p.tick_unit=raw[n..raw.len()].clone()
+    if fmc_unit(p.tick_unit)==0 { p.tick=0 }
+}
+priv fn fmc_day_index(name:str)->i64 {
+    for k in 0..7i64 { if std.text.lower(fmc_day_name(k))==std.text.lower(name) { return k } }
+    -1
+}
+/// What follows a statement or a task: a comment, or a closing semicolon.
+priv fn fmc_uncomment(raw:str)->str {
+    let out=raw.trim()
+    if out.starts_with("%%") { return "" }
+    out=out[0..out.find(" %%") ?? out.len()].trim()
+    if out.ends_with(";") { out=out[0..out.len()-1].trim() }
+    out
+}
+
+priv fn fmc_gantt(rows:Vec<FmcRow>,settings:Vec<FmcSetting>)->FmResult {
+    let p=FmcPlan {}
+    // Settings come first, so that a statement in the chart wins.
+    p.above=fmc_setting(settings,"config.gantt.topAxis")=="true"
+    for path in ["config.gantt.displayMode","displayMode"] { if fmc_setting(settings,path)=="compact" { p.compact=true } }
+    let axis=fmc_setting(settings,"config.gantt.axisFormat")
+    if !axis.is_empty() && fmc_show(0,axis).is_some() { p.axis=axis }
+    fmc_every(mut p,fmc_setting(settings,"config.gantt.tickInterval"))
+    p.week=std.num.max(0i64,fmc_day_index(fmc_setting(settings,"config.gantt.weekday")))
+    let section=""
+    for i in 1..rows.len() {
+        let line=rows[i].text.clone()
+        let cut=line.find(" ") ?? line.len()
+        let word=std.text.lower(line[0..cut])
+        let rest=line[cut..line.len()].trim()
+        if word!="title" && word!="section" { rest=fmc_uncomment(rest) }
+        match word {
+            "title" => { p.title=fmc_text(rest); continue }
+            "section" => { if rest.is_empty() { return fmc_bad(rows[i],"section needs a name") }; section=rest; continue }
+            "dateformat" => { if rest.is_empty() { return fmc_bad(rows[i],"dateFormat needs a format such as YYYY-MM-DD") }; p.format=rest; continue }
+            "axisformat" => {
+                if rest.is_empty() || fmc_show(0,rest).is_none() { return fmc_bad(rows[i],"axisFormat has a part that is not supported") }
+                p.axis=rest
+                continue
+            }
+            "tickinterval" => {
+                fmc_every(mut p,rest)
+                continue
+            }
+            "weekday" | "weekend" => {
+                let day=fmc_day_index(rest)
+                let known=day>=0 && (word=="weekday" || day>=5)
+                // "Weekend work: 3d" is a task.
+                if !known && !line.contains(":") { return fmc_bad(rows[i],if word=="weekend" { "weekend starts on friday or saturday" } else { "weekday needs a day name" }) }
+                if known {
+                    if word=="weekend" { p.weekend=day } else { p.week=day }
+                    continue
+                }
+            }
+            "excludes" | "includes" => {
+                for part in rest.replace(","," ").split(" ") {
+                    if part.is_empty() { continue }
+                    if p.skip.len()+p.keep.len()>=200 { return fmc_bad(rows[i],"too many excluded or included days") }
+                    if word=="excludes" { p.skip.push(part.clone()) } else { p.keep.push(part.clone()) }
+                }
+                continue
+            }
+            "inclusiveenddates" => { p.inclusive=true; continue }
+            "topaxis" => { if rest.is_empty() { p.above=true; continue } }
+            "displaymode" => { if !line.contains(":") { p.compact=std.text.lower(rest)=="compact"; continue } }
+            // Nothing here opens links, runs callbacks or knows today's date.
+            "todaymarker" | "click" => { continue }
+            _ => {}
+        }
+        let colon=line.find(":") ?? return fmc_bad(rows[i],"write a task as Name: start, length")
+        let t=FmcTask {n:rows[i].n,name:line[0..colon].trim(),section:section.clone()}
+        if t.name.is_empty() { return fmc_bad(rows[i],"a task needs a name") }
+        let data:Vec<str>=[]
+        let tail=fmc_uncomment(line[colon+1..line.len()])
+        for part in tail.split(",") { data.push(part.trim().clone()) }
+        let k=0u64
+        while k<data.len() {
+            match data[k] {
+                "active" => { t.active=true }, "done" => { t.done=true }, "crit" => { t.crit=true }
+                "milestone" => { t.milestone=true }, "vert" => { t.vert=true }, _ => { break }
+            }
+            k+=1
+        }
+        let left=data.len()-k
+        if left==0 || left>3 { return fmc_bad(rows[i],"a task takes an id, a start and an end or length") }
+        for j in k..data.len() { if data[j].is_empty() { return fmc_bad(rows[i],"a task has an empty part between commas") } }
+        t.to=data[data.len()-1].clone()
+        if left>1 { t.from=data[data.len()-2].clone() }
+        if left==3 { t.id=data[k].clone() }
+        if p.tasks.len()>=FMC_MAX_ROWS { return fm_fail("Diagram too complex. Split it into smaller diagrams.") }
+        p.tasks.push(t)
+    }
+    let why=fmc_days_off(mut p)
+    if why.is_empty() && p.tasks.is_empty() { return fmc_empty_gantt(p,section) }
+    if why.is_empty() { why=fmc_schedule(mut p) }
+    if !why.is_empty() { return fm_fail(why) }
+    FmResult {ui:fmc_gantt_draw(p),title:p.title.clone()}
+}
+
+// Mermaid permits a title or calendar settings before the first task exists.
+// Use the configured working week as an undated grid until dates are known.
+priv fn fmc_empty_gantt(p:FmcPlan,section:str)->FmResult {
+    let ui=fm_canvas(528.0,100.0)
+    let top=fmc_heading(mut ui,0.0,528.0,p.title)
+    if !section.is_empty() { top+=fmc_heading(mut ui,top,528.0,section) }
+    for k in 0..7 {
+        let day=(p.week+k.to_i64())%7
+        let x=12.0+72.0*k.to_f64()
+        if p.off[day.to_u64()] { fm_rect(mut ui,x,top+4.0,72.0,48.0,"fill=muted/8") }
+        if k>0 { fm_line(mut ui,x,top+4.0,x,top+52.0,"stroke=muted/17 thick=1") }
+        let name=fmc_day_name(day)
+        fm_label(mut ui,x+36.0,top+67.0,name[0..3].clone(),"size=12 color=muted")
+    }
+    fm_line(mut ui,12.0,top+52.0,516.0,top+52.0,"stroke=muted/35 thick=1")
+    fm_label(mut ui,264.0,top+28.0,"No scheduled tasks","size=13 color=muted halo=true")
+    fmc_fit(mut ui,528.0,top+84.0)
+    FmResult {ui:move ui,title:if p.title.is_empty() { "Gantt · No scheduled tasks" } else { p.title.clone() }}
+}
+
+priv fn fmc_days_off(mut p:FmcPlan)->str {
+    for i in 0..p.skip.len()+p.keep.len() {
+        let skip=i<p.skip.len()
+        let word=if skip { p.skip[i].clone() } else { p.keep[i-p.skip.len()].clone() }
+        let lower=std.text.lower(word)
+        if skip && lower=="weekends" { p.off[p.weekend.to_u64()]=true; p.off[((p.weekend+1)%7).to_u64()]=true; continue }
+        let named=false
+        for k in 0..7i64 { if skip && std.text.lower(fmc_day_name(k))==lower { p.off[k.to_u64()]=true; named=true } }
+        if named { continue }
+        let ms=fmc_when(word,p.format) ?? return "'${mer_snippet(word,0)}' is not a day this chart can ${if skip { "exclude" } else { "include" }}"
+        if skip { p.off_days.push(fmc_day(ms)) } else { p.on_days.push(fmc_day(ms)) }
+    }
+    let rest=0u64
+    for k in 0..7u64 { if !p.off[k] { rest+=1 } }
+    if rest==0 && p.on_days.is_empty() { return "excludes leaves no working days" }
+    ""
+}
+priv fn fmc_off(p:FmcPlan,day:i64)->bool {
+    !p.on_days.contains(day) && (p.off[fmc_weekday(day).to_u64()] || p.off_days.contains(day))
+}
+
+/// Settle every start and end. A reference may point forward, so this repeats
+/// while it still makes progress; what remains then is missing or circular.
+priv fn fmc_schedule(mut p:FmcPlan)->str {
+    let ids:Map<str,u64>=Map.new()
+    for i in 0..p.tasks.len() { if !p.tasks[i].id.is_empty() { ids.insert(p.tasks[i].id.clone(),i) } }
+    // Each task's references, looked up once: starts after, ends at.
+    let after:Vec<Vec<u64>>=[]
+    let until:Vec<Vec<u64>>=[]
+    for i in 0..p.tasks.len() {
+        let t=p.tasks[i].clone()
+        let sets:Vec<Vec<u64>>=[]
+        for pair in [(t.from.clone(),"after"),(t.to.clone(),"until")] {
+            let set:Vec<u64>=[]
+            if fmc_after(pair.0,pair.1) is .Some(names) {
+                for name in names.split(" ") {
+                    if name.is_empty() { continue }
+                    let at=ids.get(name) ?? return "Line ${t.n}: there is no task with the id '${mer_snippet(name,0)}'"
+                    set.push(at)
+                }
+                if set.is_empty() { return "Line ${t.n}: ${pair.1} needs a task id" }
+            }
+            sets.push(set)
+        }
+        after.push(sets[0].clone())
+        until.push(sets[1].clone())
+        if i==0 && t.from.is_empty() { return "Line ${t.n}: the first task needs a start date" }
+    }
+    let budget=60000u64
+    let left=p.tasks.len()
+    while left>0 {
+        let before=left
+        for i in 0..p.tasks.len() {
+            if p.tasks[i].start!=FMC_NONE { continue }
+            let t=p.tasks[i].clone()
+            let ready=true
+            let start=0i64
+            if !after[i].is_empty() {
+                start=FMC_NONE
+                for k in after[i] { if p.tasks[k].start==FMC_NONE { ready=false } else { start=std.num.max(start,p.tasks[k].end) } }
+            } else if t.from.is_empty() {
+                if p.tasks[i-1].start==FMC_NONE { ready=false } else { start=p.tasks[i-1].end }
+            } else {
+                start=fmc_when(t.from,p.format) ?? return "Line ${t.n}: '${mer_snippet(t.from,0)}' is not a date in the form ${p.format}"
+            }
+            let end=0i64
+            let fixed=true
+            if !until[i].is_empty() {
+                end=FMC_MAX_MS
+                for k in until[i] { if p.tasks[k].start==FMC_NONE { ready=false } else { end=std.num.min(end,p.tasks[k].start) } }
+            }
+            if !ready { continue }
+            if until[i].is_empty() {
+                if fmc_date(t.to,p.format) is .Some(v) { end=if p.inclusive { v+FMC_DAY } else { v } }
+                else if fmc_later(start,t.to) is .Some(v) { end=v; fixed=false }
+                else if fmc_when(t.to,p.format) is .Some(v) { end=if p.inclusive { v+FMC_DAY } else { v } }
+                else { return "Line ${t.n}: '${mer_snippet(t.to,0)}' is not an end date or a length such as 3d" }
+            }
+            if end<start { return "Line ${t.n}: this task ends before it starts" }
+            let shown=end
+            if !fixed && !(p.skip.is_empty()) {
+                // Days off push the end out; the bar itself stops before a trailing one.
+                let day=start+FMC_DAY
+                let off=false
+                while day<=end {
+                    if budget==0 || end>=FMC_MAX_MS { return "Line ${t.n}: this task is too long to skip days off" }
+                    budget-=1
+                    if !off { shown=end }
+                    off=fmc_off(p,fmc_day(day))
+                    if off { end+=FMC_DAY }
+                    day+=FMC_DAY
+                }
+            }
+            p.tasks[i].start=start
+            p.tasks[i].end=end
+            p.tasks[i].shown=shown
+            left-=1
+        }
+        if left==before {
+            for t in p.tasks { if t.start==FMC_NONE { return "Line ${t.n}: this task waits on itself" } }
+        }
+    }
+    ""
+}
+
+// ---- Ticks ----
+
+/// Milliseconds in a unit. Months and years only estimate a width.
+priv fn fmc_unit(name:str)->i64 {
+    match name {
+        "millisecond" => 1, "second" => 1000, "minute" => 60000, "hour" => 3600000,
+        "day" => FMC_DAY, "week" => 7*FMC_DAY, "month" => 30*FMC_DAY, _ => 0,
+    }
+}
+priv fn fmc_axis_format(step:i64,span:i64)->str {
+    if step<1000 { "%S.%L" } else if step<60000 { "%H:%M:%S" } else if step<FMC_DAY { if span>FMC_DAY { "%b %-d %H:%M" } else { "%H:%M" } }
+    else if step<28*FMC_DAY { "%b %-d" } else if step<360*FMC_DAY { "%b %Y" } else { "%Y" }
+}
+/// Tick times inside the range, or none if they would be too many.
+priv fn fmc_ticks(low:i64,high:i64,n:i64,unit:str,week:i64)->Vec<i64> {
+    let out:Vec<i64>=[]
+    let size=fmc_unit(unit)*n
+    if (high-low)/size>40 { return out }
+    if unit=="month" {
+        let (y,m,_)=lens_time_civil_from_days(fmc_day(low))
+        let k=lens_time_floor_div(y*12+m.to_i64()-1,n)*n
+        for _ in 0..50 {
+            let ky=lens_time_floor_div(k,12)
+            let at=lens_time_days_from_civil(ky,(k-ky*12+1).to_u64(),1)*FMC_DAY
+            if at>high { break }
+            if at>=low { out.push(at) }
+            k+=n
+        }
+        return out
+    }
+    // Day zero was a Thursday; weeks count from the chosen weekday, days from the first.
+    let base=if unit=="week" { (week-4)*FMC_DAY } else if unit=="day" { fmc_day(low)*FMC_DAY } else { 0 }
+    let at=lens_time_floor_div(low-base,size)*size+base
+    while at<=high { if at>=low { out.push(at) }; at+=size }
+    out
+}
+/// The closest ticks whose labels still clear each other.
+priv fn fmc_pick_ticks(p:FmcPlan,low:i64,high:i64,room:f64)->(Vec<i64>,str) {
+    let tries:Vec<(i64,str)>=[]
+    if p.tick>0 { let n=p.tick.to_i64(); for _ in 0..24 { tries.push((n,p.tick_unit.clone())); n*=2 } }
+    else {
+        for n in [1i64,5,10,50,100,500] { tries.push((n,"millisecond")) }
+        for n in [1i64,5,15,30] { tries.push((n,"second")) }
+        for n in [1i64,5,15,30] { tries.push((n,"minute")) }
+        for n in [1i64,3,6,12] { tries.push((n,"hour")) }
+        for n in [1i64,2] { tries.push((n,"day")) }
+        for n in [1i64,2] { tries.push((n,"week")) }
+        for n in [1i64,3,6,12,24,60,120,240,600,1200,2400,6000,12000,24000] { tries.push((n,"month")) }
+    }
+    for t in tries {
+        let size=fmc_unit(t.1)*t.0
+        let ticks=fmc_ticks(low,high,t.0,t.1,p.week)
+        if ticks.is_empty() { continue }
+        let format=if p.axis.is_empty() { fmc_axis_format(size,high-low) } else { p.axis.clone() }
+        let wide=0.0
+        for ms in ticks { wide=std.num.max(wide,fmc_width(fmc_show(ms,format) ?? "",12.0)) }
+        // February is the narrowest month.
+        let gap=size.to_f64()*(if t.1=="month" { 0.93 } else { 1.0 })/(high-low).to_f64()*room
+        if gap>=wide+10.0 || ticks.len()==1 { return (ticks,format) }
+    }
+    ([low],if p.axis.is_empty() { "%b %-d" } else { p.axis.clone() })
+}
+
+// ---- Drawing ----
+
+/// Where a compact task sits: its bar, its words, and the room both take.
+priv struct FmcSpot { task:u64 = 0, row:u64 = 0, a:f64 = 0.0, b:f64 = 0.0, side:i64 = 0, words:Vec<str> = [], low:f64 = 0.0, high:f64 = 0.0 }
+
+priv fn fmc_gantt_draw(p:FmcPlan)->FolioComponent {
+    let w=740.0
+    let low=FMC_MAX_MS
+    let high=FMC_NONE
+    // Compact tasks carry their names, so the gutter only holds the year.
+    let gutter=if p.compact { 44.0 } else { 96.0 }
+    for t in p.tasks {
+        low=std.num.min(low,t.start)
+        high=std.num.max(high,t.shown)
+        if !t.vert && !p.compact { gutter=std.num.max(gutter,fmc_widest(fmc_wrap(t.name,FMC_INK,196.0),FMC_INK)) }
+    }
+    if high<=low { let pad=FMC_DAY/2; low-=pad; high=low+2*pad }
+    let x0=gutter+28.0
+    let room=w-x0-20.0
+    let scale=room/(high-low).to_f64()
+    let ui=fm_canvas(w,100.0)
+    let top=if p.above { 34.0 } else { 6.0 }
+    // Backdrops first. Their heights wait until the rows are placed.
+    let tall:Vec<(u64,f64,str)>=[]
+    for band in fmc_bands(p,low,high) {
+        let a=x0+(band.0-low).to_f64()*scale
+        let b=x0+(band.1-low).to_f64()*scale
+        tall.push((ui.nodes.len(),a,"rect w=${fmc_r(b-a)}"))
+        fm_rect(mut ui,a,top,b-a,1.0,"")
+    }
+    let (ticks,format)=fmc_pick_ticks(p,low,high,room)
+    for ms in ticks {
+        let x=x0+(ms-low).to_f64()*scale
+        tall.push((ui.nodes.len(),x,"tick"))
+        fm_line(mut ui,x,top,x,top,"")
+    }
+    if p.above { fmc_axis(mut ui,p,ticks,format,low,high,x0,scale,15.0) }
+    for t in p.tasks {
+        if !t.vert { continue }
+        let x=x0+(t.start-low).to_f64()*scale
+        tall.push((ui.nodes.len(),x,"vert"))
+        fm_line(mut ui,x,top,x,top,"")
+    }
+    let y=top+4.0
+    let seen=[false; 5]
+    if p.compact { y=fmc_compact(mut ui,p,low,x0,scale,w,y,mut seen) }
+    else {
+        let section=""
+        for t in p.tasks {
+            if t.vert { continue }
+            if t.section!=section { section=t.section.clone(); y+=fmc_heading(mut ui,y,w,section)+2.0 }
+            let name=fmc_wrap(t.name,FMC_INK,196.0)
+            let h=std.num.max(name.len().to_f64()*FMC_LINE+12.0,32.0)
+            let mid=fmc_r(y+h*0.5)
+            fmc_lines(mut ui,12.0,mid,name,"anchor=left size=13 weight=medium color=text")
+            fmc_task(mut ui,t,x0+(t.start-low).to_f64()*scale,x0+(t.shown-low).to_f64()*scale,mid,w-20.0,false,mut seen)
+            y+=h
+        }
+    }
+    let bottom=fmc_r(y+4.0)
+    for at in tall {
+        if at.0>=ui.nodes.len() { continue }
+        let x=fmc_r(at.1)
+        let style=if at.2=="tick" { "x1=$x y1=$top x2=$x y2=$bottom stroke=muted/20 thick=1" }
+            else if at.2=="vert" { "x1=$x y1=$top x2=$x y2=$bottom stroke=accent thick=2 dash=5,4" }
+            else { "x=$x y=$top h=${fmc_r(bottom-top)} ${at.2[5..at.2.len()]} fill=muted/10" }
+        ui.nodes[at.0].style=style
+    }
+    fmc_axis(mut ui,p,ticks,format,low,high,x0,scale,bottom+15.0)
+    y=bottom+28.0
+    // Each marker's name gets its own line, so close markers never collide.
+    for t in p.tasks {
+        if !t.vert { continue }
+        let lines=fmc_wrap(t.name,12.0,room)
+        let h=lines.len().to_f64()*FMC_LINE+4.0
+        let half=fmc_widest(lines,12.0)*0.5
+        let x=std.num.clamp(x0+(t.start-low).to_f64()*scale,half+4.0,std.num.max(half+4.0,w-half-4.0))
+        fmc_lines(mut ui,x,y+h*0.5+2.0,lines,"size=12 weight=medium color=text")
+        y+=h
+    }
+    y=fmc_key(mut ui,x0,y,seen,p.compact)
+    fmc_fit(mut ui,w,y+6.0)
+    ui
+}
+
+/// Tick words on one line. The gutter carries the year when they leave it out.
+priv fn fmc_axis(mut ui:FolioComponent,p:FmcPlan,ticks:Vec<i64>,format:str,low:i64,high:i64,x0:f64,scale:f64,y:f64) {
+    let last=""
+    for ms in ticks {
+        let words=fmc_show(ms,format) ?? ""
+        // A coarse format can repeat itself, as %Y does on monthly ticks.
+        if words==last { continue }
+        fm_label(mut ui,fmc_r(x0+(ms-low).to_f64()*scale),fmc_r(y),words,"size=12 weight=medium color=muted")
+        last=words
+    }
+    if !p.format.contains("YY") { return }
+    for part in ["%Y","%y","%x","%c","%s","%Q"] { if format.contains(part) { return } }
+    let (y0,_,_)=lens_time_civil_from_days(fmc_day(low))
+    let (y1,_,_)=lens_time_civil_from_days(fmc_day(high-1))
+    // A compact chart has no room for both years beside the first tick.
+    fm_label(mut ui,12.0,fmc_r(y),if y0==y1 || p.compact { "$y0" } else { "$y0 to $y1" },"anchor=left size=12 weight=medium color=muted")
+}
+
+priv fn fmc_task(mut ui:FolioComponent,t:FmcTask,a:f64,b:f64,mid:f64,edge:f64,soft:bool,mut seen:[bool; 5]) {
+    let kind=if t.done { 1u64 } else if t.active { 2 } else { 0 }
+    let look=fmc_look(kind,t.crit,soft)
+    if t.crit { seen[3]=true }
+    if t.milestone { seen[4]=true; fmc_diamond(mut ui,(a+b)*0.5,mid,look); return }
+    seen[kind]=true
+    // A moment still needs something to see.
+    let bw=std.num.max(b-a,4.0)
+    fm_rect(mut ui,fmc_r(std.num.min(a,edge-bw)),mid-9.0,fmc_r(bw),18.0,"radius=${fmc_r(std.num.min(5.0,bw*0.5))} $look")
+}
+
+/// Compact mode: a task takes the first row of its section that is free, where
+/// free also means that no name runs into another task. Returns the new height.
+priv fn fmc_compact(mut ui:FolioComponent,p:FmcPlan,low:i64,x0:f64,scale:f64,w:f64,top:f64,mut seen:[bool; 5])->f64 {
+    let y=top
+    let edge=w-20.0
+    let names:Vec<str>=[]
+    for t in p.tasks { if !t.vert && !names.contains(t.section) { names.push(t.section.clone()) } }
+    for section in names {
+        if !section.is_empty() { y+=fmc_heading(mut ui,y,w,section)+2.0 }
+        // By start, and in source order where starts are equal.
+        let order:Vec<u64>=[]
+        for i in 0..p.tasks.len() {
+            if p.tasks[i].vert || p.tasks[i].section!=section { continue }
+            order.push(i)
+            let k=order.len()-1
+            while k>0 && p.tasks[order[k-1]].start>p.tasks[i].start { order[k]=order[k-1]; k-=1 }
+            order[k]=i
+        }
+        let spots:Vec<FmcSpot>=[]
+        let tall:Vec<f64>=[]
+        for i in order {
+            let t=p.tasks[i].clone()
+            let a=x0+(t.start-low).to_f64()*scale
+            let b=x0+(t.shown-low).to_f64()*scale
+            if t.milestone { let mid=(a+b)*0.5; a=mid-9.0; b=mid+9.0 }
+            else if b-a<4.0 { b=std.num.min(a+4.0,edge); a=b-4.0 }
+            // Inside the bar when it fits, else on the side with more room.
+            let words=fmc_wrap(t.name,FMC_INK,10000.0)
+            let one=words.len()==1 && !t.milestone && fmc_widest(words,FMC_INK)+14.0<=b-a
+            let side=0i64
+            let from=a
+            let to=b
+            if !one {
+                side=if fmc_widest(words,FMC_INK)<=w-b-16.0 || w-b>=a { 1 } else { -1 }
+                words=fmc_wrap(t.name,FMC_INK,if side>0 { w-b-14.0 } else { a-14.0 })
+                let wide=fmc_widest(words,FMC_INK)+16.0
+                if side>0 { to=b+wide } else { from=a-wide }
+            }
+            let row=0u64
+            while row<tall.len() {
+                let free=true
+                for s in spots { if s.row==row && from<s.high-0.5 && to>s.low+0.5 { free=false } }
+                if free { break }
+                row+=1
+            }
+            if row==tall.len() { tall.push(28.0) }
+            tall[row]=std.num.max(tall[row],words.len().to_f64()*FMC_LINE+8.0)
+            spots.push(FmcSpot {task:i,row,a,b,side,words,low:from,high:to})
+        }
+        let mids:Vec<f64>=[]
+        for h in tall { mids.push(fmc_r(y+h*0.5)); y+=h }
+        for s in spots {
+            let t=p.tasks[s.task].clone()
+            let mid=mids[s.row]
+            let inset=if t.milestone { 9.0 } else { 0.0 }
+            fmc_task(mut ui,t,s.a+inset,s.b-inset,mid,edge,true,mut seen)
+            if s.side==0 { fmc_lines(mut ui,(s.a+s.b)*0.5,mid,s.words,"size=13 weight=medium color=text") }
+            else if s.side>0 { fmc_lines(mut ui,s.b+7.0,mid,s.words,"anchor=left size=13 weight=medium color=text halo=true") }
+            else { fmc_lines(mut ui,s.a-7.0,mid,s.words,"anchor=right size=13 weight=medium color=text halo=true") }
+        }
+    }
+    y
+}
+
+/// Shape and outline tell states apart, not colour alone. A soft bar keeps
+/// words on it readable, since labels are inked for the page and not for a fill.
+priv fn fmc_look(kind:u64,crit:bool,soft:bool)->str {
+    let fill=if kind==1 { "fill=positive/35" } else if kind==2 { if soft { "fill=accent/50" } else { "fill=accent" } } else { "fill=accent/25" }
+    let edge=if crit { "stroke=text thick=2" } else if kind==1 { "stroke=positive thick=1" } else if soft && kind==2 { "stroke=accent thick=2" } else { "stroke=accent thick=1" }
+    "$fill $edge"
+}
+priv fn fmc_diamond(mut ui:FolioComponent,x:f64,y:f64,look:str) {
+    let r=9.0
+    fm_draw(mut ui,"path","points=${fmc_r(x)},${fmc_r(y-r)},${fmc_r(x+r)},${fmc_r(y)},${fmc_r(x)},${fmc_r(y+r)},${fmc_r(x-r)},${fmc_r(y)} closed=true $look","")
+}
+/// Names for the looks in use. Plain bars alone need no key.
+priv fn fmc_key(mut ui:FolioComponent,x0:f64,top:f64,seen:[bool; 5],soft:bool)->f64 {
+    if !(seen[1] || seen[2] || seen[3] || seen[4]) { return top }
+    let x=x0+9.0
+    let y=top+18.0
+    let names=["Planned","Done","Active","Critical","Milestone"]
+    for i in 0..5u64 {
+        if !seen[i] { continue }
+        if i==4 { fmc_diamond(mut ui,x,y,fmc_look(0,false,false)) }
+        else { fm_rect(mut ui,fmc_r(x-8.0),y-6.0,16.0,12.0,"radius=3 ${if i==3 { "fill=none stroke=text thick=2" } else { fmc_look(i,false,soft) }}") }
+        fm_label(mut ui,fmc_r(x+15.0),y,names[i],"anchor=left size=12 weight=regular color=muted")
+        x+=fmc_width(names[i],12.0)+42.0
+    }
+    y+12.0
+}
+/// Runs of days off inside the range. Dozens of slivers would only be noise.
+priv fn fmc_bands(p:FmcPlan,low:i64,high:i64)->Vec<(i64,i64)> {
+    let out:Vec<(i64,i64)>=[]
+    if p.skip.is_empty() || (high-low)/FMC_DAY>180 { return out }
+    let day=fmc_day(low)
+    while day*FMC_DAY<high {
+        let a=std.num.max(low,day*FMC_DAY)
+        let b=std.num.min(high,(day+1)*FMC_DAY)
+        if fmc_off(p,day) {
+            let n=out.len()
+            if n>0 && out[n-1].1==a { out[n-1].1=b } else { out.push((a,b)) }
+        }
+        day+=1
+    }
+    out
+}

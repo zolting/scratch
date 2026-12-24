@@ -1,0 +1,117 @@
+namespace scratch
+
+priv struct LayoutPin {
+    editor: u64
+    y: f64
+    pos: u64
+    delta: f64
+}
+
+/// Give queued input priority over measuring offscreen paragraphs. Each
+/// slice covers a bounded number of UTF-16 units, rounded to whole scalars.
+/// TextKit may expand the range to complete the surrounding paragraph.
+priv fn layout_idle(mut d: Desk, doc: Document) needs { Mac } {
+    let index = for i in d.live {
+        if d.panes[i].layout_next != 0 { break i }
+    } else { d.measuring = false; return }
+    let e = d.panes[index].editor
+    if d.panes[index].folded || e == 0 {
+        d.panes[index].layout_next = 0
+        return
+    }
+    if !d.tiling.tokens.is_empty() { tile_idle(mut d,index); return }
+    let raw = get(e,c"string")
+    let count = get(raw,c"length")
+    let start = std.num.min(count, d.panes[index].layout_next - 1)
+    // TextKit refines heights above the viewport while measuring. Keep
+    // the original glyph aligned unless the user explicitly scrolls.
+    let y = scroll_offset(d)
+    let anchor = first_at(d.tops,y)
+    let within = y - d.tops[anchor]
+    if index == anchor && within > 45.0 {
+        let reuse = if d.layout_pin is .Some(pin) { pin.editor == e && pin.y == y && start > 0 } else { false }
+        if !reuse {
+            let pos = char_at_y(e,within - 37.0)
+            d.layout_pin = .Some(LayoutPin { editor:e, y, pos, delta: std.num.clamp(within - 37.0 - y_of_char(e,pos),0.0,d.point_size) })
+        }
+    } else { d.layout_pin = .None }
+    let end = std.num.min(count, start + 12288)
+    if end < count && code_unit(raw,end) >= 0xDC00 && code_unit(raw,end) <= 0xDFFF { end += 1 }
+    if end > start {
+        Mac.two(get(e,c"layoutManager"),Mac.sel(c"ensureLayoutForCharacterRange:"),start,end - start)
+    }
+    if end < count {
+        d.panes[index].layout_next = end + 1
+        // AppKit compensates the clip origin itself while filling holes.
+        // Record its new position after this slice, so only a scroll
+        // between slices replaces the user's original anchor.
+        if d.layout_pin is .Some(pin) {
+            let target = d.tops[index] + 37.0 + y_of_char(e,pin.pos) + pin.delta
+            let clip = get(d.scroll,c"contentView")
+            if target + bounds(clip).h > d.tops[index] + d.panes[index].height {
+                d.panes[index].height = std.num.max(estimated(d.panes[index]),target + bounds(clip).h - d.tops[index])
+                reflow_live(mut d,target)
+            } else {
+                Mac.size(clip,Mac.sel(c"scrollToPoint:"),0.0,std.num.max(0.0,bounds(d.paper).h - bounds(clip).h - target))
+                set(d.scroll,c"reflectScrolledClipView:",clip)
+            }
+            d.layout_pin = .Some(LayoutPin { editor:e, y:scroll_offset(d), pos:pin.pos, delta:pin.delta })
+        }
+        return
+    }
+    d.panes[index].layout_next = 0
+    let current = d.panes[index].height
+    let exact = measured(e)
+    if d.layout_pin is .Some(pin) {
+        y = d.tops[index] + 37.0 + y_of_char(e,pin.pos) + pin.delta
+        d.layout_pin = .None
+    } else if exact == current { return }
+    if index < anchor { y += exact - current }
+    else if index == anchor && y - d.tops[index] >= exact { y = d.tops[index] + exact - 1.0 }
+    d.panes[index].height = exact
+    reflow_live(mut d, y)
+    show_rows(mut d,doc,scroll_offset(d))
+}
+
+test "incremental layout settles cold wrapped blocks at exact TextKit height" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let doc = raw_document(std.text.repeat("A short paragraph 🎈 with a non-ASCII ending.\n",4000))
+        reset_views(mut d,doc,0,0)
+        assert d.measuring
+        let editor = d.panes[0].editor
+        for _ in 0..32 {
+            if !d.measuring { break }
+            layout_idle(mut d, doc)
+        }
+        assert !d.measuring && d.panes[0].height == measured(editor)
+        assert editor == d.panes[0].editor
+        call(d.window,c"close")
+        call(d.window,c"release")
+    }
+}
+
+test "large first row avoids placeholder overscan and resize releases before exact layout" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d = build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let doc = raw_document(std.text.repeat("A medium sized line, with text that can wrap at narrower widths.\n",4096))
+        for _ in 0..60 { doc.blocks.push(Block { lang: "Text", text: "tail" }) }
+        reset_views(mut d,doc,0,0)
+        assert d.measuring && d.live.len() == 1
+        layout_idle(mut d,doc)
+        assert d.panes[0].layout_next > 1
+        Mac.size(d.window,Mac.sel(c"setContentSize:"),745.0,640.0)
+        resize_step(mut d,doc,true)
+        resize_layout(mut d,doc)
+        assert d.measuring && d.panes[0].layout_next == 1 && !d.unsettled
+        for _ in 0..64 { if d.measuring { layout_idle(mut d,doc) } }
+        assert !d.measuring && d.panes[0].height == measured(d.panes[0].editor)
+        assert d.tops[1] == d.panes[0].height
+    }
+}

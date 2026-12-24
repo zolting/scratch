@@ -1,0 +1,1740 @@
+namespace scratch
+
+/// One selection or insertion point inside one block. Offsets are UTF-16 code
+/// units to match TextKit. `extent` records the block length when the range was
+/// created so stale state can be cleared after document changes.
+@derive(Copy)
+priv struct SelRange {
+    block: u64 = 0
+    anchor: u64 = 0
+    head: u64 = 0
+    extent: u64 = 0
+    hash: u64 = 0
+}
+
+/// Cross-block and rectangular selection state. `d.multi` is a plain value
+/// embedded in Desk; no native views are retained for unmounted blocks.
+priv struct MultiSelection {
+    active: bool = false
+    ranges: Vec<SelRange> = []
+    main: u64 = 0
+    all_doc: bool = false
+    single_span: bool = false
+    active_block: u64 = 0
+    doc_blocks: u64 = 0
+    stage: u8 = 0
+    stage_block: u64 = 0
+    span_valid: bool = false
+    span_anchor_block: u64 = 0
+    span_anchor_offset: u64 = 0
+    span_head_block: u64 = 0
+    span_head_offset: u64 = 0
+    dragging: bool = false
+    rect: bool = false
+    grab: bool = false
+    rect_anchor_block: u64 = 0
+    rect_anchor_line: u64 = 0
+    rect_anchor_col: u64 = 0
+    rect_head_block: u64 = 0
+    rect_head_line: u64 = 0
+    rect_head_col: u64 = 0
+}
+
+@derive(Copy)
+priv struct MsEdit {
+    start: u64
+    end: u64
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 and line geometry (pure string helpers)
+
+priv fn ms_width(c: u32) -> u64 {
+    if c > 0xFFFF { 2 } else { 1 }
+}
+
+priv fn ms_utf8_width(c: u32) -> u64 {
+    if c <= 0x7F { 1 }
+    else if c <= 0x7FF { 2 }
+    else if c <= 0xFFFF { 3 }
+    else { 4 }
+}
+
+@overflow(wrap)
+priv fn ms_hash_text(text: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in text.chars() {
+        h ^= c.to_u64()
+        h *= 1099511628211
+    }
+    h
+}
+
+priv fn ms_utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() {
+        n += ms_width(c)
+    }
+    n
+}
+
+priv fn ms_byte_at(text: str, target: u64, round_up: bool) -> u64 {
+    if target == 0 { return 0 }
+    let u: u64 = 0
+    let b: u64 = 0
+    for c in text.chars() {
+        let w = ms_width(c)
+        let bs = ms_utf8_width(c)
+        if target <= u { return b }
+        if target < u + w {
+            if round_up { return b + bs }
+            return b
+        }
+        u += w
+        b += bs
+    }
+    b
+}
+
+priv fn ms_snap_utf16(text: str, pos: u64, up: bool) -> u64 {
+    let u: u64 = 0
+    for c in text.chars() {
+        let w = ms_width(c)
+        if pos < u + w {
+            if pos <= u { return u }
+            if up { return u + w }
+            return u
+        }
+        u += w
+    }
+    u
+}
+
+priv fn ms_slice_utf16(text: str, start: u64, length: u64) -> str {
+    let total = ms_utf16_len(text)
+    let s = std.num.min(start, total)
+    let e = std.num.min(s + length, total)
+    let bs = ms_byte_at(text, s, false)
+    let be = ms_byte_at(text, e, true)
+    if be <= bs { return "" }
+    if bs == 0 && be == text.len() { return text.clone() }
+    text[bs..be].clone()
+}
+
+/// UTF-16 ranges for each logical line, excluding the newline character.
+priv fn ms_line_spans(text: str) -> Vec<Range> {
+    let spans: Vec<Range> = []
+    let pos: u64 = 0
+    let start: u64 = 0
+    for c in text.chars() {
+        let w = ms_width(c)
+        if c == 10 {
+            spans.push(Range { start, length: pos - start })
+            pos += 1
+            start = pos
+        } else {
+            pos += w
+        }
+    }
+    spans.push(Range { start, length: pos - start })
+    spans
+}
+
+priv fn ms_line_from_spans(spans: Vec<Range>, pos: u64) -> u64 {
+    if spans.is_empty() { return 0 }
+    let lo: u64 = 0
+    let hi = spans.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if pos <= spans[mid].start + spans[mid].length { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+// Range ordering, normalization and geometry
+
+priv fn ms_start(r: SelRange) -> u64 {
+    if r.anchor <= r.head { r.anchor } else { r.head }
+}
+
+priv fn ms_end(r: SelRange) -> u64 {
+    if r.anchor >= r.head { r.anchor } else { r.head }
+}
+
+priv fn ms_cmp_range(a: SelRange, b: SelRange) -> std.Ordering {
+    if a.block != b.block {
+        if a.block < b.block { return .Less }
+        return .Greater
+    }
+    let sa = ms_start(a)
+    let sb = ms_start(b)
+    if sa != sb {
+        if sa < sb { return .Less }
+        return .Greater
+    }
+    let ea = ms_end(a)
+    let eb = ms_end(b)
+    if ea != eb {
+        if ea < eb { return .Less }
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn ms_sort_ranges(move items: Vec<SelRange>) -> Vec<SelRange> {
+    let v = items
+    let _ = v.sort_by { (a: SelRange, b: SelRange) -> std.Ordering => ms_cmp_range(a, b) }
+    v
+}
+
+priv fn ms_normalize_ranges(items: Vec<SelRange>) -> Vec<SelRange> {
+    let sorted = ms_sort_ranges(items.clone())
+    let out: Vec<SelRange> = []
+    for r in sorted {
+        let s = ms_start(r)
+        let e = ms_end(r)
+        if out.is_empty() {
+            out.push(r)
+            continue
+        }
+        let idx = out.len() - 1
+        let last = out[idx]
+        if r.block == last.block {
+            let ls = ms_start(last)
+            let le = ms_end(last)
+            if s < le || (s == le && ls == le && s == e) {
+                let ne = if e > le { e } else { le }
+                out[idx] = SelRange { block: last.block, anchor: ls, head: ne, extent: last.extent, hash: last.hash }
+                continue
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+priv fn ms_main_index(ranges: Vec<SelRange>, active: u64) -> u64 {
+    for i in 0..ranges.len() {
+        if ranges[i].block == active { return i }
+    }
+    0
+}
+
+/// Build one selection per block for a logical range between two insertion
+/// points. Image blocks are skipped so their attachment references stay read-only.
+priv fn ms_span_ranges(doc: Document, ab: u64, ao: u64, bb: u64, bo: u64) -> Vec<SelRange> {
+    let ranges: Vec<SelRange> = []
+    let total = doc.blocks.len()
+    if total == 0 || ab >= total || bb >= total { return ranges }
+    let forward = ab < bb || (ab == bb && ao <= bo)
+    let sb = if forward { ab } else { bb }
+    let so = if forward { ao } else { bo }
+    let eb = if forward { bb } else { ab }
+    let eo = if forward { bo } else { ao }
+    for b in sb..=eb {
+        if doc.blocks[b].lang == "Image" { continue }
+        let text = doc.blocks[b].text
+        let len = ms_utf16_len(text)
+        let start = if b == sb { std.num.min(so, len) } else { 0 }
+        let end = if b == eb { std.num.min(eo, len) } else { len }
+        let ss = ms_snap_utf16(text, start, false)
+        let ee = ms_snap_utf16(text, end, true)
+        let final_end = if ee < ss { ss } else { ee }
+        ranges.push(SelRange { block: b, anchor: ss, head: final_end, extent: len })
+    }
+    ranges
+}
+
+/// UTF-16 indices inside a surrogate pair. Build once for the entire
+/// operation so a tall rectangle never rescans a block per line.
+priv fn surrogate_offsets(text: str) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    let pos: u64 = 0
+    for c in text.chars() {
+        if c > 65535 { pos += 1; offsets.push(pos) }
+        pos += 1
+    }
+    offsets
+}
+
+priv fn snap_offset(offsets: Vec<u64>, pos: u64, up: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if offsets[mid] < pos { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < offsets.len() && offsets[lo] == pos {
+        if up { return pos + 1 }
+        return pos - 1
+    }
+    pos
+}
+
+/// Rectangular selection between two (block, line, UTF-16 column) points.
+priv fn ms_rect_ranges(doc: Document, ab: u64, al: u64, ac: u64, bb: u64, bl: u64, bc: u64) -> Vec<SelRange> {
+    let ranges: Vec<SelRange> = []
+    let total = doc.blocks.len()
+    if total == 0 || ab >= total || bb >= total { return ranges }
+    let forward = ab < bb || (ab == bb && al <= bl)
+    let sb = if forward { ab } else { bb }
+    let sl = if forward { al } else { bl }
+    let eb = if forward { bb } else { ab }
+    let el = if forward { bl } else { al }
+    let cmin = std.num.min(ac, bc)
+    let cmax = std.num.max(ac, bc)
+    for b in sb..=eb {
+        if doc.blocks[b].lang == "Image" { continue }
+        let text = doc.blocks[b].text
+        let spans = ms_line_spans(text)
+        let maxline = spans.len() - 1
+        let len = spans[maxline].start + spans[maxline].length
+        let surrogates = surrogate_offsets(text)
+        let first_line = if b == sb { sl } else { 0 }
+        let last_line = if b == eb { el } else { maxline }
+        let fl = std.num.min(first_line, maxline)
+        let ll = std.num.min(last_line, maxline)
+        if fl > ll { continue }
+        for line in fl..=ll {
+            let span = spans[line]
+            let sc = std.num.min(cmin, span.length)
+            let ec = std.num.min(cmax, span.length)
+            let start = snap_offset(surrogates, span.start + sc, false)
+            let end = snap_offset(surrogates, span.start + ec, false)
+            let final_end = if end < start { start } else { end }
+            if cmax > cmin && final_end == start { continue }
+            ranges.push(SelRange { block: b, anchor: start, head: final_end, extent: len })
+        }
+    }
+    ranges
+}
+
+// ---------------------------------------------------------------------------
+// State, validation and native TextKit selection painting
+
+priv fn ms_reset_state(mut d: Desk) {
+    d.multi = MultiSelection {}
+}
+
+priv fn ms_clear_native(mut d: Desk) needs { Mac } {
+    let live = d.live.clone()
+    for i in live {
+        let e = d.panes[i].editor
+        if e != 0 {
+            Mac.two(e, Mac.sel(c"setSelectedRange:"), 0, 0)
+        }
+    }
+}
+
+priv fn ms_clear_all(mut d: Desk) needs { Mac } {
+    let was = d.multi.active
+    if was { ms_clear_native(mut d) }
+    ms_reset_state(mut d)
+    if was && (!d.carets.is_empty() || !d.indicators.is_empty()) {
+        clear_carets(mut d)
+    }
+}
+
+priv fn ms_validate_active(d: Desk, s: Session) -> bool {
+    if !d.multi.active { return true }
+    if d.multi.doc_blocks != s.doc.blocks.len() { return false }
+    if d.multi.ranges.is_empty() { return false }
+    let last_block = std.u64.MAX
+    let last_hash: u64 = 0
+    let len: u64 = 0
+    for r in d.multi.ranges {
+        if r.block >= s.doc.blocks.len() { return false }
+        if s.doc.blocks[r.block].lang == "Image" { return false }
+        let text = s.doc.blocks[r.block].text
+        if r.block != last_block {
+            last_block = r.block
+            len = ms_utf16_len(text)
+            last_hash = ms_hash_text(text)
+        }
+        if len != r.extent || ms_end(r) > len { return false }
+        if r.hash != last_hash { return false }
+    }
+    true
+}
+
+priv fn ms_validate_live(d: Desk) -> bool needs { Mac } {
+    if !d.multi.active { return true }
+    if d.multi.doc_blocks != d.panes.len() { return false }
+    let last_block = std.u64.MAX
+    let last_hash: u64 = 0
+    for r in d.multi.ranges {
+        if r.block >= d.panes.len() { return false }
+        let e = d.panes[r.block].editor
+        if e != 0 {
+            let len = get(get(e, c"string"), c"length")
+            if len != r.extent { return false }
+            if ms_start(r) > len || ms_end(r) > len { return false }
+            if r.block != last_block {
+                last_block = r.block
+                last_hash = ms_hash_text(read_string(get(e, c"string")))
+            }
+            if r.hash != last_hash { return false }
+        }
+    }
+    true
+}
+
+priv fn ms_apply_native(mut d: Desk) needs { Mac } {
+    if !d.multi.active { return }
+    let live = d.live.clone()
+    for i in live {
+        let e = d.panes[i].editor
+        if e == 0 { continue }
+        let size = get(get(e, c"string"), c"length")
+        let matches: Vec<SelRange> = []
+        let lo: u64 = 0
+        let hi = d.multi.ranges.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if d.multi.ranges[mid].block < i { lo = mid + 1 } else { hi = mid }
+        }
+        for j in lo..d.multi.ranges.len() {
+            let r = d.multi.ranges[j]
+            if r.block > i { break }
+            if r.block == i {
+                let s = std.num.min(ms_start(r), size)
+                let en = std.num.min(ms_end(r), size)
+                let ee = if en < s { s } else { en }
+                matches.push(SelRange { block: i, anchor: s, head: ee, extent: r.extent, hash: r.hash })
+            }
+        }
+        if matches.is_empty() {
+            Mac.two(e, Mac.sel(c"setSelectedRange:"), 0, 0)
+        } else if matches.len() == 1 {
+            let r = matches[0]
+            let s = ms_start(r)
+            Mac.two(e, Mac.sel(c"setSelectedRange:"), s, ms_end(r) - s)
+        } else {
+            let array = make(c"NSMutableArray")
+            for r in matches {
+                let s = ms_start(r)
+                let len = ms_end(r) - s
+                let value = Mac.pair(Mac.cls(c"NSValue"), Mac.sel(c"valueWithRange:"), s, len)
+                set(array, c"addObject:", value)
+            }
+            set(e, c"setSelectedRanges:", array)
+        }
+    }
+}
+
+/// Mint a native multi-selection from the active editor's current selection
+/// (or the legacy caret list) for cursor-count-changing operations.
+priv fn ms_seed_from_native(d: Desk, s: Session) -> Vec<SelRange> needs { Mac } {
+    let out: Vec<SelRange> = []
+    let i = d.active
+    if i >= s.doc.blocks.len() || i >= d.panes.len() { return out }
+    if s.doc.blocks[i].lang == "Image" { return out }
+    let e = d.panes[i].editor
+    if e == 0 { return out }
+    let extent = ms_utf16_len(s.doc.blocks[i].text)
+    if !d.carets.is_empty() {
+        for c in d.carets {
+            out.push(SelRange { block: i, anchor: c, head: c, extent })
+        }
+        return out
+    }
+    let arr = get(e, c"selectedRanges")
+    let n = get(arr, c"count")
+    if n == 0 {
+        let r = selected(e)
+        out.push(SelRange { block: i, anchor: r.start, head: r.start + r.length, extent })
+        return out
+    }
+    for j in 0..n {
+        let v = Mac.one(arr, Mac.sel(c"objectAtIndex:"), j)
+        let r = Mac.range(v, Mac.sel(c"rangeValue"))
+        out.push(SelRange { block: i, anchor: r.start, head: r.start + r.length, extent })
+    }
+    out
+}
+
+/// Activate a multi-selection. A single range in the active block is left as
+/// a plain native TextKit selection instead of entering multi mode.
+priv fn ms_activate(mut d: Desk, mut s: Session, items: Vec<SelRange>, all_doc: bool, single_span: bool) needs { Mac } {
+    activate_ranges(mut d, s.doc, items, all_doc, single_span)
+}
+
+priv fn activate_ranges(mut d: Desk, doc: Document, items: Vec<SelRange>, all_doc: bool, single_span: bool) needs { Mac } {
+    let clean: Vec<SelRange> = []
+    let last = std.u64.MAX
+    let len: u64 = 0
+    let hash: u64 = 0
+    let offsets: Vec<u64> = []
+    for r in items {
+        if r.block >= doc.blocks.len() || doc.blocks[r.block].lang == "Image" { continue }
+        if last != r.block {
+            last = r.block
+            let text = doc.blocks[last].text
+            len = ms_utf16_len(text)
+            hash = ms_hash_text(text)
+            offsets = surrogate_offsets(text)
+        }
+        let reverse = r.anchor > r.head
+        let a = snap_offset(offsets, std.num.min(r.anchor, len), reverse)
+        let h = snap_offset(offsets, std.num.min(r.head, len), !reverse && r.head != r.anchor)
+        clean.push(SelRange { block: r.block, anchor: a, head: h, extent: len, hash })
+    }
+    if clean.is_empty() {
+        ms_clear_all(mut d)
+        return
+    }
+    let sorted = ms_normalize_ranges(clean)
+    if sorted.is_empty() {
+        ms_clear_all(mut d)
+        return
+    }
+    if !all_doc && !single_span && sorted.len() == 1 && sorted[0].block == d.active {
+        let r = sorted[0]
+        let was = d.multi.active
+        if was { ms_clear_native(mut d) }
+        ms_reset_state(mut d)
+        if !d.carets.is_empty() || !d.indicators.is_empty() { clear_carets(mut d) }
+        let e = d.panes[d.active].editor
+        if e != 0 {
+            let st = ms_start(r)
+            Mac.two(e, Mac.sel(c"setSelectedRange:"), st, ms_end(r) - st)
+        }
+        return
+    }
+    if !d.carets.is_empty() || !d.indicators.is_empty() { clear_carets(mut d) }
+    let main = ms_main_index(sorted, d.active)
+    let doc_blocks = doc.blocks.len()
+    d.multi = MultiSelection {
+        active: true,
+        ranges: sorted,
+        main: main,
+        all_doc: all_doc,
+        single_span: single_span,
+        active_block: d.active,
+        doc_blocks: doc_blocks,
+    }
+    ms_apply_native(mut d)
+}
+
+priv fn ms_field_bounds(d: Desk, s: Session) -> bool {
+    d.active < s.doc.blocks.len() && d.active < d.panes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Editing, clipboard and history
+
+priv fn ms_edit_block(block: Block, ranges: Vec<SelRange>, replacement: str, action: u8) -> (Block, Vec<u64>) needs { Mac } {
+    ms_edit_with_files(block,ranges,replacement,action,[])
+}
+
+priv fn ms_edit_with_files(block: Block,ranges: Vec<SelRange>,replacement: str,action: u8,refs: Vec<str>) -> (Block, Vec<u64>) needs { Mac } {
+    let text = block.text
+    let source = if action == 1 || action == 2 { ns(text) } else { 0 }
+    let words = if action == 4 || action == 5 { ms_words(ns(text)) } else { 0 }
+    let edits: Vec<MsEdit> = []
+    let last_end: u64 = 0
+    let total = ms_utf16_len(text)
+    for r in ranges {
+        let s = ms_start(r)
+        let e = ms_end(r)
+        let es = s
+        let ee = e
+        if s == e {
+            if action == 1 {
+                if s > 0 {
+                    let cr = Mac.cluster(source, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), s - 1)
+                    es = cr.start
+                    ee = cr.start + cr.length
+                }
+            } else if action == 2 {
+                if s < total {
+                    let cr = Mac.cluster(source, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), s)
+                    es = cr.start
+                    ee = cr.start + cr.length
+                }
+            } else if action == 4 {
+                es = Mac.next_word(words, Mac.sel(c"nextWordFromIndex:forward:"), s, false)
+                ee = s
+            } else if action == 5 {
+                es = s
+                ee = Mac.next_word(words, Mac.sel(c"nextWordFromIndex:forward:"), s, true)
+            }
+        }
+        if ee < es { ee = es }
+        if !edits.is_empty() && es < last_end { continue }
+        edits.push(MsEdit { start: es, end: ee })
+        if ee > last_end { last_end = ee }
+        if es > last_end { last_end = es }
+    }
+    // Advance the UTF-8 and UTF-16 offsets together. Keep exactly those
+    // attachment identities whose object characters survive the edits.
+    let out = ""
+    let carets: Vec<u64> = []
+    let files: Vec<str> = []
+    let original = inline_leaves(block)
+    let inserted = if action == 0 { replacement.clone() } else { "" }
+    let added = image_slots(inserted)
+    let width = ms_utf16_len(inserted)
+    let slot: u64 = 0
+    let pos: u64 = 0
+    let src: u64 = 0
+    let caret: u64 = 0
+    for edit in edits {
+        let from = src
+        while pos < edit.end && src < text.len() {
+            if pos == edit.start { out.push(text[from..src].clone()) }
+            let c = ms_scalar_at(text, src)
+            if c == 65532 {
+                if pos < edit.start { files.push(original[slot].clone()) }
+                slot += 1
+            }
+            if pos < edit.start { caret += ms_width(c) }
+            pos += ms_width(c)
+            src += ms_utf8_width(c)
+        }
+        if edit.start == edit.end { out.push(text[from..src].clone()) }
+        out.push(inserted)
+        for k in 0..added { files.push(if k < refs.len() { refs[k].clone() } else { "" }) }
+        caret += width
+        carets.push(caret)
+    }
+    if src < text.len() { out.push(text[src..].clone()) }
+    while slot < original.len() { files.push(original[slot].clone()); slot += 1 }
+    let next = block.clone()
+    next.text = move out
+    next.images = pack_leaves(move files)
+    (move next, move carets)
+}
+
+/// Replace all active selections or insert at all carets, in one model edit
+/// with one bounded history entry.
+priv fn ms_apply_multi_edit(mut d: Desk, mut s: Session, replacement: str, action: u8) needs { Mac } {
+    ms_apply_with_files(mut d,mut s,replacement,action,[])
+}
+
+priv fn ms_apply_with_files(mut d: Desk,mut s: Session,replacement: str,action: u8,refs: Vec<str>) needs { Mac } {
+    sync_edit(mut d, mut s)
+    if d.multi.active && !ms_validate_active(d, s) {
+        ms_clear_all(mut d)
+        return
+    }
+    if d.multi.ranges.is_empty() { return }
+    if ms_replace_span(mut d, mut s, replacement,refs) { return }
+    let was_all = d.multi.all_doc
+    let was_span = d.multi.single_span
+    let edits: Vec<TextReplacement> = []
+    let caret_ranges: Vec<SelRange> = []
+    let live_blocks: Vec<u64> = []
+    let cursor: u64 = 0
+    let cost = HISTORY_ENTRY_OVERHEAD
+    if replacement.len() > HISTORY_MAX_BYTES / d.multi.ranges.len() {
+        status(d, "Paste exceeds the undo history limit")
+        return
+    }
+    while cursor < d.multi.ranges.len() {
+        let start = cursor
+        let b = d.multi.ranges[start].block
+        while cursor < d.multi.ranges.len() && d.multi.ranges[cursor].block == b { cursor += 1 }
+        let group = d.multi.ranges.slice(start, cursor)
+        let old = s.doc.blocks[b]
+        let (next, carets) = ms_edit_with_files(old, group, replacement, action,refs)
+        let len = ms_utf16_len(next.text)
+        let hash = ms_hash_text(next.text)
+        for c in carets { caret_ranges.push(SelRange { block: b, anchor: c, head: c, extent: len, hash }) }
+        if same_block(old, next) { continue }
+        if old.text.is_empty() && !next.text.is_empty() && d.multi.ranges[0].block == d.multi.ranges[d.multi.ranges.len() - 1].block {
+            next.created = .Some(creation_time())
+            if old.automatic ?? (old.lang == "Text") {
+                next.lang = detect(next.text)
+                next.automatic = .Some(true)
+            }
+        }
+        cost += block_size(old) + block_size(next)
+        if cost > HISTORY_MAX_BYTES { status(d, "Selection exceeds the undo history limit"); return }
+        edits.push(TextReplacement { index: b, old: old.clone(), new: move next })
+        if d.panes[b].editor != 0 { live_blocks.push(b) }
+    }
+    if edits.is_empty() { return }
+    if !commit_sparse(mut s.history, mut s.doc, move edits) { status(d, "Selection changed"); return }
+    s.dirty = true
+    d.outline.first = std.u64.MAX
+    let offset = scroll_offset(d)
+    let resized = false
+    for b in live_blocks {
+        let editor = d.panes[b].editor
+        set(editor, c"setString:", ns(s.doc.blocks[b].text))
+        restore_inline(editor, d.base, s.doc.blocks[b])
+        set(d.panes[b].picker, c"selectItemWithTitle:", ns(s.doc.blocks[b].lang))
+        decorate(mut d.panes[b], s.doc,b, d.settings,d.base)
+        let height = pane_height(d.panes[b])
+        if height != d.panes[b].height {
+            d.panes[b].height = height
+            resized = true
+        }
+    }
+    d.pending = .None
+    set(d.changes, c"setRepresentedObject:", 0)
+    if resized {
+        reflow_live(mut d, offset)
+        d.last_y = -1.0
+    }
+    // Update the selection state to the new caret positions.
+    let normalized = ms_normalize_ranges(caret_ranges)
+    if was_all || was_span {
+        let target = ms_target_caret(normalized, d.active)
+        let .Some(t) = target else {
+            ms_clear_all(mut d)
+            return
+        }
+        ms_clear_native(mut d)
+        ms_reset_state(mut d)
+        if t.block != d.active {
+            d.active = t.block
+            if t.block < d.panes.len() && d.panes[t.block].editor != 0 {
+                let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.panes[t.block].editor)
+            }
+        }
+        if d.active < d.panes.len() && d.panes[d.active].editor != 0 {
+            let caret = ms_start(t)
+            Mac.two(d.panes[d.active].editor, Mac.sel(c"setSelectedRange:"), caret, 0)
+        }
+        position(d)
+    } else if normalized.len() == 1 && normalized[0].block == d.active {
+        ms_clear_native(mut d)
+        ms_reset_state(mut d)
+        let r = normalized[0]
+        let e = d.panes[d.active].editor
+        if e != 0 {
+            let st = ms_start(r)
+            Mac.two(e, Mac.sel(c"setSelectedRange:"), st, ms_end(r) - st)
+        }
+    } else if normalized.is_empty() {
+        ms_clear_all(mut d)
+    } else {
+        d.multi.active = true
+        d.multi.ranges = move normalized
+        d.multi.main = ms_main_index(d.multi.ranges, d.active)
+        d.multi.all_doc = false
+        d.multi.single_span = false
+        d.multi.active_block = d.active
+        d.multi.doc_blocks = s.doc.blocks.len()
+        d.multi.stage = 0
+        d.multi.span_valid = false
+        ms_apply_native(mut d)
+    }
+    status(d, "Unsaved changes")
+}
+
+/// Pick the caret in the active block when collapsing a logical span.
+priv fn ms_target_caret(ranges: Vec<SelRange>, active: u64) -> Option<SelRange> {
+    for r in ranges {
+        if r.block == active { return .Some(r) }
+    }
+    for r in ranges { return .Some(r) }
+    .None
+}
+
+priv fn ms_set_clipboard(d: Desk, text: str) needs { Mac } {
+    let pb = if d.pasteboard != 0 { d.pasteboard } else { get(Mac.cls(c"NSPasteboard"), c"generalPasteboard") }
+    if pb == 0 { return }
+    call(pb, c"clearContents")
+    let _ = Mac.pair(pb, Mac.sel(c"setString:forType:"), ns(text), ns("public.utf8-plain-text"))
+}
+
+priv fn ms_read_clipboard(d: Desk) -> str needs { Mac } {
+    let pb = if d.pasteboard != 0 { d.pasteboard } else { get(Mac.cls(c"NSPasteboard"), c"generalPasteboard") }
+    if pb == 0 { return "" }
+    let value = Mac.one(pb, Mac.sel(c"stringForType:"), ns("public.utf8-plain-text"))
+    if value == 0 || get(value, c"length") == 0 { return "" }
+    read_string(value)
+}
+
+priv fn ms_has_selection(ranges: Vec<SelRange>) -> bool {
+    for r in ranges {
+        if ms_start(r) != ms_end(r) { return true }
+    }
+    false
+}
+
+/// Ranges are normalized in document order. Walk UTF-8 and UTF-16 together
+/// once per block, including the whole-line fallback for empty carets.
+priv fn ms_copy_text(doc: Document, all_doc: bool, ranges: Vec<SelRange>) -> str {
+    let files: Vec<str> = []
+    ms_clip_spans(doc,all_doc,ranges,mut files)
+}
+
+priv fn ms_clip_spans(doc: Document,all_doc: bool,ranges: Vec<SelRange>,mut files: Vec<str>) -> str {
+    let out = ""
+    let scan: u64 = 0
+    let slot: u64 = 0
+    let any = ms_has_selection(ranges)
+    let first = true
+    let block = std.u64.MAX
+    let pos: u64 = 0
+    let src: u64 = 0
+    let line: u64 = 0
+    for r in ranges {
+        if r.block >= doc.blocks.len() { continue }
+        if block != r.block {
+            block = r.block
+            pos = 0
+            src = 0
+            line = 0
+            scan = 0
+            slot = 0
+        }
+        let text = doc.blocks[block].text
+        let start = ms_start(r)
+        let end = ms_end(r)
+        if any && !all_doc && start == end { continue }
+        if !any && start < pos { continue }
+        while pos < start && src < text.len() {
+            let c = ms_scalar_at(text, src)
+            src += ms_utf8_width(c)
+            pos += ms_width(c)
+            if c == 10 { line = src }
+        }
+        let from = if any { src } else { line }
+        while src < text.len() && (if any { pos < end } else { text.byte(src) != 10 }) {
+            let c = ms_scalar_at(text, src)
+            src += ms_utf8_width(c)
+            pos += ms_width(c)
+        }
+        if !first { out.push(if any && all_doc { "\n\n" } else { "\n" }) }
+        let chunk = text[from..src]
+        if chunk.contains("\u{FFFC}") {
+            let count = image_slots(chunk)
+            if doc.blocks[block].images is .Some(refs) {
+                slot += image_slots(text[scan..from])
+                for j in 0..count { files.push(refs[slot+j].clone()) }
+                slot += count
+                scan = src
+            } else { for _ in 0..count { files.push("") } }
+        }
+        out.push(chunk.clone())
+        first = false
+        if !any {
+            // Consume the delimiter so another caret on this line is skipped.
+            pos += 1
+            if src < text.len() { src += 1 }
+            line = src
+        }
+    }
+    out
+}
+
+priv fn ms_copy_action(d: Desk, s: Session) needs { Mac } {
+    let _ = ms_copy_checked(d,s)
+}
+
+priv fn ms_copy_checked(d: Desk,s: Session) -> bool needs { Mac } {
+    let files: Vec<str> = []
+    let text = ms_clip_spans(s.doc,d.multi.all_doc || d.multi.single_span,d.multi.ranges,mut files)
+    if !files.is_empty() { return clip_with_images(d,text,files) }
+    ms_set_clipboard(d, text)
+    true
+}
+
+priv fn ms_cut_action(mut d: Desk, mut s: Session) needs { Mac } {
+    if ms_copy_checked(d,s) { ms_apply_multi_edit(mut d, mut s, "", 3) }
+}
+
+priv fn ms_paste_action(mut d: Desk, mut s: Session) needs { Mac } {
+    let text = ms_read_clipboard(d)
+    if text.is_empty() { return }
+    ms_apply_with_files(mut d, mut s, text, 0,clip_files(d))
+}
+
+// ---------------------------------------------------------------------------
+// Two-stage select all and block/document span selection
+
+priv fn ms_select_all(mut d: Desk, mut s: Session) needs { Mac } {
+    sync_edit(mut d, mut s)
+    if !ms_field_bounds(d, s) { return }
+    let i = d.active
+    let e = d.panes[i].editor
+    if e == 0 || s.doc.blocks[i].lang == "Image" || !flag(e, c"isEditable") { return }
+    if !d.carets.is_empty() || !d.indicators.is_empty() { clear_carets(mut d) }
+    let total = ms_utf16_len(s.doc.blocks[i].text)
+    let stage_match = d.multi.stage == 1 && d.multi.stage_block == i && d.multi.doc_blocks == s.doc.blocks.len()
+    let full_selected = if total == 0 { false } else {
+        let r = selected(e)
+        r.start == 0 && r.length == total
+    }
+    if stage_match || full_selected {
+        let ranges: Vec<SelRange> = []
+        for b in 0..s.doc.blocks.len() {
+            if s.doc.blocks[b].lang == "Image" { continue }
+            let len = ms_utf16_len(s.doc.blocks[b].text)
+            ranges.push(SelRange { block: b, anchor: 0, head: len, extent: len })
+        }
+        if ranges.is_empty() {
+            d.multi = MultiSelection {}
+            return
+        }
+        d.multi = MultiSelection {}
+        ms_activate(mut d, mut s, ranges, true, true)
+        d.multi.all_doc = true
+        d.multi.single_span = true
+        d.multi.stage = 0
+        status(d, "All blocks selected")
+        return
+    }
+    if d.multi.active { ms_clear_all(mut d) }
+    d.multi = MultiSelection { stage: 1, stage_block: i, doc_blocks: s.doc.blocks.len(), active_block: i }
+    Mac.two(e, Mac.sel(c"setSelectedRange:"), 0, total)
+    status(d, "Block selected")
+}
+
+priv fn ms_next_editable(doc: Document, b: u64) -> Option<u64> {
+    let i = b + 1
+    while i < doc.blocks.len() {
+        if doc.blocks[i].lang != "Image" { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn ms_prev_editable(doc: Document, b: u64) -> Option<u64> {
+    let i = b
+    while i > 0 {
+        i -= 1
+        if doc.blocks[i].lang != "Image" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ms_extend_block_selection(mut d: Desk, mut s: Session, down: bool) -> bool needs { Mac } {
+    sync_edit(mut d, mut s)
+    if !ms_field_bounds(d, s) { return false }
+    if d.multi.active && !ms_validate_active(d, s) { ms_clear_all(mut d) }
+    if !d.multi.span_valid {
+        let i = d.active
+        let e = d.panes[i].editor
+        let r = if e != 0 { selected(e) } else { Range { start: 0, length: 0 } }
+        d.multi.span_valid = true
+        d.multi.span_anchor_block = i
+        d.multi.span_anchor_offset = r.start
+        d.multi.span_head_block = i
+        d.multi.span_head_offset = r.start + r.length
+    }
+    let ab = d.multi.span_anchor_block
+    let ao = d.multi.span_anchor_offset
+    let hb = d.multi.span_head_block
+    let ho = d.multi.span_head_offset
+    if hb >= s.doc.blocks.len() { return true }
+    let hlen = ms_utf16_len(s.doc.blocks[hb].text)
+    let nb = hb
+    let no = ho
+    if down {
+        if ho < hlen {
+            no = hlen
+        } else {
+            let next = ms_next_editable(s.doc, hb)
+            let .Some(n) = next else { return true }
+            nb = n
+            no = ms_utf16_len(s.doc.blocks[n].text)
+        }
+    } else {
+        if ho > 0 {
+            no = 0
+        } else {
+            let prev = ms_prev_editable(s.doc, hb)
+            let .Some(p) = prev else { return true }
+            nb = p
+            no = 0
+        }
+    }
+    extend_span_to(mut d, mut s, ab, ao, nb, no)
+    true
+}
+
+priv fn ms_doc_edge(mut d: Desk, mut s: Session, to_end: bool, extend: bool) -> bool needs { Mac } {
+    sync_edit(mut d, mut s)
+    if s.doc.blocks.is_empty() { return true }
+    if extend {
+        if d.multi.active && !ms_validate_active(d, s) { ms_clear_all(mut d) }
+        if !d.multi.span_valid {
+            let i = d.active
+            if i >= s.doc.blocks.len() || i >= d.panes.len() { return true }
+            let e = d.panes[i].editor
+            // Prefer the logical range if a span already exists.
+            if d.multi.active && !d.multi.ranges.is_empty() {
+                let r = d.multi.ranges[d.multi.main]
+                d.multi.span_valid = true
+                d.multi.span_anchor_block = r.block
+                d.multi.span_anchor_offset = ms_start(r)
+                d.multi.span_head_block = r.block
+                d.multi.span_head_offset = ms_end(r)
+            } else {
+                let r = if e != 0 { selected(e) } else { Range { start: 0, length: 0 } }
+                d.multi.span_valid = true
+                d.multi.span_anchor_block = i
+                d.multi.span_anchor_offset = r.start
+                d.multi.span_head_block = i
+                d.multi.span_head_offset = r.start + r.length
+            }
+        }
+        let ab = d.multi.span_anchor_block
+        let ao = d.multi.span_anchor_offset
+        let tb: u64 = if to_end {
+            let .Some(b) = ms_last_editable(s.doc) else { return true }
+            b
+        } else {
+            let .Some(b) = ms_first_editable(s.doc) else { return true }
+            b
+        }
+        let to = if to_end { ms_utf16_len(s.doc.blocks[tb].text) } else { 0 }
+        extend_span_to(mut d, mut s, ab, ao, tb, to)
+        return true
+    }
+    if d.multi.active { ms_clear_all(mut d) }
+    let tb: u64 = if to_end {
+        let .Some(b) = ms_last_editable(s.doc) else { return true }
+        b
+    } else {
+        let .Some(b) = ms_first_editable(s.doc) else { return true }
+        b
+    }
+    let pos = if to_end { ms_utf16_len(s.doc.blocks[tb].text) } else { 0 }
+    if tb < d.tops.len() {
+        let y = std.num.max(0.0, d.tops[tb] - 24.0)
+        show_rows(mut d, s.doc, y)
+    }
+    focus(mut d, tb, pos, 0)
+    position(d)
+    true
+}
+
+priv fn ms_first_editable(doc: Document) -> Option<u64> {
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].lang != "Image" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ms_last_editable(doc: Document) -> Option<u64> {
+    let i = doc.blocks.len()
+    while i > 0 {
+        i -= 1
+        if doc.blocks[i].lang != "Image" { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Multi-cursor creation and keyboard motion
+
+priv fn ms_can_extend_within(d: Desk, above: bool) -> bool needs { Mac } {
+    let i = d.active
+    if i >= d.panes.len() { return false }
+    let e = d.panes[i].editor
+    if e == 0 { return false }
+    let cursor = if !d.carets.is_empty() {
+        d.carets[if above { 0 } else { d.carets.len() - 1 }]
+    } else {
+        selected(e).start
+    }
+    let text = get(e, c"string")
+    let size = get(text, c"length")
+    let line = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), cursor, 0)
+    let next = line.start + line.length
+    if above && line.start == 0 { return false }
+    if !above && (next > size || next == line.start || (next == size && (Mac.one(text, Mac.sel(c"characterAtIndex:"), size - 1) & 65535) != 10)) {
+        return false
+    }
+    true
+}
+
+priv fn ms_add_cursor_vertical(mut d: Desk, mut s: Session, below: bool) needs { Mac } {
+    sync_edit(mut d, mut s)
+    if d.multi.active && !ms_validate_active(d, s) { ms_clear_all(mut d) }
+    let seed: Vec<SelRange> = if d.multi.active { d.multi.ranges.clone() } else { ms_seed_from_native(d, s) }
+    if seed.is_empty() { return }
+    let points: Vec<SelRange> = []
+    for r in seed { points.push(SelRange { block: r.block, anchor: r.head, head: r.head }) }
+    let combined = ms_move_group(s.doc, points, if below { 125 } else { 126 }, false, false)
+    // Normalization sorts and coalesces repeated insertion points once.
+    for r in seed { combined.push(r) }
+    ms_activate(mut d, mut s, combined, false, false)
+    d.multi.active_block = d.active
+}
+
+priv fn ms_scalar_at(text: str, byte: u64) -> u32 {
+    if byte >= text.len() { return 32 }
+    let b = text.byte(byte)
+    if b < 128 { return b.to_u32() }
+    let n = ms_scalar_step(text, byte)
+    let value = (b & (if n == 2 { 31u8 } else if n == 3 { 15u8 } else { 7u8 })).to_u32()
+    for i in 1..n { value = (value << 6) | (text.byte(byte + i) & 63).to_u32() }
+    value
+}
+
+priv fn ms_scalar_step(text: str, byte: u64) -> u64 {
+    if byte >= text.len() { return 1 }
+    let b = text.byte(byte)
+    if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+}
+
+// Keyboard motion and selection collapse
+
+priv fn ms_focus_position(mut d: Desk, mut s: Session, block: u64, pos: u64, len: u64) needs { Mac } {
+    if block >= s.doc.blocks.len() || block >= d.panes.len() { return }
+    if d.panes[block].editor == 0 || d.panes[block].root == 0 || block != d.active {
+        d.active = block
+        let y = if block < d.tops.len() { std.num.max(0.0, d.tops[block] - 24.0) } else { 0.0 }
+        show_rows(mut d, s.doc, y)
+    }
+    focus(mut d, block, pos, len)
+    position(d)
+}
+
+priv fn ms_span_caret(d: Desk, s: Session, to_end: bool) -> Option<(u64, u64)> {
+    if d.multi.ranges.is_empty() { return .None }
+    if to_end {
+        let r = d.multi.ranges[d.multi.ranges.len() - 1]
+        return .Some((r.block, ms_end(r)))
+    }
+    let r = d.multi.ranges[0]
+    if r.block >= s.doc.blocks.len() { return .None }
+    .Some((r.block, ms_start(r)))
+}
+
+priv fn ms_escape(mut d: Desk, mut s: Session) needs { Mac } {
+    if !d.multi.active {
+        if !d.carets.is_empty() {
+            clear_carets(mut d)
+            status(d, "Single cursor")
+        }
+        return
+    }
+    if d.multi.single_span || d.multi.all_doc {
+        let target = ms_span_caret(d, s, true)
+        let .Some(t) = target else {
+            ms_clear_all(mut d)
+            return
+        }
+        ms_clear_native(mut d)
+        ms_reset_state(mut d)
+        ms_focus_position(mut d, mut s, t.0, t.1, 0)
+        return
+    }
+    let pick = d.multi.ranges[0]
+    for r in d.multi.ranges {
+        if r.block == d.active { pick = r; break }
+    }
+    let block = pick.block
+    let pos = pick.head
+    ms_clear_native(mut d)
+    ms_reset_state(mut d)
+    ms_focus_position(mut d, mut s, block, pos, 0)
+}
+
+/// One native string and line table per traversed block. Keeping the neighbor
+/// separate also handles many cursors moving off the same first or last line.
+priv struct MotionIndex {
+    block: u64 = std.u64.MAX
+    source: u64 = 0
+    words: u64 = 0
+    size: u64 = 0
+    lines: Vec<Range> = []
+}
+
+priv fn ms_words(source: u64) -> u64 needs { Mac } {
+    let obj = get(Mac.cls(c"NSAttributedString"), c"alloc")
+    get(Mac.one(obj, Mac.sel(c"initWithString:"), source), c"autorelease")
+}
+
+priv fn ms_index(doc: Document, block: u64, code: u64, opt: bool) -> MotionIndex needs { Mac } {
+    let text = doc.blocks[block].text
+    let source = ns(text)
+    let idx = MotionIndex { block, source, size: get(source, c"length") }
+    if code == 123 || code == 124 {
+        if opt { idx.words = ms_words(source) }
+    } else { idx.lines = ms_line_spans(text) }
+    idx
+}
+
+priv fn ms_column(idx: MotionIndex, line: u64, col: u64) -> u64 needs { Mac } {
+    let span = idx.lines[line]
+    let pos = span.start + std.num.min(col, span.length)
+    if pos == span.start || pos >= idx.size { return pos }
+    Mac.cluster(idx.source, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), pos).start
+}
+
+priv fn ms_move_indexed(doc: Document, r: SelRange, code: u64, shift: bool, opt: bool, idx: MotionIndex, mut adjacent: MotionIndex) -> SelRange needs { Mac } {
+    let block = r.block
+    let back = code == 123 || code == 126 || code == 115
+    if !shift && r.anchor != r.head {
+        let edge = if back { ms_start(r) } else { ms_end(r) }
+        return SelRange { block, anchor: edge, head: edge, extent: idx.size }
+    }
+    let head = r.head
+    let cross = false
+    let col: u64 = 0
+    if code == 123 || code == 124 {
+        if opt {
+            head = Mac.next_word(idx.words, Mac.sel(c"nextWordFromIndex:forward:"), head, !back)
+        } else if (back && head > 0) || (!back && head < idx.size) {
+            let cluster = Mac.cluster(idx.source, Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"), if back { head - 1 } else { head })
+            head = if back { cluster.start } else { cluster.start + cluster.length }
+        } else { cross = !shift }
+    } else {
+        let line = ms_line_from_spans(idx.lines, head)
+        let span = idx.lines[line]
+        col = head - span.start
+        if code == 115 { head = span.start }
+        else if code == 119 { head = span.start + span.length }
+        else if back && line > 0 { head = ms_column(idx, line - 1, col) }
+        else if !back && line + 1 < idx.lines.len() { head = ms_column(idx, line + 1, col) }
+        else { cross = !shift }
+    }
+    if cross {
+        if adjacent.block == std.u64.MAX {
+            let target = if back { ms_prev_editable(doc, block) } else { ms_next_editable(doc, block) }
+            if target is .Some(b) { adjacent = ms_index(doc, b, code, false) }
+            else { adjacent.block = block }
+        }
+        if adjacent.block != block {
+            head = if code == 123 { adjacent.size } else if code == 124 { 0 }
+                else { ms_column(adjacent, if back { adjacent.lines.len() - 1 } else { 0 }, col) }
+            return SelRange { block: adjacent.block, anchor: head, head, extent: adjacent.size }
+        }
+    }
+    SelRange { block, anchor: if shift { r.anchor } else { head }, head, extent: idx.size }
+}
+
+priv fn ms_move_one(doc: Document, r: SelRange, code: u64, shift: bool, opt: bool) -> SelRange needs { Mac } {
+    if r.block >= doc.blocks.len() { return r }
+    let adjacent = MotionIndex {}
+    ms_move_indexed(doc, r, code, shift, opt, ms_index(doc, r.block, code, opt), mut adjacent)
+}
+
+priv fn ms_move_group(doc: Document, ranges: Vec<SelRange>, code: u64, shift: bool, opt: bool) -> Vec<SelRange> needs { Mac } {
+    let moved: Vec<SelRange> = []
+    let idx = MotionIndex {}
+    let adjacent = MotionIndex {}
+    for r in ranges {
+        if r.block != idx.block {
+            idx = ms_index(doc, r.block, code, opt)
+            adjacent = MotionIndex {}
+        }
+        moved.push(ms_move_indexed(doc, r, code, shift, opt, idx, mut adjacent))
+    }
+    moved
+}
+
+priv fn ms_motion(mut d: Desk, mut s: Session, code: u64, shift: bool, opt: bool) -> bool needs { Mac } {
+    if !d.multi.active { return false }
+    if !ms_validate_active(d, s) {
+        ms_clear_all(mut d)
+        return false
+    }
+    if d.multi.single_span || d.multi.all_doc {
+        if !shift {
+            let to_end = code == 124 || code == 125 || code == 119
+            let target = ms_span_caret(d, s, to_end)
+            let .Some(t) = target else {
+                ms_clear_all(mut d)
+                return true
+            }
+            ms_clear_native(mut d)
+            ms_reset_state(mut d)
+            ms_focus_position(mut d, mut s, t.0, t.1, 0)
+            return true
+        }
+        // Shift motion on a document-wide span starts from its active block edge.
+        let edge = ms_span_caret(d, s, true)
+        let .Some(t) = edge else {
+            ms_clear_all(mut d)
+            return true
+        }
+        ms_clear_native(mut d)
+        ms_reset_state(mut d)
+        return ms_motion_from_caret(mut d, mut s, t.0, t.1, code, shift, opt)
+    }
+    let moved = ms_move_group(s.doc, d.multi.ranges, code, shift, opt)
+    let normalized = ms_normalize_ranges(moved)
+    if normalized.is_empty() {
+        ms_clear_all(mut d)
+        return true
+    }
+    let has_active = false
+    for r in normalized {
+        if r.block == d.active { has_active = true }
+    }
+    if !has_active {
+        let nb = normalized[0].block
+        if nb != d.active && nb < s.doc.blocks.len() {
+            d.active = nb
+            let y = if nb < d.tops.len() { std.num.max(0.0, d.tops[nb] - 24.0) } else { 0.0 }
+            show_rows(mut d, s.doc, y)
+            if d.panes[nb].editor != 0 {
+                let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.panes[nb].editor)
+            }
+            position(d)
+        }
+    }
+    ms_activate(mut d, mut s, normalized, false, false)
+    d.multi.active_block = d.active
+    true
+}
+
+priv fn ms_motion_from_caret(mut d: Desk, mut s: Session, block: u64, pos: u64, code: u64, shift: bool, opt: bool) -> bool needs { Mac } {
+    let text = s.doc.blocks[block].text
+    let extent = ms_utf16_len(text)
+    let start = SelRange { block, anchor: pos, head: pos, extent }
+    let moved = ms_move_one(s.doc, start, code, shift, opt)
+    let items: Vec<SelRange> = [moved]
+    let has_active = false
+    for r in items { if r.block == d.active { has_active = true } }
+    if !has_active && moved.block != d.active {
+        d.active = moved.block
+        let y = if moved.block < d.tops.len() { std.num.max(0.0, d.tops[moved.block] - 24.0) } else { 0.0 }
+        show_rows(mut d, s.doc, y)
+        if d.panes[moved.block].editor != 0 {
+            let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.panes[moved.block].editor)
+        }
+        position(d)
+    }
+    ms_activate(mut d, mut s, items, false, false)
+    d.multi.span_valid = false
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Pointer selection: Alt+Click cursors and Alt+Shift+drag rectangles
+
+priv fn ms_pane_at(d: Desk, px: f64, py: f64) -> u64 needs { Mac } {
+    let clip = get(d.scroll,c"contentView")
+    let point = Mac.local(clip,Mac.sel(c"convertRect:fromView:"),px,py,0.0,0.0,0)
+    let visible = bounds(clip)
+    if point.x < visible.x || point.y < visible.y || point.x >= visible.x + visible.w || point.y >= visible.y + visible.h { return std.u64.MAX }
+    for i in d.live {
+        let p = d.panes[i]
+        if p.editor == 0 || flag(p.editor, c"isHidden") || flag(p.root, c"isHidden") { continue }
+        let r = Mac.local(p.editor, Mac.sel(c"convertRect:fromView:"), px, py, 0.0, 0.0, 0)
+        let b = bounds(p.editor)
+        if p.tile_scroll!=0 {
+            let visible=Mac.rect(p.editor,Mac.sel(c"visibleRect"))
+            if r.y<visible.y || r.y>=visible.y+visible.h { continue }
+        }
+        if r.x >= 0.0 && r.y >= 0.0 && r.x <= b.w && r.y <= b.h {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn ms_char_at_point(d: Desk, i: u64, px: f64, py: f64) -> u64 needs { Mac } {
+    let editor = d.panes[i].editor
+    let size = get(get(editor, c"string"), c"length")
+    let index = Mac.font(editor, Mac.sel(c"characterIndexForInsertionAtPoint:"), px, py)
+    std.num.min(size, index)
+}
+
+priv fn extend_span_to(mut d: Desk, mut s: Session, ab: u64, ao: u64, hb: u64, ho: u64) needs { Mac } {
+    let ranges = ms_span_ranges(s.doc, ab, ao, hb, ho)
+    if ranges.is_empty() { return }
+    if d.active != hb {
+        d.active = hb
+        if d.panes[hb].editor == 0 { show_rows(mut d, s.doc, d.tops[hb]) }
+        if d.panes[hb].folded { fold_pane(mut d, hb, false) }
+        let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), d.panes[hb].editor)
+    }
+    ms_activate(mut d, mut s, ranges, false, true)
+    d.multi.span_valid = true
+    d.multi.span_anchor_block = ab
+    d.multi.span_anchor_offset = ao
+    d.multi.span_head_block = hb
+    d.multi.span_head_offset = ho
+    tile_reveal(mut d,hb)
+    Mac.two(d.panes[hb].editor, Mac.sel(c"scrollRangeToVisible:"), ho, 0)
+    position(d)
+}
+
+priv fn extend_span_arrow(mut d: Desk, mut s: Session, code: u64) -> bool needs { Mac } {
+    if d.multi.active && !d.multi.span_valid { return false }
+    let e = d.panes[d.active].editor
+    if !flag(e, c"isEditable") || flag(e, c"hasMarkedText") || get(get(e, c"selectedRanges"), c"count") > 1 { return false }
+    let sel = selected(e)
+    let forwards = code == 124 || code == 125
+    let ab = if d.multi.span_valid { d.multi.span_anchor_block } else { d.active }
+    let ao = if d.multi.span_valid { d.multi.span_anchor_offset } else if forwards { sel.start } else { sel.start + sel.length }
+    let hb = if d.multi.span_valid { d.multi.span_head_block } else { d.active }
+    let ho = if d.multi.span_valid { d.multi.span_head_offset } else if forwards { sel.start + sel.length } else { sel.start }
+    // Leave ordinary selection to TextKit without copying the pending edit
+    // or scanning other lines of a large document on every Shift-arrow.
+    if !d.multi.span_valid {
+        let text = get(e, c"string")
+        let size = get(text, c"length")
+        if (code == 123 && ho > 0) || (code == 124 && ho < size) { return false }
+        if code == 125 || code == 126 {
+            let line = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), ho, 0)
+            if code == 126 && line.start != 0 { return false }
+            if code == 125 && (line.start + line.length < size ||
+                (line.length > 0 && (Mac.one(text, Mac.sel(c"characterAtIndex:"), size - 1) & 65535) == 10)) { return false }
+        }
+    }
+    sync_edit(mut d, mut s)
+    let moved = ms_move_one(s.doc, SelRange { block: hb, anchor: ho, head: ho }, code, false, false)
+    if moved.block == hb && !d.multi.span_valid { return false }
+    if moved.block == hb && moved.head == ho { return true }
+    extend_span_to(mut d, mut s, ab, ao, moved.block, moved.head)
+    true
+}
+
+priv fn ms_rect_update(mut d: Desk, mut s: Session, hb: u64, hl: u64, hc: u64) needs { Mac } {
+    let ab = d.multi.rect_anchor_block
+    let al = d.multi.rect_anchor_line
+    let ac = d.multi.rect_anchor_col
+    let ranges = ms_rect_ranges(s.doc, ab, al, ac, hb, hl, hc)
+    if ranges.is_empty() {
+        if d.multi.active { ms_clear_all(mut d) }
+    } else {
+        ms_activate(mut d, mut s, ranges, false, false)
+    }
+    d.multi.rect = true
+    d.multi.dragging = true
+    d.multi.grab = true
+    d.multi.rect_anchor_block = ab
+    d.multi.rect_anchor_line = al
+    d.multi.rect_anchor_col = ac
+    d.multi.rect_head_block = hb
+    d.multi.rect_head_line = hl
+    d.multi.rect_head_col = hc
+    d.multi.active_block = d.active
+}
+
+priv fn ms_mouse_down(mut d: Desk, mut s: Session, ev: u64) -> bool needs { Mac } {
+    if d.palette.root != 0 { return false }
+    let mods = get(ev, c"modifierFlags")
+    let opt = (mods & 0x80000) != 0
+    let shift = (mods & 0x20000) != 0
+    let loc = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+    let px = loc.w
+    let py = loc.h
+    // Any ordinary click dismisses transient stage/span state.
+    if !opt { if d.multi.stage != 0 { d.multi.stage = 0; d.multi.stage_block = 0 } }
+    if shift && !opt && (mods & (MOD_CTRL | MOD_CMD)) == 0 {
+        let idx = ms_pane_at(d, px, py)
+        if idx >= s.doc.blocks.len() || s.doc.blocks[idx].lang == "Image" { return false }
+        if idx != d.active || d.multi.span_valid {
+            sync_edit(mut d, mut s)
+            let ab = if d.multi.span_valid { d.multi.span_anchor_block } else { d.active }
+            let ao = if d.multi.span_valid { d.multi.span_anchor_offset } else { selected(d.panes[ab].editor).start }
+            let point = Mac.local(d.panes[idx].editor, Mac.sel(c"convertRect:fromView:"), px, py, 0.0, 0.0, 0)
+            extend_span_to(mut d, mut s, ab, ao, idx, ms_char_at_point(d, idx, point.x, point.y))
+            d.multi.grab = true
+            d.multi.dragging = true
+            return true
+        }
+    }
+    if opt && shift {
+        let idx = ms_pane_at(d, px, py)
+        if idx == std.u64.MAX || idx >= s.doc.blocks.len() || idx >= d.panes.len() { return false }
+        if s.doc.blocks[idx].lang == "Image" { return false }
+        let editor = d.panes[idx].editor
+        if editor == 0 || !flag(editor, c"isEditable") { return false }
+        sync_edit(mut d, mut s)
+        if d.multi.active { ms_clear_all(mut d) }
+        if d.active != idx {
+            d.active = idx
+            let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), editor)
+            position(d)
+        }
+        let lp = Mac.local(editor, Mac.sel(c"convertRect:fromView:"), px, py, 0.0, 0.0, 0)
+        let ch = ms_char_at_point(d, idx, lp.x, lp.y)
+        let text = s.doc.blocks[idx].text
+        let spans = ms_line_spans(text)
+        let line = ms_line_from_spans(spans, ch)
+        let col = if line < spans.len() { ch - spans[line].start } else { 0 }
+        d.multi.rect = true
+        d.multi.dragging = true
+        d.multi.grab = true
+        d.multi.rect_anchor_block = idx
+        d.multi.rect_anchor_line = line
+        d.multi.rect_anchor_col = col
+        d.multi.rect_head_block = idx
+        d.multi.rect_head_line = line
+        d.multi.rect_head_col = col
+        ms_rect_update(mut d, mut s, idx, line, col)
+        return true
+    }
+    if opt && !shift {
+        let idx = ms_pane_at(d, px, py)
+        if idx == std.u64.MAX || idx >= s.doc.blocks.len() || idx >= d.panes.len() { return false }
+        if s.doc.blocks[idx].lang == "Image" { return false }
+        let editor = d.panes[idx].editor
+        if editor == 0 || !flag(editor, c"isEditable") { return false }
+        sync_edit(mut d, mut s)
+        if d.multi.active && !ms_validate_active(d, s) { ms_clear_all(mut d) }
+        let lp = Mac.local(editor, Mac.sel(c"convertRect:fromView:"), px, py, 0.0, 0.0, 0)
+        let ch = ms_char_at_point(d, idx, lp.x, lp.y)
+        let seed: Vec<SelRange> = if d.multi.active { d.multi.ranges.clone() } else { ms_seed_from_native(d, s) }
+        let extent = ms_utf16_len(s.doc.blocks[idx].text)
+        let target = SelRange { block: idx, anchor: ch, head: ch, extent }
+        let removed = false
+        let kept: Vec<SelRange> = []
+        for r in seed {
+            if !removed && r.block == idx && ms_start(r) == ch && ms_end(r) == ch {
+                removed = true
+                continue
+            }
+            kept.push(r)
+        }
+        if !removed { kept.push(target) }
+        if kept.is_empty() { kept.push(target) }
+        if d.active != idx {
+            d.active = idx
+            let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), editor)
+            position(d)
+        }
+        ms_activate(mut d, mut s, kept, false, false)
+        d.multi.active_block = d.active
+        d.multi.grab = true
+        return true
+    }
+    if d.multi.active || d.multi.stage != 0 || d.multi.grab {
+        ms_clear_all(mut d)
+    }
+    d.multi.span_valid = false
+    false
+}
+
+priv fn ms_mouse_drag(mut d: Desk, mut s: Session, ev: u64) -> bool needs { Mac } {
+    if !d.multi.dragging { return false }
+    let loc = Mac.measure(ev, Mac.sel(c"locationInWindow"))
+    let idx = ms_pane_at(d, loc.w, loc.h)
+    if idx == std.u64.MAX || idx >= s.doc.blocks.len() || idx >= d.panes.len() { return true }
+    if s.doc.blocks[idx].lang == "Image" { return true }
+    let editor = d.panes[idx].editor
+    if editor == 0 || !flag(editor, c"isEditable") { return true }
+    if d.pending is .Some(_) { sync_edit(mut d, mut s) }
+    let lp = Mac.local(editor, Mac.sel(c"convertRect:fromView:"), loc.w, loc.h, 0.0, 0.0, 0)
+    let ch = ms_char_at_point(d, idx, lp.x, lp.y)
+    if !d.multi.rect && d.multi.span_valid {
+        extend_span_to(mut d, mut s, d.multi.span_anchor_block, d.multi.span_anchor_offset, idx, ch)
+        d.multi.grab = true
+        d.multi.dragging = true
+        return true
+    }
+    let text = s.doc.blocks[idx].text
+    let spans = ms_line_spans(text)
+    let line = ms_line_from_spans(spans, ch)
+    let col = if line < spans.len() { ch - spans[line].start } else { 0 }
+    ms_rect_update(mut d, mut s, idx, line, col)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Integration entry points
+
+priv fn selection_reset(mut d: Desk) needs { Mac } {
+    if d.multi.active { ms_clear_native(mut d) }
+    d.multi = MultiSelection {}
+    if !d.carets.is_empty() || !d.indicators.is_empty() { clear_carets(mut d) }
+}
+
+priv fn selection_refresh(mut d: Desk) needs { Mac } {
+    if !d.multi.active { return }
+    if !ms_validate_live(d) {
+        ms_clear_native(mut d)
+        d.multi = MultiSelection {}
+        return
+    }
+    if d.multi.active_block != d.active {
+        ms_clear_native(mut d)
+        d.multi = MultiSelection {}
+        return
+    }
+    ms_apply_native(mut d)
+}
+
+priv fn selection_event(mut d: Desk, mut s: Session, ev: u64) -> bool needs { Mac } {
+    if d.palette.root != 0 { return false }
+    let kind = get(ev, c"type")
+    if kind == 2 {
+        if d.multi.grab {
+            d.multi.grab = false
+            d.multi.dragging = false
+            d.multi.rect = false
+            return true
+        }
+        return false
+    }
+    if kind == 6 {
+        return ms_mouse_drag(mut d, mut s, ev)
+    }
+    if kind == 1 {
+        return ms_mouse_down(mut d, mut s, ev)
+    }
+    if kind != 10 { return false }
+    let mods = get(ev, c"modifierFlags")
+    let code = get(ev, c"keyCode") & 65535
+    let key = read_string(get(get(ev, c"charactersIgnoringModifiers"), c"lowercaseString"))
+    let chars = get(ev, c"characters")
+    selection_handle_key(mut d, mut s, mods, code, key, chars)
+}
+
+priv fn selection_handle_key(mut d: Desk, mut s: Session, mods: u64, code: u64, key: str, chars_ev: u64) -> bool needs { Mac } {
+    if d.active >= d.panes.len() || d.active >= s.doc.blocks.len() { return false }
+    let e = d.panes[d.active].editor
+    if e == 0 || get(d.window, c"firstResponder") != e { return false }
+    if flag(e, c"hasMarkedText") { return false }
+    let cmd = (mods & 0x100000) != 0
+    let ctrl = (mods & 0x40000) != 0
+    let shift = (mods & 0x20000) != 0
+    let opt = (mods & 0x80000) != 0
+    if d.multi.active && !ms_validate_active(d, s) {
+        ms_clear_all(mut d)
+    }
+    let is_a = cmd && !ctrl && !opt && !shift && key == "a"
+    let is_extend_block = cmd && shift && !opt && !ctrl && (code == 125 || code == 126)
+    let is_doc_jump = (ctrl || cmd) && !opt && (code == 115 || code == 119)
+    let is_vertical_cursor = cmd && opt && !shift && (code == 125 || code == 126)
+    if !is_a && d.multi.stage != 0 {
+        d.multi.stage = 0
+        d.multi.stage_block = 0
+    }
+    if !is_extend_block && !is_doc_jump && !is_vertical_cursor && d.multi.span_valid {
+        d.multi.span_valid = false
+    }
+    if is_a {
+        ms_select_all(mut d, mut s)
+        return true
+    }
+    if is_extend_block && flag(e, c"isEditable") {
+        ms_extend_block_selection(mut d, mut s, code == 125)
+        return true
+    }
+    if is_doc_jump {
+        ms_doc_edge(mut d, mut s, code == 119, shift)
+        return true
+    }
+    if is_vertical_cursor && flag(e, c"isEditable") {
+        if d.multi.active || !d.carets.is_empty() || !ms_can_extend_within(d, code == 126) {
+            ms_add_cursor_vertical(mut d, mut s, code == 125)
+            return true
+        }
+        return false
+    }
+    if !d.multi.active {
+        // Upgrade native multi-range copy/cut to one history-aware path.
+        if cmd && !opt && !shift && (key == "c" || key == "x") {
+            let count = get(get(e, c"selectedRanges"), c"count")
+            if count > 1 || !d.carets.is_empty() {
+                let seed = ms_seed_from_native(d, s)
+                if !seed.is_empty() {
+                    ms_activate(mut d, mut s, seed, false, false)
+                    if key == "c" {
+                        ms_copy_action(d, s)
+                    } else {
+                        ms_cut_action(mut d, mut s)
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    // Multi-selection is active.
+    if code == 53 && !cmd && !ctrl && !opt && !shift {
+        ms_escape(mut d, mut s)
+        return true
+    }
+    if cmd && !opt && !shift {
+        if key == "c" {
+            ms_copy_action(d, s)
+            return true
+        }
+        if key == "x" {
+            ms_cut_action(mut d, mut s)
+            return true
+        }
+        if key == "v" {
+            ms_paste_action(mut d, mut s)
+            return true
+        }
+    }
+    if cmd && !opt && !shift && (code == 125 || code == 126) && flag(e, c"isEditable") {
+        ms_clear_all(mut d)
+        return false
+    }
+    if cmd || ctrl {
+        ms_clear_all(mut d)
+        return false
+    }
+    if code == 51 || code == 117 {
+        if opt {
+            ms_apply_multi_edit(mut d, mut s, "", if code == 51 { 4 } else { 5 })
+            return true
+        }
+        ms_apply_multi_edit(mut d, mut s, "", if code == 51 { 1 } else { 2 })
+        return true
+    }
+    if code == 123 || code == 124 || code == 125 || code == 126 || code == 115 || code == 119 {
+        return ms_motion(mut d, mut s, code, shift, opt)
+    }
+    let value = if code == 36 || code == 76 { ns("\n") } else { chars_ev }
+    if get(value, c"length") == 0 { return false }
+    let ch = Mac.one(value, Mac.sel(c"characterAtIndex:"), 0) & 65535
+    if (ch >= 0xF700 && ch < 0xF900) || (ch < 32 && ch != 10 && ch != 9) { return false }
+    let insert = read_string(value)
+    ms_apply_multi_edit(mut d, mut s, insert, 0)
+    true
+}
+
+/// A continuous selection owns its intervening separators. Independent
+/// carets, rectangular selections and spans interrupted by protected Image
+/// blocks use the sparse edit path instead.
+priv fn ms_replace_span(mut d: Desk, mut s: Session, replacement: str,refs: Vec<str>) -> bool needs { Mac } {
+    let count = d.multi.ranges.len()
+    if !d.multi.single_span || count < 2 { return false }
+    let first = d.multi.ranges[0]
+    let last = d.multi.ranges[count - 1]
+    let start = first.block
+    let stop = last.block + 1
+    if stop - start != count { return false }
+    let size = HISTORY_ENTRY_OVERHEAD + replacement.len()
+    for i in 0..count {
+        let range = d.multi.ranges[i]
+        if range.block != start + i || (i != 0 && ms_start(range) != 0) ||
+            (i + 1 != count && ms_end(range) != range.extent) { return false }
+        size += block_size(s.doc.blocks[range.block])
+    }
+    if size > HISTORY_MAX_BYTES {
+        status(d, "Selection exceeds the undo history limit")
+        return true
+    }
+    let left = s.doc.blocks[start]
+    let right = s.doc.blocks[stop - 1]
+    let prefix = left.text[0..ms_byte_at(left.text, ms_start(first), false)]
+    let suffix = right.text[ms_byte_at(right.text, ms_end(last), true)..]
+    let files: Vec<str> = []
+    if left.images.is_some() || right.images.is_some() || !refs.is_empty() {
+        let a = inline_leaves(left)
+        let b = inline_leaves(right)
+        for i in 0..image_slots(prefix) { files.push(a[i].clone()) }
+        for k in 0..image_slots(replacement) { files.push(if k < refs.len() { refs[k].clone() } else { "" }) }
+        for i in (b.len() - image_slots(suffix))..b.len() { files.push(b[i].clone()) }
+    }
+    let block = left.clone()
+    block.text = prefix.clone()
+    block.text.push(replacement)
+    block.text.push(suffix)
+    block.images = pack_leaves(move files)
+    block.folded = .None
+    if size - replacement.len() + block_size(block) > HISTORY_MAX_BYTES {
+        status(d, "Selection exceeds the undo history limit")
+        return true
+    }
+    let before = s.doc.blocks.slice(start, stop)
+    if !replace_blocks(mut s.doc, start, count, [move block]) { return true }
+    record_owned_blocks(mut s.history, start, move before, s.doc.blocks.slice(start, start + 1))
+    s.dirty = true
+    reset_views(mut d, s.doc, start, ms_start(first) + utf16_width(replacement))
+    position(d)
+    status(d, "Unsaved changes")
+    true
+}

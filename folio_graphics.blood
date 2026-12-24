@@ -1,0 +1,522 @@
+namespace scratch
+
+// Values and shape settings for Folio graphics. Pure: no AppKit.
+//
+// The compiler stores a node's style as one string split on spaces, so every
+// value accepted here is rewritten without spaces: lists use commas and names
+// use no-break spaces. FOLIO-GRAPHICS.md describes the syntax.
+
+const FG_MAX_LIST:u64 = 4096
+const FG_MAX_NUMBER:f64 = 1000000000000.0
+
+@derive(Copy, Eq)
+priv enum FgHue { Red, Orange, Yellow, Green, Teal, Blue, Violet, Pink }
+@derive(Copy, Eq)
+priv enum FgKind { None, Line, Circle, Rect, Arc, Dot, Path, Label, Group, Point, Axis }
+@derive(Copy, Eq)
+priv enum FgSpot { Unset, TopLeft, Top, TopRight, Left, Center, Right, BottomLeft, Bottom, BottomRight, Fill }
+
+priv fn fg_kind(kind:str)->FgKind {
+    match kind {
+        "line" => .Line, "circle" => .Circle, "rect" => .Rect, "arc" => .Arc, "dot" => .Dot, "path" => .Path,
+        "label" => .Label, "group" => .Group, "point" => .Point, "axis" => .Axis, _ => .None,
+    }
+}
+/// Kinds that may hold other elements, beside the ones the page already had.
+priv fn fg_holder(kind:str)->bool {
+    match kind { "layers" | "canvas" | "plot" | "group" | "line" | "circle" | "rect" | "arc" | "path" => true, _ => false }
+}
+priv fn fg_leaf(kind:str)->bool { match kind { "dot" | "label" | "point" | "axis" => true, _ => false } }
+
+/// What is wrong with `kind` directly inside `parent`, or "".
+priv fn fg_misplaced(kind:str,parent:str)->str {
+    let k=fg_kind(kind)
+    if k is .None { return "" }
+    if k is .Point { return if parent=="path" { "" } else { "A point goes inside a path" } }
+    if k is .Axis { return if parent=="plot" { "" } else { "An axis goes directly inside a plot" } }
+    if parent!="layers" && fg_holder(parent) { return "" }
+    if kind=="arc" { "An arc goes inside a canvas or plot" } else { "A $kind goes inside a canvas or plot" }
+}
+
+// ---- Values ----
+
+priv fn fg_float(text:str)->Option<f64> {
+    let n=std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(n) || std.f64.abs(n)>FG_MAX_NUMBER { return .None }
+    .Some(n)
+}
+
+priv fn fg_words(raw:str)->Vec<str> {
+    let out:Vec<str>=[]
+    for part in raw.replace(","," ").replace("\t"," ").replace("\n"," ").split(" ") { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+/// A list of numbers as commas, or "" when one is not a number.
+priv fn fg_list(raw:str,least:u64,most:u64)->str {
+    let words=fg_words(raw)
+    if words.len()<least || words.len()>most { return "" }
+    for w in words { if fg_float(w).is_none() { return "" } }
+    std.text.join(words,",")
+}
+/// A data column. `_` marks a gap.
+priv fn fg_series(raw:str)->str {
+    let words=fg_words(raw)
+    if words.is_empty() || words.len()>FG_MAX_LIST { return "" }
+    for w in words { if w!="_" && fg_float(w).is_none() { return "" } }
+    std.text.join(words,",")
+}
+
+priv fn fg_floats(raw:str)->Vec<f64> {
+    let out:Vec<f64>=[]
+    if raw.is_empty() { return out }
+    for part in raw.split(",") {
+        if out.len()>=FG_MAX_LIST*2 { break }
+        if part=="_" { out.push(std.f64.NAN) } else if fg_float(part) is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+priv fn fg_between(raw:str,low:f64,high:f64)->str {
+    let n=fg_float(raw) ?? return ""
+    if n<low { "${low.to_i64()}" } else if n>high { "${high.to_i64()}" } else { raw.clone() }
+}
+
+/// `40%`, kept as written and bounded. "" when it is not a percent.
+priv fn fg_percent(raw:str,low:f64,high:f64)->str {
+    if !raw.ends_with("%") { return "" }
+    let token=raw[0..raw.len()-1].clone(); let n=fg_between(token,low,high)
+    if n.is_empty() { "" } else { "$n%" }
+}
+
+priv fn fg_hue(raw:str)->Option<FgHue> {
+    match raw {
+        "red" => .Some(.Red), "orange" => .Some(.Orange), "yellow" => .Some(.Yellow), "green" => .Some(.Green),
+        "teal" => .Some(.Teal), "blue" => .Some(.Blue), "violet" => .Some(.Violet), "pink" => .Some(.Pink), _ => .None,
+    }
+}
+/// Hues are picked to stay apart from each other and 3:1 from the page.
+priv fn fg_hue_rgb(h:FgHue,dark:bool)->u64 {
+    if dark {
+        match h {
+            .Red => 0xFF7B72, .Orange => 0xF2A05B, .Yellow => 0xE8C547, .Green => 0x7BC97F,
+            .Teal => 0x5CC8C2, .Blue => 0x7AB0FF, .Violet => 0xB79CFF, .Pink => 0xF08CC0,
+        }
+    } else {
+        match h {
+            .Red => 0xC93A3A, .Orange => 0xC2571A, .Yellow => 0x96700A, .Green => 0x2E7D46,
+            .Teal => 0x0F7C80, .Blue => 0x2563C9, .Violet => 0x7048C6, .Pink => 0xB8397E,
+        }
+    }
+}
+
+/// A color with optional `/opacity`, or "".
+priv fn fg_color(raw:str)->str {
+    let at=raw.find("/") ?? raw.len()
+    let base=raw[0..at].clone()
+    let name=if base=="none" { "clear" } else if base=="paper" || fg_hue(base).is_some() { base.clone() } else { fc_color(base) }
+    if name.is_empty() || at==raw.len() { return name }
+    let part=raw[at+1..raw.len()].clone()
+    if part.ends_with("%") { part=part[0..part.len()-1].clone() }
+    let much=fg_between(part,0.0,100.0)
+    if much.is_empty() { "" } else { "$name/$much" }
+}
+priv fn fg_ink(raw:str)->(FudInk,f64) {
+    let at=raw.find("/") ?? raw.len()
+    let much=if at<raw.len() { fg_float(raw[at+1..raw.len()]) ?? 100.0 } else { 100.0 }
+    (fud_ink(raw[0..at]),std.num.clamp(much/100.0,0.0,1.0))
+}
+
+priv fn fg_spot(raw:str)->FgSpot {
+    match raw {
+        "top-left" => .TopLeft, "top" => .Top, "top-right" => .TopRight, "left" => .Left, "center" => .Center,
+        "right" => .Right, "bottom-left" => .BottomLeft, "bottom" => .Bottom, "bottom-right" => .BottomRight,
+        "fill" => .Fill, _ => .Unset,
+    }
+}
+/// Position of a spot in a unit square, y down.
+priv fn fg_spot_at(s:FgSpot)->(f64,f64) {
+    match s {
+        .TopLeft | .Unset | .Fill => (0.0,0.0), .Top => (0.5,0.0), .TopRight => (1.0,0.0),
+        .Left => (0.0,0.5), .Center => (0.5,0.5), .Right => (1.0,0.5),
+        .BottomLeft => (0.0,1.0), .Bottom => (0.5,1.0), .BottomRight => (1.0,1.0),
+    }
+}
+
+priv struct FgStop { ink:FudInk, a:f64 = 1.0, at:f64 = -1.0 }
+priv struct FgGradient { radial:bool = false, angle:f64 = 180.0, fx:f64 = 0.5, fy:f64 = 0.5, stops:Vec<FgStop> = [] }
+@derive(Copy)
+priv struct FgShadow { x:f64 = 0.0, y:f64 = 0.0, blur:f64 = 0.0, ink:FudInk, a:f64 = 1.0 }
+
+/// `135 #000 accent@60%` or `radial@30%,20% #fff #000`, rewritten with `;`.
+priv fn fg_gradient_text(raw:str)->str {
+    let out:Vec<str>=[]
+    for word in raw.replace("\t"," ").replace(";"," ").split(" ") {
+        if word.is_empty() { continue }
+        if out.is_empty() {
+            if word=="radial" { out.push("radial"); continue }
+            if word.starts_with("radial@") {
+                let coords=word[7..word.len()].clone(); let parts=fg_words(coords)
+                if parts.len()!=2 { return "" }
+                let x=fg_percent(parts[0],0.0,100.0)
+                let y=fg_percent(parts[1],0.0,100.0)
+                if x.is_empty() || y.is_empty() { return "" }
+                out.push("radial@$x,$y")
+                continue
+            }
+            let angle=fg_between(word,-3600.0,3600.0)
+            if angle.is_empty() { return "" }
+            out.push(angle)
+            continue
+        }
+        let cut=word.find("@") ?? word.len()
+        let color=fg_color(word[0..cut])
+        if color.is_empty() { return "" }
+        if cut<word.len() {
+            let at=fg_percent(word[cut+1..word.len()],0.0,100.0)
+            if at.is_empty() { return "" }
+            color="$color@$at"
+        }
+        out.push(color)
+    }
+    if out.len()<3 || out.len()>9 { return "" }
+    std.text.join(out,";")
+}
+
+priv fn fg_unpercent(raw:str)->f64 {
+    if !raw.ends_with("%") { return 0.0 }
+    std.num.clamp((fg_float(raw[0..raw.len()-1]) ?? 0.0)/100.0,0.0,1.0)
+}
+
+priv fn fg_gradient(raw:str)->Option<FgGradient> {
+    let parts=raw.split(";")
+    if parts.len()<3 { return .None }
+    let g=FgGradient {}
+    if parts[0].starts_with("radial") {
+        g.radial=true
+        if parts[0].len()>7 {
+            let coords=parts[0][7..parts[0].len()].clone(); let xy=coords.split(",")
+            if xy.len()==2 { g.fx=fg_unpercent(xy[0]); g.fy=fg_unpercent(xy[1]) }
+        }
+    } else { g.angle=fg_float(parts[0]) ?? 180.0 }
+    for i in 1..std.num.min(parts.len(),9) {
+        let p=parts[i].clone()
+        let cut=p.find("@") ?? p.len()
+        let (ink,a)=fg_ink(p[0..cut])
+        g.stops.push(FgStop { ink:ink,a:a,at:if cut<p.len() { fg_unpercent(p[cut+1..p.len()]) } else { -1.0 } })
+    }
+    let n=g.stops.len()
+    if g.stops[0].at<0.0 { g.stops[0].at=0.0 }
+    if g.stops[n-1].at<0.0 { g.stops[n-1].at=1.0 }
+    // Stops never run backwards, and unplaced ones share the space between.
+    let i=1u64
+    while i<n {
+        if g.stops[i].at>=0.0 { g.stops[i].at=std.num.max(g.stops[i].at,g.stops[i-1].at); i+=1; continue }
+        let j=i
+        while g.stops[j].at<0.0 { j+=1 }
+        let from=g.stops[i-1].at
+        let to=std.num.max(from,g.stops[j].at)
+        for k in i..j { g.stops[k].at=from+(to-from)*(k+1-i).to_f64()/(j+1-i).to_f64() }
+        i=j
+    }
+    .Some(move g)
+}
+
+priv fn fg_shadow_text(raw:str)->str {
+    if raw=="small" || raw=="medium" || raw=="large" || raw=="none" { return raw.clone() }
+    let parts=fg_words(raw)
+    if parts.len()!=4 { return "" }
+    let x=fg_between(parts[0],-200.0,200.0)
+    let y=fg_between(parts[1],-200.0,200.0)
+    let blur=fg_between(parts[2],0.0,200.0)
+    let color=fg_color(parts[3])
+    if x.is_empty() || y.is_empty() || blur.is_empty() || color.is_empty() { "" } else { "$x,$y,$blur,$color" }
+}
+priv fn fg_shadow(raw:str)->Option<FgShadow> {
+    match raw {
+        "small" => { return .Some(FgShadow { y:1.0,blur:3.0,ink:.Hex(0),a:0.2 }) }
+        "medium" => { return .Some(FgShadow { y:4.0,blur:14.0,ink:.Hex(0),a:0.22 }) }
+        "large" => { return .Some(FgShadow { y:14.0,blur:38.0,ink:.Hex(0),a:0.32 }) }
+        _ => {}
+    }
+    let p=raw.split(",")
+    if p.len()!=4 { return .None }
+    let (ink,a)=fg_ink(p[3])
+    .Some(FgShadow { x:fg_float(p[0]) ?? 0.0,y:fg_float(p[1]) ?? 0.0,blur:fg_float(p[2]) ?? 0.0,ink:ink,a:a })
+}
+
+/// Text that must survive a space separated style.
+priv fn fg_words_kept(raw:str,most:u64)->str {
+    let out=""
+    let n=0u64
+    for c in raw.trim().chars() {
+        if n>=most { break }
+        n+=1
+        if c<=32 { out.push("\u{a0}") } else if c!=127 { out.push(fg_char(c)) }
+    }
+    out
+}
+priv fn fg_char(c:u32)->str {
+    let b=std.bytes.Bytes.new()
+    let n=c.to_u64()
+    if n<0x80 { b.push_byte(n.to_u8()) }
+    else if n<0x800 { b.push_byte((0xC0+(n>>6)).to_u8()); b.push_byte((0x80+(n&63)).to_u8()) }
+    else if n<0x10000 { b.push_byte((0xE0+(n>>12)).to_u8()); b.push_byte((0x80+((n>>6)&63)).to_u8()); b.push_byte((0x80+(n&63)).to_u8()) }
+    else { b.push_byte((0xF0+(n>>18)).to_u8()); b.push_byte((0x80+((n>>12)&63)).to_u8()); b.push_byte((0x80+((n>>6)&63)).to_u8()); b.push_byte((0x80+(n&63)).to_u8()) }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+priv fn fg_labels(raw:str)->str {
+    let out:Vec<str>=[]
+    for part in raw.split(",") {
+        if out.len()>=200 { break }
+        out.push(fg_words_kept(part,40))
+    }
+    std.text.join(out,",")
+}
+
+priv fn fg_one(raw:str,a:str,b:str,c:str)->str { if raw==a || raw==b || !c.is_empty() && raw==c { raw.clone() } else { "" } }
+
+/// Check one graphics style value. Returns the value to store and what the
+/// key needs. An empty need means there is no such key.
+priv fn fg_style_value(key:str,raw:str)->(str,str) {
+    match key {
+        "x" | "y" => {
+            let pct=fg_percent(raw,-1000.0,1000.0)
+            (if pct.is_empty() { fg_list(raw,1,1) } else { pct },"a number, or a percent such as 50%")
+        }
+        "x1" | "y1" | "x2" | "y2" | "w" | "h" | "base" | "from" | "to" | "rotate" => (fg_list(raw,1,1),"a number"),
+        "r" | "rx" | "ry" | "inner" => (fg_between(raw,0.0,FG_MAX_NUMBER),"a number"),
+        "scale" => (fg_list(raw,1,2),"one or two numbers"),
+        "along" | "opacity" | "reveal" => (fg_between(raw,0.0,1.0),"a number from 0 to 1"),
+        "trim" => {
+            let list=fg_list(raw,2,2)
+            for n in fg_floats(list) { if n<0.0 || n>1.0 { list="" } }
+            (list,"two numbers from 0 to 1, such as \"0 0.5\"")
+        }
+        "at" => (if fg_spot(raw) is .Unset { "" } else { raw.clone() },"a place such as top-right, center or fill"),
+        "anchor" => (if fg_spot(raw) is .Unset | .Fill { "" } else { raw.clone() },"a place such as top-right or center"),
+        "fill" | "stroke" => (fg_color(raw),"a color such as accent, blue/40 or #3366cc"),
+        "ink" | "paper" | "accent" | "positive" => (if raw.starts_with("#") { fc_color(raw) } else { "" },"a color such as #3366cc"),
+        "theme" => (fg_one(raw,"light","dark",""),"light or dark"),
+        "font" => (if raw=="sans" { raw.clone() } else { fg_one(raw,"serif","rounded","mono") },"sans, serif, rounded or mono"),
+        "tracking" => (fg_between(raw,-4.0,20.0),"a number from -4 to 20"),
+        "gradient" => (fg_gradient_text(raw),"an angle or radial, then 2 to 8 colors, such as \"135 #112233 accent\""),
+        "shadow" => (fg_shadow_text(raw),"small, medium, large, none, or \"x y blur color\""),
+        "thick" => (fg_between(raw,0.0,60.0),"a number from 0 to 60"),
+        "dash" => {
+            let list=fg_list(raw,1,6)
+            let sum=0.0
+            for n in fg_floats(list) { if n<0.0 || n>1000.0 { list="" }; sum+=n }
+            (if sum>0.0 { list } else { "" },"lengths such as \"4 3\"")
+        }
+        "cap" => (fg_one(raw,"round","butt","square"),"round, butt or square"),
+        "arrow" => (fg_one(raw,"end","start","both"),"end, start or both"),
+        "smooth" | "closed" | "halo" | "follow" | "grid" => (fg_one(raw,"true","false",""),"true or false"),
+        "points" => {
+            let list=fg_list(raw,2,FG_MAX_LIST*2)
+            (if fg_floats(list).len()%2==0 { list } else { "" },"pairs of numbers such as \"0,0 10,5\"")
+        }
+        "xs" | "ys" => (fg_series(raw),"up to $FG_MAX_LIST numbers, or a column of numbers"),
+        "d" => (fg_path_text(raw),"SVG path commands such as \"M 0 0 L 10 10\""),
+        "view" => {
+            let list=fg_list(raw,4,4)
+            let v=fg_floats(list)
+            (if v.len()==4 && v[2]>0.0 && v[3]>0.0 { list } else { "" },"\"x y width height\"")
+        }
+        "xrange" | "yrange" => {
+            let list=fg_list(raw,2,2)
+            let v=fg_floats(list)
+            (if v.len()==2 && v[0]!=v[1] { list } else { "" },"two different numbers such as \"0 100\"")
+        }
+        "fit" => (fg_one(raw,"contain","cover","stretch"),"contain, cover or stretch"),
+        "side" => (if raw=="top" { raw.clone() } else { fg_one(raw,"left","right","bottom") },"left, right, top or bottom"),
+        "ticks" => (fg_between(raw,0.0,20.0),"a number from 0 to 20"),
+        "unit" | "prefix" => (fg_words_kept(raw,12),"text"),
+        "labels" => (fg_labels(raw),"names separated by commas, or a column"),
+        "above" | "below" | "collapse" | "max" => (fg_between(raw,0.0,1600.0),"a number"),
+        "aspect" => {
+            let n=fg_float(raw) ?? 0.0
+            (if n>=0.1 && n<=20.0 { raw.clone() } else { "" },"a number from 0.1 to 20")
+        }
+        _ => ("",""),
+    }
+}
+
+/// Keys that also take a whole column of data.
+priv fn fg_lists(key:str)->bool { key=="xs" || key=="ys" || key=="labels" }
+priv fn fg_column(key:str,values:Vec<str>)->str {
+    let out:Vec<str>=[]
+    for v in values { out.push(if key=="labels" { v.replace(","," ") } else if v.trim().is_empty() { "_" } else { v.clone() }) }
+    std.text.join(out,",")
+}
+
+// ---- Settings of one drawn element ----
+
+priv struct FgSpec {
+    kind:FgKind = .None
+    x:f64 = 0.0
+    y:f64 = 0.0
+    x_part:bool = false
+    y_part:bool = false
+    x1:f64 = 0.0
+    y1:f64 = 0.0
+    x2:f64 = 0.0
+    y2:f64 = 0.0
+    w:f64 = 0.0
+    h:f64 = 0.0
+    r:f64 = -1.0
+    rx:f64 = -1.0
+    ry:f64 = -1.0
+    inner:f64 = 0.0
+    from:f64 = 0.0
+    to:f64 = 360.0
+    radius:f64 = 0.0
+    base:Option<f64> = .None
+    along:Option<f64> = .None
+    follow:bool = false
+    closed:bool = false
+    smooth:bool = false
+    halo:bool = false
+    grid:bool = false
+    rotate:f64 = 0.0
+    sx:f64 = 1.0
+    sy:f64 = 1.0
+    reveal:f64 = 1.0
+    trim_a:f64 = 0.0
+    trim_b:f64 = 1.0
+    thick:f64 = -1.0
+    dash:Vec<f64> = []
+    // NSLineCapStyle: butt, round, square. 9 means not given.
+    cap:u64 = 9
+    arrow_start:bool = false
+    arrow_end:bool = false
+    fill:FudInk = .Unset
+    fill_a:f64 = 1.0
+    stroke:FudInk = .Unset
+    stroke_a:f64 = 1.0
+    points:Vec<f64> = []
+    xs:Vec<f64> = []
+    ys:Vec<f64> = []
+    d:str = ""
+    view:Vec<f64> = []
+    xrange:Vec<f64> = []
+    yrange:Vec<f64> = []
+    // 0 contain, 1 cover, 2 stretch
+    fit:u8 = 0
+    // 0 bottom, 1 left, 2 top, 3 right
+    side:u8 = 0
+    ticks:f64 = 5.0
+    prefix:str = ""
+    unit:str = ""
+    labels:Vec<str> = []
+}
+
+priv fn fg_spec(kind:str,source:str)->FgSpec {
+    let s=FgSpec { kind:fg_kind(kind) }
+    for part in source.split(" ") {
+        let at=part.find("=") ?? 0
+        if at==0 { continue }
+        let key=part[0..at]
+        let v=part[at+1..part.len()]
+        let n=fg_float(v) ?? 0.0
+        match key {
+            "x" => { s.x_part=v.ends_with("%"); s.x=if s.x_part { fg_float(v[0..v.len()-1]) ?? 0.0 } else { n } }
+            "y" => { s.y_part=v.ends_with("%"); s.y=if s.y_part { fg_float(v[0..v.len()-1]) ?? 0.0 } else { n } }
+            "x1" => { s.x1=n }, "y1" => { s.y1=n }, "x2" => { s.x2=n }, "y2" => { s.y2=n }
+            "w" => { s.w=n }, "h" => { s.h=n }
+            "r" => { s.r=n }, "rx" => { s.rx=n }, "ry" => { s.ry=n }, "inner" => { s.inner=n }
+            "from" => { s.from=n }, "to" => { s.to=n }
+            "radius" => { s.radius=std.num.clamp(n,0.0,999.0) }
+            "base" => { s.base=.Some(n) }
+            "reveal" => { s.reveal=std.num.clamp(n,0.0,1.0) }
+            "along" => { s.along=.Some(std.num.clamp(n,0.0,1.0)) }
+            "follow" => { s.follow=v=="true" }, "closed" => { s.closed=v=="true" }, "smooth" => { s.smooth=v=="true" }
+            "halo" => { s.halo=v=="true" }, "grid" => { s.grid=v=="true" }
+            "rotate" => { s.rotate=n }
+            "scale" => { let l=fg_floats(v); if l.len()>0 { s.sx=l[0]; s.sy=l[l.len()-1] } }
+            "trim" => { let l=fg_floats(v); if l.len()==2 { s.trim_a=std.num.clamp(l[0],0.0,1.0); s.trim_b=std.num.clamp(l[1],0.0,1.0) } }
+            "thick" => { s.thick=std.num.clamp(n,0.0,60.0) }
+            "dash" => { for l in fg_floats(v) { if l>=0.0 && l<=1000.0 && s.dash.len()<6 { s.dash.push(l) } } }
+            "cap" => { s.cap=if v=="butt" { 0 } else if v=="square" { 2 } else { 1 } }
+            "arrow" => { s.arrow_start=v=="start" || v=="both"; s.arrow_end=v=="end" || v=="both" }
+            "fill" => { let (ink,a)=fg_ink(v); s.fill=ink; s.fill_a=a }
+            "stroke" => { let (ink,a)=fg_ink(v); s.stroke=ink; s.stroke_a=a }
+            "points" => { s.points=fg_floats(v) }, "xs" => { s.xs=fg_floats(v) }, "ys" => { s.ys=fg_floats(v) }
+            "d" => { s.d=v.clone() }
+            "view" => { let l=fg_floats(v); if l.len()==4 && l[2]>0.0 && l[3]>0.0 { s.view=l } }
+            "xrange" => { let l=fg_floats(v); if l.len()==2 && l[0]!=l[1] { s.xrange=l } }
+            "yrange" => { let l=fg_floats(v); if l.len()==2 && l[0]!=l[1] { s.yrange=l } }
+            "fit" => { s.fit=if v=="cover" { 1 } else if v=="stretch" { 2 } else { 0 } }
+            "side" => { s.side=if v=="left" { 1 } else if v=="top" { 2 } else if v=="right" { 3 } else { 0 } }
+            "ticks" => { s.ticks=std.num.clamp(n,0.0,20.0).floor() }
+            "prefix" => { s.prefix=v.clone() }, "unit" => { s.unit=v.clone() }
+            "labels" => { let list=v.clone(); for l in list.split(",") { if s.labels.len()<200 { s.labels.push(l.clone()) } } }
+            _ => {}
+        }
+    }
+    s
+}
+
+// ---- Axis numbers ----
+
+/// A step of 1, 2 or 5 times a power of ten.
+priv fn fg_step(low:f64,high:f64,count:f64)->f64 {
+    let raw=std.f64.abs(high-low)/std.num.max(1.0,count)
+    if !(raw>0.0) || !std.f64.is_finite(raw) { return 1.0 }
+    let power=std.f64.pow(10.0,std.f64.floor(std.f64.log10(raw)))
+    let part=raw/power
+    (if part<1.5 { 1.0 } else if part<3.5 { 2.0 } else if part<7.5 { 5.0 } else { 10.0 })*power
+}
+priv fn fg_ticks(low:f64,high:f64,count:f64)->Vec<f64> {
+    let out:Vec<f64>=[]
+    if count<1.0 { return out }
+    let a=std.num.min(low,high)
+    let b=std.num.max(low,high)
+    let step=fg_step(a,b,count)
+    let n=std.f64.ceil(a/step-0.000001)
+    while n*step<=b+step*0.000001 && out.len()<50 { out.push(if n==0.0 { 0.0 } else { n*step }); n+=1.0 }
+    out
+}
+/// Range around data. Room is added in whole steps so ends get a tick.
+priv fn fg_range(low:f64,high:f64,snug:bool)->(f64,f64) {
+    if !(high>=low) { return (0.0,1.0) }
+    if high==low {
+        if low==0.0 { return (0.0,1.0) }
+        let room=std.f64.abs(low)*0.5
+        return (low-room,high+room)
+    }
+    if snug { return (low,high) }
+    let step=fg_step(low,high,5.0)
+    (std.f64.floor(low/step+0.000001)*step,std.f64.ceil(high/step-0.000001)*step)
+}
+/// A tick value written for its step: 0.25, 1,500, 1.2M.
+priv fn fg_tick_text(value:f64,step:f64,widest:f64,prefix:str,unit:str)->str {
+    let size=std.f64.abs(step)
+    let suffix=""
+    let v=std.f64.abs(value)
+    if widest>=1000000000.0 { suffix="B"; v=v/1000000000.0; size=size/1000000000.0 }
+    else if widest>=1000000.0 { suffix="M"; v=v/1000000.0; size=size/1000000.0 }
+    else if widest>=100000.0 { suffix="k"; v=v/1000.0; size=size/1000.0 }
+    let places=if size>0.0 { std.num.clamp(std.f64.ceil(-std.f64.log10(size)-0.000001),0.0,6.0) } else { 0.0 }
+    let scale=std.f64.pow(10.0,places)
+    let whole=(v*scale+0.5).floor()
+    if whole>9000000000000000.0 { return "$prefix–$unit" }
+    let n=whole.to_u64()
+    let unitary=scale.to_u64()
+    let head="${n/unitary}"
+    // Years stay plain; longer numbers are grouped.
+    if head.len()>4 {
+        let grouped=""
+        for i in 0..head.len() {
+            if i>0 && (head.len()-i)%3==0 { grouped.push(",") }
+            grouped.push(head[i..i+1])
+        }
+        head=grouped
+    }
+    if places>0.0 {
+        let tail="${unitary+n%unitary}"
+        head="$head.${tail[1..tail.len()]}"
+    }
+    let after=if unit.len()>1 && linked_is_ident_start(unit.byte(0)) { "\u{a0}$unit" } else { unit.clone() }
+    "${if value<0.0 && n>0 { "−" } else { "" }}$prefix$head$suffix$after"
+}

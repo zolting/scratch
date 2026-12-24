@@ -1,0 +1,432 @@
+namespace scratch
+
+priv fn ag_proposals(a:Agents,doc:Document,name:str)->str {
+    let items:Vec<str> = []
+    let uid=doc.uid.clone() ?? ""
+    for p in a.pending {
+        if p.buffer!=name || p.uid!=uid { continue }
+        // Say which blocks went stale so the author can submit a fresh one.
+        let conflicts:Vec<str> = []
+        for c in ag_merge(p.delta,doc).conflicts {
+            let id=if c.edit<p.delta.edits.len() { p.delta.edits[c.edit].id.clone() } else { "" }
+            conflicts.push("{\"id\":${std.json.encode(id)},\"reason\":${std.json.encode(c.reason)}}")
+        }
+        items.push("{\"id\":${std.json.encode(p.id)},\"agent\":${std.json.encode(p.agent)},\"title\":${std.json.encode(p.title)},\"changes\":${p.delta.edits.len()},\"stale\":${!conflicts.is_empty()},\"conflicts\":[${std.text.join(conflicts,",")}]}")
+    }
+    ag_ok("[${std.text.join(items,",")}]")
+}
+priv struct AgReading { id:str="", within:f64=0.0 }
+priv fn ag_reading(d:Desk,doc:Document)->AgReading needs { Mac } {
+    if !d.tiling.tokens.is_empty() || d.tops.is_empty() { return AgReading {} }
+    let y=scroll_offset(d)
+    let row=first_at(d.tops,y)
+    if row>=doc.blocks.len() { return AgReading {} }
+    AgReading {id:doc.blocks[row].uid.clone() ?? "",within:y-d.tops[row]}
+}
+priv fn ag_redraw(mut d:Desk,s:Session,old:str,sel:Range,follow:bool,changed_id:str,reading:AgReading) needs { Mac } {
+    let i = ag_index(s.doc,if follow { changed_id } else { old }) ?? std.num.min(d.active,s.doc.blocks.len()-1)
+    let kept = !follow && s.doc.blocks[i].uid == .Some(old.clone()) && s.doc.blocks[i].lang!="Image"
+    let start = if kept { safe_cursor(s.doc.blocks[i].text,sel.start) } else { 0 }
+    let offset = scroll_offset(d)
+    let active = d.active
+    let kind=if s.history.undo.is_empty() {1u8} else {s.history.undo[s.history.undo.len()-1].kind}
+    let incremental=(kind==0 || kind==2) && i==active && !follow && !d.panes[i].folded
+    if incremental {
+        refresh_edits(mut d,s.doc,s.history.undo,i,start,false)
+    } else {
+        let places=if kept { tile_capture(d) } else { TilePlaces {} }
+        reset_views(mut d,s.doc,i,start)
+        tile_restore(d,s.doc,places)
+    }
+    if kept {
+        // Agent changes must not reveal the caret when the user has
+        // scrolled elsewhere. Only the replaced editor lost its selection.
+        if !incremental || kind==2 || s.history.undo[s.history.undo.len()-1].index==i {
+            let end = if sel.length==0 { start } else { safe_cursor(s.doc.blocks[i].text,sel.start+sel.length) }
+            let current=selected(d.panes[i].editor)
+            if current.start!=start || current.length!=end-start {
+                Mac.two(d.panes[i].editor,Mac.sel(c"setSelectedRange:"),start,end-start)
+            }
+        }
+        if !reading.id.is_empty() && d.tiling.tokens.is_empty() && ag_index(s.doc,reading.id) is .Some(row) {
+            let y=d.tops[row]+reading.within
+            if y!=scroll_offset(d) { show_rows(mut d,s.doc,y) }
+        } else if i==active && !incremental { reflow_live(mut d,offset) }
+    }
+    refresh_reference(d,s.doc)
+    position(d)
+}
+priv fn ag_finish_proposal(mut a:Agents,index:u64,decision:str) {
+    let .Some(p)=a.pending.try_remove(index) else { return }
+    ag_emit_for(mut a,"proposal.$decision","You",p.buffer,p.uid,p.id)
+}
+
+priv fn ag_proposal_picker(a:Agents,current:str)->u64 needs { Mac } {
+    let picker=make(c"NSPopUpButton")
+    frame(picker,0.0,0.0,410.0,28.0)
+    let selected=std.u64.MAX
+    for i in 0..a.pending.len() {
+        let p=a.pending[i]
+        if p.buffer==current && selected==std.u64.MAX { selected=i }
+        // Native popups de-duplicate equal titles. Include an ordinal so
+        // identically titled proposals always map to the right entry.
+        set(picker,c"addItemWithTitle:",ns("${i+1}. ${p.buffer}  ·  ${p.agent}  ·  ${p.title}"))
+    }
+    if selected!=std.u64.MAX { set(picker,c"selectItemAtIndex:",selected) }
+    set(picker,c"setAccessibilityLabel:",ns("Pending proposals"))
+    picker
+}
+
+/// Close one review, keep the saved copy in step and refresh the badge, which
+/// has no other source while connections are off.
+priv fn ag_settle(mut d:Desk,s:Session,index:u64,decision:str)->bool needs { Mac,std.sys.Fs } {
+    if index>=d.agents.pending.len() { return true }
+    let p=d.agents.pending[index].clone()
+    ag_finish_proposal(mut d.agents,index,decision)
+    if decision=="reject" {
+        ag_note(mut d.agents,AgAct {at:ag_wall(),agent:p.agent.clone(),buffer:p.buffer.clone(),uid:p.uid.clone(),kind:"reject"})
+    }
+    let saved=ag_store_reviews(mut d.agents,d.base)
+    ag_observe(mut d,s,ag_now())
+    saved
+}
+// An empty error means the change is in the note. `saved` is false when the
+// saved copy still lists the proposal.
+priv struct AgAccepted { error:str = "", saved:bool = true }
+/// Apply a reviewed proposal to the buffer as it is now, as one undo step.
+priv fn ag_accept_proposal(mut d:Desk,mut s:Session,index:u64)->AgAccepted needs { Mac,std.sys.Fs } {
+    if index>=d.agents.pending.len() { return AgAccepted {error:"The proposal is no longer pending."} }
+    let p=d.agents.pending[index].clone()
+    if s.doc.uid!=.Some(p.uid.clone()) { return AgAccepted {error:"This proposal belongs to a different buffer."} }
+    if !prg_current(d,p) { return AgAccepted {error:"Project access ended after this was suggested. Nothing was applied."} }
+    let merged=ag_merge(p.delta,s.doc)
+    if !merged.ok { return AgAccepted {error:"The buffer changed in the same place. Nothing was applied."} }
+    let before=ag_revision(s.doc)
+    let after=ag_revision(merged.doc)
+    if before!=after {
+        let old = s.doc.blocks[d.active].uid.clone() ?? ""
+        let sel = selected(d.panes[d.active].editor)
+        let reading=ag_reading(d,s.doc)
+        let delta=ag_delta(s.doc,merged.doc)
+        let since=s.history.generation
+        let applied = ag_commit(mut s,merged.doc.clone())
+        if !applied.ok { return AgAccepted {error:applied.error} }
+        let owner=ag_own(mut d.agents,mut s.history,since)
+        ag_redraw(mut d,s,old,sel,false,"",reading)
+        ag_note_delta(mut d.agents,"accept",p.agent,p.buffer,p.uid,delta,before,after,ag_wall(),owner)
+    }
+    AgAccepted {saved:ag_settle(mut d,s,index,"accept")}
+}
+priv fn ag_unsaved_text(a:Agents,applied:bool)->str {
+    let again="${ag_store_why(a)}. This proposal may appear again after relaunch."
+    if applied { "The change is in your note, and ⌘Z undoes it.\n\n$again" } else { again }
+}
+
+priv fn ag_review_pending(mut d:Desk,mut s:Session) needs { Mac,std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    if d.agents.pending.is_empty() {
+        alert("No proposals to review",if d.agents.trouble { "Saved reviews could not be read or were changed outside Scratch, so they were left untouched. Choose Agents → Keep Reviews After Relaunch to delete them." } else { "Suggestions from connected agents appear here." })
+        return
+    }
+    let origin=d.name.clone()
+    let i=0u64
+    if d.agents.pending.len()>1 || d.agents.pending[0].buffer!=d.name {
+        let box=make(c"NSAlert")
+        set(box,c"setMessageText:",ns("Review a proposal"))
+        set(box,c"setInformativeText:",ns("Review opens the selected buffer. You’ll see the changes before deciding whether to apply them."))
+        let picker=ag_proposal_picker(d.agents,d.name)
+        set(box,c"setAccessoryView:",picker)
+        let _=Mac.one(box,Mac.sel(c"addButtonWithTitle:"),ns("Review"))
+        let _=Mac.one(box,Mac.sel(c"addButtonWithTitle:"),ns("Cancel"))
+        let _=Mac.one(box,Mac.sel(c"addButtonWithTitle:"),ns("Discard Selected…"))
+        let choice=get(box,c"runModal")
+        i=get(picker,c"indexOfSelectedItem")
+        if i>=d.agents.pending.len() { return }
+        if choice==1002 {
+            let confirm=make(c"NSAlert")
+            set(confirm,c"setMessageText:",ns("Discard “${d.agents.pending[i].title}”?"))
+            set(confirm,c"setInformativeText:",ns("The buffer will stay unchanged."))
+            let _=Mac.one(confirm,Mac.sel(c"addButtonWithTitle:"),ns("Cancel"))
+            let _=Mac.one(confirm,Mac.sel(c"addButtonWithTitle:"),ns("Discard"))
+            if get(confirm,c"runModal")==1001 {
+                let saved=ag_settle(mut d,s,i,"reject")
+                status(d,if saved { "Proposal discarded" } else { "Proposal discarded · ${ag_unsaved_text(d.agents,false)}" })
+            }
+            return
+        }
+        if choice!=1000 { return }
+    }
+    let name=d.agents.pending[i].buffer.clone()
+    if !prg_current(d,d.agents.pending[i]) {
+        if ag_confirm("Discard “${d.agents.pending[i].title}”?","Project access ended after ${d.agents.pending[i].agent} suggested this, so it can’t be applied. Your note will stay unchanged.","Discard") {
+            let saved=ag_settle(mut d,s,i,"reject")
+            status(d,if saved { "Proposal discarded" } else { "Proposal discarded · ${ag_unsaved_text(d.agents,false)}" })
+        }
+        return
+    }
+    if name!=d.name {
+        if ag_peek(d,name,d.agents.pending[i].uid).is_none() {
+            alert("Buffer unavailable","“$name” may have been moved, deleted or replaced. Discard the proposal or restore the original buffer.")
+            return
+        }
+        if !switch_to(mut d,mut s,name) { return }
+    }
+    check_external(mut d,mut s)
+    if disk_changed(s) { alert("This buffer changed on disk","Save or reload it, then review the proposal again."); return }
+    if ag_assign(mut s.doc) { s.dirty=true }
+    let p=d.agents.pending[i].clone()
+    let decision=ag_review(p,s.doc,d.night)
+    if decision=="accept" {
+        if disk_changed(s) { status(d,"File changed during review"); return }
+        let done=ag_accept_proposal(mut d,mut s,i)
+        if !done.error.is_empty() { alert("Could not apply proposal",done.error); return }
+        status(d,"Proposal applied · ⌘Z to undo")
+        if !done.saved { alert("Proposal applied, but the saved copy is out of date",ag_unsaved_text(d.agents,true)) }
+        return
+    }
+    let saved=decision!="reject" || ag_settle(mut d,s,i,"reject")
+    // Nothing was applied, so go back to the note and selection left behind.
+    if origin!=d.name { let _=switch_to(mut d,mut s,origin) }
+    if decision=="reject" { status(d,if saved { "Proposal discarded" } else { "Proposal discarded · ${ag_unsaved_text(d.agents,false)}" }) }
+}
+
+priv fn ag_doc_method(method:str)->bool {
+    method=="whoami" || method=="transaction" || method.starts_with("proposal.") || method.starts_with("folio.") || method.starts_with("telemetry.") ||
+        (method.starts_with("block.") && !method.starts_with("block.float"))
+}
+
+/// Methods answered from the document alone. The caller has checked access and
+/// masked anything the grant does not cover.
+priv fn ag_doc_read(d:Desk,doc:Document,g:AgGrant,name:str,method:str,a:std.json.Value)->str needs { Mac } {
+    if method=="block.ls" || method=="block.inspect" { return ag_read(doc,name,method,a) }
+    if method=="folio.brief" { return ag_folio_brief(doc,name,a) }
+    if method=="folio.read" { return ag_folio_read(doc,name,a) }
+    let rev=ag_revision(doc)
+    if method=="whoami" {
+        return ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":${std.json.encode(g.scope)},\"buffer\":${std.json.encode(name)},\"uid\":${std.json.encode(doc.uid)},\"revision\":${std.json.encode(rev)},\"seq\":${d.agents.seq}}")
+    }
+    if method=="proposal.ls" { return ag_proposals(d.agents,doc,name) }
+    let expected = ag_str(a,"revision")
+    if expected.is_empty() && method=="folio.try" { return ag_err("Pass revision from block.ls or block.inspect before editing") }
+    if !expected.is_empty() && expected!=rev { return ag_err("Revision conflict. Read the current buffer before retrying.") }
+    if blocks_size(doc.blocks)>33554432 { return ag_err("Buffer exceeds 32 MiB staging budget") }
+    if method=="folio.try" { return ag_folio_try(doc,name,rev,a) }
+    ag_folio_query(doc,name,method,a)
+}
+priv fn ag_doc_reads(method:str)->bool {
+    method=="block.ls" || method=="block.inspect" || method=="folio.brief" || method=="folio.read" || method=="folio.try" ||
+        method=="whoami" || method=="proposal.ls" || ag_folio_semantic(method)
+}
+
+priv fn ag_doc_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    if !ag_visible(g,name,s.doc.uid ?? "") { return ag_err("This grant is for a different buffer") }
+    if disk_changed(s) { return ag_err("Buffer changed on disk. Reload before retrying.") }
+    if ag_assign(mut s.doc) { s.dirty=true }
+    let hidden=prg_hidden(d,g,s.doc)
+    if method.starts_with("telemetry.") {
+        if !hidden.is_empty() { return ag_err("Reports aren’t available in a note that quotes notes outside this grant") }
+        return tm_call(mut d,mut s,g,name,active,method,a)
+    }
+    if ag_doc_reads(method) {
+        return if hidden.is_empty() { ag_doc_read(d,s.doc,g,name,method,a) } else { ag_doc_read(d,prg_mask(s.doc,hidden),g,name,method,a) }
+    }
+    // Masked excerpts are masked while staging too, so no step can copy one
+    // into a block the agent may read. Revisions describe what it can see.
+    let next=if hidden.is_empty() { s.doc.clone() } else { prg_mask(s.doc,hidden) }
+    let rev=ag_revision(next)
+    let expected = ag_str(a,"revision")
+    if expected.is_empty() && method!="block.new" { return ag_err("Pass revision from block.ls or block.inspect before editing") }
+    if !expected.is_empty() && expected!=rev { return ag_err("Revision conflict. Read the current buffer before retrying.") }
+    if blocks_size(s.doc.blocks)>33554432 { return ag_err("Buffer exceeds 32 MiB staging budget") }
+    let result = ag_stage(mut next,method,a)
+    if !result.ok { return ag_err(result.error) }
+    if !valid(next) || result.index>=next.blocks.len() { return ag_err("Invalid transaction") }
+    let id = next.blocks[result.index].uid.clone() ?? ""
+    let after=ag_revision(next)
+    let effect=""
+    if hidden.is_empty() {
+        if method=="folio.set" { effect=ag_folio_saved(s.doc,next,id) }
+    } else {
+        let shown=prg_mask(s.doc,hidden)
+        if method=="folio.set" { effect=ag_folio_saved(shown,next,id) }
+        let delta=ag_delta(shown,next)
+        for e in delta.edits { if hidden.contains(e.id) { return ag_err("That block quotes a note outside this grant") } }
+        let merged=ag_merge(delta,s.doc)
+        if !merged.ok || !valid(merged.doc) { return ag_err("These changes can’t be made around quoted notes") }
+        next=merged.doc.clone()
+    }
+    if method=="proposal.new" {
+        let delta=ag_delta(s.doc,next)
+        if delta.edits.is_empty() { return ag_err("Proposal contains no changes") }
+        let title = ag_str(a,"title").trim()
+        if !ag_title_ok(title) { return ag_err("Use a single-line title up to 128 bytes") }
+        let budget = ag_delta_size(delta)
+        for p in d.agents.pending { budget+=ag_delta_size(p.delta) }
+        if d.agents.pending.len()>=AG_PENDING_MAX || budget>AG_PENDING_BYTES { return ag_err("Review outstanding proposals before submitting more") }
+        // Hold a proposal only if replaying it gives exactly what was staged.
+        let replay=ag_merge(delta,s.doc)
+        let uid=s.doc.uid.clone() ?? ""
+        if !ag_place_ok(name,uid) || !ag_delta_valid(delta) || !replay.ok || ag_revision(replay.doc)!=ag_revision(next) {
+            return ag_err("These changes can’t be reviewed safely. Split them into smaller proposals.")
+        }
+        let key = ag_uuid()
+        let wall=ag_wall()
+        ag_note_delta(mut d.agents,"propose",g.label,name,uid,delta,"","",wall,0)
+        d.agents.pending.push(AgProposal {id:key.clone(),agent:g.label.clone(),buffer:name.clone(),uid:uid.clone(),revision:rev.clone(),at:wall.to_u64(),title:move title,delta:move delta,project:g.project.clone(),epoch:g.epoch})
+        let saved=ag_store_reviews(mut d.agents,d.base)
+        status(d,if saved { "Proposal from ${g.label} · Agents → Review Proposals" } else { "Proposal from ${g.label} · Could not save it, so review it before you quit" })
+        ag_emit(mut d.agents,method,g.label,name,s.doc,key)
+        return ag_ok("{\"id\":${std.json.encode(key)},\"status\":\"pending\",\"saved\":${saved && d.agents.keep}}")
+    }
+    let old = if active { s.doc.blocks[d.active].uid.clone() ?? "" } else { "" }
+    let sel = if active { selected(d.panes[d.active].editor) } else { Range {start:0,length:0} }
+    if after!=rev {
+        let reading=if active { ag_reading(d,s.doc) } else { AgReading {} }
+        let delta=ag_delta(s.doc,next)
+        // Undo entries are matched against the whole note, not the masked one.
+        let from=if hidden.is_empty() { rev.clone() } else { ag_revision(s.doc) }
+        let to=if hidden.is_empty() { after.clone() } else { ag_revision(next) }
+        let since=s.history.generation
+        let applied = ag_commit(mut s,move next)
+        if !applied.ok { return ag_err(applied.error) }
+        let owner=ag_own(mut d.agents,mut s.history,since)
+        if active {
+            ag_redraw(mut d,s,old,sel,g.token==d.agents.follow,id,reading)
+        } else {
+            let saved = save(mut s)
+            if !saved.ok { return ag_err(saved.error) }
+        }
+        ag_note_delta(mut d.agents,"edit",g.label,name,s.doc.uid.clone() ?? "",delta,from,to,ag_wall(),owner)
+        ag_emit(mut d.agents,method,g.label,name,s.doc,id)
+    }
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":${result.index},\"revision\":${std.json.encode(after)},\"buffer\":${std.json.encode(name)}$effect}")
+}
+
+priv fn ag_background(mut d:Desk,g:AgGrant,name:str,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    if !d.names.contains(name) { return ag_err("Unknown target buffer") }
+    let path = if name=="Scratchpad" { d.base.clone() } else {
+        library_buffer_file_path(d.base,name) ?? return ag_err("Target is unavailable")
+    }
+    let bg = Session {path:move path,doc:blank()}
+    if !load(mut bg).ok { return ag_err("Could not load target buffer") }
+    let stamp = bg.disk
+    if tab_index(d,name) is .Some(i) && d.tabs[i].disk==stamp && d.tabs[i].history.bytes>0 {
+        bg.history=d.tabs[i].history.clone()
+    }
+    let reply = ag_doc_call(mut d,mut bg,g,name,false,method,a)
+    if !ag_good(reply) { return move reply }
+    if bg.dirty && !save(mut bg).ok { return ag_err("Could not persist background buffer") }
+    if stamp!=bg.disk {
+        let i = ensure_tab(mut d,name)
+        d.tabs[i].history=std.mem.replace(mut bg.history,History {})
+        d.tabs[i].disk=bg.disk
+        relayout_tabs(mut d)
+    }
+    move reply
+}
+
+priv fn ag_dispatch(mut d:Desk,mut s:Session,token:str,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let .Some(m) = ag_lookup(ag_methods(),method) else { return ag_err("Unknown method") }
+    let issue = ag_check_args(m,a,false)
+    if !issue.is_empty() { return ag_err(issue) }
+    if method=="connect" {
+        if d.picture.active || d.palette.root!=0 || d.tiling.divider!=std.u64.MAX || d.tiling.moving!=std.u64.MAX ||
+            flag(d.panes[d.active].editor,c"hasMarkedText") { return ag_err("Finish editing before connecting") }
+        sync_edit(mut d,mut s)
+        if agb_has(a,"project") { return prg_prompt(mut d,mut s,ag_str(a,"agent"),a) }
+        if agb_has(a,"edit") { return ag_err("Name a project with edit. Other grants are chosen in Scratch.") }
+        return ag_prompt(mut d,mut s,ag_str(a,"agent"))
+    }
+    let now=ag_now()
+    ag_expire(mut d,now,ag_wall())
+    prg_sweep(mut d,true)
+    let .Some(k) = ag_grant(d.agents,token) else { return ag_err("No valid grant. Connect an agent first. Access ends after an hour without use.") }
+    d.agents.grants[k].used=now
+    d.agents.grants[k].wall=ag_wall()
+    let g = d.agents.grants[k].clone()
+    let roams=g.scope=="library" || g.scope=="project"
+    let asked=ag_str(a,"target")
+    if g.scope=="project" && method!="events" && method!="activity" {
+        if method=="project.ls" || method=="project.inspect" || method=="project.expand" || (method=="whoami" && asked.is_empty()) {
+            if method=="project.expand" && (d.palette.root!=0 || d.tiling.divider!=std.u64.MAX || d.tiling.moving!=std.u64.MAX || d.picture.active || flag(d.panes[d.active].editor,c"hasMarkedText")) {
+                return ag_err("Editor busy. Retry after the current interaction.")
+            }
+            if method=="project.expand" { sync_edit(mut d,mut s) }
+            return prg_call(mut d,mut s,g,if method=="whoami" { "project.inspect" } else { method },a)
+        }
+        if !ag_doc_method(method) { return ag_err("This grant does not permit that operation") }
+        if asked.is_empty() { return ag_err("Pass target with a buffer from project.inspect") }
+        g=prg_narrow(d,g,asked) ?? return ag_err(PRG_OUTSIDE)
+    }
+    if !ag_allowed(g,m) { return ag_err("This grant does not permit that operation") }
+    if method=="events" { return ag_log(d.agents,g,ag_num(a,"since",0)) }
+    if method=="activity" { return ag_summary(d,g) }
+    if method=="project.ls" || method=="project.inspect" || method=="project.expand" { return prg_call(mut d,mut s,g,method,a) }
+    let target = ag_str(a,"target")
+    if target.is_empty() { target=if g.scope=="library" { d.name.clone() } else { g.buffer.clone() } }
+    if g.scope!="library" && target!=g.buffer { return ag_err("Target outside grant") }
+    if target!=d.name {
+        if !ag_doc_method(method) { return ag_err("Open the target buffer for this method") }
+        let background=ag_background(mut d,g,target,method,a)
+        if ag_good(background) && m.access!="read" {
+            d.agents.grants[k].action=method.clone()
+            d.agents.grants[k].active=ag_now()+5.0
+            d.agents.grants[k].block=""
+            if roams { d.agents.grants[k].buffer=target.clone() }
+            if !g.project.is_empty() { d.agents.grants[k].uid=g.uid.clone() }
+        }
+        return move background
+    }
+    if d.tiling.divider!=std.u64.MAX || d.tiling.moving!=std.u64.MAX || d.picture.active || d.picture.resizing || d.drag.marker!=0 || d.palette.root!=0 ||
+       flag(d.panes[d.active].editor,c"hasMarkedText") || (m.access!="read" && ((d.multi.active && method!="editor.cursors" && method!="editor.focus" && method!="editor.select") || d.panel.root!=0 || find_typing(d) != 0)) {
+        return ag_err("Editor busy. Retry after the current interaction.")
+    }
+    sync_edit(mut d,mut s)
+    let before=d.agents.seq
+    let reply = ""
+    if ag_doc_method(method) {
+        reply=ag_doc_call(mut d,mut s,g,target,true,method,a)
+    } else {
+        if ag_assign(mut s.doc) { s.dirty=true }
+        let expected = ag_str(a,"revision")
+        let named=method=="buffer.delete" || method=="buffer.rename" || method=="buffer.move"
+        if !named && !expected.is_empty() && expected!=ag_revision(s.doc) { return ag_err("Revision conflict") }
+        if m.access!="read" && disk_changed(s) { return ag_err("Active buffer changed on disk") }
+        let tracked=m.access!="read" && ag_method_noted(method)
+        let content=method.starts_with("image.") || method.starts_with("data.") || method.starts_with("history.")
+        let prior:Option<Document> = if tracked && content && blocks_size(s.doc.blocks)<8388608 { .Some(s.doc.clone()) } else { .None }
+        let origin=d.name.clone()
+        let since=s.history.generation
+        reply=if method=="project.open" { ag_project(mut d,mut s,a) }
+            else if method.starts_with("tile.") { ag_tile(mut d,mut s,method,a) }
+            else if method.starts_with("image.") || method.starts_with("data.") { ag_data(mut d,mut s,method,a) }
+            else if method=="search" || method.starts_with("buffer.") || method.starts_with("folder.") || method.starts_with("history.") { ag_library(mut d,mut s,method,a) }
+            else { ag_workspace(mut d,mut s,method,a) }
+        if ag_good(reply) && m.access!="read" {
+            if ag_assign(mut s.doc) { s.dirty=true }
+            ag_emit(mut d.agents,method,g.label,d.name,s.doc,ag_str(a,"id"))
+            if tracked {
+                // Stepping through history moves entries that others made.
+                let made=content && origin==d.name && method!="history.undo" && method!="history.redo"
+                let owner=if made { ag_own(mut d.agents,mut s.history,since) } else { 0 }
+                ag_note_other(mut d.agents,g.label,method,d.name,s.doc,if origin==d.name { prior } else { .None },owner)
+            }
+        }
+    }
+    if ag_good(reply) && m.access!="read" {
+        d.agents.grants[k].active=ag_now()+5.0
+        d.agents.grants[k].action=method.clone()
+        d.agents.generation=s.history.generation
+        let touched=ag_str(a,"id")
+        if d.agents.seq>before && !d.agents.log.is_empty() {
+            let event=d.agents.log[d.agents.log.len()-1]
+            if event.method==method && event.buffer==d.name && tile_leaf_valid(event.id) { touched=event.id.clone() }
+        }
+        d.agents.grants[k].block=move touched
+        if roams {
+            d.agents.grants[k].buffer=d.name.clone()
+            d.agents.grants[k].uid=s.doc.uid.clone() ?? ""
+        }
+    }
+    move reply
+}

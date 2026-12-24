@@ -1,0 +1,402 @@
+namespace scratch
+
+// Requests from agents. The order of checks is the one in agent_dispatch.blood:
+// known method, valid arguments, grant, scope, target, then the document's own
+// identity, disk and revision checks. Methods this window can't do are refused
+// only once the grant would have allowed them.
+
+// What a call did, for the window to follow.
+priv struct BAgCall {
+    say:str = ""
+    marked:bool = false    // Stable IDs were added.
+    edited:bool = false
+}
+
+/// Named one by one, so a method added later is refused until it is handled.
+priv fn bag_ready(method:str)->bool {
+    if ag_doc_method(method) { return true }
+    match method {
+        "events" | "activity" | "project.ls" | "project.inspect" | "project.expand" | "buffer.ls" => true
+        _ => bag_tool(method)
+    }
+}
+/// Handled in bui_agent_library, bui_agent_tools and bui_agent_workspace.
+priv fn bag_tool(method:str)->bool {
+    match method {
+        "project.open" | "buffer.inspect" | "buffer.new" | "buffer.open" | "buffer.rename" | "buffer.move" | "buffer.archive" | "buffer.delete" | "buffer.restore" | "folder.new" | "search" => true
+        "history.undo" | "history.redo" | "history.snapshot" | "history.list" | "history.restore" => true
+        "tile.inspect" | "tile.layout" | "tile.split" | "tile.swap" | "tile.resize" | "tile.rotate" => true
+        "image.insert" | "image.resize" | "image.ocr" | "image.export" | "image.crop" | "image.annotate" => true
+        "data.query" | "data.math" | "data.transform" => true
+        "workspace.inspect" | "window.show" | "window.sidebar" | "tab.ls" | "tab.open" | "tab.close" | "tab.pin" | "tab.next" | "tab.previous" => true
+        "editor.inspect" | "editor.select" | "editor.focus" | "editor.preview" | "editor.cursors" => true
+        "theme.ls" | "theme.set" | "typography" | "typography.set" => true
+        _ => false
+    }
+}
+priv fn bag_dispatch(mut b:Bui,peer:i32,token:str,method:str,a:std.json.Value)->Option<str> needs { Mac,std.sys.Fs } {
+    let .Some(m)=ag_lookup(ag_methods(),method) else { return .Some(ag_err("Unknown method")) }
+    let issue=ag_check_args(m,a,false)
+    if !issue.is_empty() { return .Some(ag_err(issue)) }
+    if method=="connect" { return bag_connect(mut b,peer,a) }
+    let now=ag_now()
+    bag_expire(mut b,now,ag_wall())
+    bag_sweep(mut b,true)
+    let .Some(k)=ag_grant(b.agent.a,token) else { return .Some(ag_err("No valid grant. Connect an agent first. Access ends after an hour without use.")) }
+    b.agent.a.grants[k].used=now
+    b.agent.a.grants[k].wall=ag_wall()
+    let g=b.agent.a.grants[k].clone()
+    let asked=ag_str(a,"target")
+    if g.scope=="project" && method!="events" && method!="activity" {
+        if method=="project.expand" { return bag_ask_expand(mut b,peer,g,a) }
+        if method=="project.ls" || method=="project.inspect" || (method=="whoami" && asked.is_empty()) {
+            return .Some(bag_project_call(b,g,if method=="whoami" { "project.inspect" } else { method },a))
+        }
+        if !ag_doc_method(method) { return .Some(ag_err("This grant does not permit that operation")) }
+        if asked.is_empty() { return .Some(ag_err("Pass target with a buffer from project.inspect")) }
+        g=bag_narrow(b,g,asked) ?? return .Some(ag_err(PRG_OUTSIDE))
+    }
+    if !ag_allowed(g,m) { return .Some(ag_err("This grant does not permit that operation")) }
+    if !bag_ready(method) { return .Some(ag_err(BAG_UNSUPPORTED)) }
+    if method=="events" { return .Some(ag_log(b.agent.a,g,ag_num(a,"since",0))) }
+    if method=="activity" { return .Some(bag_summary(b.agent.a,g)) }
+    if method=="project.expand" { return bag_ask_expand(mut b,peer,g,a) }
+    if method=="project.ls" || method=="project.inspect" { return .Some(bag_project_call(b,g,method,a)) }
+    if method=="buffer.ls" { return .Some(bag_buffers(b)) }
+    if bag_tool(method) { return .Some(bag_tool_call(mut b,token,g,m,a)) }
+    if !ag_doc_method(method) { return .Some(ag_err(BAG_UNSUPPORTED)) }
+    let target=if !asked.is_empty() { asked } else if g.scope=="library" { b.name.clone() } else { g.buffer.clone() }
+    if g.scope!="library" && target!=g.buffer { return .Some(ag_err("Target outside grant")) }
+    let writes=m.access!="read"
+    let here=target==b.name
+    let before=b.agent.a.seq
+    let reply=if here {
+        if b.agent.busy || bag_picking(b) || (writes && bag_holding(b)) { return .Some(ag_err(BAG_BUSY)) }
+        if !b.s.loaded { return .Some(ag_err("Buffer is not available")) }
+        bag_open_call(mut b,g,method,a)
+    } else { bag_background(mut b,g,target,method,a) }
+    if ag_good(reply) && writes {
+        b.agent.a.grants[k].active=ag_now()+5.0
+        b.agent.a.grants[k].action=method.clone()
+        b.agent.a.grants[k].block=""
+        if here && b.agent.a.seq>before && !b.agent.a.log.is_empty() {
+            let event=b.agent.a.log[b.agent.a.log.len()-1]
+            if event.method==method && event.buffer==b.name && tile_leaf_valid(event.id) { b.agent.a.grants[k].block=event.id.clone() }
+        }
+        if g.scope=="library" || !g.project.is_empty() {
+            b.agent.a.grants[k].buffer=target.clone()
+            b.agent.a.grants[k].uid=if !g.project.is_empty() { g.uid.clone() } else if here { b.s.doc.uid.clone() ?? "" } else { "" }
+        }
+        if here { b.agent.a.generation=b.s.history.generation }
+    }
+    .Some(move reply)
+}
+priv fn bag_summary(a:Agents,g:AgGrant)->str {
+    let names:Vec<str> = []
+    for other in a.grants {
+        if ag_visible(g,other.buffer,other.uid) { names.push("${other.label} · ${other.scope} · ${other.action}") }
+    }
+    ag_ok(std.json.encode(names))
+}
+priv fn bag_buffers(b:Bui)->str needs { std.sys.Fs } {
+    let folders:Vec<str> = []
+    let names=enumerate_library(b.base,mut folders)
+    let gone:Vec<str> = []
+    let entries=library_trash_entries(b.base)
+    let i=entries.len()
+    while i>0 { i-=1; gone.push("{\"id\":${entries[i].id},\"name\":${std.json.encode(entries[i].name)}}") }
+    ag_ok("{\"active\":${std.json.encode(b.name)},\"dirty\":${b.s.dirty},\"buffers\":${std.json.encode(names)},\"folders\":${std.json.encode(folders)},\"deleted\":[${std.text.join(gone,",")}]}")
+}
+
+// ---- Projects --------------------------------------------------------------
+
+/// The same access as an ordinary grant for one note. Ownership is checked
+/// again here, because the folder can change between requests.
+priv fn bag_narrow(b:Bui,g:AgGrant,target:str)->Option<AgGrant> {
+    if !bag_live(b.book,g.project,g.epoch) || bag_owner(b.book,target)!=g.project { return .None }
+    for n in g.notes {
+        if n.buffer!=target { continue }
+        return .Some(AgGrant {token:g.token.clone(),label:g.label.clone(),scope:if n.edit { "edit" } else { "propose" },
+            buffer:n.buffer.clone(),uid:n.uid.clone(),project:g.project.clone(),epoch:g.epoch,notes:g.notes.clone()})
+    }
+    .None
+}
+/// Excerpts a brief quotes from notes this grant does not cover.
+priv fn bag_hidden(book:ProjectBook,g:AgGrant,doc:Document)->Vec<str> {
+    let out:Vec<str> = []
+    if g.project.is_empty() { return move out }
+    for block in doc.blocks {
+        let uid=block.uid.clone() ?? ""
+        if !uid.starts_with(BRIEF_KEY) { continue }
+        // References can disagree after a block moves. Every match must be
+        // covered, and an excerpt with no reference left stays hidden.
+        let known=false
+        let outside=false
+        for p in book.items {
+            for r in p.refs { if brief_key(r)==uid { known=true; if !prg_covers(g,r.note,r.uid) { outside=true } } }
+        }
+        if !known || outside { out.push(move uid) }
+    }
+    move out
+}
+priv fn bag_inspect(b:Bui,g:AgGrant)->str {
+    let .Some(i)=bag_project(b.book,g.project) else { return ag_err("Project unavailable") }
+    let p=b.book.items[i]
+    let rows:Vec<str> = []
+    let seen:Set<str> = Set.new()
+    for n in g.notes {
+        let _=seen.insert(n.buffer.clone())
+        rows.push("{\"buffer\":${std.json.encode(n.buffer)},\"uid\":${std.json.encode(n.uid)},\"access\":\"${if n.edit { "edit" } else { "propose" }}\",\"role\":\"${prg_role(p,n.uid)}\"}")
+    }
+    // Count newer notes without naming them. Their names are not approved yet.
+    let newer=0u64
+    for name in bag_names(b,g.project) { if !seen.contains(name) { newer+=1 } }
+    ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":\"project\",\"project\":${std.json.encode(p.folder)},\"id\":${std.json.encode(p.id)},\"newer\":$newer,\"seq\":${b.agent.a.seq},\"notes\":[${std.text.join(rows,",")}]}")
+}
+priv fn bag_project_call(b:Bui,g:AgGrant,method:str,a:std.json.Value)->str {
+    let own=g.scope=="project"
+    if !own && g.scope!="library" { return ag_err("This grant does not permit that operation") }
+    if method=="project.ls" {
+        let rows:Vec<str> = []
+        for p in b.book.items {
+            if own && p.id!=g.project { continue }
+            let count=if own { g.notes.len() } else { bag_names(b,p.id).len() }
+            rows.push("{\"id\":${std.json.encode(p.id)},\"project\":${std.json.encode(p.folder)},\"archived\":${p.archived},\"active\":${p.id==b.book.active},\"notes\":$count}")
+        }
+        return ag_ok("[${std.text.join(rows,",")}]")
+    }
+    let name=ag_str(a,"name")
+    if own {
+        // One reply for another project and for none, so names stay private.
+        if !name.is_empty() {
+            let .Some(i)=bag_find(b.book,name,false) else { return ag_err("This grant is for a different project") }
+            if b.book.items[i].id!=g.project { return ag_err("This grant is for a different project") }
+        }
+        return bag_inspect(b,g)
+    }
+    let .Some(i)=(if name.is_empty() { bag_project(b.book,b.book.active) } else { bag_find(b.book,name,true) }) else { return ag_err("Name a project from project.ls") }
+    let p=b.book.items[i]
+    let rows:Vec<str> = []
+    for n in bag_names(b,p.id) { rows.push("{\"buffer\":${std.json.encode(n)},\"access\":\"library\"}") }
+    ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":\"library\",\"project\":${std.json.encode(p.folder)},\"id\":${std.json.encode(p.id)},\"archived\":${p.archived},\"seq\":${b.agent.a.seq},\"notes\":[${std.text.join(rows,",")}]}")
+}
+
+// ---- Documents -------------------------------------------------------------
+
+priv fn bag_open_call(mut b:Bui,g:AgGrant,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    let old=bag_active_id(b)
+    let out=BAgCall {}
+    let reply=bag_doc_call(mut b.agent.a,b.base,b.book,mut b.s,g,b.name,true,method,a,mut out)
+    if out.marked || out.edited {
+        if out.edited { bag_follow(mut b,old) }
+        b.generation+=1
+        b.agent.rev+=1
+    }
+    if !out.say.is_empty() { bag_say(mut b,out.say) }
+    move reply
+}
+priv fn bag_background(mut b:Bui,g:AgGrant,name:str,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    if !b.names.contains(name) { return ag_err("Unknown target buffer") }
+    let path=if name=="Scratchpad" { b.base.clone() } else {
+        library_buffer_file_path(b.base,name) ?? return ag_err("Target is unavailable")
+    }
+    let bg=Session {path:move path,doc:blank()}
+    if !load(mut bg).ok { return ag_err("Could not load target buffer") }
+    let stamp=bg.disk
+    // Undo steps the user left here still apply when the file is the same one.
+    for p in b.store.places { if p.name==name && !p.pending && p.disk==stamp && p.history.bytes>0 { bg.history=p.history.clone() } }
+    for h in b.agent.held { if h.name==name && h.disk==stamp { bg.history=h.history.clone() } }
+    let out=BAgCall {}
+    let reply=bag_doc_call(mut b.agent.a,b.base,b.book,mut bg,g,name,false,method,a,mut out)
+    if !out.say.is_empty() { bag_say(mut b,out.say) }
+    if !ag_good(reply) { return move reply }
+    if bg.dirty && !save(mut bg).ok { return ag_err("Could not persist background buffer") }
+    if stamp!=bg.disk {
+        let disk=bg.disk
+        bag_hold(mut b,name,disk,std.mem.replace(mut bg.history,History {}))
+        b.agent.rev+=1
+    }
+    move reply
+}
+/// Methods answered from the document alone. The caller has checked access and
+/// masked anything the grant does not cover.
+priv fn bag_doc_read(agents:Agents,doc:Document,g:AgGrant,name:str,method:str,a:std.json.Value)->str needs { Mac } {
+    if method=="block.ls" || method=="block.inspect" { return ag_read(doc,name,method,a) }
+    if method=="folio.brief" { return ag_folio_brief(doc,name,a) }
+    if method=="folio.read" { return ag_folio_read(doc,name,a) }
+    let rev=ag_revision(doc)
+    if method=="whoami" {
+        return ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":${std.json.encode(g.scope)},\"buffer\":${std.json.encode(name)},\"uid\":${std.json.encode(doc.uid)},\"revision\":${std.json.encode(rev)},\"seq\":${agents.seq}}")
+    }
+    if method=="proposal.ls" { return ag_proposals(agents,doc,name) }
+    let expected=ag_str(a,"revision")
+    if expected.is_empty() && method=="folio.try" { return ag_err("Pass revision from block.ls or block.inspect before editing") }
+    if !expected.is_empty() && expected!=rev { return ag_err("Revision conflict. Read the current buffer before retrying.") }
+    if blocks_size(doc.blocks)>33554432 { return ag_err("Buffer exceeds 32 MiB staging budget") }
+    if method=="folio.try" { return ag_folio_try(doc,name,rev,a) }
+    ag_folio_query(doc,name,method,a)
+}
+priv fn bag_doc_call(mut agents:Agents,base:str,book:ProjectBook,mut s:Session,g:AgGrant,name:str,open:bool,method:str,a:std.json.Value,mut out:BAgCall)->str needs { Mac,std.sys.Fs } {
+    if !ag_visible(g,name,s.doc.uid ?? "") { return ag_err("This grant is for a different buffer") }
+    if disk_changed(s) { return ag_err("Buffer changed on disk. Reload before retrying.") }
+    if ag_assign(mut s.doc) { s.dirty=true; out.marked=true }
+    let hidden=bag_hidden(book,g,s.doc)
+    if method.starts_with("telemetry.") {
+        if !hidden.is_empty() { return ag_err("Reports aren’t available in a note that quotes notes outside this grant") }
+        return bag_tm_call(mut agents,base,book,mut s,g,name,open,method,a,mut out)
+    }
+    if ag_doc_reads(method) {
+        return if hidden.is_empty() { bag_doc_read(agents,s.doc,g,name,method,a) } else { bag_doc_read(agents,prg_mask(s.doc,hidden),g,name,method,a) }
+    }
+    // Masked excerpts are masked while staging too, so no step can copy one
+    // into a block the agent may read. Revisions describe what it can see.
+    let next=if hidden.is_empty() { s.doc.clone() } else { prg_mask(s.doc,hidden) }
+    let rev=ag_revision(next)
+    let expected=ag_str(a,"revision")
+    if expected.is_empty() && method!="block.new" { return ag_err("Pass revision from block.ls or block.inspect before editing") }
+    if !expected.is_empty() && expected!=rev { return ag_err("Revision conflict. Read the current buffer before retrying.") }
+    if blocks_size(s.doc.blocks)>33554432 { return ag_err("Buffer exceeds 32 MiB staging budget") }
+    let result=ag_stage(mut next,method,a)
+    if !result.ok { return ag_err(result.error) }
+    if !valid(next) || result.index>=next.blocks.len() { return ag_err("Invalid transaction") }
+    let id=next.blocks[result.index].uid.clone() ?? ""
+    let after=ag_revision(next)
+    let effect=""
+    if hidden.is_empty() {
+        if method=="folio.set" { effect=ag_folio_saved(s.doc,next,id) }
+    } else {
+        let shown=prg_mask(s.doc,hidden)
+        if method=="folio.set" { effect=ag_folio_saved(shown,next,id) }
+        let delta=ag_delta(shown,next)
+        for e in delta.edits { if hidden.contains(e.id) { return ag_err("That block quotes a note outside this grant") } }
+        let merged=ag_merge(delta,s.doc)
+        if !merged.ok || !valid(merged.doc) { return ag_err("These changes can’t be made around quoted notes") }
+        next=merged.doc.clone()
+    }
+    if method=="proposal.new" {
+        let delta=ag_delta(s.doc,next)
+        if delta.edits.is_empty() { return ag_err("Proposal contains no changes") }
+        let title=ag_str(a,"title").trim()
+        if !ag_title_ok(title) { return ag_err("Use a single-line title up to 128 bytes") }
+        let budget=ag_delta_size(delta)
+        for p in agents.pending { budget+=ag_delta_size(p.delta) }
+        if agents.pending.len()>=AG_PENDING_MAX || budget>AG_PENDING_BYTES { return ag_err("Review outstanding proposals before submitting more") }
+        // Hold a proposal only if replaying it gives exactly what was staged.
+        let replay=ag_merge(delta,s.doc)
+        let uid=s.doc.uid.clone() ?? ""
+        if !ag_place_ok(name,uid) || !ag_delta_valid(delta) || !replay.ok || ag_revision(replay.doc)!=ag_revision(next) {
+            return ag_err("These changes can’t be reviewed safely. Split them into smaller proposals.")
+        }
+        let key=ag_uuid()
+        let wall=ag_wall()
+        ag_note_delta(mut agents,"propose",g.label,name,uid,delta,"","",wall,0)
+        agents.pending.push(AgProposal {id:key.clone(),agent:g.label.clone(),buffer:name.clone(),uid:uid.clone(),revision:rev.clone(),at:wall.to_u64(),title:move title,delta:move delta,project:g.project.clone(),epoch:g.epoch})
+        let saved=ag_store_reviews(mut agents,base)
+        out.say=if saved { "${g.label} suggested a change. Open Agents to review it." } else { "${g.label} suggested a change. It could not be saved, so review it before you quit." }
+        ag_emit(mut agents,method,g.label,name,s.doc,key)
+        return ag_ok("{\"id\":${std.json.encode(key)},\"status\":\"pending\",\"saved\":${saved && agents.keep}}")
+    }
+    if after!=rev {
+        let delta=ag_delta(s.doc,next)
+        // Undo entries are matched against the whole note, not the masked one.
+        let from=if hidden.is_empty() { rev.clone() } else { ag_revision(s.doc) }
+        let to=if hidden.is_empty() { after.clone() } else { ag_revision(next) }
+        let since=s.history.generation
+        let applied=ag_commit(mut s,move next)
+        if !applied.ok { return ag_err(applied.error) }
+        out.edited=true
+        let owner=ag_own(mut agents,mut s.history,since)
+        if !open {
+            let saved=save(mut s)
+            if !saved.ok { return ag_err(saved.error) }
+        }
+        ag_note_delta(mut agents,"edit",g.label,name,s.doc.uid.clone() ?? "",delta,from,to,ag_wall(),owner)
+        ag_emit(mut agents,method,g.label,name,s.doc,id)
+    }
+    ag_ok("{\"id\":${std.json.encode(id)},\"index\":${result.index},\"revision\":${std.json.encode(after)},\"buffer\":${std.json.encode(name)}$effect}")
+}
+
+/// Reached through bag_doc_call, after the grant, target and disk checks.
+priv fn bag_tm_call(mut agents:Agents,base:str,book:ProjectBook,mut s:Session,g:AgGrant,name:str,open:bool,method:str,a:std.json.Value,mut out:BAgCall)->str needs { Mac,std.sys.Fs } {
+    let table=linked_sanitize_alias(ag_str(a,"table"))
+    if table.is_empty() || !linked_valid_alias(table) { return ag_err("Name the table with letters, digits and _, such as trace") }
+    let run=ag_str(a,"run")
+    if (method!="telemetry.read" || !run.is_empty()) && !tm_id_ok(run) { return ag_err("Use a run ID of 1–$TM_ID bytes without commas, quotes or control characters") }
+    let expected=ag_str(a,"revision")
+    if !expected.is_empty() && expected!=ag_revision(s.doc) { return ag_err("Revision conflict. Read the current buffer before retrying.") }
+    let found=linked_block_by_alias(s.doc,table)
+    if found is .Some(i) && s.doc.blocks[i].lang!="JSON" { return ag_err("@$table is a ${s.doc.blocks[i].lang} block. Use a JSON block.") }
+    if found.is_none() && method!="telemetry.start" { return ag_err("There’s no block named @$table in this buffer. Create it with telemetry.start.") }
+    let t=if found is .Some(i) { tm_table(s.doc.blocks[i].text) } else { TmTable {} }
+    // Mixed runs are the one problem that starting again puts right.
+    let mixed=!t.error.is_empty() && !t.rows.is_empty() && t.error.starts_with("holds rows")
+    if !t.error.is_empty() && !(mixed && method=="telemetry.start") { return ag_err("@$table ${t.error}") }
+    if method=="telemetry.start" { return bag_tm_start(mut agents,base,book,mut s,g,name,open,table,run,found,t,a,mut out) }
+    let .Some(index)=found else { return ag_err("Unknown table") }
+    let id=s.doc.blocks[index].uid.clone() ?? ""
+    if !run.is_empty() && !t.run.is_empty() && run!=t.run { return ag_err("@$table is following run ${std.json.encode(t.run)}. Begin this one with telemetry.start, or use another table.") }
+    if method=="telemetry.read" { return ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),true)}}") }
+
+    let events:Vec<TmEvent> = []
+    if agb_has(a,"events") {
+        for key in ["step","status","label","after","tool","latency_ms","tokens","error","seq"] { if agb_has(a,key) { return ag_err("Put $key inside each event, or leave out events") } }
+        let (list,issue)=tm_events(ag_get(a,"events"),"event")
+        if !issue.is_empty() { return ag_err(issue) }
+        events=move list
+    } else {
+        let e=tm_event(a,["table","run","revision","target","agent"])
+        if !e.bad.is_empty() { return ag_err("This event ${e.bad}") }
+        events.push(move e)
+    }
+    let tally=TmTally {}
+    t.run=run.clone()
+    for i in 0..events.len() {
+        let issue=tm_merge(mut t,run,events[i],mut tally)
+        // All or none, so a retry of the same batch is safe.
+        if !issue.is_empty() { return ag_err(if events.len()==1 { "This event $issue" } else { "Event ${i+1} $issue" }) }
+    }
+    if tally.applied>0 {
+        let text=tm_encode(t.rows)
+        if text.len()>LINKED_MAX_JSON_BYTES { return ag_err("@$table would be larger than 256 KB") }
+        if text!=s.doc.blocks[index].text {
+            tm_store(mut s,index,text)
+            out.edited=true
+            if !open {
+                let saved=save(mut s)
+                if !saved.ok { return ag_err(saved.error) }
+            }
+            let uid=s.doc.uid.clone() ?? ""
+            tm_note(mut agents,g.label,name,uid,id,index,tally.applied,ag_wall())
+            tm_emit(mut agents,g.label,name,uid,id)
+        }
+    }
+    ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),false)},\"applied\":${tally.applied},\"stale\":${tally.stale},\"unchanged\":${tally.unchanged}}")
+}
+/// Starting is an ordinary block edit with its own undo step.
+priv fn bag_tm_start(mut agents:Agents,base:str,book:ProjectBook,mut s:Session,g:AgGrant,name:str,open:bool,table:str,run:str,found:Option<u64>,old:TmTable,a:std.json.Value,mut out:BAgCall)->str needs { Mac,std.sys.Fs } {
+    let plan:Vec<TmEvent> = []
+    if agb_has(a,"steps") {
+        let (list,issue)=tm_events(ag_get(a,"steps"),"step")
+        if !issue.is_empty() { return ag_err(issue) }
+        plan=move list
+        for i in 0..plan.len() { if plan[i].seq.is_some() { return ag_err("Step ${i+1} cannot set seq. Numbering starts with the first report.") } }
+    }
+    let t=tm_begin(old,run,plan)
+    if !t.error.is_empty() { return ag_err(t.error) }
+    let text=tm_encode(t.rows)
+    if text.len()>LINKED_MAX_JSON_BYTES { return ag_err("@$table would be larger than 256 KB") }
+    let id=if found is .Some(i) { s.doc.blocks[i].uid.clone() ?? "" } else { "" }
+    let edit=std.json.object()
+    edit.push("text",.Str {value:move text})
+    if found is .Some(_) {
+        edit.push("id",.Str {value:id.clone()})
+        edit.push("revision",.Str {value:ag_revision(s.doc)})
+    } else {
+        edit.push("lang",.Str {value:"JSON"})
+        edit.push("alias",.Str {value:table.clone()})
+    }
+    let reply=bag_doc_call(mut agents,base,book,mut s,g,name,open,if found.is_some() { "block.replace" } else { "block.new" },edit.finish(),mut out)
+    if !ag_good(reply) { return move reply }
+    let .Some(i)=linked_block_by_alias(s.doc,table) else { return ag_err("The table is no longer available") }
+    ag_ok("{${tm_reply(t,name,table,s.doc.blocks[i].uid.clone() ?? "",ag_revision(s.doc),false)}}")
+}

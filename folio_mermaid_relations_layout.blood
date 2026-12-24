@@ -1,0 +1,499 @@
+namespace scratch
+
+// Layered placement for relationship diagrams, in flow coordinates: `c` runs
+// across the flow and `m` along it, so one layout serves all four directions.
+// Lines travel at right angles. Every label and every pass between boxes holds
+// its own place in a layer, so lines never cross a box and labels never touch.
+
+const FMR_GAP:f64 = 36.0
+const FMR_PITCH:f64 = 12.0
+
+/// A box, a line passing through a layer, or a line's label.
+priv struct FmrItem {
+    box:Option<u64> = .None
+    label:bool = false
+    row:u64 = 0
+    // Size, with `extra` across for loops at the high side of a box.
+    c:f64 = 0.0
+    m:f64 = 0.0
+    extra:f64 = 0.0
+    at:f64 = 0.0
+    // Neighbours, and the hops that lead to them.
+    up:Vec<u64> = []
+    down:Vec<u64> = []
+    arrive:Vec<u64> = []
+    leave:Vec<u64> = []
+}
+/// One line between neighbouring layers.
+priv struct FmrHop {
+    edge:u64 = 0
+    from:u64 = 0
+    to:u64 = 0
+    a:f64 = 0.0
+    b:f64 = 0.0
+    // Places given from outside, measured from the middle of each end.
+    out:Option<f64> = .None
+    into:Option<f64> = .None
+    track:u64 = 0
+    level:f64 = 0.0
+}
+/// What the painter knows about sizes, all in flow coordinates.
+priv struct FmrSizes {
+    boxes:Vec<(f64,f64)> = []
+    extra:Vec<f64> = []
+    labels:Vec<(f64,f64)> = []
+    // Along the flow at each end, and across it between neighbours.
+    stubs:Vec<(f64,f64)> = []
+    pitch:Vec<(f64,f64)> = []
+    // Where a line must meet each end, from its middle. Lines that go on
+    // into a frame cannot choose.
+    fixed:Vec<(Option<f64>,Option<f64>)> = []
+}
+priv struct FmrPlan {
+    c:f64 = 0.0
+    m:f64 = 0.0
+    items:Vec<FmrItem> = []
+    tops:Vec<f64> = []
+    hops:Vec<FmrHop> = []
+    // Hops below each layer.
+    gaps:Vec<Vec<u64>> = []
+    // Hops of each edge from the earlier layer on, and whether it runs back.
+    chains:Vec<Vec<u64>> = []
+    back:Vec<bool> = []
+}
+
+priv fn fmr_mid(i:FmrItem)->f64 { i.at-i.extra*0.5 }
+
+/// Visit in reading order and turn around the edges that would close a cycle.
+priv fn fmr_visit(m:FmrModel,at:u64,mut state:Vec<u8>,mut back:Vec<bool>) {
+    state[at]=1
+    for i in 0..m.edges.len() {
+        let e=m.edges[i]
+        if e.a!=at || e.b==at { continue }
+        if state[e.b]==1 { back[i]=true } else if state[e.b]==0 { fmr_visit(m,e.b,mut state,mut back) }
+    }
+    state[at]=2
+}
+priv fn fmr_ranks(m:FmrModel,mut back:Vec<bool>)->Vec<u64> {
+    let n=m.boxes.len()
+    let state:Vec<u8>=[]
+    let rank:Vec<u64>=[]
+    let entered:Vec<bool>=[]
+    let joined:Vec<bool>=[]
+    for i in 0..n { state.push(0); rank.push(0); entered.push(false); joined.push(false) }
+    for i in 0..n { if state[i]==0 { fmr_visit(m,i,mut state,mut back) } }
+    for pass in 0..n {
+        let moved=false
+        for i in 0..m.edges.len() {
+            let e=m.edges[i]
+            if e.a==e.b || fmr_pinned(m,e) { continue }
+            let (a,b)=if back[i] { (e.b,e.a) } else { (e.a,e.b) }
+            entered[b]=true
+            joined[a]=true
+            joined[b]=true
+            if rank[b]<rank[a]+1 { rank[b]=rank[a]+1; moved=true }
+        }
+        if !moved { break }
+    }
+    // Starting boxes sit next to what they lead to.
+    let last=0u64
+    for i in 0..n {
+        last=std.num.max(last,rank[i])
+        if entered[i] || !joined[i] { continue }
+        let near=std.u64.MAX
+        for k in 0..m.edges.len() {
+            let e=m.edges[k]
+            if e.a==e.b || fmr_pinned(m,e) { continue }
+            let (a,b)=if back[k] { (e.b,e.a) } else { (e.a,e.b) }
+            if a==i { near=std.num.min(near,rank[b]) }
+        }
+        if near!=std.u64.MAX { rank[i]=near-1 }
+    }
+    // Boxes without relationships follow the rest.
+    // One that only leads out of its frame waits at the side it leaves by.
+    let lead:Vec<u8>=[]
+    let any:u8=0
+    for b in m.boxes { lead.push(0); any=any|b.pin }
+    for e in m.edges {
+        if m.boxes[e.a].pin==1 { lead[e.b]=1 }
+        if m.boxes[e.b].pin==2 && lead[e.a]==0 { lead[e.a]=2 }
+    }
+    for i in 0..n { if !joined[i] && last>0 { rank[i]=if lead[i]==1 { 0 } else if lead[i]==2 { last } else { last+1 } } }
+    if any==0 { return rank }
+    last=0
+    for i in 0..n { if m.boxes[i].pin==0 { rank[i]=rank[i]+(any&1).to_u64(); last=std.num.max(last,rank[i]) } }
+    for i in 0..n { if m.boxes[i].pin>0 { rank[i]=if m.boxes[i].pin==1 { 0 } else { last+1 } } }
+    rank
+}
+priv fn fmr_pinned(m:FmrModel,e:FmrEdge)->bool { m.boxes[e.a].pin>0 || m.boxes[e.b].pin>0 }
+/// Break layers wider than `limit`, never at a pin, renumbering so that edges still advance.
+priv fn fmr_wrapped(rank:Vec<u64>,wide:Vec<f64>,limit:f64)->Vec<u64> {
+    let out=rank.clone()
+    let top=0u64
+    for r in rank { top=std.num.max(top,r) }
+    let next=0u64
+    for r in 0..top+1 {
+        let used=0.0
+        let any=false
+        for i in 0..rank.len() {
+            if rank[i]!=r { continue }
+            if any && wide[i]>4.0 && used+FMR_GAP+wide[i]>limit { next+=1; used=0.0; any=false }
+            used+=wide[i]+(if any { FMR_GAP } else { 0.0 })
+            any=true
+            out[i]=next
+        }
+        if any { next+=1 }
+    }
+    out
+}
+
+priv fn fmr_item(mut p:FmrPlan,mut rows:Vec<Vec<u64>>,move item:FmrItem)->u64 {
+    let at=p.items.len()
+    rows[item.row].push(at)
+    p.items.push(move item)
+    at
+}
+priv fn fmr_apart(a:FmrItem,b:FmrItem)->f64 {
+    let gap=if a.box.is_some() && b.box.is_some() { FMR_GAP } else if a.label && b.label { 18.0 } else if a.box.is_some() || b.box.is_some() { 20.0 } else { 14.0 }
+    (a.c+b.c)*0.5+gap
+}
+priv fn fmr_row_width(p:FmrPlan,row:Vec<u64>)->f64 {
+    let sum=(p.items[row[0]].c+p.items[row[row.len()-1]].c)*0.5
+    for i in 1..row.len() { sum+=fmr_apart(p.items[row[i-1]],p.items[row[i]]) }
+    sum
+}
+
+/// Number of line crossings between all neighbouring layers.
+priv fn fmr_crossings(p:FmrPlan,spot:Vec<f64>)->u64 {
+    let total=0u64
+    for gap in p.gaps {
+        for i in 0..gap.len() {
+            let a=p.hops[gap[i]]
+            for j in 0..i {
+                let b=p.hops[gap[j]]
+                if (spot[a.from]-spot[b.from])*(spot[a.to]-spot[b.to])<0.0 { total+=1 }
+            }
+        }
+    }
+    total
+}
+/// Order each layer by the average place of its neighbours; keep the best try.
+priv fn fmr_order(p:FmrPlan,mut rows:Vec<Vec<u64>>) {
+    let spot:Vec<f64>=[]
+    for i in 0..p.items.len() { spot.push(0.0) }
+    for row in rows { for i in 0..row.len() { spot[row[i]]=i.to_f64() } }
+    let best=rows.clone()
+    let least=fmr_crossings(p,spot)
+    for pass in 0..10 {
+        if least==0 { break }
+        for step in 0..rows.len() {
+            let r=if pass%2==0 { step } else { rows.len()-1-step }
+            let keyed:Vec<(f64,u64)>=[]
+            for i in rows[r] {
+                let near=if pass%2==0 { p.items[i].up.clone() } else { p.items[i].down.clone() }
+                let sum=0.0
+                for n in near { sum+=spot[n] }
+                let key=if near.is_empty() { spot[i] } else { sum/near.len().to_f64() }
+                let k=keyed.len()
+                keyed.push((key,i))
+                while k>0 && keyed[k-1].0>key { let was=keyed[k-1]; keyed[k]=was; keyed[k-1]=(key,i); k-=1 }
+            }
+            for i in 0..keyed.len() { rows[r][i]=keyed[i].1; spot[keyed[i].1]=i.to_f64() }
+        }
+        let now=fmr_crossings(p,spot)
+        if now<least { least=now; best=rows.clone() }
+    }
+    rows=best
+}
+
+/// Move a layer toward its wishes, least squares, keeping order, gaps and edges.
+priv fn fmr_settle(mut p:FmrPlan,row:Vec<u64>,wish:Vec<f64>,width:f64) {
+    let base:Vec<f64>=[]
+    let x=p.items[row[0]].c*0.5
+    for i in 0..row.len() { if i>0 { x+=fmr_apart(p.items[row[i-1]],p.items[row[i]]) }; base.push(x) }
+    let room=std.num.max(0.0,width-x-p.items[row[row.len()-1]].c*0.5)
+    // Pools of neighbours that must move together: sum, weight, count.
+    let pools:Vec<(f64,f64,u64)>=[]
+    for i in 0..row.len() {
+        let weight=if p.items[row[i]].box.is_some() { 1.0 } else { 3.0 }
+        pools.push(((wish[i]-base[i])*weight,weight,1))
+        while pools.len()>1 {
+            let k=pools.len()-1
+            let a=pools[k-1]
+            let b=pools[k]
+            if a.0/a.1<=b.0/b.1 { break }
+            pools.truncate(k)
+            pools[k-1]=(a.0+b.0,a.1+b.1,a.2+b.2)
+        }
+    }
+    let i=0u64
+    for pool in pools {
+        let shift=std.num.clamp(pool.0/pool.1,0.0,room)
+        for k in 0..pool.2 { p.items[row[i]].at=base[i]+shift; i+=1 }
+    }
+}
+priv fn fmr_place(mut p:FmrPlan,rows:Vec<Vec<u64>>,width:f64) {
+    for row in rows {
+        let wish:Vec<f64>=[]
+        let from=(width-fmr_row_width(p,row))*0.5+p.items[row[0]].c*0.5
+        for i in 0..row.len() { if i>0 { from+=fmr_apart(p.items[row[i-1]],p.items[row[i]]) }; wish.push(from) }
+        fmr_settle(mut p,row,wish,width)
+    }
+    for pass in 0..14 {
+        for step in 0..rows.len() {
+            let r=if pass%2==0 { step } else { rows.len()-1-step }
+            let wish:Vec<f64>=[]
+            for i in rows[r] {
+                let item=p.items[i]
+                let sum=0.0
+                let near=0u64
+                if pass%2==0 || pass>9 { for h in item.arrive { let hop=p.hops[h]; sum+=fmr_mid(p.items[hop.from])+(hop.out ?? 0.0)-(hop.into ?? 0.0); near+=1 } }
+                if pass%2==1 || pass>9 { for h in item.leave { let hop=p.hops[h]; sum+=fmr_mid(p.items[hop.to])+(hop.into ?? 0.0)-(hop.out ?? 0.0); near+=1 } }
+                wish.push(if near==0 { item.at } else { sum/near.to_f64()+item.extra*0.5 })
+            }
+            fmr_settle(mut p,rows[r],wish,width)
+        }
+    }
+}
+
+/// Spread the lines on one side of a box, in the order of their far ends.
+priv fn fmr_ports(mut p:FmrPlan,s:FmrSizes,at:u64,leaving:bool) {
+    let list:Vec<(f64,u64)>=[]
+    let taken:Vec<f64>=[]
+    let pitch=0.0
+    let mine=if leaving { p.items[at].leave.clone() } else { p.items[at].arrive.clone() }
+    for h in mine {
+        let hop=p.hops[h]
+        if (if leaving { hop.out } else { hop.into }) is .Some(off) {
+            let c=fmr_mid(p.items[at])+off
+            taken.push(c)
+            if leaving { p.hops[h].a=c } else { p.hops[h].b=c }
+            continue
+        }
+        let far=fmr_mid(p.items[if leaving { hop.to } else { hop.from }])+(if leaving { hop.into } else { hop.out } ?? 0.0)
+        let k=list.len()
+        list.push((far,h))
+        while k>0 && list[k-1].0>far { let was=list[k-1]; list[k]=was; list[k-1]=(far,h); k-=1 }
+        let pair=s.pitch[hop.edge]
+        pitch=std.num.max(pitch,if leaving!=p.back[hop.edge] { pair.0 } else { pair.1 })
+    }
+    if list.is_empty() { return }
+    let item=p.items[at].clone()
+    let mid=fmr_mid(item)
+    let n=list.len().to_f64()
+    if item.box.is_some() {
+        let room=item.c-item.extra-24.0
+        pitch=std.num.max(pitch,std.num.min(room/n,pitch*1.6))
+    } else { pitch=0.0 }
+    for i in 0..list.len() {
+        let c=mid+(i.to_f64()-(n-1.0)*0.5)*pitch
+        let h=list[i].1
+        if list.len()==1 && item.box.is_some() {
+            // A lone line meets a label or passage straight on.
+            let far=p.items[if leaving { p.hops[h].to } else { p.hops[h].from }].clone()
+            let half=(item.c-item.extra)*0.5-16.0
+            if far.box.is_none() && std.f64.abs(far.at-mid)<=half { c=far.at }
+        }
+        if !taken.is_empty() { c=fmr_clear(taken,c,mid,(item.c-item.extra)*0.5-12.0); taken.push(c) }
+        if leaving { p.hops[h].a=c } else { p.hops[h].b=c }
+    }
+}
+/// The place closest to `want` that keeps away from places already taken.
+priv fn fmr_clear(taken:Vec<f64>,want:f64,mid:f64,half:f64)->f64 {
+    for step in 0..80 {
+        for side in [1.0f64,-1.0] {
+            let c=want+side*step.to_f64()*6.0
+            if std.f64.abs(c-mid)>half { continue }
+            let free=true
+            for t in taken { if std.f64.abs(t-c)<22.0 { free=false } }
+            if free { return c }
+        }
+    }
+    want
+}
+/// Nudge labels and passages onto a line they almost meet.
+priv fn fmr_straighten(mut p:FmrPlan,row:Vec<u64>) {
+    for k in 0..row.len() {
+        let i=row[k]
+        if p.items[i].box.is_some() { continue }
+        // A way through a frame has a line on one side only.
+        let above=p.items[i].arrive.get_cloned(0)
+        let below=p.items[i].leave.get_cloned(0)
+        let at=p.items[i].at
+        let next=if above is .Some(h) { p.hops[h].a } else { at }
+        if std.f64.abs(next-at)<0.1 || std.f64.abs(next-at)>10.0 { if below is .Some(h) { next=p.hops[h].b } }
+        if std.f64.abs(next-at)<0.1 || std.f64.abs(next-at)>10.0 { continue }
+        if k>0 { let o=p.items[row[k-1]]; if next-o.at<(o.c+p.items[i].c)*0.5+10.0 { continue } }
+        if k+1<row.len() { let o=p.items[row[k+1]]; if o.at-next<(o.c+p.items[i].c)*0.5+10.0 { continue } }
+        p.items[i].at=next
+        if above is .Some(h) { p.hops[h].b=next }
+        if below is .Some(h) { p.hops[h].a=next }
+    }
+}
+/// Give sideways runs in one gap their own levels. Returns how many are used.
+priv fn fmr_tracks(mut p:FmrPlan,gap:Vec<u64>)->u64 {
+    let wait:Vec<u64>=[]
+    // Rightward runs start from the far side and leftward ones from the near side.
+    for right in [true,false] {
+        let from=wait.len()
+        for h in gap {
+            let hop=p.hops[h]
+            if std.f64.abs(hop.a-hop.b)<1.0 || (hop.b>hop.a)!=right { continue }
+            let k=wait.len()
+            wait.push(h)
+            while k>from && (if right { p.hops[wait[k-1]].a<hop.a } else { p.hops[wait[k-1]].a>hop.a }) { let was=wait[k-1]; wait[k]=was; wait[k-1]=h; k-=1 }
+        }
+    }
+    let used=0u64
+    let done:Vec<u64>=[]
+    while !wait.is_empty() {
+        // Take the first run that no waiting run must stay above.
+        let pick=0u64
+        for i in 0..wait.len() {
+            let free=true
+            for j in 0..wait.len() { if j!=i && std.f64.abs(p.hops[wait[j]].a-p.hops[wait[i]].b)<10.0 { free=false; break } }
+            if free { pick=i; break }
+        }
+        let h=wait[pick]
+        let left:Vec<u64>=[]
+        for i in 0..wait.len() { if i!=pick { left.push(wait[i]) } }
+        wait=left
+        let low=std.num.min(p.hops[h].a,p.hops[h].b)-8.0
+        let high=std.num.max(p.hops[h].a,p.hops[h].b)+8.0
+        let track=0u64
+        for d in done { if std.f64.abs(p.hops[d].a-p.hops[h].b)<10.0 { track=std.num.max(track,p.hops[d].track+1) } }
+        let clear=false
+        while !clear {
+            clear=true
+            for d in done {
+                let o=p.hops[d]
+                if o.track==track && std.num.min(o.a,o.b)<high && std.num.max(o.a,o.b)>low { clear=false }
+            }
+            if !clear { track+=1 }
+        }
+        p.hops[h].track=track
+        used=std.num.max(used,track+1)
+        done.push(h)
+    }
+    used
+}
+
+/// Place everything. `width` is the wanted extent across the flow.
+priv fn fmr_plan(m:FmrModel,s:FmrSizes,width:f64)->FmrPlan {
+    let limit=width
+    for attempt in 0..5 {
+        let p=fmr_plan_at(m,s,limit,width)
+        if p.c<=width+0.5 || attempt==4 { return p }
+        limit*=0.78
+    }
+    FmrPlan {}
+}
+priv fn fmr_plan_at(m:FmrModel,s:FmrSizes,limit:f64,width:f64)->FmrPlan {
+    let p=FmrPlan {}
+    for e in m.edges { p.back.push(false); p.chains.push([]) }
+    let ranks=fmr_ranks(m,mut p.back)
+    // A side with many lines needs a longer box.
+    let wide:Vec<f64>=[]
+    for i in 0..m.boxes.len() {
+        let sums:(f64,f64)=(0.0,0.0)
+        for k in 0..m.edges.len() {
+            let e=m.edges[k]
+            if e.a==e.b { continue }
+            let (a,b)=if p.back[k] { (e.b,e.a) } else { (e.a,e.b) }
+            let (pa,pb)=if p.back[k] { (s.pitch[k].1,s.pitch[k].0) } else { s.pitch[k] }
+            if a==i { sums.0=sums.0+pa }
+            if b==i { sums.1=sums.1+pb }
+        }
+        wide.push(if m.boxes[i].pin>0 { 4.0 } else { std.num.max(s.boxes[i].0,std.num.max(sums.0,sums.1)+24.0)+s.extra[i] })
+    }
+    ranks=fmr_wrapped(ranks,wide,limit)
+    let top=0u64
+    for r in ranks { top=std.num.max(top,r) }
+    // Each label takes the emptiest gap its line crosses.
+    let load:Vec<f64>=[]
+    for r in 0..top+1 { load.push(0.0) }
+    let gaps:Vec<u64>=[]
+    for k in 0..m.edges.len() {
+        let e=m.edges[k]
+        let best=std.num.min(ranks[e.a],ranks[e.b])
+        if e.a!=e.b && s.labels[k].0>0.0 {
+            for g in best..std.num.max(ranks[e.a],ranks[e.b]) { if load[g]<load[best] { best=g } }
+            load[best]=load[best]+s.labels[k].0+18.0
+        }
+        gaps.push(best)
+    }
+    let rows:Vec<Vec<u64>>=[]
+    let row_of:Vec<u64>=[]
+    for r in 0..top+1 {
+        row_of.push(rows.len())
+        rows.push([])
+        if load[r]>0.0 { rows.push([]) }
+    }
+    for _ in rows { p.gaps.push([]) }
+    for i in 0..m.boxes.len() { let _=fmr_item(mut p,mut rows,FmrItem { box:if m.boxes[i].pin>0 { .None } else { .Some(i) },row:row_of[ranks[i]],c:wide[i],m:s.boxes[i].1,extra:s.extra[i] }) }
+    for k in 0..m.edges.len() {
+        let e=m.edges[k]
+        if e.a==e.b { continue }
+        let (a,b)=if p.back[k] { (e.b,e.a) } else { (e.a,e.b) }
+        let last=a
+        for r in row_of[ranks[a]]+1..row_of[ranks[b]]+1 {
+            let next=b
+            if r<row_of[ranks[b]] {
+                let label=s.labels[k].0>0.0 && r==row_of[gaps[k]]+1
+                next=fmr_item(mut p,mut rows,if label { FmrItem { label:true,row:r,c:s.labels[k].0,m:s.labels[k].1 } } else { FmrItem { row:r,c:4.0 } })
+            }
+            p.items[last].down.push(next)
+            p.items[next].up.push(last)
+            p.items[last].leave.push(p.hops.len())
+            p.items[next].arrive.push(p.hops.len())
+            p.gaps[p.items[last].row].push(p.hops.len())
+            p.chains[k].push(p.hops.len())
+            let ends=s.fixed.get_cloned(k) ?? (.None,.None)
+            if p.back[k] { ends=(ends.1,ends.0) }
+            p.hops.push(FmrHop { edge:k,from:last,to:next,out:if last==a { ends.0 } else { .None },into:if next==b { ends.1 } else { .None } })
+            last=next
+        }
+    }
+    fmr_order(p,mut rows)
+    p.c=0.0
+    for row in rows { p.c=std.num.max(p.c,fmr_row_width(p,row)) }
+    fmr_place(mut p,rows,std.num.max(p.c,width))
+    let count=p.items.len()
+    for i in 0..count { fmr_ports(mut p,s,i,true); fmr_ports(mut p,s,i,false) }
+    for _ in 0..4 { for row in rows { fmr_straighten(mut p,row) } }
+    // Trim unused room at both sides.
+    let low=1000000.0
+    let high=0.0
+    for i in p.items { low=std.num.min(low,i.at-i.c*0.5); high=std.num.max(high,i.at+i.c*0.5) }
+    for h in p.hops {
+        low=std.num.min(low,std.num.min(h.a,h.b)-2.0)
+        high=std.num.max(high,std.num.max(h.a,h.b)+2.0)
+    }
+    for i in 0..count { p.items[i].at-=low }
+    for i in 0..p.hops.len() { p.hops[i].a-=low; p.hops[i].b-=low }
+    p.c=high-low
+    // Heights follow, with room in each gap for marks and sideways runs.
+    let y=0.0
+    for r in 0..rows.len() {
+        p.tops.push(y)
+        let tall=0.0
+        for i in rows[r] { tall=std.num.max(tall,p.items[i].m) }
+        y+=tall
+        if r+1==rows.len() { break }
+        let gap=p.gaps[r].clone()
+        let before=8.0
+        let after=8.0
+        for h in gap {
+            let hop=p.hops[h]
+            let pair=if p.back[hop.edge] { (s.stubs[hop.edge].1,s.stubs[hop.edge].0) } else { s.stubs[hop.edge] }
+            if hop.from<m.boxes.len() { before=std.num.max(before,pair.0) }
+            if hop.to<m.boxes.len() { after=std.num.max(after,pair.1) }
+        }
+        if gap.is_empty() { y+=FMR_GAP; continue }
+        let tracks=fmr_tracks(mut p,gap)
+        for h in gap { let level=p.hops[h].track.to_f64()*FMR_PITCH; p.hops[h].level=y+before+level }
+        y+=before+after+(if tracks>1 { (tracks-1).to_f64()*FMR_PITCH } else { 0.0 })
+    }
+    p.m=y
+    p
+}

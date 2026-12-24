@@ -1,0 +1,866 @@
+namespace scratch
+
+// Structural edits to a live flowchart, made on the authored bytes.
+//
+// The section is read once with every {{value}} covered by placeholders of the
+// same length, so byte offsets hold and the renderer's own parser does the
+// reading. Each edit states the graph it expects. The result is parsed again
+// and has to match, otherwise the source stays as it was.
+
+priv struct FmeRef {
+    id:str
+    lo:u64
+    id_hi:u64
+    hi:u64
+    // The bracketed shape and the last @{ … }, or zero when absent.
+    box_lo:u64 = 0
+    box_hi:u64 = 0
+    data_lo:u64 = 0
+    data_hi:u64 = 0
+    group:u64
+    stmt:u64
+    home:str
+}
+priv struct FmeEdge { from:str,to:str,label:str,name:str,stmt:u64,link:u64,a:u64,b:u64 }
+priv struct FmeStmt { lo:u64,hi:u64,word:str,chain:bool = false,about:str = "",links:Vec<(u64,u64)> = [],groups:Vec<(u64,u64)> = [] }
+priv struct FmeCue { lo:u64,hi:u64,line:u64,cue:FmCue }
+priv struct FmeScan {
+    error:str = ""
+    row:u64 = 0
+    lo:u64 = 0
+    hi:u64 = 0
+    nl:str = "\n"
+    body:str = ""
+    mask:str = ""
+    slots:Vec<(u64,u64)> = []
+    dynamic:bool = false
+    stmts:Vec<FmeStmt> = []
+    refs:Vec<FmeRef> = []
+    edges:Vec<FmeEdge> = []
+    cues:Vec<FmeCue> = []
+    groups:Vec<str> = []
+}
+@derive(Eq)
+priv struct FmeNodeSig { id:str,label:str,shape:FmShape,home:str,look:str }
+@derive(Eq)
+priv struct FmeEdgeSig { from:str,to:str,look:str }
+priv struct FmeModel { error:str = "",nodes:Vec<FmeNodeSig> = [],edges:Vec<FmeEdgeSig> = [],groups:Vec<str> = [] }
+priv struct FmeEdit { lo:u64,hi:u64,text:str }
+/// `controls` counts Folio controls and click lines the edit has to remove.
+priv struct FmePlan { error:str = "",text:str = "",id:str = "",controls:u64 = 0,signals:u64 = 0 }
+
+priv fn fme_no(message:str)->FmePlan { FmePlan {error:message.clone()} }
+
+// ---- Reading ----
+
+priv fn fme_covers(slots:Vec<(u64,u64)>,lo:u64,hi:u64)->bool {
+    for s in slots { if s.0<hi && s.1>lo { return true } }
+    false
+}
+
+/// Read one chain into references, links and edges. Returns an error or "".
+priv fn fme_chain(mut out:FmeScan,mut f:FmFlow,mut names:Vec<str>,k:u64,home:str)->str {
+    let base=out.stmts[k].lo
+    let s=out.mask[base..out.stmts[k].hi].clone()
+    let pos=0u64
+    let group=0u64
+    let src:Vec<u64>=[]
+    let link:Option<FmfEdge>=.None
+    loop {
+        let first=out.refs.len()
+        let dst:Vec<u64>=[]
+        loop {
+            let end=fmf_id_end(s,pos)
+            if end==pos { return "Expected a node near '${mer_snippet(s,pos)}'" }
+            let id=s[pos..end].clone()
+            let r=FmeRef {id:id.clone(),lo:base+pos,id_hi:base+end,hi:base+end,group,stmt:k,home:home.clone()}
+            let at=fmf_node(mut f,id) ?? return f.g.error.clone()
+            let open=mer_skip_ws(s,end)
+            let next=end
+            if open<s.len() && (s.byte(open)=='[' || s.byte(open)=='(' || s.byte(open)=='{' || s.byte(open)=='>') {
+                next=fmf_brackets(mut f,at,s,open)
+                if !f.g.error.is_empty() { return f.g.error.clone() }
+                r.box_lo=base+open
+                r.box_hi=base+next
+            }
+            loop {
+                if mer_at(s,next,":::") {
+                    let stop=fmf_id_end(s,next+3)
+                    if stop==next+3 { return "Expected a class name after ':::'" }
+                    next=stop
+                    continue
+                }
+                let data=mer_skip_ws(s,next)
+                if !mer_at(s,data,"@{") { break }
+                let d=fmf_data(s,data)
+                if !d.ok { return d.error.clone() }
+                r.data_lo=base+data
+                r.data_hi=base+d.next
+                next=d.next
+            }
+            r.hi=base+next
+            pos=mer_skip_ws(s,next)
+            // `id@{ … }` alone can describe an existing link or group.
+            if group==0 && dst.is_empty() && pos>=s.len() && r.data_hi>0 && (names.contains(id) || out.groups.contains(id)) {
+                out.stmts[k].chain=false
+                out.stmts[k].about=id
+                return ""
+            }
+            let again=false
+            for i in dst { if out.refs[i].id==id { again=true } }
+            if !again { dst.push(out.refs.len()) }
+            out.refs.push(move r)
+            if !mer_at(s,pos,"&") { break }
+            pos=mer_skip_ws(s,pos+1)
+        }
+        out.stmts[k].groups.push((first,out.refs.len()))
+        if link is .Some(e) {
+            for a in src { for b in dst {
+                out.edges.push(FmeEdge {from:out.refs[a].id.clone(),to:out.refs[b].id.clone(),label:e.label.clone(),name:e.link.id.clone(),stmt:k,link:group-1,a,b})
+            } }
+        }
+        if pos>=s.len() { return "" }
+        let e=fmf_edge(s,pos)
+        if !e.ok { return e.error.clone() }
+        out.stmts[k].links.push((base+pos,base+e.next))
+        if !e.link.id.is_empty() { names.push(e.link.id.clone()) }
+        pos=mer_skip_ws(s,e.next)
+        link=.Some(move e)
+        src=move dst
+        group+=1
+    }
+    ""
+}
+
+priv fn fme_scan(raw:str,row:u64)->FmeScan {
+    let out=FmeScan {row}
+    let .Some((lo,hi))=folio_line_span(raw,row) else { out.error="This diagram moved. Try again"; return out }
+    let head=raw[lo..hi].trim()
+    let arg=if head.len()>9 { head[9..].trim().clone() } else { "" }
+    if mer_first_word(head)!="::mermaid" || arg.starts_with("@") || arg.starts_with("from ") || arg.starts_with("diff ") {
+        out.error="This diagram comes from another source"
+        return out
+    }
+    if hi<raw.len() && raw.byte(hi)==13 { out.nl="\r\n" }
+    out.lo=std.num.min(hi+out.nl.len(),raw.len())
+    let mask=std.bytes.Bytes.with_capacity(256)
+    let at=out.lo
+    let number=row
+    let closed=false
+    let starts:Vec<u64>=[]
+    while at<raw.len() {
+        let stop=raw.find_from("\n",at) ?? raw.len()
+        let end=if stop>at && raw.byte(stop-1)==13 { stop-1 } else { stop }
+        let line=raw[at..end].clone()
+        let trimmed=line.trim()
+        number+=1
+        if trimmed.starts_with("::") { closed=trimmed=="::end"; break }
+        let start=at-out.lo
+        starts.push(start)
+        if trimmed.starts_with("%% folio ") {
+            let skip=line.find("%%") ?? 0
+            out.cues.push(FmeCue {lo:start+skip,hi:start+skip+trimmed.len(),line:number,cue:fm_cue(trimmed)})
+            for _ in 0..line.len() { mask.push_byte(' ') }
+        } else {
+            let i=0u64
+            while i<line.len() {
+                let open=line.find_from("{{",i) ?? line.len()
+                mask.push_str(line[i..open])
+                if open==line.len() { break }
+                let shut=fp_close(line,open+2)
+                if shut==std.u64.MAX { out.error="Unclosed value on line $number"; return out }
+                for _ in open..shut+2 { mask.push_byte('_') }
+                out.slots.push((start+open,start+shut+2))
+                i=shut+2
+            }
+        }
+        mask.push_str(raw[end..std.num.min(stop+1,raw.len())])
+        at=std.num.min(stop+1,raw.len())
+    }
+    if !closed { out.error="A Mermaid section needs a closing ::end"; return out }
+    out.hi=at
+    out.body=raw[out.lo..at].clone()
+    out.mask=mask.to_str() catch { _ => { out.error="Unreadable text"; return out } }
+    let kind=ascii_lower(mer_first_word(out.mask.trim()))
+    if kind!="graph" && kind!="flowchart" { out.error="Only live flowcharts can be edited here"; return out }
+    let f=FmFlow {}
+    let names:Vec<str>=[]
+    let homes:Vec<str>=[]
+    let cur=0u64
+    for st in fmf_statements(out.mask) {
+        cur=std.num.max(cur,starts[st.line-1])
+        while cur<out.mask.len() && (out.mask.byte(cur)<=32 || out.mask.byte(cur)==';') { cur+=1 }
+        let end=cur+st.text.len()
+        if !mer_at(out.mask,cur,st.text) {
+            if st.text!="accDescr:" { out.error="This source is too intricate to edit visually"; return out }
+            end=std.num.min((out.mask.find_from("}",cur) ?? out.mask.len())+1,out.mask.len())
+        }
+        let word=mer_first_word(st.text)
+        let rest=st.text[word.len()..].trim().clone()
+        let k=out.stmts.len()
+        out.stmts.push(FmeStmt {lo:cur,hi:end,word:word.clone()})
+        let other=k==0 || word=="subgraph" || word=="end" && rest.is_empty() || word=="direction" && fmf_direction(rest).is_some() ||
+            word=="click" || word=="classDef" || word=="class" || word=="style" || word=="linkStyle" ||
+            (st.text.starts_with("accTitle") || st.text.starts_with("accDescr")) && st.text.contains(":")
+        if other {
+            if word=="subgraph" {
+                let id=rest.clone()
+                if rest.ends_with("]") && rest.contains("[") { id=rest[0..rest.find("[") ?? 0].trim().clone() }
+                else if rest.contains(" ") || rest.starts_with("\"") { id=" $k" }
+                out.groups.push(id.clone())
+                homes.push(id)
+            } else if word=="end" && !homes.is_empty() { homes.truncate(homes.len()-1) }
+            let fixed=word!="classDef" && word!="subgraph" && !word.starts_with("acc")
+            if fixed && fme_covers(out.slots,cur,end) { out.dynamic=true }
+        } else {
+            out.stmts[k].chain=true
+            let home=if homes.is_empty() { "" } else { homes[homes.len()-1].clone() }
+            let error=fme_chain(mut out,mut f,mut names,k,home)
+            if !error.is_empty() { out.error=error; return out }
+        }
+        cur=end
+    }
+    for r in out.refs { if fme_covers(out.slots,r.lo,r.id_hi) { out.dynamic=true } }
+    out
+}
+
+priv fn fme_paint(p:FmPaint)->str {
+    "${p.fill}|${p.stroke}|${p.ink}|${p.thick}|${p.dash}|${p.weight}|${p.size}|${p.radius}|${p.opacity}|${p.animate}"
+}
+/// What the renderer's parser makes of the source, before layout.
+priv fn fme_model(source:str)->FmeModel {
+    let f=FmFlow {}
+    let list=fmf_statements(source)
+    for i in 0..list.len() {
+        if i==0 { fmf_header(mut f,list[i].text) } else { fmf_stmt(mut f,list[i].text,list[i].line) }
+        if !f.g.error.is_empty() { return FmeModel {error:f.g.error.clone()} }
+    }
+    if !f.open.is_empty() { return FmeModel {error:"A subgraph is not closed"} }
+    let out=FmeModel {}
+    for k in 0..f.g.nodes.len() {
+        let id=f.g.nodes[k].id.clone()
+        let look=""
+        // A class named twice looks the same as one named once.
+        let seen:Vec<str>=[]
+        for c in f.looks[k].classes { if !seen.contains(c) { seen.push(c.clone()) } }
+        look.push(std.text.join(seen,","))
+        for u in f.uses { if u.id==id { look.push(";"); look.push(u.name) } }
+        for st in f.styles { if st.id==id { look.push(";"); look.push(fme_paint(st.paint)) } }
+        let home=if f.looks[k].parent==std.u64.MAX { "" } else { f.clusters[f.looks[k].parent].id.clone() }
+        out.nodes.push(FmeNodeSig {id,label:f.g.nodes[k].label.clone(),shape:f.looks[k].shape,home,look})
+    }
+    for i in 0..f.g.edges.len() {
+        let e=f.g.edges[i]
+        let l=f.links[i]
+        let line=match e.style { .Solid => "s", .Dotted => "d", .Thick => "t" }
+        let look="$line|${e.label}|${l.id}|${l.head}|${l.tail}|${l.len}|${l.hidden}|${l.animate}|${l.curve}"
+        for st in f.link_styles { if st.all || st.picks.contains(i) { look.push(";"); look.push(fme_paint(st.paint)); look.push(" ${st.curve}") } }
+        out.edges.push(FmeEdgeSig {from:f.g.nodes[e.from].id.clone(),to:f.g.nodes[e.to].id.clone(),look})
+    }
+    for c in f.clusters {
+        let look=fme_paint(c.paint)
+        for u in f.uses { if u.id==c.id { look.push(";"); look.push(u.name) } }
+        for st in f.styles { if st.id==c.id { look.push(";"); look.push(fme_paint(st.paint)) } }
+        out.groups.push("${c.id}|${c.name}|${c.parent}|${c.collapsed}|$look")
+    }
+    // A style can name a node or group that has not been drawn yet.
+    out
+}
+/// Nodes may change order when a chain is split. Links may not.
+priv fn fme_same(a:FmeModel,b:FmeModel)->bool {
+    if a.nodes.len()!=b.nodes.len() || a.edges!=b.edges || a.groups!=b.groups { return false }
+    for n in a.nodes {
+        let found=false
+        for m in b.nodes { if n==m { found=true; break } }
+        if !found { return false }
+    }
+    true
+}
+
+// ---- Writing ----
+
+priv fn fme_line_start(s:str,at:u64)->u64 {
+    let i=at
+    while i>0 && s.byte(i-1)!='\n' { i-=1 }
+    i
+}
+priv fn fme_line_end(s:str,at:u64)->u64 {
+    let i=s.find_from("\n",at) ?? s.len()
+    if i>at && s.byte(i-1)==13 { i-1 } else { i }
+}
+priv fn fme_indent(s:str,at:u64)->str {
+    let lo=fme_line_start(s,at)
+    let hi=lo
+    while hi<s.len() && (s.byte(hi)==' ' || s.byte(hi)=='\t') { hi+=1 }
+    s[lo..hi].clone()
+}
+/// Take out a span, and its whole line when nothing else is on it.
+priv fn fme_drop(body:str,lo:u64,hi:u64)->FmeEdit {
+    let start=fme_line_start(body,lo)
+    let end=fme_line_end(body,hi)
+    let after=body[hi..end].trim().clone()
+    if body[start..lo].trim().is_empty() && (after.is_empty() || after==";") {
+        let next=body.find_from("\n",end) ?? body.len()
+        return FmeEdit {lo:start,hi:std.num.min(next+1,body.len()),text:""}
+    }
+    let stop=hi
+    while stop<end && (body.byte(stop)==' ' || body.byte(stop)=='\t') { stop+=1 }
+    if stop<end && body.byte(stop)==';' { return FmeEdit {lo,hi:stop+1,text:""} }
+    FmeEdit {lo,hi,text:""}
+}
+priv fn fme_finish(raw:str,scan:FmeScan,edits:Vec<FmeEdit>,want:FmeModel)->FmePlan {
+    let order:Vec<u64>=[i for i in 0..edits.len()]
+    for i in 1..order.len() {
+        let k=i
+        while k>0 && edits[order[k-1]].lo>edits[order[k]].lo {
+            let held=order[k]
+            order[k]=order[k-1]
+            order[k-1]=held
+            k-=1
+        }
+    }
+    let body=""
+    let at=0u64
+    for i in order {
+        let e=edits[i]
+        if e.lo<at { return fme_no("Those lines overlap. Edit the source instead") }
+        body.push(scan.body[at..e.lo])
+        body.push(e.text)
+        at=e.hi
+    }
+    body.push(scan.body[at..])
+    let text=fp_swap(raw,scan.lo,scan.hi,body)
+    if text==raw { return fme_no("Nothing to change") }
+    let again=fme_scan(text,scan.row)
+    if !again.error.is_empty() { return fme_no(again.error) }
+    let got=fme_model(again.mask)
+    if !got.error.is_empty() { return fme_no(got.error) }
+    if again.slots.len()>scan.slots.len() || !fme_same(got,want) { return fme_no("This part of the diagram can’t be changed safely. Edit the source instead") }
+    FmePlan {text}
+}
+
+// ---- Labels ----
+
+priv fn fme_push_code(mut out:str,code:u32) { std.text.push_scalar(mut out,code) }
+
+/// Trim each line the way the renderer does.
+priv fn fme_tidy(text:str)->str {
+    let lines:Vec<str>=[]
+    for line in text.replace("\r\n","\n").replace("\r","\n").trim().split("\n") { lines.push(line.trim().clone()) }
+    std.text.join(lines,"\n")
+}
+/// Mermaid text for a label, and what the masked parser should read back.
+/// Only values already in the label stay live. Typed braces are literal.
+priv fn fme_encode(text:str,values:Vec<str>)->(str,str) {
+    let code=""
+    let read=""
+    let i=0u64
+    while i<text.len() {
+        let live=false
+        for v in values {
+            if !mer_at(text,i,v) { continue }
+            code.push(v)
+            for _ in 0..v.len() { read.push("_") }
+            i+=v.len()
+            live=true
+            break
+        }
+        if live { continue }
+        let n=linked_utf8_step(text,i)
+        let part=text[i..i+n].clone()
+        code.push(match part {
+            "\"" => "#quot;", "#" => "#35;", "&" => "#amp;", "<" => "#lt;", ">" => "#gt;", "\\" => "#92;", "`" => "#96;",
+            "{" => "#123;", "}" => "#125;", "\n" => "<br/>", _ => part.clone(),
+        })
+        read.push(part)
+        i+=n
+    }
+    (code,read)
+}
+/// Text that needs no quotes in any bracket.
+priv fn fme_plain(text:str)->bool {
+    if text.is_empty() || ascii_lower(text)=="end" || text.contains("--") || text.contains("..") { return false }
+    let edge=text.byte(0)
+    let last=text.byte(text.len()-1)
+    if !mer_ident_char(edge) || !mer_ident_char(last) { return false }
+    for i in 0..text.len() {
+        let b=text.byte(i)
+        if !mer_ident_char(b) && b!=' ' && b!='-' && b!='.' && b!=',' { return false }
+    }
+    true
+}
+/// The label between a shape's brackets.
+priv fn fme_inside(s:str,lo:u64,hi:u64)->Option<(u64,u64)> {
+    let t=s[lo..hi].clone()
+    if t.starts_with("[|") {
+        let bar=t.find_from("|",2) ?? return .None
+        return .Some((lo+bar+1,hi-1))
+    }
+    let forms:Vec<(str,str)>=[
+        ("(((",")))"),("((","))"),("([","])"),("(-","-)"),("(",")"),("[[","]]"),("[(",")]"),
+        ("[/","/]"),("[/","\\]"),("[\\","\\]"),("[\\","/]"),("[","]"),("{{","}}"),("{","}"),(">","]")
+    ]
+    for form in forms {
+        if t.len()>=form.0.len()+form.1.len() && t.starts_with(form.0) && t.ends_with(form.1) { return .Some((lo+form.0.len(),hi-form.1.len())) }
+    }
+    .None
+}
+/// The last `label:` value inside @{ … }, with its quotes. `.None` also stands
+/// for a block of indented lines, which is left to the source editor.
+priv fn fme_data_label(s:str,lo:u64,hi:u64)->(bool,Option<(u64,u64)>) {
+    let i=lo+2
+    let found:Option<(u64,u64)>=.None
+    let any=false
+    while i<hi-1 {
+        i=mer_skip_ws(s,i)
+        if i>=hi-1 { break }
+        if s.byte(i)==',' { i+=1; continue }
+        let colon=s.find_from(":",i) ?? return (true,.None)
+        let key=s[i..colon].trim().clone()
+        i=colon+1
+        while i<hi && (s.byte(i)==' ' || s.byte(i)=='\t') { i+=1 }
+        let from=i
+        if i<hi && s.byte(i)=='"' {
+            let r=fmf_quoted(s,i)
+            if !r.ok { return (true,.None) }
+            i=r.next
+        } else if i<hi && s.byte(i)=='\'' {
+            i=(s.find_from("'",i+1) ?? return (true,.None))+1
+        } else if i<hi && (s.byte(i)=='|' || s.byte(i)=='>') { return (true,.None) }
+        else {
+            while i<hi-1 && s.byte(i)!='\n' && !(s.byte(i)==',' && fmf_key_at(s,i+1)) { i+=1 }
+            while i>from && s.byte(i-1)<=32 { i-=1 }
+        }
+        if key=="label" && i>from { any=true; found=.Some((from,i)) }
+    }
+    (any,found)
+}
+/// Where the label in effect is written: (kind, span, reference). Kind 0 has
+/// no label yet, 1 sits in brackets, 2 in @{ … }, 9 can't be edited.
+priv fn fme_label_at(scan:FmeScan,id:str)->(u8,u64,u64,u64) {
+    let out=(9u8,0u64,0u64,0u64)
+    for i in 0..scan.refs.len() {
+        let r=scan.refs[i]
+        if r.id!=id { continue }
+        if out.0==9 && out.3==0 && out.2==0 { out=(0,r.id_hi,r.id_hi,i) }
+        if r.box_hi>0 {
+            if fme_inside(scan.mask,r.box_lo,r.box_hi) is .Some((lo,hi)) { out=(1,lo,hi,i) } else { return (9,0,1,i) }
+        }
+        if r.data_hi>0 {
+            let (any,span)=fme_data_label(scan.mask,r.data_lo,r.data_hi)
+            if span is .Some((lo,hi)) { out=(2,lo,hi,i) } else if any { return (9,0,1,i) }
+        }
+    }
+    out
+}
+priv fn fme_values(scan:FmeScan,lo:u64,hi:u64)->Vec<str> {
+    [scan.body[s.0..s.1].clone() for s in scan.slots if s.0>=lo && s.1<=hi]
+}
+/// The label as a person reads it, with live values shown as {{…}}.
+priv fn fme_label(scan:FmeScan,id:str)->str {
+    let (kind,lo,hi,_)=fme_label_at(scan,id)
+    if kind==0 || kind==9 { return id.clone() }
+    // Stand-ins keep the values away from the entity decoder.
+    let s=""
+    let at=lo
+    let n=0u32
+    let marks:Vec<(str,str)>=[]
+    for slot in scan.slots {
+        if slot.0<lo || slot.1>hi { continue }
+        s.push(scan.body[at..slot.0])
+        let mark=""
+        fme_push_code(mut mark,0xE000u32+n)
+        s.push(mark)
+        marks.push((mark.clone(),scan.body[slot.0..slot.1].clone()))
+        n+=1
+        at=slot.1
+    }
+    s.push(scan.body[at..hi])
+    let text=s.trim().clone()
+    if text.starts_with("\"") { let r=fmf_quoted(text,0); if r.ok { text=r.text.clone() } }
+    else if kind==2 && text.len()>1 && text.starts_with("'") && text.ends_with("'") { text=fmf_clean(text[1..text.len()-1],false) }
+    else { text=fmf_clean(text,false) }
+    for m in marks { text=text.replace(m.0,m.1) }
+    if text.is_empty() { id.clone() } else { text }
+}
+
+priv fn fme_group_text()->str { "This is a collapsed or empty group. Edit it in the source" }
+
+priv fn fme_rename(raw:str,row:u64,id:str,label:str)->FmePlan {
+    let scan=fme_scan(raw,row)
+    if !scan.error.is_empty() { return fme_no(scan.error) }
+    if scan.groups.contains(id) { return fme_no(fme_group_text()) }
+    let text=fme_tidy(label)
+    if text.is_empty() { return fme_no("Enter a name for this node") }
+    if text==fme_label(scan,id) { return fme_no("Nothing to change") }
+    let (kind,lo,hi,at)=fme_label_at(scan,id)
+    if kind==9 { return fme_no("This label is written in a form that needs the source editor") }
+    let (code,read)=fme_encode(text,fme_values(scan,lo,hi))
+    let old=scan.mask[lo..hi].trim().clone()
+    let edit=FmeEdit {lo,hi,text:"\"$code\""}
+    if kind==1 && !old.starts_with("\"") && fme_plain(text) { edit.text=text.clone() }
+    if kind==0 {
+        let r=scan.refs[at]
+        if r.data_hi>0 {
+            let end=r.data_hi-1
+            while end>r.data_lo && scan.mask.byte(end-1)<=32 { end-=1 }
+            let bare=scan.mask.byte(end-1)=='{' || scan.mask.byte(end-1)==','
+            edit=FmeEdit {lo:end,hi:end,text:if bare { " label: \"$code\"" } else { ", label: \"$code\"" }}
+        } else { edit.text=if fme_plain(text) { "[$text]" } else { "[\"$code\"]" } }
+    }
+    let want=fme_model(scan.mask)
+    for n in mut want.nodes { if n.id==id { n.label=read.clone() } }
+    fme_finish(raw,scan,[move edit],want)
+}
+
+// ---- Adding ----
+
+priv fn fme_ids(scan:FmeScan)->Vec<str> {
+    let seen=Set.new<str>()
+    let out:Vec<str>=[]
+    for r in scan.refs { if !scan.groups.contains(r.id) && seen.insert(r.id.clone()) { out.push(r.id.clone()) } }
+    out
+}
+/// A short readable id from the label, unused anywhere in the section.
+priv fn fme_new_id(scan:FmeScan,label:str)->str {
+    let stem=""
+    let up=true
+    for i in 0..label.len() {
+        let b=label.byte(i)
+        let letter=b>='a' && b<='z' || b>='A' && b<='Z'
+        if !letter && !fp_digit(b) { up=true; continue }
+        if stem.is_empty() && !letter { continue }
+        if stem.len()>=24 { break }
+        let c=if up && b>='a' && b<='z' { b-32 } else { b }
+        fme_push_code(mut stem,c.to_u32())
+        up=false
+    }
+    if stem.is_empty() { stem="Node" }
+    let low=ascii_lower(stem)
+    for word in ["end","graph","flowchart","subgraph","style","class","classdef","linkstyle","click","direction","default","node"] { if low==word { stem.push("1"); break } }
+    let taken=ascii_lower(scan.body)
+    let id=stem.clone()
+    let n=2u64
+    // Any mention counts, so an id in a comment or a value is never reused.
+    while fme_mentions(taken,ascii_lower(id)) { id="$stem$n"; n+=1 }
+    id
+}
+priv fn fme_mentions(text:str,id:str)->bool {
+    let at=0u64
+    while at<text.len() {
+        at=text.find_from(id,at) ?? return false
+        let end=at+id.len()
+        if (at==0 || !mer_ident_char(text.byte(at-1))) && (end==text.len() || !mer_ident_char(text.byte(end))) { return true }
+        at=end
+    }
+    false
+}
+/// A new statement goes after the last one, ahead of trailing controls.
+priv fn fme_append(scan:FmeScan,line:str)->FmeEdit {
+    let last=scan.stmts[scan.stmts.len()-1]
+    let at=fme_line_end(scan.body,last.hi)
+    let indent=if scan.stmts.len()>1 { fme_indent(scan.body,last.lo) } else { "  " }
+    if at>=scan.body.len() { return FmeEdit {lo:at,hi:at,text:"$indent$line${scan.nl}"} }
+    FmeEdit {lo:at,hi:at,text:"${scan.nl}$indent$line"}
+}
+priv fn fme_dynamic_text()->str { "This diagram calculates its nodes or links. Edit it in the source" }
+
+/// Add a node, alone or after `from`, optionally pinned where it was asked for.
+priv fn fme_add(raw:str,row:u64,label:str,from:str,pin:Option<(u64,u64)>)->FmePlan {
+    let scan=fme_scan(raw,row)
+    if !scan.error.is_empty() { return fme_no(scan.error) }
+    if scan.dynamic { return fme_no(fme_dynamic_text()) }
+    let text=fme_tidy(label)
+    if text.is_empty() { return fme_no("Enter a name for this node") }
+    let id=fme_new_id(scan,text)
+    let none:Vec<str>=[]
+    let (code,_)=fme_encode(text,none)
+    let node=if fme_plain(text) { "$id[$text]" } else { "$id[\"$code\"]" }
+    let want=fme_model(scan.mask)
+    want.nodes.push(FmeNodeSig {id:id.clone(),label:text,shape:.Rect,home:"",look:""})
+    if !from.is_empty() { want.edges.push(FmeEdgeSig {from:from.clone(),to:id.clone(),look:fme_new_look(scan)}) }
+    let edits:Vec<FmeEdit>=[fme_append(scan,if from.is_empty() { node } else { "$from --> $node" })]
+    if pin is .Some((x,y)) {
+        let indent=if scan.stmts.len()>1 { fme_indent(scan.body,scan.stmts[scan.stmts.len()-1].lo) } else { "  " }
+        edits.push(FmeEdit {lo:scan.body.len(),hi:scan.body.len(),text:"$indent%% folio pin $id $x $y${scan.nl}"})
+    }
+    let p=fme_finish(raw,scan,edits,want)
+    p.id=id
+    p
+}
+/// How a plain new arrow reads, including any default link style.
+priv fn fme_new_look(scan:FmeScan)->str {
+    let probe=fme_model("${scan.mask}\nfmeProbeA --> fmeProbeB")
+    if probe.edges.is_empty() { "" } else { probe.edges[probe.edges.len()-1].look.clone() }
+}
+priv fn fme_connect(raw:str,row:u64,from:str,to:str)->FmePlan {
+    let scan=fme_scan(raw,row)
+    if !scan.error.is_empty() { return fme_no(scan.error) }
+    if scan.dynamic { return fme_no(fme_dynamic_text()) }
+    if from==to { return fme_no("Choose a different node") }
+    for e in scan.edges { if e.from==from && e.to==to { return fme_no("These nodes are already connected") } }
+    let want=fme_model(scan.mask)
+    want.edges.push(FmeEdgeSig {from:from.clone(),to:to.clone(),look:fme_new_look(scan)})
+    fme_finish(raw,scan,[fme_append(scan,"$from --> $to")],want)
+}
+
+// ---- Removing and reconnecting ----
+
+/// One link changes an end. `side` true moves the arrow's target.
+priv struct FmeSwap { edge:u64,side:bool,id:str }
+
+/// Statements that say what is left of statement `k`. `kept` marks references
+/// that survive elsewhere, so a definition is never lost.
+priv fn fme_rewrite(scan:FmeScan,k:u64,dead:Vec<bool>,swap:Option<FmeSwap>,gone:str,mut kept:Vec<bool>)->Vec<str> {
+    let st=scan.stmts[k]
+    let out:Vec<str>=[]
+    let n=st.links.len()
+    let intact:Vec<bool>=Vec.filled(n,true)
+    for i in 0..scan.edges.len() {
+        let e=scan.edges[i]
+        if e.stmt!=k { continue }
+        if dead[i] { intact[e.link]=false }
+        if swap is .Some(w) && w.edge==i { intact[e.link]=false }
+    }
+    let l=0u64
+    while l<n {
+        if intact[l] {
+            let m=l
+            while m+1<n && intact[m+1] { m+=1 }
+            let (a,b)=st.groups[l]
+            let head:Vec<str>=[]
+            for i in a..b { head.push(fme_ref_text(scan,i,kept)) }
+            let last=scan.refs[st.groups[m+1].1-1].hi
+            out.push("${std.text.join(head," & ")}${scan.body[scan.refs[b-1].hi..last]}")
+            for i in a..st.groups[m+1].1 { kept[i]=true }
+            l=m+1
+            continue
+        }
+        for i in 0..scan.edges.len() {
+            let e=scan.edges[i]
+            if e.stmt!=k || e.link!=l || dead[i] { continue }
+            let from=""
+            let to=""
+            if swap is .Some(w) && w.edge==i { if w.side { to=w.id.clone() } else { from=w.id.clone() } }
+            if from.is_empty() { from=fme_ref_text(scan,e.a,kept); kept[e.a]=true }
+            if to.is_empty() { to=fme_ref_text(scan,e.b,kept); kept[e.b]=true }
+            out.push("$from ${scan.body[st.links[l].0..st.links[l].1]} $to")
+        }
+        fme_loose(scan,st.groups[l],gone,mut kept,mut out)
+        l+=1
+    }
+    fme_loose(scan,st.groups[n],gone,mut kept,mut out)
+    out
+}
+/// Full text the first time, the bare id after that.
+priv fn fme_ref_text(scan:FmeScan,i:u64,kept:Vec<bool>)->str {
+    let r=scan.refs[i]
+    if kept[i] { r.id.clone() } else { scan.body[r.lo..r.hi].clone() }
+}
+priv fn fme_loose(scan:FmeScan,span:(u64,u64),gone:str,mut kept:Vec<bool>,mut out:Vec<str>) {
+    for i in span.0..span.1 {
+        let r=scan.refs[i]
+        if kept[i] || r.id==gone { continue }
+        if r.hi==r.id_hi {
+            let elsewhere=false
+            for j in 0..scan.refs.len() { if kept[j] && scan.refs[j].id==r.id && scan.refs[j].home==r.home { elsewhere=true; break } }
+            if elsewhere { continue }
+        }
+        out.push(scan.body[r.lo..r.hi].clone())
+        kept[i]=true
+    }
+}
+/// `linkStyle` counts links, so its numbers follow what was removed.
+priv fn fme_renumber(scan:FmeScan,k:u64,to:Vec<u64>,mut edits:Vec<FmeEdit>) {
+    let st=scan.stmts[k]
+    let i=mer_skip_ws(scan.mask,st.lo+9)
+    let start=i
+    let end=i
+    let picks:Vec<str>=[]
+    let changed=false
+    let any=false
+    while i<st.hi && (fp_digit(scan.mask.byte(i)) || scan.mask.byte(i)==',' || scan.mask.byte(i)<=32) {
+        if !fp_digit(scan.mask.byte(i)) { i+=1; continue }
+        let from=i
+        while i<st.hi && fp_digit(scan.mask.byte(i)) { i+=1 }
+        end=i
+        any=true
+        let old=std.num.parse_u64(scan.mask[from..i]) catch { _ => continue }
+        if old>=to.len() { continue }
+        if to[old]!=old { changed=true }
+        if to[old]!=std.u64.MAX { picks.push("${to[old]}") }
+    }
+    if !any || !changed { return }
+    if picks.is_empty() { edits.push(fme_drop(scan.body,st.lo,st.hi)) }
+    else { edits.push(FmeEdit {lo:start,hi:end,text:std.text.join(picks,",")}) }
+}
+/// Drop `gone` from the comma list in style and class lines.
+priv fn fme_unname(scan:FmeScan,k:u64,gone:str,mut edits:Vec<FmeEdit>)->bool {
+    let st=scan.stmts[k]
+    let lo=mer_skip_ws(scan.mask,st.lo+st.word.len())
+    let hi=lo
+    if st.word=="class" {
+        hi=st.hi
+        while hi>lo && scan.mask.byte(hi-1)>32 { hi-=1 }
+        while hi>lo && scan.mask.byte(hi-1)<=32 { hi-=1 }
+    } else { while hi<st.hi && scan.mask.byte(hi)>32 { hi+=1 } }
+    let names=fmf_ids(scan.mask[lo..hi])
+    if !names.contains(gone) { return false }
+    if st.word=="click" { edits.push(fme_drop(scan.body,st.lo,st.hi)); return true }
+    let left=[n.clone() for n in names if n!=gone]
+    if left.is_empty() { edits.push(fme_drop(scan.body,st.lo,st.hi)) }
+    else { edits.push(FmeEdit {lo,hi,text:std.text.join(left,",")}) }
+    false
+}
+/// Whether a signal could need a route that is about to go. A calculated
+/// target counts when it names the node, or names none we can recognize.
+priv fn fme_signal_lost(scan:FmeScan,c:FmCue,dead:Vec<bool>)->bool {
+    let lost:Vec<str>=[]
+    let names=false
+    let written=c.arg.starts_with("{{")
+    let end=if written { fp_close(c.arg,2) } else { 0 }
+    let target=if written && end!=std.u64.MAX { c.arg[2..end].clone() } else { mer_first_word(c.arg) }
+    for i in 0..scan.edges.len() {
+        let e=scan.edges[i]
+        if e.from!=c.id { continue }
+        if target.contains("\"${e.to}\"") { names=true }
+        if !dead[i] { continue }
+        let other=false
+        for j in 0..scan.edges.len() { if !dead[j] && scan.edges[j].from==e.from && scan.edges[j].to==e.to { other=true } }
+        if !other { lost.push(e.to.clone()) }
+    }
+    if !written && !target.contains("{{") { return lost.contains(target) }
+    for id in lost { if !names || target.contains("\"$id\"") { return true } }
+    false
+}
+
+/// Remove links, and one node when `gone` is set. A swap keeps its link.
+/// `tail` writes the swapped link after the last statement instead of in place.
+priv fn fme_cut(raw:str,scan:FmeScan,move dead:Vec<bool>,swap:Option<FmeSwap>,gone:str,tail:bool)->FmePlan {
+    let want=fme_model(scan.mask)
+    if want.edges.len()!=scan.edges.len() { return fme_no("This part of the diagram can’t be changed safely. Edit the source instead") }
+    let edits:Vec<FmeEdit>=[]
+    // Routes that no longer exist, for signals.
+    let lost=dead.clone()
+    let moved:Option<FmeSwap>=.None
+    if swap is .Some(w) {
+        lost[w.edge]=true
+        if tail { dead[w.edge]=true } else { moved=.Some(FmeSwap {edge:w.edge,side:w.side,id:w.id.clone()}) }
+    }
+    let touched:Vec<bool>=Vec.filled(scan.stmts.len(),false)
+    for i in 0..scan.edges.len() { if lost[i] { touched[scan.edges[i].stmt]=true } }
+    for r in scan.refs { if r.id==gone { touched[r.stmt]=true } }
+    let kept:Vec<bool>=[!touched[r.stmt] for r in scan.refs]
+    for k in 0..scan.stmts.len() {
+        if !touched[k] { continue }
+        let st=scan.stmts[k]
+        if scan.body[st.lo..st.hi].contains("%%") { return fme_no("This link has comments inside it. Edit it in the source") }
+        let left=fme_rewrite(scan,k,dead,moved,gone,mut kept)
+        if left.is_empty() { edits.push(fme_drop(scan.body,st.lo,st.hi)) }
+        else { edits.push(FmeEdit {lo:st.lo,hi:st.hi,text:std.text.join(left,"${scan.nl}${fme_indent(scan.body,st.lo)}")}) }
+    }
+    let to:Vec<u64>=[]
+    let edges:Vec<FmeEdgeSig>=[]
+    for i in 0..dead.len() {
+        if dead[i] { to.push(std.u64.MAX); continue }
+        to.push(edges.len())
+        let e=want.edges[i].clone()
+        if moved is .Some(w) && w.edge==i { if w.side { e.to=w.id.clone() } else { e.from=w.id.clone() } }
+        edges.push(move e)
+    }
+    if tail && swap is .Some(w) {
+        let e=want.edges[w.edge].clone()
+        if w.side { e.to=w.id.clone() } else { e.from=w.id.clone() }
+        let at=scan.edges[w.edge]
+        let span=scan.stmts[at.stmt].links[at.link]
+        to[w.edge]=edges.len()
+        edits.push(fme_append(scan,"${e.from} ${scan.body[span.0..span.1]} ${e.to}"))
+        edges.push(move e)
+    }
+    want.edges=move edges
+    want.nodes=[n.clone() for n in want.nodes if n.id!=gone]
+    let plan=FmePlan {}
+    for k in 0..scan.stmts.len() {
+        let word=scan.stmts[k].word
+        let about=scan.stmts[k].about
+        if !about.is_empty() {
+            // Left behind, a line describing a removed link would draw a node.
+            let named=false
+            let alive=false
+            for i in 0..scan.edges.len() { if scan.edges[i].name==about { named=true; if to[i]!=std.u64.MAX { alive=true } } }
+            if named && !alive { edits.push(fme_drop(scan.body,scan.stmts[k].lo,scan.stmts[k].hi)) }
+        } else if word=="linkStyle" { fme_renumber(scan,k,to,mut edits) }
+        else if !gone.is_empty() && (word=="style" || word=="class" || word=="click") { if fme_unname(scan,k,gone,mut edits) { plan.controls+=1 } }
+    }
+    for c in scan.cues {
+        if !gone.is_empty() && c.cue.id.contains("{{") { return fme_no("Line ${c.line} chooses its node with a value. Edit that line first") }
+        let signal=c.cue.op=="pulse"
+        if c.cue.id!=gone && !(signal && fme_signal_lost(scan,c.cue,lost)) { continue }
+        edits.push(fme_drop(scan.body,c.lo,c.hi))
+        if signal { plan.signals+=1 } else if c.cue.op!="pin" { plan.controls+=1 }
+    }
+    let done=fme_finish(raw,scan,edits,want)
+    plan.error=done.error.clone()
+    plan.text=done.text.clone()
+    plan
+}
+priv fn fme_ready(raw:str,row:u64)->FmeScan {
+    let scan=fme_scan(raw,row)
+    if scan.error.is_empty() && scan.dynamic { scan.error=fme_dynamic_text() }
+    scan
+}
+priv fn fme_delete(raw:str,row:u64,id:str)->FmePlan {
+    let scan=fme_ready(raw,row)
+    if !scan.error.is_empty() { return fme_no(scan.error) }
+    if scan.groups.contains(id) { return fme_no(fme_group_text()) }
+    let ids=fme_ids(scan)
+    if !ids.contains(id) { return fme_no("This node is defined by a style line. Edit it in the source") }
+    if ids.len()<2 { return fme_no("A flowchart needs at least one node") }
+    let dead=[e.from==id || e.to==id for e in scan.edges]
+    fme_cut(raw,scan,move dead,.None,id,false)
+}
+priv fn fme_unlink(raw:str,row:u64,edge:u64)->FmePlan {
+    let scan=fme_ready(raw,row)
+    if !scan.error.is_empty() { return fme_no(scan.error) }
+    if edge>=scan.edges.len() { return fme_no("This connection is gone") }
+    let dead:Vec<bool>=Vec.filled(scan.edges.len(),false)
+    dead[edge]=true
+    fme_cut(raw,scan,move dead,.None,"",false)
+}
+priv fn fme_reconnect(raw:str,row:u64,edge:u64,side:bool,id:str)->FmePlan {
+    let scan=fme_ready(raw,row)
+    if !scan.error.is_empty() { return fme_no(scan.error) }
+    if edge>=scan.edges.len() { return fme_no("This connection is gone") }
+    let e=scan.edges[edge]
+    let from=if side { e.from.clone() } else { id.clone() }
+    let to=if side { id.clone() } else { e.to.clone() }
+    if from==to { return fme_no("Choose a different node") }
+    for other in scan.edges { if other.from==from && other.to==to { return fme_no("These nodes are already connected") } }
+    let none:Vec<bool>=Vec.filled(scan.edges.len(),false)
+    let plan=fme_cut(raw,scan,none.clone(),.Some(FmeSwap {edge,side,id:id.clone()}),"",false)
+    if plan.error.is_empty() { return plan }
+    // Inside a subgraph the link would pull its new end in with it.
+    let outside=fme_cut(raw,scan,move none,.Some(FmeSwap {edge,side,id:id.clone()}),"",true)
+    if outside.error.is_empty() { outside } else { plan }
+}
+
+// ---- Positions ----
+
+/// Remove saved positions for one node, or for all when `id` is empty.
+priv fn fme_reset(raw:str,row:u64,id:str)->FmePlan {
+    let scan=fme_scan(raw,row)
+    if !scan.error.is_empty() { return fme_no(scan.error) }
+    let edits:Vec<FmeEdit>=[]
+    let live=0u64
+    for c in scan.cues {
+        if c.cue.op!="pin" || !id.is_empty() && c.cue.id!=id { continue }
+        if scan.body[c.lo..c.hi].contains("{{") { live=c.line; continue }
+        edits.push(fme_drop(scan.body,c.lo,c.hi))
+    }
+    if edits.is_empty() { return fme_no(if live>0 { "Line $live calculates this position. Edit it in the source" } else { "This diagram uses automatic positions" }) }
+    fme_finish(raw,scan,edits,fme_model(scan.mask))
+}
+priv fn fme_pinned(scan:FmeScan,id:str)->bool {
+    for c in scan.cues { if c.cue.op=="pin" && (id.is_empty() || c.cue.id==id) { return true } }
+    false
+}

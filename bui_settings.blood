@@ -1,0 +1,435 @@
+namespace scratch
+
+/// Theme conversion, shared controls and settings updates for the Blood UI
+/// window. Drawing lives in bui_settings_view.blood. Nothing here saves a file:
+/// each accepted change queues one "prefs" action for the window to persist.
+priv struct BFontName {
+    name:str
+    mono:bool = false
+}
+
+priv struct BSettings {
+    section:u64 = 0
+    /// Which setting the current problem belongs to, and what to say about it.
+    issue_at:str = ""
+    issue:str = ""
+    hotkey:Option<str> = .None
+    keys:Option<Vec<str>> = .None
+    rates:Option<Vec<str>> = .None
+    /// "" is closed, "editor" picks the default face, anything else a language.
+    picker:str = ""
+    find_font:str = ""
+    fonts:Vec<BFontName> = []
+    colors:BColorEdit = BColorEdit {}
+    /// Tests draw every row, including those listed in BUI_SET_WAITING.
+    unwired:bool = false
+}
+
+const BUI_REGULAR:u8 = 0
+const BUI_STRONG:u8 = 1
+const BUI_MONO:u8 = 4
+
+// ---- Color ----
+
+priv fn bui_linear(channel:u64)->f64 {
+    let v=(channel & 65535).to_f64()/65535.0
+    if v<=0.04045 { v/12.92 } else { std.f64.pow((v+0.055)/1.055,2.4) }
+}
+
+/// Scheme colors are 16-bit Display P3. The UI package draws linear sRGB, so
+/// convert the primaries and clip what sRGB cannot show.
+priv fn bui_p3(value:u64)->ui.Color {
+    let r=bui_linear(value >> 32)
+    let g=bui_linear(value >> 16)
+    let b=bui_linear(value)
+    ui.Color {
+        r:ui.clamp01((1.2249401*r-0.2249404*g).to_f32())
+        g:ui.clamp01((1.0420571*g-0.0420569*r).to_f32())
+        b:ui.clamp01((1.0982735*b-0.0196376*r-0.0786361*g).to_f32())
+        a:1.0
+    }
+}
+
+priv fn bui_luminance(c:ui.Color)->f64 {
+    0.2126*c.r.to_f64()+0.7152*c.g.to_f64()+0.0722*c.b.to_f64()
+}
+
+priv fn bui_contrast(a:ui.Color,b:ui.Color)->f64 {
+    let x=bui_luminance(a)
+    let y=bui_luminance(b)
+    (std.num.max(x,y)+0.05)/(std.num.min(x,y)+0.05)
+}
+
+/// White or near-black, whichever reads better on this fill.
+priv fn bui_ink(fill:ui.Color)->ui.Color {
+    let white=ui.Color.from_rgb(0xFFFFFF,1.0)
+    let black=ui.Color.from_rgb(0x141619,1.0)
+    if bui_contrast(fill,white)>=bui_contrast(fill,black) { white } else { black }
+}
+
+/// Move a color toward the readable pole until it clears `floor` on both
+/// grounds. Colors that already pass are returned untouched.
+priv fn bui_lift(c:ui.Color,bg:ui.Color,surface:ui.Color,floor:f64)->ui.Color {
+    let pole=bui_ink(bg)
+    for i in 0..=20 {
+        let next=if i==0 { c } else { ui.Color.mix_srgb(c,pole,i.to_f32()/20.0) }
+        if bui_contrast(next,bg)>=floor && bui_contrast(next,surface)>=floor { return next }
+    }
+    pole
+}
+
+// Fixed stand-ins for the two native schemes, in Scheme.colors order.
+const BUI_LIGHT:[u32;25] = [
+    0xF4F4F7,0xEDEEF2,0xFFFFFF,0xFEFDFB,0xD9DAE1,0x191A1F,0x5C5E68,0xBB392E,0xBB392E,0xFBE6E2,
+    0xA83026,0x191A1F,0xBB392E,0xC9DDF8,0x191A1F,0x197045,0xB8323E,0x8B541B,0xE3F1E8,0x197045,
+    0xB8323E,0x8B541B,0x666974,0x7044AC,0x1E5CA3
+]
+const BUI_DARK:[u32;25] = [
+    0x17181D,0x1C1D23,0x212228,0x191A1F,0x3A3B44,0xF1F1F4,0xA6A8B3,0xFF8F80,0xFF8F80,0x4A3035,
+    0xFFB0A5,0xFEFDFB,0xFF8F80,0x344B6B,0xFEFDFB,0x9ADBB7,0xFF948D,0xF4BF84,0x22352B,0x9ADBB7,
+    0xFF948D,0xF4BF84,0x969AA6,0xC5ADFF,0x91C9FF
+]
+
+priv fn bui_tokens(name:str)->[ui.Color;25] {
+    let out:[ui.Color;25]=[ui.Color.clear();25]
+    if scheme(name) is .Some(s) {
+        for i in 0..25 { out[i]=bui_p3(s.colors[i]) }
+        return out
+    }
+    let plain=if name=="Dark" { BUI_DARK } else { BUI_LIGHT }
+    for i in 0..25 { out[i]=ui.Color.from_rgb(plain[i],1.0) }
+    out
+}
+
+priv fn bui_theme_name(prefs:Settings,system_dark:bool)->str {
+    if prefs.appearance!="System" { return prefs.appearance.clone() }
+    if system_dark { prefs.dark_theme.clone() } else { prefs.light_theme.clone() }
+}
+
+priv fn bui_name_night(name:str)->bool {
+    if scheme(name) is .Some(s) { s.night } else { name=="Dark" }
+}
+
+/// True when the resolved theme is dark. The window frame follows this.
+priv fn bui_night(prefs:Settings,system_dark:bool)->bool {
+    bui_name_night(bui_theme_name(prefs,system_dark))
+}
+
+priv fn bui_theme(prefs:Settings,system_dark:bool)->ui.Theme {
+    let name=bui_theme_name(prefs,system_dark)
+    // Someone's own colors are used as chosen. Presets get readability floors.
+    if prefs.personal is .Some(p) && p.preset==name && personal_valid(p) {
+        let bg=bui_p3(p.colors[T_CANVAS])
+        let surface=bui_p3(p.colors[T_RAISED])
+        let muted=bui_p3(p.colors[T_MUTED])
+        return ui.Theme {
+            bg,surface,muted,border:bui_p3(p.colors[T_STROKE]),text:bui_p3(p.colors[T_TEXT])
+            subtle:bui_lift(ui.Color.mix_srgb(muted,bg,0.25),bg,surface,3.0),accent:bui_p3(p.colors[T_ACCENT])
+        }
+    }
+    let c=bui_tokens(name)
+    let bg=c[T_CANVAS]
+    let surface=c[T_RAISED]
+    let muted=bui_lift(c[T_MUTED],bg,surface,4.5)
+    ui.Theme {
+        bg,surface,muted
+        border:c[T_STROKE]
+        text:bui_lift(c[T_TEXT],bg,surface,7.0)
+        subtle:bui_lift(ui.Color.mix_srgb(muted,bg,0.25),bg,surface,3.0)
+        accent:bui_lift(c[T_ACCENT],bg,surface,3.0)
+    }
+}
+
+/// Code colors in syntax_palette order. Empty for plain Light and Dark, which use the built-in colors.
+priv fn bui_syntax(prefs:Settings,system_dark:bool)->Vec<ui.Color> {
+    let name=bui_theme_name(prefs,system_dark)
+    let roles=[T_STRING,T_KEYWORD,T_NUMBER,T_COMMENT,T_HEADING,T_KEY]
+    let out:Vec<ui.Color>=[]
+    if prefs.personal is .Some(p) && p.preset==name && personal_valid(p) {
+        for role in roles { out.push(bui_p3(p.colors[role])) }
+        return out
+    }
+    let .Some(s)=scheme(name) else { return out }
+    let bg=bui_p3(s.colors[T_CANVAS])
+    let surface=bui_p3(s.colors[T_RAISED])
+    for role in roles { out.push(bui_lift(bui_p3(s.colors[role]),bg,surface,4.5)) }
+    out
+}
+
+/// The palette has no error role, so take the scheme's red for this ground.
+priv fn bui_alert(t:ui.Theme)->ui.Color {
+    let red=ui.Color.from_rgb(if bui_luminance(t.bg)<0.18 { 0xFF948D } else { 0xB8323E },1.0)
+    bui_lift(red,t.bg,t.surface,4.5)
+}
+
+// ---- Shared controls ----
+
+priv fn bui_label(mut v:ui.View<BMsg>,key:str,label:str,color:ui.Color,size:f32,face:u8) {
+    let st=v.style(ui.Style {font:ui.Font.sized(size,face),color:.Some(color)})
+    v.text(key,label,st)
+}
+
+priv fn bui_button(mut v:ui.View<BMsg>,key:str,label:str,move msg:BMsg,t:ui.Theme,primary:bool) {
+    let ink=if primary { bui_ink(t.accent) } else { t.text }
+    let bg=if primary { t.accent } else { t.surface }
+    // Primary fills move away from their ink, so the label never loses contrast.
+    let toward=if primary { bui_ink(ink) } else { t.text }
+    let st=v.style(ui.Style.with_pad_xy(ui.Style {
+        font:ui.Font.aligned(13.0,if primary { BUI_STRONG } else { BUI_REGULAR },.Center)
+        color:.Some(ink)
+        bg:.Some(bg)
+        hover_bg:.Some(ui.Color.over_srgb(bg,toward,0.07))
+        pressed_bg:.Some(ui.Color.over_srgb(bg,toward,0.13))
+        border_w:1.0
+        border:.Some(if primary { ui.Color.clear() } else { t.border })
+        radius:8.0
+        focus_for:v.scope_id().child(key)
+    },12.0,5.0))
+    v.button_box(key,label,.Hug,.Fixed {pt:30.0},st,move msg)
+}
+
+// ---- Updates ----
+
+priv fn bui_settings_mode(appearance:str)->str {
+    if appearance=="System" { return "Automatic" }
+    if bui_name_night(appearance) { "Dark" } else { "Light" }
+}
+
+priv fn bui_settings_issue(mut b:Bui,at:str,text:str) {
+    b.settings.issue_at=at.clone()
+    b.settings.issue=text.clone()
+}
+
+/// Accept the edited preferences and ask the window to apply and save them.
+priv fn bui_settings_keep(mut b:Bui) {
+    b.prefs=normalize_settings(b.prefs)
+    bui_settings_issue(mut b,"","")
+    b.pending.push(BMsg {op:"prefs"})
+}
+
+/// Keep an explicitly chosen theme when the color scheme moves away from it.
+priv fn bui_settings_remember(mut p:Settings) {
+    if p.appearance=="System" { return }
+    if bui_name_night(p.appearance) { p.dark_theme=p.appearance.clone() }
+    else { p.light_theme=p.appearance.clone() }
+}
+
+priv fn bui_settings_choose(mut b:Bui,key:str,value:str) {
+    match key {
+        "appearance" => {
+            bui_settings_remember(mut b.prefs)
+            b.prefs.appearance=match value {
+                "Light" => b.prefs.light_theme.clone()
+                "Dark" => b.prefs.dark_theme.clone()
+                _ => "System"
+            }
+        }
+        "indent" => b.prefs.indent=if value=="Tabs" { "tabs" } else { "spaces" }
+        "spacing" => b.prefs.compact=value=="Compact"
+        "motion" => b.prefs.motion=value.clone()
+        "keyboard" => b.prefs.keyboard=value.clone()
+        _ => return
+    }
+    bui_settings_keep(mut b)
+}
+
+priv fn bui_settings_theme(mut b:Bui,name:str) {
+    if name=="System" || !theme_names().contains(name) { return }
+    let night=bui_name_night(name)
+    let mode=bui_settings_mode(b.prefs.appearance)
+    if night { b.prefs.dark_theme=name.clone() } else { b.prefs.light_theme=name.clone() }
+    if mode==(if night { "Dark" } else { "Light" }) { b.prefs.appearance=name.clone() }
+    bui_settings_keep(mut b)
+}
+
+/// Font sizes travel as half points so every slider value is a whole number.
+priv fn bui_settings_number(mut b:Bui,key:str,value:u64,live:bool) {
+    match key {
+        "size" => b.prefs.font_size=std.num.clamp(value,22,60).to_f64()/2.0
+        "width" => b.prefs.tab_width=std.num.clamp(value,1,8)
+        "radius" => b.prefs.radius=std.num.min(value,20)
+        "contrast" => b.prefs.inactive_contrast=std.num.clamp(value,40,100)
+        "clear" => b.prefs.transparency=std.num.min(value,MAX_TRANSPARENCY)
+        "clear-top" => b.prefs.toolbar_transparency=.Some(std.num.min(value,MAX_TRANSPARENCY))
+        "clear-side" => b.prefs.sidebar_transparency=.Some(std.num.min(value,MAX_TRANSPARENCY))
+        "hue" => { bui_color_part(mut b,0,std.num.min(value,359),live); return }
+        "saturation" => { bui_color_part(mut b,1,std.num.min(value,100),live); return }
+        "brightness" => { bui_color_part(mut b,2,std.num.min(value,100),live); return }
+        _ => return
+    }
+    // A drag previews every step and saves once, when it is released.
+    if !live { bui_settings_keep(mut b) }
+}
+
+priv fn bui_settings_toggle(mut b:Bui,key:str) needs { Mac } {
+    match key {
+        "lines" => b.prefs.line_numbers=!b.prefs.line_numbers
+        "folding" => b.prefs.fold_controls=!b.prefs.fold_controls
+        "whitespace" => b.prefs.whitespace=!b.prefs.whitespace
+        "pairs" => b.prefs.auto_pair=!b.prefs.auto_pair
+        "ligatures" => b.prefs.ligatures=!b.prefs.ligatures
+        "spelling" => b.prefs.spelling=!b.prefs.spelling
+        "minimal" => b.prefs.minimal=!b.prefs.minimal
+        "rex" => b.prefs.rex_layout=!b.prefs.rex_layout
+        "quick" => b.prefs.quick_key=!b.prefs.quick_key
+        "append" => b.prefs.append_key=!b.prefs.append_key
+        "top" => b.prefs.always_on_top=!b.prefs.always_on_top
+        "blur" => b.prefs.background_blur=!b.prefs.background_blur
+        "opaque" => b.prefs.opaque_inactive=!b.prefs.opaque_inactive
+        "glass" => b.prefs.liquid_glass=!b.prefs.liquid_glass
+        "menu" => b.prefs.menu_bar=!b.prefs.menu_bar
+        // Without the shortcut the window ignores both of these, because
+        // nothing else could bring it back.
+        "dock" | "hidden" => {
+            let dock=key=="dock"
+            if (if dock { b.prefs.show_in_dock } else { !b.prefs.start_hidden }) && !b.prefs.toggle {
+                bui_settings_issue(mut b,key,"Turn on the show and hide shortcut first, so you can reopen Scratch.")
+                return
+            }
+            if dock { b.prefs.show_in_dock=!b.prefs.show_in_dock } else { b.prefs.start_hidden=!b.prefs.start_hidden }
+        }
+        "toggle" => {
+            b.prefs.toggle=!b.prefs.toggle
+            let dock=!b.prefs.toggle && !b.prefs.show_in_dock
+            let hidden=!b.prefs.toggle && b.prefs.start_hidden
+            if dock { b.prefs.show_in_dock=true }
+            if hidden { b.prefs.start_hidden=false }
+            bui_settings_keep(mut b)
+            if dock || hidden {
+                bui_settings_issue(mut b,"toggle",if dock && hidden { "The Dock icon is back and Start hidden is off, so you can still open Scratch." }
+                    else if dock { "The Dock icon is back, so you can still open Scratch." }
+                    else { "Start hidden is off, so you can still open Scratch." })
+            }
+            return
+        }
+        "login" => {
+            let on=!b.prefs.open_at_login
+            if (on && !login_item_available()) || !set_login_item(on) {
+                bui_settings_issue(mut b,"login","macOS did not change the login item.")
+                return
+            }
+            b.prefs.open_at_login=on
+        }
+        _ => return
+    }
+    bui_settings_keep(mut b)
+}
+
+priv fn bui_settings_hotkey(mut b:Bui,text:str) {
+    b.settings.hotkey=.Some(text.clone())
+    let value=settings_hotkey_input(text)
+    let problem=validate_hotkey(value)
+    if !problem.is_empty() { bui_settings_issue(mut b,"hotkey",problem); return }
+    let clean=normalize_hotkey(value)
+    if clean==b.prefs.hotkey { bui_settings_issue(mut b,"",""); return }
+    b.prefs.hotkey=clean
+    bui_settings_keep(mut b)
+}
+
+/// Rules being edited, or the saved ones when nothing has been typed.
+priv fn bui_settings_rules(b:Bui,kind:str)->Vec<str> {
+    let draft=if kind=="keys" { b.settings.keys.clone() } else { b.settings.rates.clone() }
+    if draft is .Some(lines) { return lines.clone() }
+    let saved=if kind=="keys" { b.prefs.shortcuts.clone() } else { b.prefs.rates.clone() }
+    let out:Vec<str>=[]
+    for line in saved.lines() { if !line.trim().is_empty() { out.push(line.clone()) } }
+    out
+}
+
+priv fn bui_settings_check(kind:str,text:str)->str {
+    if kind=="keys" { validate_keymap(text) } else { calculate_with_rates("",text) }
+}
+
+/// Save only when every rule is valid. An unfinished rule stays on screen with
+/// its problem, and the last valid set remains in use.
+priv fn bui_settings_edit_rules(mut b:Bui,kind:str,lines:Vec<str>) {
+    let kept:Vec<str>=[]
+    for line in lines { if !line.trim().is_empty() { kept.push(line.trim().clone()) } }
+    let typed=std.text.join(lines,"\n")
+    let text=std.text.join(kept,"\n")
+    let keys=kind=="keys"
+    if keys { b.settings.keys=.Some(lines.clone()) } else { b.settings.rates=.Some(lines.clone()) }
+    let problem=bui_settings_check(kind,typed)
+    if !problem.is_empty() { bui_settings_issue(mut b,kind,problem); return }
+    if text==(if keys { b.prefs.shortcuts.clone() } else { b.prefs.rates.clone() }) {
+        bui_settings_issue(mut b,"","")
+        return
+    }
+    if keys { b.prefs.shortcuts=text } else { b.prefs.rates=text }
+    bui_settings_keep(mut b)
+}
+
+priv fn bui_settings_fonts()->Vec<BFontName> needs { Mac } {
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    let out:Vec<BFontName>=[]
+    let families=get(get(Mac.cls(c"NSFontManager"),c"sharedFontManager"),c"availableFontFamilies")
+    for i in 0..get(families,c"count") {
+        let id=Mac.one(families,Mac.sel(c"objectAtIndex:"),i)
+        let name=read_string(id)
+        if name.is_empty() || name.starts_with(".") { continue }
+        let face=Mac.pair(Mac.cls(c"NSFont"),Mac.sel(c"fontWithName:matrix:"),id,0)
+        if face==0 { continue }
+        out.push(BFontName {name,mono:flag(face,c"isFixedPitch")})
+    }
+    out
+}
+
+priv fn bui_settings_font(mut b:Bui,family:str,target:str) needs { Mac } {
+    if family.len()>128 || !desktop_font_available(family) {
+        bui_settings_issue(mut b,"font","$family is not installed.")
+        return
+    }
+    if target=="editor" { b.prefs.font=family.clone() }
+    else {
+        let rules:Vec<LanguageFace>=[]
+        for r in b.prefs.language_fonts { if r.lang!=target { rules.push(r.clone()) } }
+        if !family.is_empty() { rules.push(LanguageFace {lang:target.clone(),family:family.clone()}) }
+        b.prefs.language_fonts=rules
+    }
+    b.settings.picker=""
+    bui_settings_keep(mut b)
+}
+
+priv fn bui_settings_on(mut b:Bui,move m:BMsg) needs { ui.desktop.Host, Mac, std.sys.Fs } {
+    if m.op.starts_with("settings-colors-") { bui_colors_on(mut b,move m); return }
+    match m.op {
+        "settings-section" => {
+            // Leaving a page drops unfinished rules. Valid ones are already saved.
+            let dropped=std.mem.take(mut b.settings.colors.dropped)
+            b.settings=BSettings {colors:BColorEdit {dropped:move dropped},section:std.num.min(m.i,4),fonts:std.mem.take(mut b.settings.fonts),unwired:b.settings.unwired}
+            b.query=""
+        }
+        "settings-query" => b.query=m.text.clone()
+        "settings-choice" => bui_settings_choose(mut b,m.text,m.value)
+        "settings-theme" => bui_settings_theme(mut b,m.text)
+        "settings-number" => bui_settings_number(mut b,m.text,m.i,m.j==1)
+        "settings-toggle" => bui_settings_toggle(mut b,m.text)
+        "settings-hotkey" => bui_settings_hotkey(mut b,m.text)
+        "settings-hotkey-reset" => { bui_settings_hotkey(mut b,HOTKEY_DEFAULT); b.settings.hotkey=.None }
+        "settings-picker" => {
+            b.settings.picker=if b.settings.picker==m.text { "" } else { m.text.clone() }
+            b.settings.find_font=""
+            if !b.settings.picker.is_empty() && b.settings.fonts.is_empty() { b.settings.fonts=bui_settings_fonts() }
+        }
+        "settings-find-font" => b.settings.find_font=m.text.clone()
+        "settings-font" => bui_settings_font(mut b,m.text,m.value)
+        "settings-rule" => {
+            let lines=bui_settings_rules(b,m.text)
+            if m.i<lines.len() { lines[m.i]=m.value.clone() }
+            bui_settings_edit_rules(mut b,m.text,lines)
+        }
+        "settings-rule-add" => {
+            let lines=bui_settings_rules(b,m.text)
+            lines.push("")
+            bui_settings_edit_rules(mut b,m.text,lines)
+        }
+        "settings-rule-remove" => {
+            let lines:Vec<str>=[]
+            let old=bui_settings_rules(b,m.text)
+            for i in 0..old.len() { if i!=m.i { lines.push(old[i].clone()) } }
+            bui_settings_edit_rules(mut b,m.text,lines)
+        }
+        _ => ()
+    }
+}

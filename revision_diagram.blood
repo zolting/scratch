@@ -1,0 +1,179 @@
+namespace scratch
+
+// Diagram comparison inside the version browser. Compare shows both drawings
+// with their changes marked. Transition turns the saved drawing into the
+// current one. The browser's own loop advances it, so the window stays live.
+
+const REVISION_MORPH_SECONDS:f64 = 1.5
+/// Long enough to take in the saved drawing before it starts to change.
+const REVISION_MORPH_HOLD:f64 = 0.5
+/// A frame slower than this cannot look smooth. The ends are faded instead.
+const REVISION_FRAME_BUDGET:f64 = 0.03
+
+priv struct RevisionStage {
+    night:bool = false
+    open:bool = false
+    scroll:u64
+    image:u64
+    mode:u64
+    replay:u64
+    title:u64
+    // Current page, so a resize can lay it out again.
+    result:FmResult = FmResult {}
+    morph:FmMorph = FmMorph {}
+    moving:bool = false
+    playing:bool = false
+    since:f64 = 0.0
+    length:f64 = 0.0
+    at:f64 = 1.0
+}
+
+priv fn revision_stage(root:u64,night:bool)->RevisionStage needs { Mac } {
+    let scroll=make(c"NSScrollView")
+    set(scroll,c"setHasVerticalScroller:",1)
+    set(scroll,c"setHasHorizontalScroller:",1)
+    set(scroll,c"setAutohidesScrollers:",1)
+    set(scroll,c"setDrawsBackground:",1)
+    set(scroll,c"setBackgroundColor:",rgb(fud_theme(night).paper))
+    set(scroll,c"setBorderType:",1)
+    attach(root,scroll)
+    let image=make(c"NSImageView")
+    set(image,c"setImageScaling:",0)
+    set(image,c"setWantsLayer:",1)
+    set(scroll,c"setDocumentView:",image)
+    let mode=make(c"NSSegmentedControl")
+    bind_control(mode)
+    set(mode,c"setSegmentCount:",2)
+    Mac.two(mode,Mac.sel(c"setLabel:forSegment:"),ns("Transition"),0)
+    Mac.two(mode,Mac.sel(c"setLabel:forSegment:"),ns("Compare"),1)
+    set(mode,c"setToolTip:",ns("Watch the diagram change, or see both versions at once"))
+    attach(root,mode)
+    let replay=button(root,"Replay","Play the change from the saved version again")
+    let title=label(root,"")
+    set(title,c"setLineBreakMode:",4)
+    for view in [scroll,mode,replay,title] { set(view,c"setHidden:",1) }
+    RevisionStage {night,scroll,image,mode,replay,title}
+}
+
+priv fn revision_stage_layout(s:RevisionStage,width:f64,height:f64) needs { Mac } {
+    frame(s.scroll,20.0,52.0,std.num.max(1.0,width-40.0),std.num.max(1.0,height-144.0))
+    frame(s.mode,18.0,height-86.0,180.0,26.0)
+    frame(s.replay,204.0,height-88.0,78.0,30.0)
+    frame(s.title,292.0,height-82.0,std.num.max(1.0,width-312.0),18.0)
+}
+
+/// Text columns or the drawing, never both.
+priv fn revision_diagram_mode(on:bool,compare:u64,text:[u64]) needs { Mac } {
+    for view in text { set(view,c"setHidden:",if on { 1 } else { 0 }) }
+    set(compare,c"setTitle:",ns(if on { "Text Diff" } else { "Diagram Diff" }))
+    set(compare,c"setToolTip:",ns(if on { "Return to the text of both versions" } else { "Compare the first changed diagram with its current version" }))
+}
+
+/// Compare one block. Returns what is wrong, or "".
+priv fn revision_stage_open(mut s:RevisionStage,old:Document,now:Document,bi:u64)->str needs { Mac } {
+    let (result,before,after)=fm_version(old,now,bi)
+    if !result.error.is_empty() { return result.error.clone() }
+    s.result=move result
+    s.morph=if before.is_empty() { FmMorph {} } else { fmsc_morph(before,after) }
+    s.open=true
+    for view in [s.scroll,s.mode,s.title] { set(view,c"setHidden:",0) }
+    set(s.title,c"setStringValue:",ns(s.result.title))
+    set(s.title,c"setToolTip:",ns(s.result.title))
+    set(s.image,c"setAccessibilityLabel:",ns(s.result.title))
+    Mac.two(s.mode,Mac.sel(c"setEnabled:forSegment:"),if s.morph.ok { 1 } else { 0 },0)
+    // With motion off there is nothing to watch, so both sides come first.
+    s.moving=s.morph.ok && motion_time(REVISION_MORPH_SECONDS)>0.0
+    set(s.mode,c"setSelectedSegment:",if s.moving { 0 } else { 1 })
+    if s.moving { revision_stage_play(mut s) } else { s.playing=false; revision_stage_draw(mut s) }
+    revision_stage_home(s)
+    ""
+}
+
+priv fn revision_stage_close(mut s:RevisionStage) needs { Mac } {
+    s.open=false
+    s.playing=false
+    s.result=FmResult {}
+    s.morph=FmMorph {}
+    set(s.image,c"setImage:",0)
+    for view in [s.scroll,s.mode,s.replay,s.title] { set(view,c"setHidden:",1) }
+}
+
+priv fn revision_stage_action(mut s:RevisionStage,sender:u64) needs { Mac } {
+    if sender==s.mode {
+        s.moving=s.morph.ok && get(s.mode,c"selectedSegment")==0
+        if !s.moving { s.playing=false; revision_stage_draw(mut s); revision_stage_home(s); return }
+    }
+    if s.moving { revision_stage_play(mut s); revision_stage_home(s) }
+}
+
+/// Start from the saved drawing. Without motion this goes straight to the end.
+priv fn revision_stage_play(mut s:RevisionStage) needs { Mac } {
+    s.length=motion_time(REVISION_MORPH_SECONDS)*s.morph.span
+    s.playing=s.length>0.0
+    s.at=if s.playing { 0.0 } else { 1.0 }
+    let began=ag_now()
+    revision_stage_draw(mut s)
+    // The first frame pays for fonts, so it gets twice the time.
+    if s.playing && (s.morph.heavy || ag_now()-began>REVISION_FRAME_BUDGET*2.0) { revision_stage_fade(mut s) }
+    s.since=ag_now()+REVISION_MORPH_HOLD
+}
+
+/// Let the compositor fade between the two ends. It costs one more drawing,
+/// however large the diagram is.
+priv fn revision_stage_fade(mut s:RevisionStage) needs { Mac } {
+    let fade=get(Mac.cls(c"CATransition"),c"animation")
+    set(fade,c"setType:",ns("fade"))
+    Mac.scalar(fade,Mac.sel(c"setDuration:"),s.length*0.6)
+    Mac.two(get(s.image,c"layer"),Mac.sel(c"addAnimation:forKey:"),fade,ns("scratchDiagram"))
+    s.playing=false
+    s.at=1.0
+    revision_stage_draw(mut s)
+}
+
+/// Called on every turn of the browser's loop. Time decides the frame, so a
+/// slow one is skipped instead of making the whole transition longer.
+priv fn revision_stage_tick(mut s:RevisionStage) needs { Mac } {
+    if !s.open || !s.playing { return }
+    let began=ag_now()
+    if began<s.since { return }
+    s.at=std.num.clamp((began-s.since)/std.num.max(0.001,s.length),0.0,1.0)
+    if s.at>=1.0 { s.playing=false }
+    revision_stage_draw(mut s)
+    if s.playing && ag_now()-began>REVISION_FRAME_BUDGET*2.0 { revision_stage_fade(mut s) }
+}
+
+/// Whole drawing in view, unless that would make it too small to read.
+priv fn revision_stage_width(m:FmMorph,w:f64,h:f64)->f64 {
+    let wide=m.w+FMSC_PAD*2.0
+    let tall=m.h+FMSC_PAD*2.0
+    let scale=std.num.min(1.4f64,std.num.min(w/wide,h/tall))
+    // The renderer stops at 1600 points across and 2000 down.
+    let most=std.num.min(1600.0f64,2000.0*wide/tall)
+    std.num.max(100.0f64,std.num.min(most,wide*std.num.max(scale,std.num.min(0.6f64,w/wide)))).floor()
+}
+
+priv fn revision_stage_draw(mut s:RevisionStage) needs { Mac } {
+    if !s.open { return }
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    let area=Mac.measure(s.scroll,Mac.sel(c"contentSize"))
+    let picture=if s.moving {
+        let ui=fmsc_frame(s.morph,s.at)
+        // The width is already chosen, and nothing may change size in flight.
+        ui.nodes[1].style.push(" max=1600")
+        folio_ui_image(ui,revision_stage_width(s.morph,area.w-24.0,area.h-24.0),s.night)
+    } else { folio_ui_image(s.result.ui,std.num.min(1600.0,area.w-32.0),s.night) }
+    set(s.replay,c"setHidden:",if s.moving { 0 } else { 1 })
+    set(s.replay,c"setEnabled:",if s.moving && !s.playing && motion_time(1.0)>0.0 { 1 } else { 0 })
+    if picture==0 { set(s.title,c"setStringValue:",ns("Could not draw this comparison")); return }
+    set(s.image,c"setImage:",picture)
+    let size=Mac.measure(picture,Mac.sel(c"size"))
+    frame(s.image,0.0,0.0,std.num.max(area.w,size.w+24.0),std.num.max(area.h,size.h+24.0))
+}
+
+/// Scroll to the top. Document views count up from the bottom.
+priv fn revision_stage_home(s:RevisionStage) needs { Mac } {
+    let b=bounds(s.image)
+    let area=Mac.measure(s.scroll,Mac.sel(c"contentSize"))
+    Mac.size(s.image,Mac.sel(c"scrollPoint:"),std.num.max(0.0,(b.w-area.w)*0.5),std.num.max(0.0,b.h-area.h))
+}

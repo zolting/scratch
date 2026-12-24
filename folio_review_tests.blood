@@ -1,0 +1,125 @@
+namespace scratch
+
+priv fn frt_block(uid: str, lang: str, alias: str, text: str) -> Block {
+    Block { uid: .Some(uid.clone()), lang: lang.clone(), alias: if alias.is_empty() { .None } else { .Some(alias.clone()) }, text: text.clone() }
+}
+priv fn frt_page(text: str) -> FolioPage { FolioPage { text: text.clone() } }
+const FRT_NIGHTFALL: str = "# Nightfall\n\nAt {{price | usd}} each, break even after {{copies}} sales.\n\n::let price = 12\n::let copies = ceil(sum(@costs.unit) / price)"
+const FRT_COSTS: str = "[{\"item\":\"Setup\",\"unit\":80},{\"item\":\"Printing\",\"unit\":520}]"
+
+priv fn frt_doc() -> Document {
+    Document { uid: .Some("d_folio"), blocks: [frt_block("b1", "Folio", "", FRT_NIGHTFALL), frt_block("b2", "JSON", "costs", FRT_COSTS), frt_block("b3", "Text", "", "aside")] }
+}
+
+test "folio review shows computed lines and drops what the source comparison shows" {
+    let old_source = "Intro old.\nCost {{x}}"
+    let new_source = "Intro new.\nCost {{x}}"
+    let was = frt_page("Intro old.\nCost 50")
+    let now = frt_page("Intro new.\nCost 43")
+    let lines = fr_lines(was, now, old_source, new_source, true)
+    let changed: Vec<str> = []
+    for line in lines { if line.kind == 1 || line.kind == 2 { changed.push(line.text.clone()) }; assert line.old_no == 0 && line.new_no == 0 }
+    assert changed == ["Cost 50", "Cost 43"]
+    assert fr_lines(frt_page("Intro old."), frt_page("Intro new."), old_source, new_source, true).is_empty()
+    assert !fr_lines(frt_page("Intro old."), frt_page("Intro new."), old_source, new_source, false).is_empty()
+}
+
+test "folio review reports new and resolved problems" {
+    let was = FolioPage { text: "same", diagnostics: ["Unknown value a"] }
+    let now = FolioPage { text: "same", diagnostics: ["@costs is missing"] }
+    let lines = fr_lines(was, now, "", "", true)
+    assert lines.len() == 2
+    assert lines[0].text == "New problem: @costs is missing" && lines[1].text == "Resolved: Unknown value a"
+}
+
+test "folio review follows names through other blocks and survives cycles" {
+    let before = Document { blocks: [
+        frt_block("a", "Folio", "", "{{sum(@mid.x)}}"), frt_block("b", "Math", "mid", "@raw.x * 2 + @mid"),
+        frt_block("c", "JSON", "raw", "[1]"), frt_block("d", "Text", "other", "x"),
+    ] }
+    let after = before.clone()
+    after.blocks[2].text = "[2]"
+    let old = fr_names(before)
+    let new = fr_names(after)
+    assert fr_causes(mut old, mut new, before, after, 0, 0) == ["@raw changes"]
+    let aside = before.clone()
+    aside.blocks[3].text = "y"
+    let other = fr_names(aside)
+    assert fr_causes(mut old, mut other, before, aside, 0, 0).is_empty()
+    let renamed = before.clone()
+    renamed.blocks[2].alias = .Some("source")
+    let names = fr_names(renamed)
+    assert fr_causes(mut old, mut names, before, renamed, 0, 0) == ["@raw is no longer available"]
+}
+
+test "folio impact ignores unrelated edits and buffers without a Folio" {
+    let before = frt_doc()
+    let after = before.clone()
+    after.blocks[2].text = "another aside"
+    assert folio_impact(before, after) == "No Folio pages change."
+    assert folio_impact(before, before) == "No Folio pages change."
+    after.blocks[0].lang = "Text"
+    assert folio_impact(before, after) == "No Folio pages change."
+}
+
+test "folio review limits evaluation and names what it skipped" {
+    let before = Document { blocks: [frt_block("data", "JSON", "costs", FRT_COSTS)] }
+    for i in 0..60 { before.blocks.push(frt_block("p$i", "Folio", "", "# Page $i\n{{sum(@costs.unit)}}")) }
+    let after = before.clone()
+    after.blocks[0].text = "[{\"unit\":1}]"
+    let review = folio_review(before, after, true)
+    assert review.unchecked == 60 - FR_MAX_PAGES
+    assert review.cards[review.cards.len() - 1].title == "Page results not checked"
+    assert fr_summary(review).contains("36 not checked")
+}
+
+test "folio impact materializes a price change" {
+    let before = frt_doc()
+    let after = before.clone()
+    after.blocks[0].text = FRT_NIGHTFALL.replace("price = 12", "price = 14")
+    let text = folio_impact(before, after)
+    assert text.contains("Nightfall") && text.contains("50 sales.") && text.contains("43 sales.") && text.contains(" → ")
+}
+
+test "folio proposal review recomputes on newer data and refuses a conflicting one" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let doc = frt_doc()
+        let _ = ag_assign(mut doc)
+        let next = doc.clone()
+        next.blocks[0].text = FRT_NIGHTFALL.replace("price = 12", "price = 14")
+        let delta = ag_delta(doc, next)
+        let rev = ag_revision(doc)
+        let first = agr_deck(delta, rev, doc)
+        assert !first.stale && !first.newer
+        let shown = agr_test_pages(first)
+        assert shown.contains("Page result · Nightfall · Block 1") && shown.contains("50 sales.") && shown.contains("43 sales.")
+        assert agr_deck_summary(first).contains("1 Folio page result changed")
+
+        let live = doc.clone()
+        live.blocks[1].text = FRT_COSTS.replace("80", "220")
+        let second = agr_deck(delta, rev, live)
+        assert !second.stale && second.newer
+        let again = agr_test_pages(second)
+        assert again.contains("62 sales.") && again.contains("53 sales.") && !again.contains("43 sales.")
+
+        live.blocks[0].text = FRT_NIGHTFALL.replace("price = 12", "price = 13")
+        let third = agr_deck(delta, rev, live)
+        assert third.stale && third.folio.cards.is_empty()
+    }
+}
+
+test "folio proposal review shows a page changed only by its data" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let before = frt_doc()
+        let after = before.clone()
+        after.blocks[1].text = FRT_COSTS.replace("80", "220")
+        let shown = agr_test_pages(agr_compare(before, after, false))
+        assert shown.contains("Because @costs changes.") && shown.contains("62 sales.")
+    }
+}

@@ -1,0 +1,308 @@
+namespace scratch
+
+const FSRC_HELP:str = "scratch folio render --source COMMAND ...
+
+Save local companion data with a record of where it came from.
+
+  file IN OUT                         copy a JSON, JSONL, CSV or text file
+  sqlite DB OUT --query SQL           one read-only SELECT, saved as JSON
+                --query-file FILE
+  git REPO OUT --view log|files       history or file list, saved as JSON
+  git REPO OUT --file PATH            one committed file
+               [--rev REV] [--path PATH]
+  http URL OUT                        one GET (https, or http to localhost)
+  stdin OUT [--as jsonl]              piped JSON, JSON lines, CSV or text
+  refresh OUT...                      read the recorded origin again
+  status OUT...                       check content and age offline
+
+Import options
+  --as json|jsonl|csv|text  input format, if its name does not say
+  --mcp                     unwrap a saved MCP tool result
+  --select PATH             keep part of the JSON, such as result.items
+  --limit N                 maximum rows from sqlite or git (up to 1024)
+  --max-age 30m|12h|7d      when status should call this stale
+  --replace                 overwrite an existing output
+  --dry-run                 fetch and check, write nothing
+
+Refresh options
+  --allow file,sqlite,git   follow a recorded database, repository or a file
+                            outside the snapshot's folder
+  --url URL                 the URL again, for http sources
+  --stdin                   new data for a piped source
+  --replace                 discard local edits to the snapshot
+  --dry-run                 report changes, write nothing
+
+Status options
+  --max-age AGE             override the recorded limit
+  --as-of TIME              judge age at an RFC 3339 time
+
+Add --json for machine-readable output. Exit status is 0 for success, 1 when
+status finds a problem and 2 for an error."
+
+priv struct FsrcArgs {
+    words:Vec<str> = []
+    keys:Vec<str> = []
+    values:Vec<str> = []
+}
+priv fn fsrc_flag(key:str)->bool {
+    key=="--mcp" || key=="--replace" || key=="--dry-run" || key=="--json" || key=="--stdin" || key=="--help"
+}
+priv fn fsrc_has(a:FsrcArgs,key:str)->bool { a.keys.contains(key) }
+priv fn fsrc_get(a:FsrcArgs,key:str)->str {
+    for i in 0..a.keys.len() { if a.keys[i]==key { return a.values[i].clone() } }
+    ""
+}
+/// Unknown, repeated and valueless options are errors, so a typo cannot
+/// quietly change what is read or written.
+priv fn fsrc_args(args:Vec<str>,start:u64,allowed:str)->FsrcArgs fails { FsrcError } {
+    let out=FsrcArgs {}
+    let i=start
+    let literal=false
+    while i<args.len() {
+        let arg=args[i].clone()
+        i+=1
+        if literal || !arg.starts_with("--") { out.words.push(move arg); continue }
+        if arg=="--" { literal=true; continue }
+        let split=arg.find("=") ?? arg.len()
+        let key=arg[0..split].clone()
+        if !" $allowed --json --help ".contains(" $key ") { fail fsrc_err("Unknown option $key for this command") }
+        if out.keys.contains(key) { fail fsrc_err("$key was given twice") }
+        let value=""
+        if fsrc_flag(key) {
+            if split<arg.len() { fail fsrc_err("$key takes no value") }
+        } else if split<arg.len() { value=arg[split+1..].clone() }
+        else {
+            if i>=args.len() { fail fsrc_err("$key needs a value") }
+            value=args[i].clone()
+            i+=1
+        }
+        if !fsrc_flag(key) && value.is_empty() { fail fsrc_err("$key needs a value") }
+        out.keys.push(move key)
+        out.values.push(move value)
+    }
+    out
+}
+priv fn fsrc_max_age(a:FsrcArgs)->u64 fails { FsrcError } {
+    if !fsrc_has(a,"--max-age") { return 0 }
+    fsrc_age(fsrc_get(a,"--max-age")) ?? fail fsrc_err("Use --max-age with a number and s, m, h or d, such as 12h")
+}
+priv fn fsrc_now(text:str)->std.time.Timestamp needs { std.sys.Clock } fails { FsrcError } {
+    if text.is_empty() { return std.sys.Clock.wall() }
+    std.time.parse_rfc3339(text) catch { std.Malformed { .. } => fail fsrc_err("Use --as-of with a time such as 2026-01-31T09:00:00Z") }
+}
+
+/// Copy the content facts into the record.
+priv fn fsrc_describe(mut meta:FsrcMeta,content:FsrcContent,got:FsrcFetched,now:std.time.Timestamp) {
+    meta.sha256=fsrc_hash(content.text)
+    meta.bytes=content.text.len()
+    meta.rows=content.rows
+    meta.columns=content.columns.clone()
+    meta.git_commit=got.commit.clone()
+    meta.origin_modified_at=got.modified.clone()
+    meta.retrieved_at=fsrc_time(now)
+}
+
+priv fn fsrc_result(out:str,action:str,meta:FsrcMeta,warning:str)->str {
+    let line="{\"path\":${std.json.encode(out)},\"action\":${std.json.encode(action)}"
+    if !warning.is_empty() { line.push(",\"warning\":${std.json.encode(warning)}") }
+    line.push(",\"source\":${std.json.encode(meta)}}")
+    line
+}
+priv fn fsrc_say(out:str,action:str,meta:FsrcMeta,warning:str) needs { std.sys.Stdio } {
+    let size=if meta.input=="text" { "${meta.bytes} bytes" } else { "${meta.rows} rows, ${meta.bytes} bytes" }
+    agc_line("$action $out ($size) from ${meta.kind} ${fsrc_clean(meta.origin,240)}")
+    if !warning.is_empty() { agc_err("$out: ${fsrc_clean(warning,240)}") }
+}
+
+priv fn fsrc_import(kind:str,args:Vec<str>,start:u64)->u8 needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } fails { FsrcError } {
+    let common="--max-age --replace --dry-run"
+    let allowed=if kind=="sqlite" { "$common --query --query-file --limit" }
+        else if kind=="git" { "$common --view --file --rev --path --limit --as --mcp --select" }
+        else { "$common --as --mcp --select" }
+    let a=fsrc_args(args,start,allowed)?
+    let expected:u64=if kind=="stdin" { 1 } else { 2 }
+    if a.words.len()!=expected { fail fsrc_err(if kind=="stdin" { "Use stdin OUT" } else { "Use $kind with an origin and an output file" }) }
+    let out=a.words[expected-1].clone()
+    let from=if kind=="stdin" { "standard input" } else { a.words[0].clone() }
+    fsrc_check_output(out,fsrc_has(a,"--replace"))?
+    let meta=FsrcMeta {format:FSRC_FORMAT.clone(),kind:kind.clone(),max_age_seconds:fsrc_max_age(a)?,select:fsrc_get(a,"--select"),mcp:fsrc_has(a,"--mcp")}
+    let path=""
+    if kind=="http" { meta.origin=fsrc_url_origin(from) }
+    else if kind=="stdin" { meta.origin=from.clone() }
+    else {
+        path=fsrc_resolve(from)?
+        meta.origin=fsrc_origin(from,out)?
+        if fsrc_kind(out)?=="file" && fsrc_resolve(out)?==path { fail fsrc_err("The origin and output are the same file") }
+    }
+    if kind=="sqlite" || kind=="git" {
+        meta.limit=if fsrc_has(a,"--limit") { std.num.parse_u64(fsrc_get(a,"--limit")) ?? 0 } else if fsrc_get(a,"--view")=="log" { 200 } else { FSRC_MAX_ROWS }
+        if meta.limit==0 || meta.limit>FSRC_MAX_ROWS { fail fsrc_err("Use --limit from 1 to $FSRC_MAX_ROWS") }
+    }
+    if kind=="sqlite" {
+        if fsrc_has(a,"--query")==fsrc_has(a,"--query-file") { fail fsrc_err("Pass either --query SQL or --query-file FILE") }
+        meta.query=if fsrc_has(a,"--query") { fsrc_get(a,"--query") } else { fsrc_read(fsrc_get(a,"--query-file"),32768)? }
+    }
+    if kind=="git" {
+        meta.git_rev=if fsrc_has(a,"--rev") { fsrc_get(a,"--rev") } else { "HEAD" }
+        if fsrc_has(a,"--file") {
+            if fsrc_has(a,"--view") || fsrc_has(a,"--path") || fsrc_has(a,"--limit") { fail fsrc_err("--file reads one committed file. It does not combine with --view, --path or --limit") }
+            meta.git_view="file"
+            meta.git_path=fsrc_get(a,"--file")
+            meta.limit=0
+        } else {
+            meta.git_view=fsrc_get(a,"--view")
+            meta.git_path=fsrc_get(a,"--path")
+            if meta.git_view!="log" && meta.git_view!="files" { fail fsrc_err("Use --view log or files, or --file PATH") }
+            if fsrc_has(a,"--as") || meta.mcp || !meta.select.is_empty() { fail fsrc_err("--as, --mcp and --select need --file") }
+        }
+    }
+    let input=fsrc_get(a,"--as")
+    if input.is_empty() {
+        input=if kind=="sqlite" || (kind=="git" && meta.git_view!="file") { "json" }
+            else if kind=="file" { fsrc_input_kind(path) }
+            else if kind=="git" { fsrc_input_kind(meta.git_path) }
+            else { "" }
+        // A wrapped payload is described by the output, not by its wrapper.
+        if input.is_empty() || meta.mcp { input=fsrc_output_kind(out) }
+    }
+    if input!="json" && input!="jsonl" && input!="csv" && input!="text" { fail fsrc_err("Use --as json, jsonl, csv or text") }
+    if meta.mcp && input!="json" && input!="csv" { fail fsrc_err("--mcp reads JSON or CSV data") }
+    meta.input=move input
+
+    let got=fsrc_fetch(path,from,meta)?
+    let content=fsrc_prepare(got.text,meta,out)?
+    fsrc_describe(mut meta,content,got,std.sys.Clock.wall())
+    meta.changed_at=meta.retrieved_at.clone()
+    let dry=fsrc_has(a,"--dry-run")
+    if !dry {
+        fsrc_check_output(out,fsrc_has(a,"--replace"))?
+        fsrc_commit(out,content.text,meta,true)?
+    }
+    let action=if dry { "Would save" } else { "Saved" }
+    if fsrc_has(a,"--json") { agc_line(ag_ok(fsrc_result(out,if dry { "would_save" } else { "saved" },meta,content.warning))) }
+    else { fsrc_say(out,action,meta,content.warning) }
+    0
+}
+
+/// Whether the command line, not the record, grants access to this origin.
+priv fn fsrc_permit(a:FsrcArgs,out:str,meta:FsrcMeta)->str needs { std.sys.Fs } fails { FsrcError } {
+    if fsrc_has(a,"--url") && meta.kind!="http" { fail fsrc_err("$out did not come from a URL") }
+    if fsrc_has(a,"--stdin") && meta.kind!="stdin" { fail fsrc_err("$out did not come from standard input") }
+    let shown=fsrc_clean(meta.origin,240)
+    if meta.kind=="http" {
+        if !fsrc_has(a,"--url") { fail fsrc_err("$out came from $shown. Pass that address with --url to contact it") }
+        if fsrc_url_origin(fsrc_get(a,"--url").trim())!=meta.origin { fail fsrc_err("--url does not match the recorded origin $shown. Use http with --replace to change it") }
+        return ""
+    }
+    if meta.kind=="stdin" {
+        if !fsrc_has(a,"--stdin") { fail fsrc_err("$out came from standard input. Pipe new data and add --stdin") }
+        return ""
+    }
+    if meta.kind!="file" && meta.kind!="sqlite" && meta.kind!="git" { fail fsrc_err("Unsupported source kind ‘${fsrc_clean(meta.kind,40)}’") }
+    let path=fsrc_origin_path(meta.origin,out)?
+    let granted=",${fsrc_get(a,"--allow")},".contains(",${meta.kind},")
+    if granted { return path }
+    if meta.kind=="file" {
+        if fsrc_inside(path,fsrc_resolve(fsrc_folder(out))?) { return path }
+        fail fsrc_err("$out came from $shown, outside its folder. Add --allow file to read it again")
+    }
+    fail fsrc_err("$out came from ${meta.kind} $shown. Add --allow ${meta.kind} to read it again")
+}
+
+priv struct FsrcRefresh {
+    action:str = ""
+    meta:FsrcMeta = FsrcMeta {}
+    warning:str = ""
+}
+priv fn fsrc_refresh_one(a:FsrcArgs,out:str)->FsrcRefresh needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } fails { FsrcError } {
+    fsrc_check_output(out,true)?
+    let old=fsrc_load(out)?
+    let path=fsrc_permit(a,out,old)?
+    let meta=old.clone()
+    if (meta.kind=="sqlite" || meta.git_view=="log" || meta.git_view=="files") && (meta.limit==0 || meta.limit>FSRC_MAX_ROWS) { fail fsrc_err("${fsrc_record(out)} has an invalid row limit") }
+    let had=fsrc_kind(out)?=="file"
+    if had && !fsrc_has(a,"--replace") {
+        if fsrc_hash(fsrc_read(out,FSRC_MAX_OUTPUT)?)!=old.sha256 { fail fsrc_err("$out was edited after it was saved. Use --replace to discard those edits") }
+    }
+    if fsrc_kind(out)?=="file" && path==fsrc_resolve(out)? { fail fsrc_err("The origin and output are the same file") }
+    let got=fsrc_fetch(path,fsrc_get(a,"--url"),meta)?
+    let content=fsrc_prepare(got.text,meta,out)?
+    fsrc_describe(mut meta,content,got,std.sys.Clock.wall())
+    let changed=meta.sha256!=old.sha256
+    if changed { meta.changed_at=meta.retrieved_at.clone() }
+    if !fsrc_has(a,"--dry-run") {
+        // Another program may have saved while the origin was being read.
+        if had && !fsrc_has(a,"--replace") && fsrc_hash(fsrc_read(out,FSRC_MAX_OUTPUT)?)!=old.sha256 { fail fsrc_err("$out changed during refresh. Nothing was written") }
+        fsrc_check_output(out,true)?
+        fsrc_commit(out,content.text,meta,changed || !had || fsrc_has(a,"--replace"))?
+    }
+    FsrcRefresh {action:if changed { "changed" } else { "unchanged" },meta:move meta,warning:content.warning.clone()}
+}
+
+/// Each output is handled on its own. A failure leaves its old data in place
+/// and does not stop the others.
+priv fn fsrc_refresh(args:Vec<str>,start:u64)->u8 needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } fails { FsrcError } {
+    let a=fsrc_args(args,start,"--allow --url --stdin --replace --dry-run")?
+    if a.words.is_empty() { fail fsrc_err("Name at least one saved source to refresh") }
+    if a.words.len()>64 { fail fsrc_err("Refresh at most 64 sources at once") }
+    if a.words.len()>1 && (fsrc_has(a,"--url") || fsrc_has(a,"--stdin")) { fail fsrc_err("--url and --stdin refresh one source at a time") }
+    if fsrc_has(a,"--allow") {
+        for kind in fsrc_get(a,"--allow").split(",") { if kind!="file" && kind!="sqlite" && kind!="git" { fail fsrc_err("Use --allow with file, sqlite or git, separated by commas") } }
+    }
+    let json=fsrc_has(a,"--json")
+    let items:Vec<str>=[]
+    let failed=0u64
+    for out in a.words {
+        try {
+            let r=fsrc_refresh_one(a,out)?
+            if json { items.push(fsrc_result(out,r.action,r.meta,r.warning)) }
+            else {
+                let dry=if fsrc_has(a,"--dry-run") { " (not saved)" } else { "" }
+                fsrc_say(out,if r.action=="changed" { "Changed$dry" } else { "Unchanged$dry" },r.meta,r.warning)
+            }
+        } catch { FsrcError { message } => {
+            failed+=1
+            if json { items.push("{\"path\":${std.json.encode(out)},\"action\":\"failed\",\"error\":${std.json.encode(message)}}") }
+            else { agc_err(message) }
+        } }
+    }
+    if json { agc_line(ag_ok("{\"failed\":$failed,\"sources\":[${std.text.join(items,",")}]}")) }
+    if failed>0 { 2 } else { 0 }
+}
+
+priv fn fsrc_status_line(path:str,st:FsrcStatus)->str {
+    let line="${st.state} $path"
+    if !st.meta.format.is_empty() { line.push(", retrieved ${fsrc_clean(st.meta.retrieved_at,40)} (${fsrc_age_text(st.age_seconds)} ago) from ${fsrc_clean(st.meta.kind,20)} ${fsrc_clean(st.meta.origin,240)}") }
+    if !st.note.is_empty() { line.push(". ${st.note}") }
+    line
+}
+priv fn fsrc_check(args:Vec<str>,start:u64)->u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails { FsrcError } {
+    let a=fsrc_args(args,start,"--max-age --as-of")?
+    if a.words.is_empty() { fail fsrc_err("Name at least one saved source to check") }
+    let limit=fsrc_max_age(a)?
+    let now=fsrc_now(fsrc_get(a,"--as-of"))?
+    let ok=true
+    let items:Vec<str>=[]
+    for path in a.words {
+        let st=fsrc_status(path,now,limit)
+        if !fsrc_status_ok(st) { ok=false }
+        if fsrc_has(a,"--json") { items.push(fsrc_status_json("",path,st)) } else { agc_line(fsrc_status_line(path,st)) }
+    }
+    if fsrc_has(a,"--json") { agc_line(ag_ok("{\"complete\":$ok,\"sources\":[${std.text.join(items,",")}]}")) }
+    if ok { 0 } else { 1 }
+}
+
+/// `start` is the index of the command word.
+priv fn folio_source_cli(args:Vec<str>,start:u64)->u8 needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio } {
+    if start>=args.len() || args[start]=="help" || args.contains("--help") {
+        agc_line(FSRC_HELP)
+        return if start>=args.len() { 2 } else { 0 }
+    }
+    let verb=args[start].clone()
+    try {
+        if verb=="file" || verb=="sqlite" || verb=="git" || verb=="http" || verb=="stdin" { fsrc_import(verb,args,start+1)? }
+        else if verb=="refresh" { fsrc_refresh(args,start+1)? }
+        else if verb=="status" { fsrc_check(args,start+1)? }
+        else { fail fsrc_err("Unknown source command ‘${fsrc_clean(verb,40)}’. Add --help for the list") }
+    } catch { FsrcError { message } => folio_cli_error(message,args.contains("--json")) }
+}

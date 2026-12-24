@@ -1,0 +1,1211 @@
+namespace scratch
+
+// Native Mermaid flowchart subset: a small parser, layered layout and
+// AppKit path drawing. Renders a diagram to an NSImage with rounded shapes,
+// diamonds, circles, lines and arrowheads without any new C symbols.
+
+
+const MER_MAX_NODES: u64 = 96
+const MER_MAX_EDGES: u64 = 256
+const MER_MAX_SOURCE: u64 = 131072
+const MER_MAX_LABEL: u64 = 160
+const MER_FONT: f64 = 13.0
+const MER_WRAP: f64 = 178.0
+
+@derive(Copy)
+priv enum CanvasDir { TD, BT, LR, RL }
+
+@derive(Copy)
+priv enum CanvasShape { Rect, Rounded, Stadium, Circle, Diamond, Hexagon }
+
+@derive(Copy)
+priv enum CanvasLine { Solid, Dotted, Thick }
+
+priv struct MerNode {
+    id: str
+    label: str
+    shape: CanvasShape = .Rect
+    layer: u64 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+}
+
+priv struct MerEdge {
+    from: u64
+    to: u64
+    label: str = ""
+    style: CanvasLine = .Solid
+    arrow: bool = true
+}
+
+priv struct MerDiagram {
+    ok: bool = false
+    error: str = ""
+    direction: CanvasDir = .TD
+    nodes: Vec<MerNode> = []
+    edges: Vec<MerEdge> = []
+    layers: u64 = 0
+    width: f64 = 0.0
+    height: f64 = 0.0
+}
+
+priv struct MerRef {
+    ok: bool = false
+    error: str = ""
+    id: str = ""
+    label: str = ""
+    shape: CanvasShape = .Rect
+    labeled: bool = false
+    next: u64 = 0
+}
+
+priv struct MerLabel {
+    ok: bool = false
+    error: str = ""
+    text: str = ""
+    next: u64 = 0
+}
+
+priv struct MerEdgeRead {
+    ok: bool = false
+    error: str = ""
+    style: CanvasLine = .Solid
+    arrow: bool = true
+    label: str = ""
+    next: u64 = 0
+}
+
+@derive(Copy)
+priv struct MerBox { w: f64, h: f64 }
+
+@derive(Copy)
+priv struct MerPoint { x: f64, y: f64 }
+
+@derive(Copy)
+priv struct MerView { scale: f64, w: f64, h: f64, total_h: f64 }
+
+@derive(Copy)
+priv struct MerPalette {
+    fill: u64
+    stroke: u64
+    text: u64
+    edge: u64
+    label_bg: u64
+    accent: u64
+}
+
+priv fn mer_fail(mut d: MerDiagram, message: str) {
+    if d.error.is_empty() {
+        d.ok = false
+        d.error = message.clone()
+    }
+}
+
+priv fn mer_prefix_line(mut d: MerDiagram, line: u64) {
+    if d.error.is_empty() || d.error.starts_with("Line ") { return }
+    let message = d.error.clone()
+    d.error = "Line $line: $message"
+}
+
+priv fn mer_skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) > 32 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn mer_at(s: str, at: u64, needle: str) -> bool {
+    if at > s.len() || s.len() - at < needle.len() { return false }
+    // Token probes can start or end inside a multibyte label.
+    for i in 0..needle.len() { if s.byte(at+i)!=needle.byte(i) { return false } }
+    true
+}
+
+priv fn mer_snippet(s: str, start: u64) -> str {
+    if start >= s.len() { return "" }
+    let rest = s[s.floor_char_boundary(start)..].trim()
+    if rest.is_empty() { return "" }
+    if rest.len() <= 24 { return rest.clone() }
+    let cut = rest.floor_char_boundary(24)
+    "${rest[0..cut]}…"
+}
+
+priv fn mer_first_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) > 32 { i += 1 }
+    s[0..i].clone()
+}
+
+priv fn mer_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+priv fn mer_ident_char(b: u8) -> bool {
+    mer_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv fn mer_comment_at(line: str) -> u64 {
+    let i: u64 = 0
+    let quote = false
+    let escape = false
+    while i + 1 < line.len() {
+        let b = line.byte(i)
+        if quote {
+            if escape { escape = false }
+            else if b == 92 { escape = true }
+            else if b == 34 { quote = false }
+        } else if b == 34 {
+            quote = true
+        } else if b == 37 && line.byte(i + 1) == 37 {
+            return i
+        }
+        i += 1
+    }
+    line.len()
+}
+
+priv fn mer_statements(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let quote = false
+    let escape = false
+    let depth: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote {
+            if escape { escape = false }
+            else if b == 92 { escape = true }
+            else if b == 34 { quote = false }
+            i += 1
+            continue
+        }
+        if b == 34 { quote = true; i += 1; continue }
+        if b == 91 || b == 40 || b == 123 { depth += 1 }
+        else if b == 93 || b == 41 || b == 125 {
+            if depth > 0 { depth -= 1 }
+        } else if b == 59 && depth == 0 {
+            let part = line[start..i].trim().clone()
+            if !part.is_empty() { out.push(part) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < line.len() {
+        let part = line[start..].trim().clone()
+        if !part.is_empty() { out.push(part) }
+    }
+    out
+}
+
+priv fn mer_known_other_diagram(lower: str) -> bool {
+    if lower.ends_with("diagram") || lower.ends_with("-beta") { return true }
+    if lower.starts_with("c4") || lower.starts_with("xychart") { return true }
+    match lower {
+        "gantt" | "pie" | "journey" | "gitgraph" | "mindmap" | "timeline"
+        | "quadrantchart" | "radarchart" | "kanban" | "zenuml" | "block" => true
+        _ => false,
+    }
+}
+
+priv fn mer_unescape(raw: str) -> str {
+    let out = ""
+    let chars = raw.chars()
+    loop {
+        let .Some(c) = chars.next() else { break }
+        if c == 92 {
+            let .Some(n) = chars.next() else { break }
+            if n == 110 { out.push("\n") }
+            else if n == 116 { out.push("\t") }
+            else if n == 34 { out.push("\"") }
+            else if n == 92 { out.push("\\") }
+            else {
+                std.text.push_scalar(mut out, c)
+                std.text.push_scalar(mut out, n)
+            }
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn mer_pipe_label(raw: str) -> str {
+    let text = raw.trim()
+    if text.len() >= 2 && text.byte(0) == 34 && text.byte(text.len() - 1) == 34 {
+        return mer_unescape(text[1..text.len() - 1])
+    }
+    text.clone()
+}
+
+priv fn mer_read_label(s: str, start: u64, close: str, id: str) -> MerLabel {
+    let i = mer_skip_ws(s, start)
+    if i < s.len() && s.byte(i) == 34 {
+        let q = i + 1
+        let scan = q
+        let escape = false
+        let end = std.u64.MAX
+        while scan < s.len() {
+            let b = s.byte(scan)
+            if escape { escape = false }
+            else if b == 92 { escape = true }
+            else if b == 34 { end = scan; break }
+            scan += 1
+        }
+        if end == std.u64.MAX {
+            return MerLabel { ok: false, error: "Unclosed quoted label for node '$id'.", text: "", next: 0 }
+        }
+        let text = mer_unescape(s[q..end])
+        let after = mer_skip_ws(s, end + 1)
+        if !mer_at(s, after, close) {
+            return MerLabel { ok: false, error: "Expected '$close' after the quoted label for node '$id'.", text: "", next: 0 }
+        }
+        return MerLabel { ok: true, error: "", text: text, next: after + close.len() }
+    }
+    let cpos = s.find_from(close, start) ?? return MerLabel {
+        ok: false, error: "Unclosed label for node '$id': expected '$close'.", text: "", next: 0
+    }
+    let text = s[start..cpos].trim().clone()
+    MerLabel { ok: true, error: "", text: text, next: cpos + close.len() }
+}
+
+priv fn mer_parse_node(s: str, start: u64) -> MerRef {
+    let i = mer_skip_ws(s, start)
+    if i >= s.len() {
+        return MerRef { ok: false, error: "Expected a node identifier after the edge." }
+    }
+    if !mer_ident_start(s.byte(i)) {
+        return MerRef { ok: false, error: "Expected a node identifier near '${mer_snippet(s, i)}'." }
+    }
+    let id_start = i
+    while i < s.len() && mer_ident_char(s.byte(i)) { i += 1 }
+    let id = s[id_start..i].clone()
+    if id.len() > 64 {
+        return MerRef { ok: false, error: "Node id '${mer_snippet(id, 0)}' is too long (max 64 bytes)." }
+    }
+    let shape = CanvasShape.Rect
+    let label = ""
+    let labeled = false
+    let next = i
+    let j = mer_skip_ws(s, i)
+    if j < s.len() {
+        let b = s.byte(j)
+        if b == 62 {
+            return MerRef { ok: false, error: "Unsupported node shape for '$id': asymmetric nodes are not supported. Use [text], (text), ([text]), ((text)), {text} or {{text}}." }
+        }
+        let close = ""
+        let content = j
+        let known = true
+        if b == 91 {
+            if mer_at(s, j, "[/") || mer_at(s, j, "[\\") || mer_at(s, j, "[(") {
+                return MerRef { ok: false, error: "Unsupported node shape for '$id': parallelogram, trapezoid and cylinder shapes are not supported. Use [text], (text), ([text]), ((text)), {text} or {{text}}." }
+            }
+            close = "]"; content = j + 1; shape = CanvasShape.Rect
+        } else if b == 40 {
+            if mer_at(s, j, "(((") {
+                return MerRef { ok: false, error: "Unsupported node shape for '$id': double circles are not supported. Use ((text)) for a circle." }
+            } else if mer_at(s, j, "([") {
+                close = "])"; content = j + 2; shape = CanvasShape.Stadium
+            } else if mer_at(s, j, "((") {
+                close = "))"; content = j + 2; shape = CanvasShape.Circle
+            } else {
+                close = ")"; content = j + 1; shape = CanvasShape.Rounded
+            }
+        } else if b == 123 {
+            if mer_at(s, j, "{{") {
+                close = "}}"; content = j + 2; shape = CanvasShape.Hexagon
+            } else {
+                close = "}"; content = j + 1; shape = CanvasShape.Diamond
+            }
+        } else {
+            known = false
+        }
+        if known {
+            let read = mer_read_label(s, content, close, id)
+            if !read.ok {
+                return MerRef { ok: false, error: read.error, id: id, label: "", shape: shape, labeled: false, next: 0 }
+            }
+            label = read.text
+            labeled = true
+            next = read.next
+            if label.is_empty() { label = id.clone() }
+        }
+    }
+    MerRef { ok: true, error: "", id: id, label: label, shape: shape, labeled: labeled, next: next }
+}
+
+priv fn mer_parse_edge(s: str, start: u64) -> MerEdgeRead {
+    let i = mer_skip_ws(s, start)
+    if i >= s.len() {
+        return MerEdgeRead { ok: false, error: "Expected an edge such as --> between nodes." }
+    }
+    let style = CanvasLine.Solid
+    let arrow = true
+    let op_len: u64 = 0
+    let matched = true
+    let inline_from: u64 = 0
+    let inline_to: u64 = 0
+    if mer_at(s, i, "-.->") { style = CanvasLine.Dotted; arrow = true; op_len = 4 }
+    else if mer_at(s, i, "-.-") { style = CanvasLine.Dotted; arrow = false; op_len = 3 }
+    else if mer_at(s, i, "==>") { style = CanvasLine.Thick; arrow = true; op_len = 3 }
+    else if mer_at(s, i, "===") { style = CanvasLine.Thick; arrow = false; op_len = 3 }
+    else if mer_at(s, i, "-->") { style = CanvasLine.Solid; arrow = true; op_len = 3 }
+    else if mer_at(s, i, "---") { style = CanvasLine.Solid; arrow = false; op_len = 3 }
+    else if mer_at(s, i, "--") {
+        let a = s.find_from("-->", i + 2) ?? std.u64.MAX
+        let l = s.find_from("---", i + 2) ?? std.u64.MAX
+        let pos = std.num.min(a, l)
+        if pos == std.u64.MAX {
+            return MerEdgeRead { ok: false, error: "Unclosed edge text after '--': expected '-->' or '---'." }
+        }
+        style = CanvasLine.Solid
+        arrow = a <= l
+        inline_from = i + 2
+        inline_to = pos
+        op_len = pos + 3 - i
+    } else if mer_at(s, i, "-.") {
+        let pos = s.find_from(".->", i + 2) ?? return MerEdgeRead {
+            ok: false, error: "Unsupported edge syntax near '${mer_snippet(s, i)}'. Use -.- or -.->."
+        }
+        style = CanvasLine.Dotted
+        arrow = true
+        inline_from = i + 2
+        inline_to = pos
+        op_len = pos + 3 - i
+    } else if mer_at(s, i, "==") {
+        let pos = s.find_from("==>", i + 2) ?? return MerEdgeRead {
+            ok: false, error: "Unsupported edge syntax near '${mer_snippet(s, i)}'. Use === or ==>."
+        }
+        style = CanvasLine.Thick
+        arrow = true
+        inline_from = i + 2
+        inline_to = pos
+        op_len = pos + 3 - i
+    } else {
+        matched = false
+    }
+    if !matched {
+        return MerEdgeRead {
+            ok: false, error: "Unsupported edge syntax near '${mer_snippet(s, i)}'. Use -->, ---, -.->, -.-, ==>, === or '-- label -->'."
+        }
+    }
+    let text = ""
+    if inline_to > inline_from { text = s[inline_from..inline_to].trim().clone() }
+    let next = i + op_len
+    let after = mer_skip_ws(s, next)
+    if after < s.len() && s.byte(after) == 124 {
+        if !text.is_empty() {
+            return MerEdgeRead { ok: false, error: "Edge uses both inline text and |label|. Keep one label." }
+        }
+        let close = s.find_from("|", after + 1) ?? return MerEdgeRead {
+            ok: false, error: "Unclosed edge label: expected a closing '|'."
+        }
+        text = mer_pipe_label(s[after + 1..close])
+        next = close + 1
+    }
+    if text.len() > MER_MAX_LABEL {
+        return MerEdgeRead { ok: false, error: "Edge label is too long (max ${MER_MAX_LABEL} bytes)." }
+    }
+    MerEdgeRead { ok: true, error: "", style: style, arrow: arrow, label: text, next: next }
+}
+
+priv fn mer_find_node(d: MerDiagram, id: str) -> Option<u64> {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mer_add_node(mut d: MerDiagram, r: MerRef) -> Option<u64> {
+    if mer_find_node(d, r.id) is .Some(found) {
+        if r.labeled {
+            d.nodes[found].label = r.label.clone()
+            d.nodes[found].shape = r.shape
+        }
+        return .Some(found)
+    }
+    if d.nodes.len() >= MER_MAX_NODES {
+        mer_fail(mut d, "Diagram has too many nodes (max ${MER_MAX_NODES}).")
+        return .None
+    }
+    let label = if r.labeled { r.label.clone() } else { r.id.clone() }
+    let shape = if r.labeled { r.shape } else { CanvasShape.Rect }
+    d.nodes.push(MerNode { id: r.id.clone(), label: label, shape: shape, layer: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    .Some(d.nodes.len() - 1)
+}
+
+priv fn mer_header(mut d: MerDiagram, s: str) -> bool {
+    let word = mer_first_word(s)
+    let lower = std.text.lower(word)
+    if lower == "flowchart" || lower == "graph" {
+        let rest = s[word.len()..].trim()
+        if rest.is_empty() { d.direction = CanvasDir.TD; return true }
+        let dir_word = mer_first_word(rest)
+        let remain = rest[dir_word.len()..].trim()
+        if !remain.is_empty() {
+            mer_fail(mut d, "Unexpected text '${mer_snippet(remain, 0)}' after the flowchart direction.")
+            return false
+        }
+        let dir = std.text.lower(dir_word)
+        if dir == "td" || dir == "tb" { d.direction = CanvasDir.TD; return true }
+        if dir == "bt" { d.direction = CanvasDir.BT; return true }
+        if dir == "lr" { d.direction = CanvasDir.LR; return true }
+        if dir == "rl" { d.direction = CanvasDir.RL; return true }
+        mer_fail(mut d, "Unsupported flowchart direction '$dir_word'. Use TD, TB, BT, LR or RL.")
+        return false
+    }
+    if mer_known_other_diagram(lower) {
+        mer_fail(mut d, "Unsupported diagram type '$word'. Scratch previews Mermaid flowcharts; start with 'flowchart TD' or 'graph LR'.")
+        return false
+    }
+    mer_fail(mut d, "Expected a Mermaid flowchart header such as 'flowchart TD' or 'graph LR' on the first line, found '${mer_snippet(word, 0)}'.")
+    false
+}
+
+priv fn mer_statement(mut d: MerDiagram, s: str) -> bool {
+    let word = mer_first_word(s)
+    let lower = std.text.lower(word)
+    if lower == "subgraph" {
+        mer_fail(mut d, "Subgraphs are not supported. Draw nodes and arrows without 'subgraph' and 'end'.")
+        return false
+    }
+    if lower == "end" {
+        mer_fail(mut d, "Unexpected 'end'. Subgraphs are not supported.")
+        return false
+    }
+    if lower == "style" || lower == "classdef" || lower == "class" || lower == "linkstyle"
+        || lower == "click" || lower == "direction" || lower == "acctitle" || lower == "accdescr"
+        || std.text.lower(s).starts_with("acctitle") || std.text.lower(s).starts_with("accdescr") {
+        mer_fail(mut d, "Unsupported Mermaid statement '$word'. Styling, classes, links and accessibility settings are not supported.")
+        return false
+    }
+    if lower == "flowchart" || lower == "graph" {
+        mer_fail(mut d, "Only one flowchart header is allowed.")
+        return false
+    }
+    if mer_known_other_diagram(lower) {
+        mer_fail(mut d, "Unsupported diagram type '$word'. Scratch previews Mermaid flowcharts.")
+        return false
+    }
+    let first = mer_parse_node(s, 0)
+    if !first.ok {
+        mer_fail(mut d, first.error)
+        return false
+    }
+    let first_index = mer_add_node(mut d, first) ?? return false
+    let mut_from = first_index
+    let mut_pos = first.next
+    loop {
+        let cursor = mer_skip_ws(s, mut_pos)
+        if cursor >= s.len() { break }
+        if s.byte(cursor) == 38 {
+            mer_fail(mut d, "Combining multiple nodes with '&' is not supported. Draw each edge separately.")
+            return false
+        }
+        let edge = mer_parse_edge(s, cursor)
+        if !edge.ok {
+            mer_fail(mut d, edge.error)
+            return false
+        }
+        let next_ref = mer_parse_node(s, edge.next)
+        if !next_ref.ok {
+            mer_fail(mut d, next_ref.error)
+            return false
+        }
+        let target = mer_add_node(mut d, next_ref) ?? return false
+        if d.edges.len() >= MER_MAX_EDGES {
+            mer_fail(mut d, "Diagram has too many edges (max ${MER_MAX_EDGES}).")
+            return false
+        }
+        d.edges.push(MerEdge {
+            from: mut_from, to: target, label: edge.label.clone(), style: edge.style, arrow: edge.arrow
+        })
+        mut_from = target
+        mut_pos = next_ref.next
+    }
+    true
+}
+
+priv fn mer_layout(mut d: MerDiagram) -> bool {
+    let n = d.nodes.len()
+    if n == 0 {
+        mer_fail(mut d, "Diagram has no nodes. Add a node or an edge, for example A[Start] --> B[End].")
+        return false
+    }
+    let out_edges: Vec<Vec<u64>> = []
+    for _ in 0..n { out_edges.push([]) }
+    for ei in 0..d.edges.len() {
+        out_edges[d.edges[ei].from].push(ei)
+    }
+    let color: Vec<u64> = Vec.filled(n, 0)
+    let back: Vec<bool> = Vec.filled(d.edges.len(), false)
+    let order: Vec<u64> = []
+    for start in 0..n {
+        if color[start] != 0 { continue }
+        let stack_n: Vec<u64> = [start]
+        let stack_p: Vec<u64> = [0]
+        color[start] = 1
+        while !stack_n.is_empty() {
+            let last = stack_n.len() - 1
+            let u = stack_n[last]
+            let p = stack_p[last]
+            if p < out_edges[u].len() {
+                stack_p[last] = p + 1
+                let ei = out_edges[u][p]
+                let v = d.edges[ei].to
+                if color[v] == 0 {
+                    color[v] = 1
+                    stack_n.push(v)
+                    stack_p.push(0)
+                } else if color[v] == 1 {
+                    back[ei] = true
+                }
+            } else {
+                color[u] = 2
+                stack_n.truncate(stack_n.len() - 1)
+                stack_p.truncate(stack_p.len() - 1)
+                order.push(u)
+            }
+        }
+    }
+    for i in 0..order.len() / 2 {
+        order.swap(i, order.len() - 1 - i)
+    }
+    let layer: Vec<u64> = Vec.filled(n, 0)
+    for k in 0..order.len() {
+        let u = order[k]
+        for ei in out_edges[u] {
+            if back[ei] { continue }
+            let v = d.edges[ei].to
+            if layer[v] <= layer[u] { layer[v] = layer[u] + 1 }
+        }
+    }
+    let mut_layers: u64 = 1
+    for i in 0..n {
+        d.nodes[i].layer = layer[i]
+        if layer[i] + 1 > mut_layers { mut_layers = layer[i] + 1 }
+        let box = mer_measure_node(d.nodes[i])
+        d.nodes[i].w = box.w
+        d.nodes[i].h = box.h
+    }
+    d.layers = mut_layers
+    let buckets: Vec<Vec<u64>> = []
+    for _ in 0..mut_layers { buckets.push([]) }
+    for i in 0..n {
+        let l = d.nodes[i].layer
+        buckets[l].push(i)
+    }
+    let vertical = d.direction is .TD || d.direction is .BT
+    let margin = 40.0
+    if vertical {
+        let gap_x = 48.0
+        let gap_y = 78.0
+        let layer_w: Vec<f64> = Vec.filled(mut_layers, 0.0)
+        let layer_h: Vec<f64> = Vec.filled(mut_layers, 0.0)
+        let mut_inner: f64 = 0.0
+        for l in 0..mut_layers {
+            let row = buckets[l]
+            let mut_w = 0.0
+            let mut_h = 0.0
+            for j in row {
+                mut_w += d.nodes[j].w
+                if d.nodes[j].h > mut_h { mut_h = d.nodes[j].h }
+            }
+            if row.len() > 1 { mut_w += gap_x * (row.len() - 1).to_f64() }
+            layer_w[l] = mut_w
+            layer_h[l] = mut_h
+            if mut_w > mut_inner { mut_inner = mut_w }
+        }
+        let mut_y = margin
+        for l in 0..mut_layers {
+            let row = buckets[l]
+            let mut_x = margin + (mut_inner - layer_w[l]) * 0.5
+            for j in row {
+                d.nodes[j].x = mut_x
+                d.nodes[j].y = mut_y + (layer_h[l] - d.nodes[j].h) * 0.5
+                mut_x += d.nodes[j].w + gap_x
+            }
+            mut_y += layer_h[l] + gap_y
+        }
+        d.width = mut_inner + margin * 2.0
+        d.height = mut_y - gap_y + margin
+    } else {
+        let gap_x = 96.0
+        let gap_y = 44.0
+        let layer_w: Vec<f64> = Vec.filled(mut_layers, 0.0)
+        let layer_h: Vec<f64> = Vec.filled(mut_layers, 0.0)
+        let mut_inner: f64 = 0.0
+        for l in 0..mut_layers {
+            let row = buckets[l]
+            let mut_w = 0.0
+            let mut_h = 0.0
+            for j in row {
+                if d.nodes[j].w > mut_w { mut_w = d.nodes[j].w }
+                mut_h += d.nodes[j].h
+            }
+            if row.len() > 1 { mut_h += gap_y * (row.len() - 1).to_f64() }
+            layer_w[l] = mut_w
+            layer_h[l] = mut_h
+            if mut_h > mut_inner { mut_inner = mut_h }
+        }
+        let mut_x = margin
+        for l in 0..mut_layers {
+            let row = buckets[l]
+            let mut_y = margin + (mut_inner - layer_h[l]) * 0.5
+            for j in row {
+                d.nodes[j].x = mut_x + (layer_w[l] - d.nodes[j].w) * 0.5
+                d.nodes[j].y = mut_y
+                mut_y += d.nodes[j].h + gap_y
+            }
+            mut_x += layer_w[l] + gap_x
+        }
+        d.height = mut_inner + margin * 2.0
+        d.width = mut_x - gap_x + margin
+    }
+    if d.direction is .BT || d.direction is .RL {
+        for i in 0..n {
+            if d.direction is .BT {
+                d.nodes[i].y = d.height - d.nodes[i].y - d.nodes[i].h
+            } else {
+                d.nodes[i].x = d.width - d.nodes[i].x - d.nodes[i].w
+            }
+        }
+    }
+    if d.width > 16000.0 || d.height > 16000.0 {
+        mer_fail(mut d, "Diagram is too large to preview. Reduce the number of nodes or edges.")
+        return false
+    }
+    d.ok = true
+    true
+}
+
+priv fn canvas_mermaid_parse(text: str) -> MerDiagram {
+    let d = MerDiagram { ok: true }
+    if text.len() > MER_MAX_SOURCE {
+        mer_fail(mut d, "Diagram source is too large (limit 128 KiB).")
+        return d
+    }
+    let header_seen = false
+    let line_no: u64 = 0
+    for raw in text.split("\n") {
+        line_no += 1
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let cut = mer_comment_at(line)
+        if cut < line.len() && mer_at(line, cut, "%%{") {
+            mer_fail(mut d, "Line $line_no: Unsupported Mermaid directive '%%{...}'. Configuration directives are not supported.")
+            return d
+        }
+        let visible = if cut < line.len() { line[0..cut].trim() } else { line.trim() }
+        if visible.is_empty() { continue }
+        if !header_seen && visible == "---" {
+            mer_fail(mut d, "Line $line_no: YAML front matter is not supported. Start directly with 'flowchart TD' or 'graph LR'.")
+            return d
+        }
+        for stmt in mer_statements(visible) {
+            if !header_seen {
+                header_seen = true
+                if !mer_header(mut d, stmt) {
+                    mer_prefix_line(mut d, line_no)
+                    return d
+                }
+            } else if !mer_statement(mut d, stmt) {
+                mer_prefix_line(mut d, line_no)
+                return d
+            }
+        }
+    }
+    if !header_seen {
+        mer_fail(mut d, "Empty diagram. Add a flowchart header (flowchart TD or graph LR) and at least one node.")
+        return d
+    }
+    if !d.error.is_empty() { return d }
+    let _ = mer_layout(mut d)
+    d
+}
+
+priv fn canvas_scalar_width(c: u32, size: f64) -> f64 {
+    if c == 32 { return size * 0.34 }
+    if c == 9 { return size * 1.1 }
+    if c > 0x2E80 { return size * 1.0 }
+    size * 0.58
+}
+
+priv fn canvas_text_width(text: str, size: f64) -> f64 {
+    let width = 0.0
+    for c in text.chars() {
+        width += canvas_scalar_width(c, size)
+    }
+    width
+}
+
+priv fn canvas_label_lines(label: str) -> Vec<str> {
+    let normalized = label.replace("<br/>", "\n").replace("<br />", "\n").replace("<br>", "\n")
+        .replace("<BR/>", "\n").replace("<BR>", "\n")
+    let out: Vec<str> = []
+    for segment in normalized.split("\n") {
+        let seg = segment.trim_end()
+        if seg.is_empty() {
+            out.push("")
+            continue
+        }
+        let line = ""
+        let width = 0.0
+        for c in seg.chars() {
+            let cw = canvas_scalar_width(c, MER_FONT)
+            if width + cw > MER_WRAP && !line.is_empty() {
+                let done = std.mem.take(mut line)
+                out.push(move done)
+                width = 0.0
+                if c == 32 { continue }
+            }
+            std.text.push_scalar(mut line, c)
+            width += cw
+        }
+        if !line.is_empty() {
+            let done = std.mem.take(mut line)
+            out.push(move done)
+        }
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv fn mer_measure_node(node: MerNode) -> MerBox {
+    let lines = canvas_label_lines(node.label)
+    let mut_w: f64 = 0.0
+    for line in lines {
+        let w = canvas_text_width(line, MER_FONT)
+        if w > mut_w { mut_w = w }
+    }
+    let text_h = lines.len().to_f64() * 18.0
+    match node.shape {
+        .Circle => {
+            let side = std.num.max(66.0, std.num.max(mut_w, text_h) + 36.0)
+            MerBox { w: side, h: side }
+        }
+        .Diamond => {
+            MerBox {
+                w: std.num.clamp(mut_w + 58.0, 98.0, 320.0),
+                h: std.num.clamp(text_h + 48.0, 78.0, 240.0),
+            }
+        }
+        .Stadium => {
+            MerBox {
+                w: std.num.clamp(mut_w + 48.0, 78.0, 320.0),
+                h: std.num.max(40.0, text_h + 22.0),
+            }
+        }
+        .Hexagon => {
+            MerBox {
+                w: std.num.clamp(mut_w + 60.0, 90.0, 320.0),
+                h: std.num.max(44.0, text_h + 24.0),
+            }
+        }
+        _ => {
+            MerBox {
+                w: std.num.clamp(mut_w + 34.0, 74.0, 320.0),
+                h: std.num.max(40.0, text_h + 20.0),
+            }
+        }
+    }
+}
+
+priv fn canvas_hex(hex: u64, alpha: f64) -> u64 needs { Mac } {
+    Mac.rgba(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"),
+        ((hex >> 16) & 255).to_f64() / 255.0,
+        ((hex >> 8) & 255).to_f64() / 255.0,
+        (hex & 255).to_f64() / 255.0, alpha)
+}
+
+priv fn mer_palette(night: bool) -> MerPalette needs { Mac } {
+    if night {
+        MerPalette {
+            fill: canvas_hex(0x33353F, 1.0), stroke: canvas_hex(0x8D92A3, 1.0),
+            text: canvas_hex(0xF1F2F5, 1.0), edge: canvas_hex(0xA6ACBC, 1.0),
+            label_bg: canvas_hex(0x262830, 1.0), accent: canvas_hex(0xFF8F80, 1.0),
+        }
+    } else {
+        MerPalette {
+            fill: canvas_hex(0xF2F3F7, 1.0), stroke: canvas_hex(0x555B69, 1.0),
+            text: canvas_hex(0x1F2128, 1.0), edge: canvas_hex(0x5E6472, 1.0),
+            label_bg: canvas_hex(0xFFFFFF, 1.0), accent: canvas_hex(0xBB392E, 1.0),
+        }
+    }
+}
+
+priv fn mer_draw_text(text: str, x: f64, y: f64, size: f64, color: u64, weight: f64) needs { Mac } {
+    if text.is_empty() { return }
+    let font = Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"systemFontOfSize:weight:"), size, weight)
+    let attrs = make(c"NSMutableDictionary")
+    Mac.two(attrs, Mac.sel(c"setObject:forKey:"), font, ns("NSFont"))
+    Mac.two(attrs, Mac.sel(c"setObject:forKey:"), color, ns("NSColor"))
+    let alloc = Mac.get(Mac.cls(c"NSAttributedString"), Mac.sel(c"alloc"))
+    let attributed = Mac.pair(alloc, Mac.sel(c"initWithString:attributes:"), ns(text), attrs)
+    if attributed == 0 { return }
+    Mac.size(attributed, Mac.sel(c"drawAtPoint:"), x, y)
+    call(attributed, c"release")
+}
+
+priv fn mer_text_line(v: MerView, text: str, center_x: f64, top_y: f64, size: f64, color: u64, weight: f64) needs { Mac } {
+    if text.is_empty() { return }
+    let width = canvas_text_width(text, size)
+    let x = center_x - width * 0.5
+    let y = top_y - size
+    mer_draw_text(text, x, y, size, color, weight)
+}
+
+priv fn mer_path_points(path: u64, pts: Vec<f64>) needs { Mac } {
+    if path == 0 || pts.len() < 4 { return }
+    Mac.size(path, Mac.sel(c"moveToPoint:"), pts[0], pts[1])
+    let k: u64 = 2
+    while k + 1 < pts.len() {
+        Mac.size(path, Mac.sel(c"lineToPoint:"), pts[k], pts[k + 1])
+        k += 2
+    }
+    call(path, c"closePath")
+}
+
+priv fn mer_round_points(x: f64, y: f64, w: f64, h: f64, r: f64) -> Vec<f64> {
+    let pts: Vec<f64> = []
+    let rr = std.num.max(0.0, std.num.min(r, std.num.min(w, h) * 0.5))
+    if rr < 0.5 {
+        pts.push(x); pts.push(y)
+        pts.push(x + w); pts.push(y)
+        pts.push(x + w); pts.push(y + h)
+        pts.push(x); pts.push(y + h)
+        return pts
+    }
+    pts.push(x + rr); pts.push(y)
+    pts.push(x + w - rr); pts.push(y)
+    // Bottom-right arc: -90 to 0 degrees.
+    pts.push(x + w - rr + rr * 0.3827); pts.push(y + rr - rr * 0.9239)
+    pts.push(x + w - rr + rr * 0.7071); pts.push(y + rr - rr * 0.7071)
+    pts.push(x + w - rr + rr * 0.9239); pts.push(y + rr - rr * 0.3827)
+    pts.push(x + w); pts.push(y + rr)
+    // Top-right arc: 0 to 90 degrees.
+    pts.push(x + w - rr + rr * 0.9239); pts.push(y + h - rr + rr * 0.3827)
+    pts.push(x + w - rr + rr * 0.7071); pts.push(y + h - rr + rr * 0.7071)
+    pts.push(x + w - rr + rr * 0.3827); pts.push(y + h - rr + rr * 0.9239)
+    pts.push(x + w - rr); pts.push(y + h)
+    pts.push(x + rr); pts.push(y + h)
+    // Top-left arc: 90 to 180 degrees.
+    pts.push(x + rr - rr * 0.3827); pts.push(y + h - rr + rr * 0.9239)
+    pts.push(x + rr - rr * 0.7071); pts.push(y + h - rr + rr * 0.7071)
+    pts.push(x + rr - rr * 0.9239); pts.push(y + h - rr + rr * 0.3827)
+    pts.push(x); pts.push(y + h - rr)
+    pts.push(x); pts.push(y + rr)
+    // Bottom-left arc: 180 to 270 degrees.
+    pts.push(x + rr - rr * 0.9239); pts.push(y + rr - rr * 0.3827)
+    pts.push(x + rr - rr * 0.7071); pts.push(y + rr - rr * 0.7071)
+    pts.push(x + rr - rr * 0.3827); pts.push(y + rr - rr * 0.9239)
+    pts
+}
+
+priv fn mer_shape_path(x: f64, y: f64, w: f64, h: f64, shape: CanvasShape) -> u64 needs { Mac } {
+    let path = get(Mac.cls(c"NSBezierPath"), c"bezierPath")
+    if path == 0 { return 0 }
+    let pts: Vec<f64> = []
+    match shape {
+        .Rect => {
+            pts.push(x); pts.push(y)
+            pts.push(x + w); pts.push(y)
+            pts.push(x + w); pts.push(y + h)
+            pts.push(x); pts.push(y + h)
+        }
+        .Rounded => { return mer_round_path(x, y, w, h, std.num.min(8.0, std.num.min(w, h) * 0.28)) }
+        .Stadium => { return mer_round_path(x, y, w, h, h * 0.5) }
+        .Circle => {
+            let cs: Vec<f64> = [1.0, 0.9239, 0.7071, 0.3827, 0.0, -0.3827, -0.7071, -0.9239,
+                -1.0, -0.9239, -0.7071, -0.3827, 0.0, 0.3827, 0.7071, 0.9239]
+            let sn: Vec<f64> = [0.0, 0.3827, 0.7071, 0.9239, 1.0, 0.9239, 0.7071, 0.3827,
+                0.0, -0.3827, -0.7071, -0.9239, -1.0, -0.9239, -0.7071, -0.3827]
+            let cx = x + w * 0.5
+            let cy = y + h * 0.5
+            let rx = w * 0.5
+            let ry = h * 0.5
+            for k in 0..16 {
+                pts.push(cx + rx * cs[k])
+                pts.push(cy + ry * sn[k])
+            }
+        }
+        .Diamond => {
+            pts.push(x + w * 0.5); pts.push(y + h)
+            pts.push(x + w); pts.push(y + h * 0.5)
+            pts.push(x + w * 0.5); pts.push(y)
+            pts.push(x); pts.push(y + h * 0.5)
+        }
+        .Hexagon => {
+            let inset = w * 0.18
+            pts.push(x + inset); pts.push(y + h)
+            pts.push(x + w - inset); pts.push(y + h)
+            pts.push(x + w); pts.push(y + h * 0.5)
+            pts.push(x + w - inset); pts.push(y)
+            pts.push(x + inset); pts.push(y)
+            pts.push(x); pts.push(y + h * 0.5)
+        }
+    }
+    mer_path_points(path, pts)
+    path
+}
+
+priv fn mer_round_path(x: f64, y: f64, w: f64, h: f64, r: f64) -> u64 needs { Mac } {
+    let path = get(Mac.cls(c"NSBezierPath"), c"bezierPath")
+    if path == 0 { return 0 }
+    mer_path_points(path, mer_round_points(x, y, w, h, r))
+    path
+}
+
+priv fn mer_draw_shape(v: MerView, node: MerNode, palette: MerPalette, line_w: f64) needs { Mac } {
+    let x = node.x * v.scale
+    let y = (v.total_h - node.y - node.h) * v.scale
+    let w = node.w * v.scale
+    let h = node.h * v.scale
+    let path = mer_shape_path(x, y, w, h, node.shape)
+    if path == 0 { return }
+    call(palette.fill, c"setFill")
+    call(path, c"fill")
+    let stroke = if node.shape is .Diamond { palette.accent } else { palette.stroke }
+    Mac.scalar(path, Mac.sel(c"setLineWidth:"), line_w)
+    call(stroke, c"setStroke")
+    call(path, c"stroke")
+}
+priv fn mer_clip(node: MerNode, toward: MerPoint) -> MerPoint {
+    let cx = node.x + node.w * 0.5
+    let cy = node.y + node.h * 0.5
+    let dx = toward.x - cx
+    let dy = toward.y - cy
+    if dx == 0.0 && dy == 0.0 { return MerPoint { x: cx, y: cy } }
+    let hw = node.w * 0.5
+    let hh = node.h * 0.5
+    let t: f64 = 1.0
+    match node.shape {
+        .Circle => {
+            let r = std.num.min(hw, hh)
+            let len = (dx * dx + dy * dy).sqrt()
+            if len > 0.0 { t = r / len }
+        }
+        .Diamond => {
+            let denom = dx.abs() / std.num.max(1.0, hw) + dy.abs() / std.num.max(1.0, hh)
+            if denom > 0.0 { t = 1.0 / denom }
+        }
+        _ => {
+            let tx = if dx.abs() > 0.0001 { hw / dx.abs() } else { 1000000.0 }
+            let ty = if dy.abs() > 0.0001 { hh / dy.abs() } else { 1000000.0 }
+            t = std.num.min(tx, ty)
+        }
+    }
+    MerPoint { x: cx + dx * t, y: cy + dy * t }
+}
+
+priv fn mer_point(v: MerView, p: MerPoint) -> MerPoint {
+    MerPoint { x: p.x * v.scale, y: (v.total_h - p.y) * v.scale }
+}
+
+priv fn mer_line(v: MerView, a: MerPoint, b: MerPoint, color: u64, width: f64, style: CanvasLine) needs { Mac } {
+    let pa = mer_point(v, a)
+    let pb = mer_point(v, b)
+    let path = get(Mac.cls(c"NSBezierPath"), c"bezierPath")
+    if path == 0 { return }
+    Mac.scalar(path, Mac.sel(c"setLineWidth:"), width)
+    if style is .Dotted {
+        let dx = pb.x - pa.x
+        let dy = pb.y - pa.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len <= 0.001 { return }
+        let ux = dx / len
+        let uy = dy / len
+        let dash = std.num.max(2.0, 5.0 * v.scale)
+        let gap = std.num.max(2.0, 4.0 * v.scale)
+        let pos = 0.0
+        while pos < len {
+            let end = std.num.min(len, pos + dash)
+            let x1 = pa.x + ux * pos
+            let y1 = pa.y + uy * pos
+            let x2 = pa.x + ux * end
+            let y2 = pa.y + uy * end
+            Mac.size(path, Mac.sel(c"moveToPoint:"), x1, y1)
+            Mac.size(path, Mac.sel(c"lineToPoint:"), x2, y2)
+            pos += dash + gap
+        }
+    } else {
+        Mac.size(path, Mac.sel(c"moveToPoint:"), pa.x, pa.y)
+        Mac.size(path, Mac.sel(c"lineToPoint:"), pb.x, pb.y)
+    }
+    call(color, c"setStroke")
+    call(path, c"stroke")
+}
+
+priv fn mer_arrow_head(v: MerView, from_p: MerPoint, tip_p: MerPoint, color: u64, thick: bool) needs { Mac } {
+    let dx = tip_p.x - from_p.x
+    let dy = tip_p.y - from_p.y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len <= 0.001 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let head_len = (if thick { 14.0 } else { 11.0 }) * v.scale
+    let half_w = (if thick { 7.0 } else { 5.5 }) * v.scale
+    let bx = tip_p.x - ux * head_len
+    let by = tip_p.y - uy * head_len
+    let px = -uy * half_w
+    let py = ux * half_w
+    let tip = mer_point(v, tip_p)
+    let left = mer_point(v, MerPoint { x: bx + px, y: by + py })
+    let right = mer_point(v, MerPoint { x: bx - px, y: by - py })
+    let path = get(Mac.cls(c"NSBezierPath"), c"bezierPath")
+    if path == 0 { return }
+    Mac.size(path, Mac.sel(c"moveToPoint:"), tip.x, tip.y)
+    Mac.size(path, Mac.sel(c"lineToPoint:"), left.x, left.y)
+    Mac.size(path, Mac.sel(c"lineToPoint:"), right.x, right.y)
+    call(path, c"closePath")
+    call(color, c"setFill")
+    call(path, c"fill")
+}
+
+priv fn mer_draw_edge(v: MerView, d: MerDiagram, edge: MerEdge, palette: MerPalette, line_w: f64) needs { Mac } {
+    let a = d.nodes[edge.from]
+    let b = d.nodes[edge.to]
+    let ac = MerPoint { x: a.x + a.w * 0.5, y: a.y + a.h * 0.5 }
+    let bc = MerPoint { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }
+    let thick = edge.style is .Thick
+    let width = std.num.max(1.0, (if thick { 3.0 } else { 1.6 }) * v.scale)
+    if edge.from == edge.to {
+        // Self-loop on the right side.
+        let p0 = MerPoint { x: a.x + a.w, y: a.y + a.h * 0.34 }
+        let p1 = MerPoint { x: a.x + a.w + 30.0, y: a.y + a.h * 0.34 }
+        let p2 = MerPoint { x: a.x + a.w + 30.0, y: a.y + a.h * 0.72 }
+        let p3 = MerPoint { x: a.x + a.w, y: a.y + a.h * 0.72 }
+        let loop_end = p3
+        if edge.arrow {
+            let tip = p3
+            let prev = MerPoint { x: p2.x, y: p2.y }
+            let dx = tip.x - prev.x
+            let dy = tip.y - prev.y
+            let len = (dx * dx + dy * dy).sqrt()
+            if len > 0.001 {
+                let head_len = (if thick { 14.0 } else { 11.0 }) * v.scale
+                loop_end = MerPoint { x: tip.x - dx / len * head_len, y: tip.y - dy / len * head_len }
+            }
+            mer_arrow_head(v, prev, tip, palette.edge, thick)
+        }
+        mer_line(v, p0, p1, palette.edge, width, edge.style)
+        mer_line(v, p1, p2, palette.edge, width, edge.style)
+        mer_line(v, p2, loop_end, palette.edge, width, edge.style)
+        return
+    }
+    let start = mer_clip(a, bc)
+    let tip = mer_clip(b, ac)
+    let edge_end = tip
+    if edge.arrow {
+        let dx = tip.x - start.x
+        let dy = tip.y - start.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len > 0.001 {
+            let head_len = (if thick { 14.0 } else { 11.0 }) * v.scale
+            edge_end = MerPoint { x: tip.x - dx / len * head_len, y: tip.y - dy / len * head_len }
+        }
+        mer_arrow_head(v, start, tip, palette.edge, thick)
+    }
+    mer_line(v, start, edge_end, palette.edge, width, edge.style)
+}
+
+priv fn mer_draw_edge_label(v: MerView, d: MerDiagram, edge: MerEdge, palette: MerPalette) needs { Mac } {
+    if edge.label.is_empty() { return }
+    let a = d.nodes[edge.from]
+    let b = d.nodes[edge.to]
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    if edge.from == edge.to {
+        mx = a.x + a.w + 58.0
+        my = a.y + a.h * 0.5
+    } else {
+        let ac = MerPoint { x: a.x + a.w * 0.5, y: a.y + a.h * 0.5 }
+        let bc = MerPoint { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }
+        let start = mer_clip(a, bc)
+        let end = mer_clip(b, ac)
+        mx = (start.x + end.x) * 0.5
+        my = (start.y + end.y) * 0.5
+    }
+    let lines = canvas_label_lines(edge.label)
+    let size = std.num.max(6.0, 11.0 * v.scale)
+    let mut_text_w: f64 = 0.0
+    for line in lines {
+        let w = canvas_text_width(line, size)
+        if w > mut_text_w { mut_text_w = w }
+    }
+    let text_h = lines.len().to_f64() * 14.0 * v.scale
+    let pad_x = 6.0 * v.scale
+    let pad_y = 3.0 * v.scale
+    let box_w = mut_text_w + pad_x * 2.0
+    let box_h = text_h + pad_y * 2.0
+    let center_x = std.num.clamp(mx * v.scale, box_w * 0.5 + 2.0, std.num.max(box_w * 0.5 + 2.0, v.w - box_w * 0.5 - 2.0))
+    let center_y_app = (v.total_h - my) * v.scale
+    let center_y = std.num.clamp(center_y_app, box_h * 0.5 + 2.0, std.num.max(box_h * 0.5 + 2.0, v.h - box_h * 0.5 - 2.0))
+    let bx = center_x - box_w * 0.5
+    let by = center_y - box_h * 0.5
+    let path = mer_round_path(bx, by, box_w, box_h, 4.0 * v.scale)
+    if path != 0 {
+        call(palette.label_bg, c"setFill")
+        call(path, c"fill")
+        Mac.scalar(path, Mac.sel(c"setLineWidth:"), std.num.max(0.6, 0.6 * v.scale))
+        call(palette.stroke, c"setStroke")
+        call(path, c"stroke")
+    }
+    let line_h = 14.0 * v.scale
+    let top = by + box_h - pad_y
+    for i in 0..lines.len() {
+        let top_y = top - i.to_f64() * line_h
+        mer_text_line(v, lines[i], center_x, top_y, size, palette.text, 0.0)
+    }
+}
+
+/// Render a parsed and laid out diagram into an autoreleased NSImage. The
+/// backing scale is capped so very large charts stay within a 1400pt box.
+priv fn canvas_mermaid_render(d: MerDiagram, night: bool) -> u64 needs { Mac } {
+    if !d.ok || d.nodes.is_empty() || d.width <= 0.0 || d.height <= 0.0 { return 0 }
+    let max_side = 1400.0
+    let scale = std.num.min(1.0, max_side / std.num.max(d.width, d.height))
+    let w = std.num.max(1.0, d.width * scale)
+    let h = std.num.max(1.0, d.height * scale)
+    let alloc = Mac.get(Mac.cls(c"NSImage"), Mac.sel(c"alloc"))
+    let image = Mac.rgba(alloc, Mac.sel(c"initWithSize:"), w, h, 0.0, 0.0)
+    if image == 0 { return 0 }
+    let v = MerView { scale: scale, w: w, h: h, total_h: d.height }
+    let palette = mer_palette(night)
+    call(image, c"lockFocus")
+    let line_w = std.num.max(1.0, 1.6 * scale)
+    for edge in d.edges {
+        mer_draw_edge(v, d, edge, palette, line_w)
+    }
+    for node in d.nodes {
+        mer_draw_shape(v, node, palette, line_w)
+    }
+    for edge in d.edges {
+        mer_draw_edge_label(v, d, edge, palette)
+    }
+    for node in d.nodes {
+        let lines = canvas_label_lines(node.label)
+        let line_h = 18.0 * scale
+        let total_h = lines.len().to_f64() * line_h
+        let node_center_x = (node.x + node.w * 0.5) * scale
+        let node_top = (v.total_h - node.y - node.h * 0.5) * scale
+        let text_top = node_top + total_h * 0.5
+        let size = std.num.max(5.0, MER_FONT * scale)
+        for i in 0..lines.len() {
+            let top_y = text_top - i.to_f64() * line_h
+            mer_text_line(v, lines[i], node_center_x, top_y, size, palette.text, 0.15)
+        }
+    }
+    call(image, c"unlockFocus")
+    call(image, c"autorelease")
+    image
+}
+
+priv fn canvas_dir_label(dir: CanvasDir) -> str {
+    match dir {
+        .TD => "TD", .BT => "BT", .LR => "LR", .RL => "RL",
+    }
+}

@@ -1,0 +1,429 @@
+namespace scratch
+
+// Capture into projects. An Inbox is bound to its project by document ID and
+// doesn't exist until something is captured. Notes other than the open one are
+// written directly, so the editor, layout and selection stay as they are.
+// The last capture is remembered by document and block ID for Undo.
+
+const CAPTURE_CONTROL_UNDO: u64 = 1104
+const CAPTURE_TOAST_SECONDS: f64 = 8.0
+
+const INBOX_READY: u64 = 0
+const INBOX_FRESH: u64 = 1      // Never captured to, and no file has the name.
+const INBOX_ADOPT: u64 = 2      // Never captured to, but the folder has a note called Inbox.
+const INBOX_MISSING: u64 = 3
+const INBOX_REUSED: u64 = 4     // Another document has the name.
+const INBOX_UNREADABLE: u64 = 5
+
+@derive(std.Json)
+priv struct CaptureUndo {
+    uid: str = ""
+    name: str = ""
+    label: str = ""
+    block: Block = Block { lang: "Text", text: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Destinations
+
+/// The folder's own name, or its path when two projects share that name.
+priv fn proj_label(d: Desk, at: u64) -> str {
+    let folder = d.projects.book.items[at].folder.clone()
+    let leaf = leaf_name(folder)
+    for i in 0..d.projects.book.items.len() {
+        if i != at && std.text.lower(leaf_name(d.projects.book.items[i].folder)) == std.text.lower(leaf) { return folder }
+    }
+    leaf
+}
+
+priv fn proj_inbox_target(d: Desk, at: u64) -> CaptureTarget {
+    let p = d.projects.book.items[at]
+    CaptureTarget { name: "${p.folder}/Inbox", inbox: true, project: p.id.clone(), folder: p.folder.clone(), label: "${proj_label(d,at)} · Inbox" }
+}
+
+/// The project whose Inbox comes first, if one is open.
+priv fn proj_capture_home(d: Desk) -> Option<u64> {
+    let at = proj_index(d,d.projects.book.active) ?? return .None
+    if d.projects.book.items[at].archived { .None } else { .Some(at) }
+}
+
+/// Captures that don't change what the main editor shows.
+priv fn proj_capture_quiet(d: Desk, target: CaptureTarget) -> bool {
+    target.name != d.name && !target.follows && (target.inbox || !d.projects.book.active.is_empty())
+}
+
+/// What the Inbox is right now. Reading a large file, or looking for an Inbox
+/// under another name, waits until the capture is committed.
+priv fn proj_inbox_look(d: Desk, s: Session, at: u64, deep: bool) -> CaptureTarget needs { std.sys.Fs } {
+    let p = d.projects.book.items[at]
+    let name = "${p.folder}/Inbox"
+    for other in d.names { if std.text.eq_ignore_ascii_case(other,name) { name = other.clone(); break } }
+    let out = capture_look(d.base,name)
+    if name == d.name {
+        out.uid = s.doc.uid.clone() ?? ""
+        out.unread = false
+    } else if out.unread && deep {
+        let file = Session { path: buffer_path(d.base,name), doc: blank() }
+        if !read_snapshot(mut file).ok { out.state = INBOX_UNREADABLE; return out }
+        out.uid = file.doc.uid.clone() ?? ""
+        out.unread = false
+    }
+    out.state = if out.stamp.is_empty() { if p.inbox.is_empty() { INBOX_FRESH } else { INBOX_MISSING } }
+        else if p.inbox.is_empty() { INBOX_ADOPT }
+        else if out.unread || out.uid == p.inbox { INBOX_READY }
+        else { INBOX_REUSED }
+    if deep && (out.state == INBOX_MISSING || out.state == INBOX_REUSED) {
+        if capture_locate(d,s,p.inbox,"",p.folder) is .Some(found) {
+            out = if found == d.name { CaptureTarget { name: found, uid: p.inbox.clone(), stamp: capture_stamp(s.disk) } } else { capture_look(d.base,found) }
+        }
+    }
+    out
+}
+
+/// Find a document by ID, trying the name it was last known by first. An empty
+/// folder searches the whole library.
+priv fn capture_locate(d: Desk, s: Session, uid: str, name: str, folder: str) -> Option<str> needs { std.sys.Fs } {
+    if uid.is_empty() { return .None }
+    if s.doc.uid == .Some(uid.clone()) && (folder.is_empty() || proj_contains(folder,d.name)) { return .Some(d.name.clone()) }
+    if !name.is_empty() && name != d.name {
+        let file = Session { path: buffer_path(d.base,name), doc: blank() }
+        if read_snapshot(mut file).ok && file.doc.uid == .Some(uid.clone()) { return .Some(name.clone()) }
+    }
+    for other in d.names {
+        if other == d.name || other == name || (!folder.is_empty() && !proj_contains(folder,other)) { continue }
+        if capture_look(d.base,other).uid == uid { return .Some(other.clone()) }
+    }
+    .None
+}
+
+/// A project was renamed while the panel was open. The draft goes to the same
+/// note, which now has another path.
+priv fn proj_capture_follow(d: Desk, panel: u64) needs { Mac } {
+    let target = capture_target(panel)
+    let .Some(at) = proj_index(d,target.project) else { return }
+    let folder = d.projects.book.items[at].folder.clone()
+    if folder == target.folder { return }
+    target.name = proj_repath(target.name,target.folder,folder,true)
+    target.folder = folder
+    if target.inbox { target.label = "${proj_label(d,at)} · Inbox" }
+    capture_keep_target(panel,target)
+    capture_menu(d,panel,target)
+    capture_show_target(panel,target)
+}
+
+priv fn proj_capture_ask(d: Desk, mut s: Session, panel: u64, target: CaptureTarget, state: u64, short: str, detail: str) needs { Mac, std.sys.Fs } {
+    let next = target.clone()
+    next.consent = state
+    capture_aim(d,mut s,panel,next)
+    capture_notice(panel,short,detail)
+}
+
+/// Check the chosen Inbox. A missing or replaced one needs a second Return.
+priv fn proj_inbox_ready(mut d: Desk, mut s: Session, panel: u64, target: CaptureTarget) -> Option<CaptureTarget> needs { Mac, std.sys.Fs } {
+    let .Some(at) = proj_index(d,target.project) else {
+        capture_notice(panel,"Project not found","It was removed. Press ⌘D to choose another.")
+        return .None
+    }
+    if d.projects.book.items[at].archived {
+        capture_notice(panel,"Project archived","Restore it or press ⌘D to choose another.")
+        return .None
+    }
+    if !proj_directory(d.base,d.projects.book.items[at].folder) {
+        capture_notice(panel,"Folder not found","Moved or deleted. Press ⌘D to choose another.")
+        return .None
+    }
+    let seen = proj_inbox_look(d,s,at,true)
+    if seen.state == INBOX_UNREADABLE { capture_notice(panel,"Not captured","The Inbox can’t be read."); return .None }
+    if seen.state == INBOX_MISSING && target.consent != INBOX_MISSING {
+        proj_capture_ask(d,mut s,panel,target,INBOX_MISSING,"Inbox missing · Return to confirm","This starts a new Inbox. ⌘D to choose another.")
+        return .None
+    }
+    if seen.state == INBOX_REUSED && (target.consent != INBOX_REUSED || capture_replaced(target,seen.uid,seen.stamp)) {
+        proj_capture_ask(d,mut s,panel,target,INBOX_REUSED,"Inbox replaced · Return to confirm","This uses the note now called Inbox.")
+        return .None
+    }
+    if seen.state == INBOX_ADOPT && !target.stamp.is_empty() && capture_replaced(target,seen.uid,seen.stamp) {
+        proj_capture_ask(d,mut s,panel,target,INBOX_ADOPT,"Replaced · Return to confirm","")
+        return .None
+    }
+    if seen.state == INBOX_FRESH && !target.stamp.is_empty() {
+        proj_capture_ask(d,mut s,panel,target,INBOX_FRESH,"Removed · Return to confirm","This starts a new Inbox. ⌘D to choose another.")
+        return .None
+    }
+    .Some(move seen)
+}
+
+/// Bind after the note is safely on disk. If the project list can't be saved
+/// now, the binding stays in memory and goes out with the next project save.
+priv fn proj_inbox_bind(mut d: Desk, id: str, uid: str) needs { std.sys.Fs } {
+    let .Some(at) = proj_index(d,id) else { return }
+    if uid.is_empty() || d.projects.book.items[at].inbox == uid { return }
+    d.projects.book.items[at].inbox = uid.clone()
+    if !proj_write(mut d) { d.projects.dirty = true }
+}
+
+// ---------------------------------------------------------------------------
+// Writing without opening
+
+/// Deliver the capture. False keeps the panel, its draft and a reason.
+priv fn proj_capture_commit(mut d: Desk, mut s: Session, panel: u64, move block: Block) -> bool needs { Mac, std.sys.Fs } {
+    let target = capture_target(panel)
+    let seen = CaptureTarget {}
+    if target.inbox {
+        let .Some(found) = proj_inbox_ready(mut d,mut s,panel,target) else { return false }
+        seen = move found
+        if seen.name == d.name {
+            // The Inbox is already on screen, so this is an ordinary append.
+            target.name = seen.name.clone()
+            if !seen.uid.is_empty() { target.uid = seen.uid.clone() }
+            target.unread = false
+            capture_keep_target(panel,target)
+            if !capture_arrive(mut d,mut s,panel) || !capture_deliver(mut d,mut s,panel,move block) { return false }
+            proj_inbox_bind(mut d,target.project,s.doc.uid.clone() ?? "")
+            return true
+        }
+        if seen.stamp.is_empty() {
+            let uid = "d_${ag_uuid()}"
+            let error = create_buffer(d.base,seen.name,Document { uid: .Some(uid.clone()), blocks: [block.clone()] })
+            if !error.is_empty() { capture_notice(panel,"Not captured",error); return false }
+            proj_inbox_bind(mut d,target.project,uid)
+            reload_buffers(mut d)
+            capture_note_undo(uid,seen.name,target.label,block)
+            return true
+        }
+    } else {
+        let .Some(found) = capture_ready(mut d,mut s,panel,target,true) else { return false }
+        seen = move found
+        if !d.names.contains(seen.name) { reload_buffers(mut d) }
+    }
+    let uid = capture_append_closed(mut d,mut s,panel,seen,capture_title(target),move block)
+    if target.inbox { proj_inbox_bind(mut d,target.project,uid) }
+    !uid.is_empty()
+}
+
+/// Add a block to a note that isn't open. Returns the note's ID, or nothing
+/// when it wasn't saved. Another program can save the file in between, in
+/// which case the newer version is read and tried again.
+priv fn capture_append_closed(mut d: Desk, mut s: Session, panel: u64, seen: CaptureTarget, label: str, move block: Block) -> str needs { Mac, std.sys.Fs } {
+    let error = ""
+    for _ in 0..3 {
+        let file = Session { path: buffer_path(d.base,seen.name), doc: blank() }
+        let loaded = load(mut file)
+        if !loaded.ok { error = loaded.error; continue }
+        if !seen.stamp.is_empty() && capture_replaced(seen,file.doc.uid.clone() ?? "",capture_stamp(file.disk)) {
+            capture_aim(d,mut s,panel,capture_target(panel))
+            capture_notice(panel,"Replaced · Return to confirm","")
+            return ""
+        }
+        let previous = file.disk
+        ag_ensure(mut file.doc)
+        let at = capture_append_block(mut file,block.clone())
+        let saved = save(mut file)
+        if saved.ok {
+            capture_sync_tab(mut d,seen.name,previous,file.disk,at,[],file.doc.blocks.slice(at,at + 1))
+            let uid = file.doc.uid.clone() ?? ""
+            capture_note_undo(uid,seen.name,label,block)
+            return uid
+        }
+        error = saved.error
+        if !disk_changed(file) { break }
+    }
+    capture_notice(panel,"Not captured",error)
+    ""
+}
+
+/// Keep the undo history of a background tab in step with its file.
+priv fn capture_sync_tab(mut d: Desk, name: str, previous: Option<std.sys.Stat>, disk: Option<std.sys.Stat>, at: u64, before: Vec<Block>, after: Vec<Block>) {
+    if disk is .Some(st) { pact_observe(mut d.activity,name,st) }
+    for tab in mut d.tabs {
+        if tab.name != name { continue }
+        if tab.disk != previous { tab.history = History {}; tab.places = TilePlaces {} }
+        tab.disk = disk
+        record_owned_blocks(mut tab.history,at,before.clone(),after.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Undo
+
+priv fn capture_note_undo(uid: str, name: str, label: str, block: Block) needs { Mac } {
+    let last = CaptureUndo { uid: uid.clone(), name: name.clone(), label: label.clone(), block: block.clone() }
+    Mac.assoc_set(capture_app(),Mac.sel(c"scratchCaptureUndo"),ns(std.json.encode(last)),1)
+}
+
+priv fn capture_forget_undo() needs { Mac } { Mac.assoc_set(capture_app(),Mac.sel(c"scratchCaptureUndo"),0,1) }
+
+/// Whether Undo Last Capture has something to do. Use it to enable a menu item.
+priv fn proj_capture_undoable() -> bool needs { Mac } { Mac.assoc_get(capture_app(),Mac.sel(c"scratchCaptureUndo")) != 0 }
+
+/// Take the last capture out again, wherever its note is now. A captured block
+/// that has since been edited is left alone.
+priv fn proj_capture_undo(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    let raw = Mac.assoc_get(capture_app(),Mac.sel(c"scratchCaptureUndo"))
+    if raw == 0 { status(d,"No capture to undo"); return false }
+    let last: CaptureUndo = std.json.decode(read_string(raw)) ?? CaptureUndo {}
+    let id = last.block.uid.clone() ?? ""
+    sync_edit(mut d,mut s)
+    if s.doc.uid == .Some(last.uid.clone()) && ag_index(s.doc,id) is .Some(at) {
+        if !same_block(s.doc.blocks[at],last.block) { return capture_undo_edited(d,last) }
+        let active = d.active
+        let range = selected(d.panes[active].editor)
+        let offset = scroll_offset(d)
+        command(mut d,mut s,"delete",at,"")
+        if active != at {
+            focus(mut d,if active > at { active - 1 } else { active },range.start,range.length)
+            if d.tiling.tokens.is_empty() { show_rows(mut d,s.doc,offset) }
+            position(d)
+        }
+        capture_forget_undo()
+        if !flush(mut d,mut s) { return false }
+        status(d,"Removed the capture from ${last.label}")
+        return true
+    }
+    let .Some(name) = capture_locate(d,s,last.uid,last.name,"") else {
+        status(d,"The note for that capture was moved or deleted")
+        return false
+    }
+    let error = "That capture is no longer in ${last.label}"
+    if name != d.name {
+        for _ in 0..3 {
+            let file = Session { path: buffer_path(d.base,name), doc: blank() }
+            let loaded = load(mut file)
+            if !loaded.ok { error = loaded.error; break }
+            let .Some(at) = ag_index(file.doc,id) else { break }
+            if !same_block(file.doc.blocks[at],last.block) { return capture_undo_edited(d,last) }
+            let previous = file.disk
+            let before = file.doc.blocks.slice(at,at + 1)
+            let after: Vec<Block> = if file.doc.blocks.len() == 1 { blank().blocks } else { [] }
+            if !apply(mut file.doc,req("delete",at,"","","")).ok { break }
+            record_owned_blocks(mut file.history,at,before.clone(),after.clone())
+            file.dirty = true
+            let saved = save(mut file)
+            if saved.ok {
+                capture_sync_tab(mut d,name,previous,file.disk,at,before,after)
+                capture_forget_undo()
+                status(d,"Removed the capture from ${last.label}")
+                return true
+            }
+            error = saved.error
+            if !disk_changed(file) { break }
+        }
+    }
+    status(d,error)
+    false
+}
+
+priv fn capture_undo_edited(d: Desk, last: CaptureUndo) -> bool needs { Mac } {
+    status(d,"That capture was edited in ${last.label}, so it was kept")
+    false
+}
+
+/// A small confirmation that never takes the keyboard. Capture usually starts
+/// in another app, where the status line in Scratch can't be seen.
+priv fn capture_toast(text: str, undoable: bool, x: f64, y: f64) needs { Mac } {
+    capture_toast_close()
+    let w = 360.0
+    let h = 44.0
+    let panel = Mac.init_window(get(Mac.cls(c"NSPanel"),c"alloc"),
+        Mac.sel(c"initWithContentRect:styleMask:backing:defer:"),x,y,w,h,128,2,false)
+    if panel == 0 { return }
+    set(panel,c"setReleasedWhenClosed:",0)
+    set(panel,c"setLevel:",CAPTURE_WINDOW_FLOAT)
+    set(panel,c"setCollectionBehavior:",CAPTURE_BEHAVIOR)
+    set(panel,c"setHidesOnDeactivate:",0)
+    set(panel,c"setBecomesKeyOnlyIfNeeded:",1)
+    set(panel,c"setOpaque:",0)
+    set(panel,c"setHasShadow:",1)
+    set(panel,c"setBackgroundColor:",ink(c"clearColor"))
+    let night = dark()
+    let root = make(c"NSView")
+    frame(root,0.0,0.0,w,h)
+    background(root,ins_paper(night),11.0)
+    set(panel,c"setContentView:",root)
+    let line = label(root,text)
+    set(line,c"setFont:",font(12.5,0.1))
+    set(line,c"setTextColor:",ins_text(night))
+    set(line,c"setLineBreakMode:",5)
+    set(line,c"setToolTip:",ns(text))
+    frame(line,16.0,13.0,if undoable { w - 108.0 } else { w - 32.0 },18.0)
+    if undoable {
+        let undo = button(root,"Undo","Remove this capture")
+        set(undo,c"setTag:",CAPTURE_CONTROL_UNDO)
+        frame(undo,w - 82.0,8.0,70.0,28.0)
+    }
+    let due = Mac.number(Mac.cls(c"NSNumber"),Mac.sel(c"numberWithDouble:"),capture_now_seconds() + CAPTURE_TOAST_SECONDS)
+    Mac.assoc_set(panel,Mac.sel(c"scratchCapturePinExpires"),due,1)
+    Mac.assoc_set(capture_app(),Mac.sel(c"scratchCaptureToast"),panel,1)
+    call(panel,c"orderFrontRegardless")
+    call(panel,c"release")
+}
+
+priv fn capture_toast_close() needs { Mac } {
+    let key = Mac.sel(c"scratchCaptureToast")
+    let panel = Mac.assoc_get(capture_app(),key)
+    if panel == 0 { return }
+    set(panel,c"orderOut:",0)
+    Mac.assoc_set(capture_app(),key,0,1)
+}
+
+priv fn capture_toast_tick() needs { Mac } {
+    let panel = Mac.assoc_get(capture_app(),Mac.sel(c"scratchCaptureToast"))
+    if panel == 0 { return }
+    let due = Mac.assoc_get(panel,Mac.sel(c"scratchCapturePinExpires"))
+    if due == 0 || capture_now_seconds() >= Mac.float_value(due,Mac.sel(c"doubleValue")) { capture_toast_close() }
+}
+
+/// Undo from the confirmation or a menu. A refusal replaces the confirmation,
+/// since Scratch itself may be hidden.
+priv fn capture_undo_action(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let toast = Mac.assoc_get(capture_app(),Mac.sel(c"scratchCaptureToast"))
+    let at = if toast != 0 { Mac.rect(toast,Mac.sel(c"frame")) } else { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    capture_toast_close()
+    if !proj_capture_undo(mut d,mut s) && toast != 0 { capture_toast(capture_reason(d),false,at.x,at.y) }
+}
+
+// ---------------------------------------------------------------------------
+// Opening an Inbox
+
+/// Open a project's Inbox, making it if the project never had one. Asks before
+/// replacing an Inbox that went missing.
+priv fn proj_inbox(mut d: Desk, mut s: Session, id: str) -> bool needs { Mac, std.sys.Fs } {
+    let state = proj_inbox_open(mut d,mut s,id,INBOX_READY)
+    if state == INBOX_READY { return true }
+    if state != INBOX_MISSING && state != INBOX_REUSED { return false }
+    let gone = state == INBOX_MISSING
+    status(d,if gone { "This project’s Inbox was moved or deleted" } else { "Another note is now called Inbox" })
+    if !flag(d.window,c"isVisible") { return false }
+    let dialog = workspace_alert(if gone { "The Inbox for this project is missing" } else { "Another note is now called Inbox" },
+        if gone { "It was moved out of the project or deleted. You can start a new, empty Inbox." }
+        else { "The original Inbox was moved out of the project or deleted. You can use this note as the Inbox instead." },
+        [if gone { "New Inbox" } else { "Use This Note" },"Cancel"])
+    get(dialog,c"runModal") == 1000 && proj_inbox_open(mut d,mut s,id,state) == INBOX_READY
+}
+
+/// INBOX_READY once it is open. Any other value is what stood in the way.
+priv fn proj_inbox_open(mut d: Desk, mut s: Session, id: str, consent: u64) -> u64 needs { Mac, std.sys.Fs } {
+    let .Some(at) = proj_index(d,id) else { status(d,"Project not found"); return INBOX_UNREADABLE }
+    if !proj_directory(d.base,d.projects.book.items[at].folder) { status(d,"Project folder not found"); return INBOX_UNREADABLE }
+    let seen = proj_inbox_look(d,s,at,true)
+    if seen.state == INBOX_UNREADABLE { status(d,"The Inbox can’t be read"); return seen.state }
+    if (seen.state == INBOX_MISSING || seen.state == INBOX_REUSED) && consent != seen.state { return seen.state }
+    if seen.stamp.is_empty() {
+        // Save first, so a failed save can't leave an Inbox nobody opened.
+        if !flush(mut d,mut s) { return INBOX_UNREADABLE }
+        let doc = blank()
+        ag_ensure(mut doc)
+        let error = create_buffer(d.base,seen.name,doc)
+        if !error.is_empty() { status(d,error); return INBOX_UNREADABLE }
+        proj_inbox_bind(mut d,id,doc.uid.clone() ?? "")
+        reload_buffers(mut d)
+    }
+    if !switch_to(mut d,mut s,seen.name) { return INBOX_UNREADABLE }
+    if s.doc.uid.is_none() {
+        ag_ensure(mut s.doc)
+        s.dirty = true
+        if !flush(mut d,mut s) { return INBOX_UNREADABLE }
+    }
+    proj_inbox_bind(mut d,id,s.doc.uid.clone() ?? "")
+    INBOX_READY
+}

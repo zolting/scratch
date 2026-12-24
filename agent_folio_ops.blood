@@ -1,0 +1,714 @@
+namespace scratch
+
+// Folio operations by name. Reads describe values, their dependencies and the
+// effect of a change. folio.set is the only write, and it runs through the
+// same staging, grants and revision checks as block commands. Everything a
+// read suggests comes back as block.patch steps for proposal.new.
+
+const AG_FOLIO_CASES:u64 = 32        // Cases per folio.compare reply.
+const AG_FOLIO_CHANGES:u64 = 100     // Changed names per effect.
+const AG_FOLIO_SAMPLE:u64 = 8        // Entries shown from a column.
+
+/// folio.set without its revision, which a batch supplies once for all steps.
+priv fn ag_folio_set_method()->AgentMethod {
+    ag_method("folio.set","id! name! value!","Answer or change one named Folio value, such as name=price value=14. Checks its type, choices and range, and refuses calculations. Also works as a step in transaction, proposal.new and folio.try. With a propose grant, send it as a step to proposal.new.","write")
+}
+priv fn ag_folio_semantic_methods()->Vec<AgentMethod> {
+    [
+        ag_method("folio.inspect","id! offset limit","List the named values of a Folio page: value, formula, type, choices or range, whether folio.set can change it, and what it reads and feeds. Offset and limit count names.","read"),
+        ag_method("folio.explain","id! name expr","Explain one named value or an expression such as profit > 100. Returns every value and data source it depends on, the inputs you can set, and for a name, the values, checks and lines it affects.","read"),
+        ag_method("folio.simulate","id! set! revision detail","Try new values by name without saving, such as set={\"price\":14}. Returns only the named values, checks and problems that change, plus steps for proposal.new. Set detail=full for changed page rows.","read"),
+        ag_method("folio.compare","id! cases goal names offset limit revision","Compare outcomes without saving. Pass cases=[{\"label\":\"Low\",\"set\":{\"price\":12}}], or omit cases to use the page's ::scenario and ::solve results. goal=\"max profit\" or \"min cost\" picks the best case whose checks all pass. names limits the values shown. Each case has steps for proposal.new.","read"),
+        ag_method("folio.validate","id text offset limit","Find broken definitions, missing answers, diagnostics and failed checks. Checks every Folio page, or one id. Pass text to check a draft before writing it, alone or as a replacement for id.","read"),
+        ag_folio_set_method()
+    ]
+}
+priv fn ag_folio_semantic(method:str)->bool {
+    method=="folio.inspect" || method=="folio.explain" || method=="folio.simulate" || method=="folio.compare" || method=="folio.validate"
+}
+
+// ---- Values and dependencies -----------------------------------------------
+
+priv struct AgFolioRun {
+    scope:FolioScope
+    values:Vec<FolioValue> = []   // Aligned with scope.defs.
+    page:FolioPage = FolioPage {}
+}
+priv fn ag_folio_draft(i:u64)->FolioDraft { FolioDraft {owner:i,cache:Map.new<str,FolioValue>()} }
+priv fn ag_folio_values(doc:Document,scope:FolioScope)->Vec<FolioValue> {
+    let d=ag_folio_draft(scope.index)
+    let out:Vec<FolioValue> = []
+    for def in scope.defs {
+        out.push(if def.error.is_empty() { fp_eval(doc,scope,def.name,mut d) } else { FolioValue {text:def.error.clone()} })
+    }
+    move out
+}
+priv fn ag_folio_run(doc:Document,i:u64)->AgFolioRun {
+    let scope=fp_scope(doc,i)
+    let values=ag_folio_values(doc,scope)
+    AgFolioRun {scope:move scope,values:move values,page:folio_page(doc,i)}
+}
+priv fn ag_folio_same(a:FolioValue,b:FolioValue)->bool {
+    a.kind==b.kind && a.text==b.text && a.values==b.values && a.keys==b.keys && a.fields==b.fields && a.rows==b.rows
+}
+/// A value as JSON. Missing and broken values are null, with the reason in
+/// ag_folio_problem.
+priv fn ag_folio_val(v:FolioValue)->str {
+    if v.kind=="number" {
+        let lit=fp_literal(v.text,0)
+        return if lit.kind==1 && lit.end==v.text.len() { v.text.clone() } else { std.json.encode(v.text) }
+    }
+    if v.kind=="bool" { return v.text.clone() }
+    if v.kind=="string" { return std.json.encode(ag_folio_short(v.text)) }
+    if v.kind=="column" {
+        let some:Vec<str> = []
+        for item in v.values { if some.len()<AG_FOLIO_SAMPLE { some.push(ag_folio_short(item)) } }
+        return "{\"type\":\"column\",\"count\":${v.values.len()},\"sample\":${std.json.encode(some)}}"
+    }
+    if v.kind=="rows" || v.kind=="row" { return "{\"type\":\"${v.kind}\",\"count\":${v.rows.len()},\"fields\":${std.json.encode(v.fields)}}" }
+    "null"
+}
+priv fn ag_folio_problem(v:FolioValue)->str {
+    if v.kind!="error" && v.kind!="missing" { return "" }
+    if v.text.is_empty() { "The value is unavailable" } else { ag_folio_short(v.text) }
+}
+
+priv struct AgFolioReads {
+    names:Vec<str> = []
+    sources:Vec<str> = []
+}
+priv fn ag_folio_walk(n:FeNode,mut out:AgFolioReads) {
+    if n.kind==.Name { let _=agc_add_unique(mut out.names,n.text) }
+    if n.kind==.Source {
+        let label=if n.text.is_empty() { "" } else { "@${n.text}" }
+        if !n.slug.is_empty() { label.push("#${n.slug}") }
+        let _=agc_add_unique(mut out.sources,label)
+    }
+    for kid in n.kids { ag_folio_walk(kid,mut out) }
+}
+/// Names and sources an expression reads. An unreadable one reads nothing.
+priv fn ag_folio_reads(expr:str)->AgFolioReads {
+    let out=AgFolioReads {}
+    try { ag_folio_walk(fe_parse(expr)?,mut out) } catch { FeFail { .. } => {} }
+    move out
+}
+priv fn ag_folio_graph(scope:FolioScope)->Vec<AgFolioReads> {
+    let out:Vec<AgFolioReads> = []
+    for def in scope.defs {
+        let reads=if def.error.is_empty() { ag_folio_reads(def.expr) } else { AgFolioReads {} }
+        if def.kind==3 && def.error.is_empty() {
+            let more=ag_folio_reads(def.from)
+            for name in more.names { let _=agc_add_unique(mut reads.names,name) }
+            for name in more.sources { let _=agc_add_unique(mut reads.sources,name) }
+        }
+        out.push(move reads)
+    }
+    move out
+}
+/// Everything reachable from `from`, upstream or downstream, nearest first.
+priv fn ag_folio_reach(scope:FolioScope,graph:Vec<AgFolioReads>,from:Vec<str>,down:bool)->Vec<str> {
+    let users=Map.new<str,Vec<str>>()
+    if down {
+        for i in 0..graph.len() {
+            for name in graph[i].names {
+                let list=users.get(name) ?? []
+                list.push(scope.defs[i].name.clone())
+                users.insert(name.clone(),move list)
+            }
+        }
+    }
+    let out:Vec<str> = []
+    let seen:Set<str> = Set.new()
+    let queue=from.clone()
+    for name in from { let _=seen.insert(name.clone()) }
+    let k=0u64
+    while k<queue.len() {
+        let name=queue[k].clone()
+        k+=1
+        let next:Vec<str> = if down { users.get(name) ?? [] } else {
+            if scope.names.lookup(name) is .Some(at) { graph[at].names.clone() } else { [] }
+        }
+        for item in next {
+            if !scope.names.contains(item) || !seen.insert(item.clone()) { continue }
+            out.push(item.clone())
+            queue.push(item.clone())
+        }
+    }
+    move out
+}
+
+priv fn ag_folio_settable(def:FolioDef)->bool { def.error.is_empty() && (def.kind==5 || fc_holds(def)!=0) }
+priv fn ag_folio_control(def:FolioDef)->str {
+    if def.kind==5 { return "unanswered" }
+    if def.kind==1 || def.kind==2 || def.kind==3 { return "choice" }
+    if def.kind==4 { return "range" }
+    if fc_holds(def)==0 { "calculation" } else { "constant" }
+}
+/// The literals a choice accepts.
+priv fn ag_folio_choices(doc:Document,scope:FolioScope,def:FolioDef)->Vec<str> {
+    let out:Vec<str> = []
+    if def.kind==1 || def.kind==2 { for o in def.options { out.push(o.raw.clone()) } }
+    if def.kind==3 {
+        let d=ag_folio_draft(scope.index)
+        let v=fp_eval(doc,scope,def.from,mut d)
+        for item in v.values {
+            let raw=if def.lit==2 { std.json.encode(item) } else { item.clone() }
+            let lit=fp_literal(raw,0)
+            if lit.kind==def.lit && lit.end==raw.len() { let _=agc_add_unique(mut out,raw) }
+            if out.len()>=FOLIO_MAX_OPTIONS { break }
+        }
+    }
+    move out
+}
+priv fn ag_folio_def_json(doc:Document,run:AgFolioRun,at:u64,reads:AgFolioReads)->str {
+    let def=run.scope.defs[at]
+    let head="\"name\":${std.json.encode(def.name)},\"line\":${def.line}"
+    if !def.error.is_empty() { return "$head,\"value\":null,\"problem\":${std.json.encode(ag_folio_short(def.error))},\"settable\":false" }
+    let control=ag_folio_control(def)
+    let out="$head,\"control\":\"$control\",\"settable\":${ag_folio_settable(def)},\"value\":${ag_folio_val(run.values[at])}"
+    let problem=ag_folio_problem(run.values[at])
+    if !problem.is_empty() { out.push(",\"problem\":${std.json.encode(problem)}") }
+    if !def.prompt.is_empty() { out.push(",\"label\":${std.json.encode(ag_folio_short(fp_prompt(def)))}") }
+    if control=="calculation" { out.push(",\"formula\":${std.json.encode(ag_folio_short(def.expr))}") }
+    if control=="choice" { out.push(",\"choices\":[${std.text.join(ag_folio_choices(doc,run.scope,def),",")}]") }
+    if control=="range" { out.push(",\"min\":${def.low},\"max\":${def.high}") }
+    if !reads.names.is_empty() { out.push(",\"reads\":${std.json.encode(reads.names)}") }
+    if !reads.sources.is_empty() { out.push(",\"sources\":${std.json.encode(reads.sources)}") }
+    move out
+}
+
+priv fn ag_folio_inspect(doc:Document,name:str,i:u64,a:std.json.Value)->str {
+    let run=ag_folio_run(doc,i)
+    let graph=ag_folio_graph(run.scope)
+    let total=run.scope.defs.len()
+    let offset=ag_num(a,"offset",0)
+    if offset>total { return ag_err("Offset past the last name") }
+    let limit=std.num.clamp(ag_num(a,"limit",100),1,500)
+    let users=Map.new<str,Vec<str>>()
+    for k in 0..total {
+        for item in graph[k].names {
+            let list=users.get(item) ?? []
+            let _=agc_add_unique(mut list,run.scope.defs[k].name)
+            users.insert(item.clone(),move list)
+        }
+    }
+    let items:Vec<str> = []
+    let bytes=0u64
+    let at=offset
+    while at<total && items.len()<limit {
+        let feeds=users.get(run.scope.defs[at].name) ?? []
+        let more=if feeds.is_empty() { "" } else { ",\"feeds\":${std.json.encode(feeds)}" }
+        let item="{${ag_folio_def_json(doc,run,at,graph[at])}$more}"
+        if !items.is_empty() && bytes+item.len()>AG_FOLIO_BYTES { break }
+        bytes+=item.len()
+        items.push(move item)
+        at+=1
+    }
+    let next=if at<total { "$at" } else { "null" }
+    let checks=ag_folio_tally(run.page)
+    ag_ok("{${ag_folio_header(doc,name,i,ag_revision(doc))},\"title\":${std.json.encode(ag_folio_title(doc.blocks[i].text))},\"total\":$total,\"values\":[${std.text.join(items,",")}],\"next\":$next,\"checks\":${ag_folio_tally_json(checks)},\"diagnostics\":${run.page.diagnostics.len()},\"plans\":${ag_folio_plans(run.page).len()}}")
+}
+
+/// Lines whose {{…}} substitutions read one of `names`.
+priv fn ag_folio_lines(scope:FolioScope,names:Vec<str>)->Vec<u64> {
+    let out:Vec<u64> = []
+    let fence=MdFence {}
+    for i in 0..scope.lines.len() {
+        let line=scope.lines[i]
+        if md_fence_line(line,mut fence) || fence.ch!=0 { continue }
+        let from=0u64
+        let hit=false
+        while !hit {
+            let at=line.find_from("{{",from) ?? break
+            let end=fp_close(line,at+2)
+            if end==std.u64.MAX { break }
+            for item in ag_folio_reads(line[at+2..end].trim()).names { if names.contains(item) { hit=true } }
+            from=end+2
+        }
+        if hit { out.push(i+1) }
+    }
+    move out
+}
+priv fn ag_folio_explain(doc:Document,name:str,i:u64,a:std.json.Value)->str {
+    let key=ag_str(a,"name").trim().clone()
+    let expr=ag_str(a,"expr").trim().clone()
+    if key.is_empty()==expr.is_empty() { return ag_err("Pass either name or expr") }
+    let run=ag_folio_run(doc,i)
+    let graph=ag_folio_graph(run.scope)
+    let head=ag_folio_header(doc,name,i,ag_revision(doc))
+    let out=""
+    let roots:Vec<str> = []
+    let sources:Vec<str> = []
+    let upstream:Vec<str> = []
+    if !key.is_empty() {
+        let .Some(at)=run.scope.names.lookup(key) else { return ag_err(ag_folio_unknown(run.scope,key)) }
+        out="{$head,${ag_folio_def_json(doc,run,at,graph[at])}"
+        roots.push(key.clone())
+        sources=graph[at].sources.clone()
+        upstream=ag_folio_reach(run.scope,graph,roots,false)
+    } else {
+        if expr.len()>FE_MAX_EXPR_BYTES { return ag_err("The expression is too long") }
+        let d=ag_folio_draft(i)
+        let v=fp_eval(doc,run.scope,expr,mut d)
+        let reads=ag_folio_reads(expr)
+        let problem=ag_folio_problem(v)
+        let more=if problem.is_empty() { "" } else { ",\"problem\":${std.json.encode(problem)}" }
+        out="{$head,\"expr\":${std.json.encode(expr)},\"value\":${ag_folio_val(v)}$more"
+        sources=reads.sources.clone()
+        for item in reads.names { if run.scope.names.contains(item) { roots.push(item.clone()) } }
+        upstream=roots.clone()
+        for item in ag_folio_reach(run.scope,graph,roots,false) { upstream.push(item.clone()) }
+    }
+    let chain=AgFolioList {}
+    let inputs:Vec<str> = []
+    for item in upstream {
+        let at=run.scope.names.lookup(item) ?? continue
+        for source in graph[at].sources { let _=agc_add_unique(mut sources,source) }
+        if ag_folio_settable(run.scope.defs[at]) { inputs.push(item.clone()) }
+        ag_folio_add(mut chain,"{${ag_folio_def_json(doc,run,at,graph[at])}}")
+    }
+    out.push(",\"depends_on\":${ag_folio_json(chain)},\"depends_on_omitted\":${chain.omitted},\"inputs\":${std.json.encode(inputs)},\"all_sources\":${std.json.encode(sources)}")
+    if !key.is_empty() {
+        let affected=ag_folio_reach(run.scope,graph,roots,true)
+        let reach=affected.clone()
+        reach.push(key.clone())
+        let checks=AgFolioList {}
+        for act in run.page.actions {
+            if act.kind!="check" || act.block!=i || act.line==0 || act.line>run.scope.lines.len() { continue }
+            let rule=run.scope.lines[act.line-1].trim().clone()
+            if rule.starts_with("=") { rule=rule[1..].trim().clone() }
+            let hit=false
+            for item in ag_folio_reads(rule).names { if reach.contains(item) { hit=true } }
+            if hit { ag_folio_add(mut checks,"{\"line\":${act.line},\"expr\":${std.json.encode(ag_folio_short(rule))},\"status\":${std.json.encode(act.after)}}") }
+        }
+        out.push(",\"affects\":{\"values\":${std.json.encode(affected)},\"checks\":${ag_folio_json(checks)},\"lines\":${std.json.encode(ag_folio_lines(run.scope,reach))}}")
+    }
+    out.push("}")
+    ag_ok(out)
+}
+
+// ---- Edits by name ---------------------------------------------------------
+
+priv fn ag_folio_unknown(scope:FolioScope,name:str)->str {
+    let known:Vec<str> = []
+    for def in scope.defs {
+        if def.name==name && !def.error.is_empty() { return "$name on line ${def.line} can’t be used: ${def.error}" }
+        if ag_folio_settable(def) && known.len()<20 { known.push(def.name.clone()) }
+    }
+    if known.is_empty() { "No value is named $name" } else { "No value is named $name. Values you can set: ${std.text.join(known,", ")}" }
+}
+/// A JSON value written as the literal its definition holds. Text stays text
+/// for a text value. An unanswered input takes a quoted, numeric or true/false
+/// string as that literal, so the CLI can answer with a number.
+priv fn ag_folio_literal(def:FolioDef,v:std.json.Value)->Result<str,str> {
+    if v is .Number { value } { return .Ok {value:value.text.clone()} }
+    if v is .Bool { value } { return .Ok {value:"$value"} }
+    let .Str {value:text}=v else { return .Err {error:"${def.name} needs a number, text, true or false"} }
+    let want=if def.kind==5 { 0 } else { fc_holds(def) }
+    let lit=fp_literal(text,0)
+    let whole=lit.kind!=0 && lit.end==text.len()
+    if want==1 || want==3 { return .Ok {value:text.trim().clone()} }
+    if whole && (want==0 || lit.kind==2) { return .Ok {value:text.clone()} }
+    .Ok {value:std.json.encode(text)}
+}
+priv fn ag_folio_edit(doc:Document,scope:FolioScope,name:str,v:std.json.Value)->Result<FolioAction,str> {
+    let .Some(at)=scope.names.lookup(name) else { return .Err {error:ag_folio_unknown(scope,name)} }
+    let def=scope.defs[at]
+    if !ag_folio_settable(def) {
+        let reads=ag_folio_reads(def.expr).names
+        let tip=if reads.is_empty() { "" } else { " from ${std.text.join(reads,", ")}" }
+        return .Err {error:"$name is calculated$tip. Set an input it depends on (see folio.explain), or use block.patch to change its formula."}
+    }
+    let made=ag_folio_literal(def,v)
+    if made is .Err { error } { return .Err {error:error.clone()} }
+    let .Ok {value:raw}=made else { return .Err {error:"Invalid value"} }
+    let line=scope.lines[def.line-1].clone()
+    let (after,bad)=fc_set(line,def,raw)
+    if bad.is_empty() && def.kind==3 {
+        // A list taken from data is only known once that data is read.
+        let found=false
+        for item in ag_folio_choices(doc,scope,def) { if fp_unquote(item)==fp_unquote(raw) { found=true } }
+        if !found { bad="$raw is not one of the choices for $name" }
+    }
+    if bad.is_empty() { bad=fp_def(after,def.line).error }
+    if !bad.is_empty() {
+        let choices=if def.kind==1 || def.kind==2 || def.kind==3 { ag_folio_choices(doc,scope,def) } else { [] }
+        return .Err {error:if choices.is_empty() { bad } else { "$bad. Choices: ${ag_folio_short(std.text.join(choices,", "))}" }}
+    }
+    .Ok {value:FolioAction {row:1,label:name.clone(),kind:"replace",block:scope.index,line:def.line,before:move line,after:move after}}
+}
+/// Exact line edits for an object of names and values. Values already in place
+/// produce no edit.
+priv fn ag_folio_edits(doc:Document,scope:FolioScope,set:std.json.Value)->Result<Vec<FolioAction>,str> {
+    let .Object {keys,values}=set else { return .Err {error:"set must be an object, such as {\"price\":14}"} }
+    if keys.len()==0 || keys.len()>128 { return .Err {error:"Set 1–128 values"} }
+    let out:Vec<FolioAction> = []
+    let seen:Set<str> = Set.new()
+    for k in 0..keys.len() {
+        if !seen.insert(keys[k].clone()) { return .Err {error:"${keys[k]} is set twice"} }
+        let made=ag_folio_edit(doc,scope,keys[k],values[k])
+        if made is .Err { error } { return .Err {error:error.clone()} }
+        if made is .Ok {value:edit} { if edit.before!=edit.after { out.push(edit.clone()) } }
+    }
+    .Ok {value:move out}
+}
+/// The document after a plan, or none when any line no longer matches.
+priv fn ag_folio_applied(doc:Document,plan:FolioAction)->Option<Document> {
+    let text=folio_batch_text(doc,plan) ?? return .None
+    let next=doc.clone()
+    next.blocks[plan.block].text=move text
+    .Some(move next)
+}
+/// Guarded block.patch steps for a plan. Lower lines go first, so each step's
+/// offsets still hold after the steps before it.
+priv fn ag_folio_plan_steps(doc:Document,plan:FolioAction)->str {
+    if folio_batch_text(doc,plan).is_none() { return "[]" }
+    let edits:Vec<FolioAction> = std.json.decode(plan.detail) ?? return "[]"
+    let out:Vec<str> = []
+    let below=std.u64.MAX
+    for _ in 0..edits.len() {
+        let pick=edits.len()
+        for k in 0..edits.len() {
+            if edits[k].line<below && (pick==edits.len() || edits[k].line>edits[pick].line) { pick=k }
+        }
+        if pick==edits.len() { break }
+        below=edits[pick].line
+        if edits[pick].before==edits[pick].after { continue }
+        let step=ag_folio_step(doc,edits[pick])
+        if step=="null" { return "[]" }
+        out.push(move step)
+    }
+    "[${std.text.join(out,",")}]"
+}
+priv fn ag_folio_plan(i:u64,edits:Vec<FolioAction>)->FolioAction {
+    FolioAction {row:1,kind:"plan",block:i,line:1,detail:std.json.encode(edits)}
+}
+
+/// The folio.set step, on a staged copy.
+priv fn ag_folio_set(mut doc:Document,a:std.json.Value)->Reply {
+    let target=ag_folio_target(doc,ag_str(a,"id"))
+    if target is .Err { error } { return reject(error) }
+    let .Ok {value:i}=target else { return reject("Unknown block ID") }
+    let made=ag_folio_edit(doc,fp_scope(doc,i),ag_str(a,"name"),ag_get(a,"value"))
+    if made is .Err { error } { return reject(error) }
+    let .Ok {value:edit}=made else { return reject("Invalid value") }
+    if edit.before==edit.after { return success(i) }
+    let edits:Vec<FolioAction> = [edit.clone()]
+    let .Some(text)=folio_batch_text(doc,ag_folio_plan(i,edits)) else { return reject("This value can’t be placed on its line") }
+    apply(mut doc,req("edit",i,text,"",""))
+}
+
+// ---- Effects ---------------------------------------------------------------
+
+@derive(Copy)
+priv struct AgFolioTally { passed:u64 = 0, failed:u64 = 0, unavailable:u64 = 0 }
+priv fn ag_folio_tally(page:FolioPage)->AgFolioTally {
+    let out=AgFolioTally {}
+    for act in page.actions {
+        if act.kind!="check" { continue }
+        if act.after=="passed" { out.passed+=1 } else if act.after=="failed" { out.failed+=1 } else { out.unavailable+=1 }
+    }
+    out
+}
+priv fn ag_folio_tally_json(t:AgFolioTally)->str { "{\"passed\":${t.passed},\"failed\":${t.failed},\"unavailable\":${t.unavailable}}" }
+
+/// What differs between two runs of one page, without unchanged values.
+/// `names` limits the values listed. Checks and diagnostics are never hidden.
+priv fn ag_folio_effect(before:AgFolioRun,after:AgFolioRun,names:Vec<str>)->str {
+    let changes=AgFolioList {}
+    for k in 0..after.scope.defs.len() {
+        let def=after.scope.defs[k]
+        if def.name.is_empty() || (!names.is_empty() && !names.contains(def.name)) { continue }
+        let old="null"
+        if before.scope.names.lookup(def.name) is .Some(at) {
+            if ag_folio_same(before.values[at],after.values[k]) { continue }
+            old=ag_folio_val(before.values[at])
+        }
+        if changes.items.len()>=AG_FOLIO_CHANGES { changes.omitted+=1; continue }
+        let problem=ag_folio_problem(after.values[k])
+        let more=if problem.is_empty() { "" } else { ",\"problem\":${std.json.encode(problem)}" }
+        ag_folio_add(mut changes,"{\"name\":${std.json.encode(def.name)},\"before\":$old,\"after\":${ag_folio_val(after.values[k])}$more}")
+    }
+    // A check keeps its source line. A repeated section can draw it again.
+    let was=Map.new<str,str>()
+    let count=Map.new<str,u64>()
+    for act in before.page.actions {
+        if act.kind!="check" { continue }
+        let key="${act.block}:${act.line}"
+        let n=count.get(key) ?? 0
+        count.insert(key.clone(),n+1)
+        was.insert("$key:$n",act.after.clone())
+    }
+    count=Map.new<str,u64>()
+    let checks=AgFolioList {}
+    for act in after.page.actions {
+        if act.kind!="check" { continue }
+        let key="${act.block}:${act.line}"
+        let n=count.get(key) ?? 0
+        count.insert(key.clone(),n+1)
+        let old=was.get("$key:$n") ?? "absent"
+        if old==act.after { continue }
+        if checks.items.len()>=AG_FOLIO_CHANGES { checks.omitted+=1; continue }
+        ag_folio_add(mut checks,"{\"line\":${act.line},\"detail\":${std.json.encode(ag_folio_short(act.detail))},\"before\":${std.json.encode(old)},\"after\":${std.json.encode(act.after)}}")
+    }
+    let fresh=AgFolioList {}
+    let gone=AgFolioList {}
+    for item in after.page.diagnostics { if !before.page.diagnostics.contains(item) { ag_folio_add(mut fresh,std.json.encode(item)) } }
+    for item in before.page.diagnostics { if !after.page.diagnostics.contains(item) { ag_folio_add(mut gone,std.json.encode(item)) } }
+    "\"changes\":${ag_folio_json(changes)},\"changes_omitted\":${changes.omitted},\"checks\":${ag_folio_tally_json(ag_folio_tally(after.page))},\"checks_changed\":${ag_folio_json(checks)},\"checks_omitted\":${checks.omitted},\"diagnostics\":{\"added\":${ag_folio_json(fresh)},\"resolved\":${ag_folio_json(gone)}}"
+}
+/// The effect of a saved folio.set, for its reply.
+priv fn ag_folio_saved(before:Document,after:Document,id:str)->str {
+    let .Some(i)=ag_index(before,id) else { return "" }
+    let .Some(j)=ag_index(after,id) else { return "" }
+    let none:Vec<str> = []
+    ",${ag_folio_effect(ag_folio_run(before,i),ag_folio_run(after,j),none)}"
+}
+
+priv fn ag_folio_simulate(doc:Document,name:str,i:u64,a:std.json.Value)->str {
+    let before=ag_folio_run(doc,i)
+    let made=ag_folio_edits(doc,before.scope,ag_get(a,"set"))
+    if made is .Err { error } { return ag_err(error) }
+    let .Ok {value:edits}=made else { return ag_err("Invalid values") }
+    let plan=ag_folio_plan(i,edits)
+    let next=doc.clone()
+    let steps="[]"
+    if !edits.is_empty() {
+        let .Some(made)=ag_folio_applied(doc,plan) else { return ag_err("These values can’t be placed on their lines") }
+        next=move made
+        steps=ag_folio_plan_steps(doc,plan)
+    }
+    let after=ag_folio_run(next,i)
+    let none:Vec<str> = []
+    let rows=if ag_str(a,"detail")=="full" { ",\"deltas\":${ag_folio_deltas(before.page,after.page)}" } else { "" }
+    ag_ok("{${ag_folio_header(doc,name,i,ag_revision(doc))},\"saved\":false,${ag_folio_effect(before,after,none)}$rows,\"steps\":$steps}")
+}
+
+// ---- Compare ---------------------------------------------------------------
+
+/// Distinct ::scenario and ::solve results on a page.
+priv fn ag_folio_plans(page:FolioPage)->Vec<FolioAction> {
+    let out:Vec<FolioAction> = []
+    let seen:Set<str> = Set.new()
+    for act in page.actions {
+        if act.kind=="plan" && seen.insert("${act.block}:${act.line}:${act.label}:${act.detail}") { out.push(act.clone()) }
+    }
+    move out
+}
+/// A copy whose plan sections are blank, with line numbers kept. Rendering a
+/// page solves every ::solve again, which a comparison has no use for.
+priv fn ag_folio_calm(doc:Document,i:u64)->Document {
+    let lines=std.text.lines(doc.blocks[i].text)
+    let fence=MdFence {}
+    let found=false
+    let k=0u64
+    while k<lines.len() {
+        if md_fence_line(lines[k],mut fence) || fence.ch!=0 { k+=1; continue }
+        let word=fp_word(lines[k])
+        let end=if word=="solve" || word=="scenario" { folio_plan_end(lines,k+1) } else { 0 }
+        if end<=k { k+=1; continue }
+        for j in k..end { lines[j]="" }
+        found=true
+        k=end
+    }
+    let next=doc.clone()
+    if found { next.blocks[i].text=std.text.join(lines,"\n") }
+    next
+}
+priv struct AgFolioGoal { most:bool, expr:str }
+priv fn ag_folio_goal(text:str)->Option<AgFolioGoal> {
+    let clean=text.trim().clone()
+    for word in ["max ","min "] {
+        if clean.starts_with(word) && !clean[4..].trim().is_empty() && clean.len()<=FE_MAX_EXPR_BYTES {
+            return .Some(AgFolioGoal {most:word=="max ",expr:clean[4..].trim().clone()})
+        }
+    }
+    .None
+}
+priv fn ag_folio_score(doc:Document,run:AgFolioRun,expr:str)->FolioValue {
+    let d=ag_folio_draft(run.scope.index)
+    fp_eval(doc,run.scope,expr,mut d)
+}
+priv fn ag_folio_compare(doc:Document,name:str,i:u64,a:std.json.Value)->str {
+    let before=ag_folio_run(doc,i)
+    let custom=agb_has(a,"cases")
+    let cases:Vec<std.json.Value> = []
+    if ag_get(a,"cases") is .List {items} { for k in 0..items.len() { cases.push(items[k].clone()) } }
+    if custom && cases.is_empty() { return ag_err("Pass at least one case, or omit cases to use the page's scenarios") }
+    let plans=ag_folio_plans(before.page)
+    let total=if custom { cases.len() } else { plans.len() }
+    let offset=ag_num(a,"offset",0)
+    if offset>total { return ag_err("Offset past the last case") }
+    let limit=std.num.clamp(ag_num(a,"limit",AG_FOLIO_CASES),1,AG_FOLIO_CASES)
+    let goal:Option<AgFolioGoal> = .None
+    if agb_has(a,"goal") {
+        goal=ag_folio_goal(ag_str(a,"goal"))
+        if goal.is_none() { return ag_err("Write goal as max NAME or min NAME. An expression also works.") }
+    }
+    let names:Vec<str> = []
+    for item in ag_str(a,"names").split(",") {
+        let key=item.trim().clone()
+        if key.is_empty() { continue }
+        if !before.scope.names.contains(key) { return ag_err(ag_folio_unknown(before.scope,key)) }
+        names.push(move key)
+    }
+    if !plans.is_empty() { before=ag_folio_run(ag_folio_calm(doc,i),i) }
+    let now=""
+    if goal is .Some(g) {
+        let v=ag_folio_score(doc,before,g.expr)
+        // An unanswered input may only have a value inside a case.
+        if v.kind=="error" { return ag_err("goal: ${ag_folio_problem(v)}") }
+        now=",\"goal\":${ag_folio_val(v)}"
+    }
+    let items:Vec<str> = []
+    let bytes=0u64
+    let work=0u64
+    let best="null"
+    let top:Option<FeDec> = .None
+    let k=offset
+    while k<total && items.len()<limit {
+        // Rendering dominates, so bound the source rendered by one request.
+        if !items.is_empty() && work+doc.blocks[i].text.len()>AG_FOLIO_WORK { break }
+        work+=doc.blocks[i].text.len()
+        let label="Case ${k+1}"
+        let origin=""
+        let plan=FolioAction {row:1,kind:"plan",block:i,line:1}
+        let bad=""
+        let same=false
+        if custom {
+            if !ag_str(cases[k],"label").is_empty() { label=ag_str(cases[k],"label") }
+            let made=ag_folio_edits(doc,before.scope,ag_get(cases[k],"set"))
+            if made is .Err { error } { bad=error.clone() }
+            if made is .Ok {value:edits} { same=edits.is_empty(); plan=ag_folio_plan(i,edits) }
+        } else {
+            plan=plans[k].clone()
+            if !plan.label.is_empty() { label=plan.label.clone() }
+            let word=""
+            if plan.block<doc.blocks.len() && ag_folio_line(doc.blocks[plan.block].text,plan.line) is .Some(span) {
+                word=fp_word(doc.blocks[plan.block].text[span.start..span.start+span.length])
+            }
+            origin=",\"source\":${std.json.encode(word)},\"line\":${plan.line}"
+        }
+        let head="\"index\":$k,\"label\":${std.json.encode(ag_folio_short(label))}$origin"
+        let next:Option<Document> = if !bad.is_empty() { .None } else if same { .Some(doc.clone()) } else { ag_folio_applied(doc,plan) }
+        if bad.is_empty() && next.is_none() { bad="This case can’t be applied to the current source" }
+        let item="{$head,\"error\":${std.json.encode(bad)}}"
+        let score:Option<FeDec> = .None
+        if next is .Some(trial) {
+            let after=ag_folio_run(ag_folio_calm(trial,i),i)
+            let more=""
+            if goal is .Some(g) {
+                let v=ag_folio_score(trial,after,g.expr)
+                more=",\"goal\":${ag_folio_val(v)}"
+                let tally=ag_folio_tally(after.page)
+                if v.kind=="number" && tally.failed==0 && tally.unavailable==0 { score=fe_dec_parse(v.text) }
+            }
+            let steps=if same { "[]" } else { ag_folio_plan_steps(doc,plan) }
+            item="{$head$more,${ag_folio_effect(before,after,names)},\"steps\":$steps}"
+        }
+        if !items.is_empty() && bytes+item.len()>AG_FOLIO_BYTES { break }
+        if goal is .Some(g) && score is .Some(n) {
+            let wins=true
+            if top is .Some(t) { let order=fe_dec_compare(n,t); wins=if g.most { order>0 } else { order<0 } }
+            if wins { best="$k"; top=.Some(n.clone()) }
+        }
+        bytes+=item.len()
+        items.push(move item)
+        k+=1
+    }
+    let next=if k<total { "$k" } else { "null" }
+    let chosen=if goal.is_some() { ",\"best\":$best" } else { "" }
+    ag_ok("{${ag_folio_header(doc,name,i,ag_revision(doc))},\"saved\":false,\"current\":{\"checks\":${ag_folio_tally_json(ag_folio_tally(before.page))}$now},\"total\":$total,\"cases\":[${std.text.join(items,",")}],\"next\":$next$chosen}")
+}
+
+// ---- Validate --------------------------------------------------------------
+
+priv struct AgFolioVerdict { ok:bool, json:str }
+priv fn ag_folio_verdict(doc:Document,i:u64,draft:bool)->AgFolioVerdict {
+    let b=doc.blocks[i]
+    let id=if draft { "null" } else { std.json.encode(b.uid) }
+    let head="\"id\":$id,\"title\":${std.json.encode(ag_folio_title(b.text))}"
+    if b.text.len()>AG_FOLIO_SOURCE { return AgFolioVerdict {ok:false,json:"{$head,\"valid\":false,\"error\":\"Folio source exceeds the 512 KiB page limit\"}"} }
+    let run=ag_folio_run(doc,i)
+    let out=AgFolioList {}
+    let found=0u64
+    for item in run.page.diagnostics { found+=1; ag_folio_add(mut out,"{\"kind\":\"diagnostic\",\"message\":${std.json.encode(item)}}") }
+    for k in 0..run.scope.defs.len() {
+        let def=run.scope.defs[k]
+        let kind=""
+        let message=""
+        if def.kind==5 && def.error.is_empty() { kind="unanswered"; message=fp_prompt(def) }
+        else if run.values[k].kind=="error" {
+            // A page reports only what it draws. An unused value can still fail.
+            message=ag_folio_problem(run.values[k])
+            let told=false
+            for item in run.page.diagnostics { if item.starts_with("Line ${def.line}: ") || item.contains(message) { told=true } }
+            if !told { kind="value" }
+        }
+        if kind.is_empty() { continue }
+        found+=1
+        ag_folio_add(mut out,"{\"kind\":\"$kind\",\"name\":${std.json.encode(def.name)},\"line\":${def.line},\"message\":${std.json.encode(ag_folio_short(message))}}")
+    }
+    for act in run.page.actions {
+        if act.kind!="check" || act.after=="passed" { continue }
+        found+=1
+        ag_folio_add(mut out,"{\"kind\":\"check\",\"status\":${std.json.encode(act.after)},\"line\":${act.line},\"message\":${std.json.encode(ag_folio_short(act.detail))}}")
+    }
+    AgFolioVerdict {ok:found==0,json:"{$head,\"valid\":${found==0},\"checks\":${ag_folio_tally_json(ag_folio_tally(run.page))},\"problems\":${ag_folio_json(out)},\"problems_omitted\":${out.omitted}}"}
+}
+priv fn ag_folio_validate(doc:Document,name:str,a:std.json.Value)->str {
+    let head="\"buffer\":${std.json.encode(name)},\"uid\":${std.json.encode(doc.uid)},\"revision\":${std.json.encode(ag_revision(doc))}"
+    let draft=agb_has(a,"text")
+    if draft && ag_str(a,"text").len()>AG_FOLIO_SOURCE { return ag_err("Folio source exceeds the 512 KiB page limit") }
+    if draft || agb_has(a,"id") {
+        let i=doc.blocks.len()
+        if agb_has(a,"id") {
+            let target=ag_folio_target(doc,ag_str(a,"id"))
+            if target is .Err { error } { return ag_err(error) }
+            if target is .Ok {value} { i=value }
+        }
+        let made=AgFolioVerdict {ok:false,json:""}
+        if draft {
+            let next=doc.clone()
+            if i==next.blocks.len() { next.blocks.push(Block {lang:"Folio",text:ag_str(a,"text")}) }
+            else { next.blocks[i].text=ag_str(a,"text") }
+            made=ag_folio_verdict(next,i,i==doc.blocks.len())
+        } else { made=ag_folio_verdict(doc,i,false) }
+        return ag_ok("{$head,\"draft\":$draft,\"valid\":${made.ok},\"total\":1,\"pages\":[${made.json}],\"next\":null}")
+    }
+    let at:Vec<u64> = []
+    for i in 0..doc.blocks.len() { if doc.blocks[i].lang=="Folio" { at.push(i) } }
+    let offset=ag_num(a,"offset",0)
+    if offset>at.len() { return ag_err("Offset past the last Folio page") }
+    let limit=std.num.clamp(ag_num(a,"limit",100),1,100)
+    let pages:Vec<str> = []
+    let valid=true
+    let work=0u64
+    let bytes=0u64
+    let k=offset
+    while k<at.len() && pages.len()<limit {
+        let size=doc.blocks[at[k]].text.len()
+        if !pages.is_empty() && work+size>AG_FOLIO_WORK { break }
+        let made=ag_folio_verdict(doc,at[k],false)
+        if !pages.is_empty() && bytes+made.json.len()>AG_FOLIO_BYTES { break }
+        work+=size
+        bytes+=made.json.len()
+        if !made.ok { valid=false }
+        pages.push(made.json.clone())
+        k+=1
+    }
+    let next=if k<at.len() { "$k" } else { "null" }
+    ag_ok("{$head,\"draft\":false,\"valid\":$valid,\"total\":${at.len()},\"pages\":[${std.text.join(pages,",")}],\"next\":$next}")
+}
+
+/// Every named read. The caller has checked the grant and any revision.
+priv fn ag_folio_query(doc:Document,name:str,method:str,a:std.json.Value)->str {
+    if method=="folio.validate" { return ag_folio_validate(doc,name,a) }
+    let target=ag_folio_target(doc,ag_str(a,"id"))
+    if target is .Err { error } { return ag_err(error) }
+    let .Ok {value:i}=target else { return ag_err("Unknown block ID") }
+    if method=="folio.inspect" { return ag_folio_inspect(doc,name,i,a) }
+    if method=="folio.explain" { return ag_folio_explain(doc,name,i,a) }
+    if method=="folio.simulate" { return ag_folio_simulate(doc,name,i,a) }
+    ag_folio_compare(doc,name,i,a)
+}

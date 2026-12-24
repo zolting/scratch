@@ -1,0 +1,220 @@
+namespace scratch
+
+// Projects in the unified palette. A library without projects never reaches
+// this file: ⌘P keeps its Buffers scope and the original four scopes.
+
+/// Projects listed above the buffers when ⌘P opens. The rest are in Projects.
+const GOTO_PROJECTS: u64 = 5
+
+/// Scopes in Tab order. Archived appears once something has been archived.
+priv fn palette_scopes(d: Desk, mode: u64) -> Vec<u64> {
+    if d.projects.book.items.is_empty() { return [SCOPE_ALL, SCOPE_COMMANDS, SCOPE_BUFFERS, SCOPE_BLOCKS] }
+    let out = if mode == 0 { [SCOPE_GOTO, SCOPE_PROJECTS, SCOPE_BUFFERS, SCOPE_BLOCKS] }
+        else { [SCOPE_ALL, SCOPE_COMMANDS, SCOPE_PROJECTS, SCOPE_BUFFERS, SCOPE_BLOCKS] }
+    for item in d.projects.book.items { if item.archived { out.push(SCOPE_ARCHIVED); break } }
+    out
+}
+
+/// The chips that fit, always including the current one.
+priv fn chip_span(p: Palette, room: f64) -> (u64, u64) {
+    let from: u64 = 0
+    let used: f64 = 0.0
+    let reached = false
+    for k in 0..p.chips.len() {
+        used += p.chips[k].width + if k > from { 4.0 } else { 0.0 }
+        while used > room && from < k {
+            if reached { return (from, k) }
+            used -= p.chips[from].width + 4.0
+            from += 1
+        }
+        if p.chips[k].scope == p.shown_scope { reached = true }
+    }
+    if !reached {
+        // A prefix such as > can show a scope that has no chip here.
+        used = 0.0
+        for k in 0..p.chips.len() {
+            used += p.chips[k].width + if k > 0 { 4.0 } else { 0.0 }
+            if used > room { return (0, k) }
+        }
+        return (0, p.chips.len())
+    }
+    (from, p.chips.len())
+}
+
+/// Add projects, most recently used first, and mark what belongs to them.
+/// Reads only the project list and buffer names, never a note.
+priv fn project_choices(mut p: Palette, d: Desk) {
+    p.folder = proj_folder(d)
+    p.local = proj_contains(p.folder, d.name)
+    let archived: Map<str, str> = Map.new()
+    for project in d.projects.book.items { if project.archived { archived.insert(project.folder.clone(), project.id.clone()) } }
+    for item in mut p.items {
+        if !(item.kind is .Buffer) { continue }
+        item.local = proj_contains(p.folder, item.title)
+        if archived.is_empty() { continue }
+        for i in 0..item.title.len() {
+            if item.title.byte(i) != 47 { continue }
+            if archived.get_cloned(item.title[0..i]) is .Some(id) {
+                item.archived = true
+                item.project = id
+                item.detail = "Archived"
+                item.glyph = "archivebox"
+                break
+            }
+        }
+    }
+    let picked: Set<str> = Set.new()
+    for name in d.outline.recent {
+        let id = proj_owner(d, name)
+        if !id.is_empty() && picked.insert(id.clone()) && proj_index(d, id) is .Some(i) { add_project_choice(mut p, d, i) }
+    }
+    for i in 0..d.projects.book.items.len() {
+        if !picked.contains(d.projects.book.items[i].id) { add_project_choice(mut p, d, i) }
+    }
+}
+
+priv fn add_project_choice(mut p: Palette, d: Desk, index: u64) {
+    let project = d.projects.book.items[index]
+    let title = leaf_name(project.folder)
+    let search = std.text.lower(title)
+    let title_end = search.len()
+    search.push(" ")
+    search.push(std.text.lower(project.folder))
+    let parent = tree_parent(project.folder)
+    let current = project.id == d.projects.book.active
+    p.items.push(Choice {
+        title: move title, search: move search, tag: index, kind: .Project, title_end
+        detail: if project.archived { "Archived" } else if current { "Current" } else if parent.is_empty() { "Project" } else { parent }
+        glyph: if project.archived { "archivebox" } else { "folder" }
+        project: project.id.clone(), archived: project.archived, local: current
+    })
+}
+
+/// Typing the whole folder path is as exact as typing the name.
+priv fn project_path_is(item: Choice, query: str) -> bool {
+    if !(item.kind is .Project) || item.title_end >= item.search.len() { return false }
+    let path: view str = item.search[item.title_end + 1..]
+    path == query
+}
+
+/// Projects first in an empty Go To or Archived list. The open project is
+/// left out of Go To, where choosing it would do nothing.
+priv fn lead_projects(mut p: Palette, scope: u64) {
+    for i in 0..p.items.len() {
+        let item = p.items[i]
+        if !(item.kind is .Project) || !item_in_scope(item, scope) { continue }
+        if scope == SCOPE_GOTO && (item.local || p.matches.len() == GOTO_PROJECTS) { continue }
+        p.matches.push(i)
+    }
+    p.lead = p.matches.len()
+}
+
+/// Say that the archive has matches instead of mixing them in.
+priv fn archived_row(mut p: Palette, scope: u64, text: str) {
+    if scope != SCOPE_ALL && scope != SCOPE_GOTO && scope != SCOPE_BUFFERS && scope != SCOPE_PROJECTS { return }
+    let lower = std.text.lower(text)
+    let words = lower.split(" ")
+    let found: u64 = 0
+    for item in p.items {
+        if !item.archived || (scope == SCOPE_BUFFERS && !(item.kind is .Buffer)) || (scope == SCOPE_PROJECTS && !(item.kind is .Project)) { continue }
+        if choice_rank(item.search, item.title_end, lower, words) != RANK_NONE { found += 1 }
+    }
+    if found == 0 { return }
+    p.extras.push(Choice {
+        title: if found == 1 { "Show 1 Archived Match" } else { "Show $found Archived Matches" }
+        search: text.clone(), tag: 0, kind: .Archive, glyph: "archivebox"
+    })
+}
+
+/// A new buffer belongs to the open project first. The plain name is still
+/// offered below it, for the rest of the library.
+priv fn create_in_project(mut p: Palette, text: str) {
+    // A path already says where the buffer goes.
+    if p.folder.is_empty() || text.contains("/") { return }
+    create_row(mut p, "${p.folder}/$text")
+}
+
+/// Rows that can be read beside the editor.
+priv fn choice_beside(choice: Choice) -> bool {
+    match choice.kind { .Project | .Buffer | .Block => true, _ => false }
+}
+
+priv fn palette_option_click() -> bool needs { Mac } {
+    let event = get(get(Mac.cls(c"NSApplication"), c"sharedApplication"), c"currentEvent")
+    if event == 0 { return false }
+    let kind = get(event, c"type")
+    (kind == 1 || kind == 2) && get(event, c"modifierFlags") & (MOD_CTRL | MOD_CMD | MOD_OPT) == MOD_OPT
+}
+
+/// ⌥Return. Other rows keep their ordinary Return.
+priv fn palette_beside_key(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    if !palette_unified(d.palette) { return false }
+    let _ = palette_typed(mut d, s.doc)
+    let .Some(choice) = row_choice(d.palette, d.palette.index) else { return false }
+    if !choice_beside(choice) { return false }
+    close_palette(mut d, s.doc)
+    palette_beside(mut d, mut s, choice)
+    true
+}
+
+/// Show a buffer, a block or a project's Brief as the read-only reference.
+/// The editor, its tiles and the open project stay as they are.
+priv fn palette_beside(mut d: Desk, mut s: Session, choice: Choice) needs { Mac, std.sys.Fs } {
+    if choice.kind is .Block {
+        if choice.tag >= s.doc.blocks.len() { status(d, "That block is no longer in this buffer"); return }
+        let name = d.name.clone()
+        workspace_set_reference(mut d, mut s, name)
+        reference_show(d.workspace.side_text, d.workspace.side_scroll, choice.tag, 0)
+        return
+    }
+    let name = choice.title.clone()
+    if choice.kind is .Project {
+        let .Some(i) = proj_index(d, choice.project) else { status(d, "That project is no longer in this library"); return }
+        let brief = d.projects.book.items[i].brief.clone()
+        name = "${d.projects.book.items[i].folder}/Brief"
+        // A different note may have taken the Brief's name.
+        let known = if name == d.name { s.doc.uid.clone() ?? "" }
+            else if workspace_stored(d, name) is .Some(doc) { doc.uid.clone() ?? "" }
+            else { status(d, "${choice.title} has no Brief to open alongside"); return }
+        if !brief.is_empty() && known != brief { status(d, "The Brief for ${choice.title} has moved"); return }
+    } else if !workspace_available(d, name) { status(d, "$name is no longer in this library"); return }
+    workspace_set_reference(mut d, mut s, name)
+}
+
+/// Resume a project, or open a buffer in the project that owns it. This is one
+/// step in history, and Go Back returns to the block it started from.
+priv fn palette_travel(mut d: Desk, mut s: Session, choice: Choice) needs { Mac, std.sys.Fs } {
+    let resume = choice.kind is .Project
+    if resume && choice.project == d.projects.book.active { status(d, "Already in ${choice.title}"); return }
+    if choice.archived && !proj_unarchive(mut d, choice.project) { return }
+    workspace_visit(mut d)
+    let nested = d.workspace.navigating
+    d.workspace.navigating = true
+    let ok = if resume { proj_open(mut d, mut s, choice.project) } else { proj_visit(mut d, mut s, choice.title) }
+    d.workspace.navigating = nested
+    if ok { workspace_visit(mut d) }
+    else if resume && d.projects.lost==choice.project && !d.projects.conflict { proj_locate(mut d,mut s,choice.project) }
+}
+
+/// Bring a project back to active navigation. Its epoch is unchanged, so
+/// access revoked by archiving stays revoked.
+priv fn proj_unarchive(mut d: Desk, id: str) -> bool needs { Mac, std.sys.Fs } {
+    let .Some(i) = proj_index(d, id) else { status(d, "That project is no longer in this library"); return false }
+    if !d.projects.book.items[i].archived { return true }
+    d.projects.book.items[i].archived = false
+    if !proj_write(mut d) {
+        d.projects.book.items[i].archived = true
+        status(d, "Could not restore this project")
+        return false
+    }
+    proj_invalidate(mut d)
+    true
+}
+
+/// Open the palette on its Projects or Archived scope, for menus and buttons.
+priv fn proj_palette(mut d: Desk, mut s: Session, archived: bool) needs { Mac, std.sys.Fs } {
+    let any = for item in d.projects.book.items { if item.archived == archived { break true } } else { false }
+    if !any { status(d, if archived { "No archived projects" } else { "Create a project or promote a folder to begin" }); return }
+    palette_open(mut d, mut s, 0)
+    palette_set_scope(mut d, s.doc, if archived { SCOPE_ARCHIVED } else { SCOPE_PROJECTS })
+}

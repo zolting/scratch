@@ -1,0 +1,593 @@
+namespace scratch
+
+// Plans and answers for one window: columns, filters, exact aggregates and
+// Folio-sized output. Rows leave here only as CSV or a JSON array of objects.
+
+const FWIN_DEFAULT_ROWS: u64 = 100
+const FWIN_INDEX_MAX_BYTES: u64 = 1048576
+
+@derive(Copy, Eq) priv enum FwinOp { Eq, Ne, Lt, Le, Gt, Ge, Has }
+@derive(Copy, Eq) priv enum FwinAggKind { Count, Sum, Mean, Min, Max }
+
+priv struct FwinOptions {
+    path: str = ""
+    columns: Vec<str> = []
+    wheres: Vec<str> = []
+    aggregates: Vec<str> = []
+    by: str = ""
+    bucket: u64 = 0
+    first: u64 = 1
+    last: u64 = 0           // Zero reads to the end.
+    tail: u64 = 0
+    every: u64 = 1
+    limit: u64 = 0          // Zero means it was not given.
+    delim: u8 = 0           // Zero detects it.
+    header: bool = true
+    quotes: bool = true
+    lenient: bool = false
+    numbered: bool = false
+    info: bool = false
+    index: str = ""
+}
+
+priv struct FwinResult {
+    fields: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+    source: Vec<str> = []
+    matched: u64 = 0        // Rows shown or aggregated.
+    scanned: u64 = 0        // Rows examined inside the range.
+    ragged: u64 = 0
+    invalid: u64 = 0
+    total: Option<u64> = .None
+    next: u64 = 0           // First row not shown, or zero.
+    bytes: u64 = 0
+    delim: u8 = ','
+    index: str = "none"
+}
+
+/// Up to 18 significant digits: value = m / 10^s.
+@derive(Copy) priv struct FwinNum { m: i64 = 0, s: u64 = 0 }
+
+priv struct FwinWhere {
+    column: u64
+    op: FwinOp
+    text: str
+    num: Option<FwinNum>
+    dec: Option<FeDec>
+}
+
+priv struct FwinAgg { kind: FwinAggKind, column: u64, name: str }
+
+priv struct FwinAcc {
+    count: u64 = 0
+    sums: Vec<i64> = []     // One exact sum for each number of decimals.
+    big: FeDec = FeDec {}
+    low: Option<FwinNum> = .None
+    high: Option<FwinNum> = .None
+    big_low: Option<FeDec> = .None
+    big_high: Option<FeDec> = .None
+}
+
+priv struct FwinGroup { key: str = "", first: u64 = 0, last: u64 = 0, count: u64 = 0, accs: Vec<FwinAcc> = [] }
+
+const FWIN_POW10: [u64; 19] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
+
+/// Plain decimals only. Longer numbers and exponents take the FeDec path.
+@overflow(wrap)
+priv fn fwin_num(b: [u8]) -> Option<FwinNum> {
+    let i: u64 = 0
+    let n = b.len()
+    let neg = false
+    if n > 0 && b[0] == '-' { neg = true; i = 1 }
+    let m: u64 = 0
+    let used: u64 = 0
+    let whole = i
+    while i < n {
+        let d = b[i] - '0'
+        if d > 9 { break }
+        m = m * 10 + d.to_u64()
+        if m != 0 { used += 1 }
+        if used > 18 { return .None }
+        i += 1
+    }
+    if i == whole { return .None }
+    let s: u64 = 0
+    if i < n && b[i] == '.' {
+        i += 1
+        let point = i
+        while i < n {
+            let d = b[i] - '0'
+            if d > 9 { return .None }
+            m = m * 10 + d.to_u64()
+            if m != 0 { used += 1 }
+            if used > 18 { return .None }
+            i += 1
+        }
+        s = i - point
+        if s == 0 || s > 18 { return .None }
+    }
+    if i != n { return .None }
+    let v = m.to_i64()
+    .Some(FwinNum { m: if neg { 0 - v } else { v }, s })
+}
+
+priv fn fwin_num_compare(a: FwinNum, b: FwinNum) -> i64 {
+    if a.s == b.s { return if a.m < b.m { -1 } else if a.m > b.m { 1 } else { 0 } }
+    let pa = FWIN_POW10[a.s].to_i64()
+    let pb = FWIN_POW10[b.s].to_i64()
+    let wa = a.m / pa
+    let wb = b.m / pb
+    if wa != wb { return if wa < wb { -1 } else { 1 } }
+    let fa = a.m % pa * FWIN_POW10[18 - a.s].to_i64()
+    let fb = b.m % pb * FWIN_POW10[18 - b.s].to_i64()
+    if fa < fb { -1 } else if fa > fb { 1 } else { 0 }
+}
+
+priv fn fwin_num_dec(n: FwinNum) -> FeDec { fe_dec_parse("${n.m}e-${n.s}") ?? FeDec {} }
+
+priv fn fwin_bytes_dec(b: [u8]) -> Option<FeDec> {
+    if b.len() > 400 { return .None }
+    let text = std.text.from_utf8_slice(b) catch { std.Malformed { .. } => return .None }
+    fe_dec_parse(text)
+}
+
+priv fn fwin_trim(b: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && (b[from] == ' ' || b[from] == '\t') { from += 1 }
+    while to > from && (b[to - 1] == ' ' || b[to - 1] == '\t') { to -= 1 }
+    b[from..to]
+}
+
+priv fn fwin_dec_add(a: FeDec, b: FeDec) -> FeDec fails { FwinFail } {
+    fe_dec_add(a, b) catch { FeFail { text, .. } => fail fwin_fail(text) }
+}
+
+/// False when the value is not a number.
+priv fn fwin_acc_add(mut acc: FwinAcc, kind: FwinAggKind, b: [u8]) -> bool fails { FwinFail } {
+    if fwin_num(b) is .Some(n) {
+        acc.count += 1
+        if kind == .Min {
+            if acc.low is .Some(old) { if fwin_num_compare(n, old) < 0 { acc.low = .Some(n) } } else { acc.low = .Some(n) }
+        } else if kind == .Max {
+            if acc.high is .Some(old) { if fwin_num_compare(n, old) > 0 { acc.high = .Some(n) } } else { acc.high = .Some(n) }
+        } else {
+            while acc.sums.len() <= n.s { acc.sums.push(0) }
+            let sum = acc.sums[n.s] + n.m
+            if sum > 8000000000000000000 || sum < -8000000000000000000 {
+                acc.big = fwin_dec_add(acc.big, fwin_num_dec(FwinNum { m: sum, s: n.s }))?
+                sum = 0
+            }
+            acc.sums[n.s] = sum
+        }
+        return true
+    }
+    let .Some(d) = fwin_bytes_dec(b) else { return false }
+    acc.count += 1
+    if kind == .Min {
+        let less = if acc.big_low is .Some(old) { fe_dec_compare(d, old) < 0 } else { true }
+        if less { acc.big_low = .Some(move d) }
+    } else if kind == .Max {
+        let more = if acc.big_high is .Some(old) { fe_dec_compare(d, old) > 0 } else { true }
+        if more { acc.big_high = .Some(move d) }
+    } else { acc.big = fwin_dec_add(acc.big, d)? }
+    true
+}
+
+/// The exact answer as decimal text. No numbers gives an empty value.
+priv fn fwin_acc_text(acc: FwinAcc, kind: FwinAggKind) -> str fails { FwinFail } {
+    if acc.count == 0 { return "" }
+    if kind == .Min || kind == .Max {
+        let fast = if kind == .Min { acc.low } else { acc.high }
+        let big = if kind == .Min { acc.big_low.clone() } else { acc.big_high.clone() }
+        let .Some(n) = fast else { return fe_dec_text(big ?? FeDec {}) }
+        let shown = fwin_num_dec(n)
+        if big is .Some(b) {
+            let order = fe_dec_compare(b, shown)
+            if (kind == .Min && order < 0) || (kind == .Max && order > 0) { return fe_dec_text(b) }
+        }
+        return fe_dec_text(shown)
+    }
+    let sum = acc.big.clone()
+    for s in 0..acc.sums.len() {
+        if acc.sums[s] != 0 { sum = fwin_dec_add(sum, fwin_num_dec(FwinNum { m: acc.sums[s], s }))? }
+    }
+    if kind == .Sum { return fe_dec_text(sum) }
+    // 16 significant digits, so Folio still reads the column as numbers.
+    let mean = fe_dec_divide(sum, fe_dec_u64(acc.count)) catch { FeFail { text, .. } => fail fwin_fail(text) }
+    let whole = mean.digits.len().to_i64() + mean.exp
+    let places: u64 = if whole >= 16 { 0 } else { (16 - whole).to_u64() }
+    fe_dec_text(fe_dec_quantize(mean, places, .Even) catch { FeFail { text, .. } => fail fwin_fail(text) })
+}
+
+priv fn fwin_column(names: Vec<str>, name: str) -> u64 fails { FwinFail } {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    if name.starts_with("#") {
+        let n = std.num.parse_u64(name[1..]) ?? 0
+        if n > 0 && n <= names.len() { return n - 1 }
+    }
+    let known = ""
+    for i in 0..std.num.min(names.len(), 12u64) { if i > 0 { known.push(", ") }; known.push(names[i]) }
+    if names.len() > 12 { known.push(" and ${names.len() - 12} more") }
+    fail fwin_fail("There is no column named $name. Columns: $known")
+}
+
+/// `new=old` renames a column. A header that contains = still matches whole.
+priv fn fwin_renamed(names: Vec<str>, text: str) -> (str, str) {
+    if names.contains(text) { return ("", text.clone()) }
+    let at = text.find("=") ?? return ("", text.clone())
+    (text[..at].trim().clone(), text[at + 1..].trim().clone())
+}
+
+priv fn fwin_where(names: Vec<str>, text: str) -> FwinWhere fails { FwinFail } {
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let eq = at + 1 < text.len() && text.byte(at + 1) == '='
+        let op = FwinOp.Eq
+        let size: u64 = 1
+        if b == '!' && eq { op = .Ne; size = 2 }
+        else if b == '<' { op = if eq { .Le } else { .Lt }; if eq { size = 2 } }
+        else if b == '>' { op = if eq { .Ge } else { .Gt }; if eq { size = 2 } }
+        else if b == '~' { op = .Has }
+        else if b != '=' { at += 1; continue }
+        let name = text[..at].trim().clone()
+        let column = fwin_column(names, name) catch {
+            // The header itself may contain an operator.
+            FwinFail { .. } => { at += size; continue }
+        }
+        let value = text[at + size..].trim().clone()
+        let bytes: [u8] = value
+        return FwinWhere { column, op, num: fwin_num(bytes), dec: fwin_bytes_dec(bytes), text: value.clone() }
+    }
+    fail fwin_fail("Could not read --where $text. Use a column from the file and =, !=, <, <=, >, >= or ~, such as fare>=20")
+}
+
+priv fn fwin_matches(w: FwinWhere, value: [u8]) -> bool {
+    let want: [u8] = w.text
+    match w.op {
+        .Eq => std.bytes.cmp(value, want) == .Equal,
+        .Ne => std.bytes.cmp(value, want) != .Equal,
+        .Has => std.bytes.find(value, 0, value.len(), want) < value.len() || want.is_empty(),
+        _ => {
+            let b = fwin_trim(value)
+            if b.is_empty() { return false }
+            let order: i64 = 0
+            if w.dec is .Some(dec) {
+                let fast = false
+                if w.num is .Some(num) { if fwin_num(b) is .Some(n) { order = fwin_num_compare(n, num); fast = true } }
+                if !fast {
+                    let .Some(d) = fwin_bytes_dec(b) else { return false }
+                    order = fe_dec_compare(d, dec)
+                }
+            } else {
+                // Text order, which also sorts ISO dates.
+                let o = std.bytes.cmp(b, want)
+                order = if o == .Less { -1 } else if o == .Greater { 1 } else { 0 }
+            }
+            match w.op { .Lt => order < 0, .Le => order <= 0, .Gt => order > 0, _ => order >= 0 }
+        },
+    }
+}
+
+priv fn fwin_split(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { for part in item.split(",") { let p = part.trim().clone(); if !p.is_empty() { out.push(move p) } } }
+    out
+}
+
+priv fn fwin_aggregates(names: Vec<str>, items: Vec<str>) -> Vec<FwinAgg> fails { FwinFail } {
+    let out: Vec<FwinAgg> = []
+    for item in fwin_split(items) {
+        let name = ""
+        let call = item.clone()
+        let at = item.find("=") ?? item.len()
+        if at < item.len() {
+            // `name=sum:column`; an = after the colon belongs to the column.
+            if at < (item.find(":") ?? item.len()) { name = item[..at].trim().clone(); call = item[at + 1..].trim().clone() }
+        }
+        if call == "count" {
+            out.push(FwinAgg { kind: .Count, column: std.u64.MAX, name: if name.is_empty() { "count" } else { name } })
+            continue
+        }
+        let colon = call.find(":") ?? fail fwin_fail("Could not read --aggregate $item. Use count, or sum, mean, min, max or count with a column, such as mean:fare")
+        let verb = call[..colon].clone()
+        let kind = if verb == "sum" { FwinAggKind.Sum } else if verb == "mean" { FwinAggKind.Mean } else if verb == "min" { FwinAggKind.Min } else if verb == "max" { FwinAggKind.Max } else if verb == "count" { FwinAggKind.Count } else {
+            fail fwin_fail("There is no aggregate named $verb. Use count, sum, mean, min or max")
+        }
+        let column = fwin_column(names, call[colon + 1..].trim())?
+        out.push(FwinAgg { kind, column, name: if name.is_empty() { "${verb}_${names[column]}" } else { name } })
+    }
+    out
+}
+
+priv fn fwin_unique(fields: Vec<str>) fails { FwinFail } {
+    for i in 0..fields.len() {
+        if fields[i].is_empty() { fail fwin_fail("Column ${i + 1} of the window needs a name") }
+        for j in 0..i { if fields[i] == fields[j] { fail fwin_fail("The window has two columns named ${fields[i]}. Rename one, such as other=${fields[i]}") } }
+    }
+}
+
+priv fn fwin_text(r: FwinReader, i: u64, names: Vec<str>, lenient: bool, mut scratch: std.bytes.Bytes) -> str fails { FwinFail } {
+    let span = FwinSpan {}
+    if !fwin_span(r, i, mut scratch, mut span) { fail fwin_malformed(r, i, names) }
+    let bytes: [u8] = if span.scratch { scratch.view_of()[span.from..span.to] } else { r.buf.view_of()[span.from..span.to] }
+    if lenient { return std.text.from_utf8_lossy(bytes) }
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail fwin_fail("${fwin_place(r, i, names)} is not UTF-8. Convert the file, or use --lenient to replace the bad bytes")
+    }
+}
+
+priv fn fwin_place(r: FwinReader, i: u64, names: Vec<str>) -> str {
+    if i < names.len() { "Row ${r.row}, column ${names[i]}" } else { "Header column ${i + 1}" }
+}
+priv fn fwin_malformed(r: FwinReader, i: u64, names: Vec<str>) -> FwinFail {
+    fwin_fail("${fwin_place(r, i, names)} has text after its closing quote. Use --no-quotes if quotes are ordinary text")
+}
+
+/// Choose the most frequent separator outside quotes in the first record.
+priv fn fwin_detect(r: FwinReader) -> u8 {
+    let marks: [u8] = b",\t;|"
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    let quoted = false
+    let line = r.buf.view_of()[r.start - r.base..r.end - r.base]
+    for b in line {
+        if b == '"' && r.quotes { quoted = !quoted; continue }
+        if quoted { continue }
+        for k in 0..4 { if b == marks[k] { counts[k] = counts[k] + 1 } }
+    }
+    let best: u64 = 0
+    for k in 1..4 { if counts[k] > counts[best] { best = k } }
+    marks[best]
+}
+
+/// Read the header and leave the reader at the first data row.
+priv fn fwin_header(mut r: FwinReader, fd: std.os.Fd, o: FwinOptions) -> (Vec<str>, u64) needs { std.sys.Fs } fails { FwinFail } {
+    let names: Vec<str> = []
+    fwin_seek(mut r, 0, 0)
+    fwin_refill(mut r, fd, std.num.min(r.size, FWIN_CHUNK))?
+    let head = r.buf.view_of()
+    let n = head.len()
+    if n >= 2 && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF)) { fail fwin_fail("The file is UTF-16. Convert it to UTF-8 first") }
+    if n >= 2 && head[0] == 0x1F && head[1] == 0x8B { fail fwin_fail("The file is compressed. Decompress it first") }
+    if std.bytes.find_byte(head, 0, n, 0) < n { fail fwin_fail("The file holds binary data, not CSV or TSV text") }
+    if std.bytes.find_byte(head, 0, n, '\n') == n && std.bytes.find_byte(head, 0, n, '\r') + 1 < n { fail fwin_fail("The file uses old Mac line endings. Convert them to LF first") }
+    let start: u64 = if n >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF { 3 } else { 0 }
+    let tsv = std.text.ascii_lower_str(o.path).ends_with(".tsv")
+    r.delim = if o.delim != 0 { o.delim } else if tsv { '\t' } else { ',' }
+    fwin_seek(mut r, start, 0)
+    if !fwin_next(mut r, fd)? { fail fwin_fail("The file is empty. It needs at least a header row") }
+    // The separator decides where quotes may open, so read the header again
+    // when it differs from the guess. A tab in a .tsv header settles it.
+    if o.delim == 0 && !(tsv && r.ends.len() > 1) {
+        let found = fwin_detect(r)
+        let line = r.buf.view_of()[r.start - r.base..r.end - r.base]
+        if found != r.delim && std.bytes.find_byte(line, 0, line.len(), found) < line.len() {
+            r.delim = found
+            fwin_seek(mut r, start, 0)
+            let _ = fwin_next(mut r, fd)?
+        }
+    }
+    let count = r.ends.len()
+    if count > FWIN_MAX_FILE_COLUMNS { fail fwin_fail("The file has $count columns. The limit is $FWIN_MAX_FILE_COLUMNS") }
+    let data = r.after
+    let seen: Set<str> = Set.new<str>()
+    let scratch = std.bytes.Bytes.new()
+    for i in 0..count {
+        let name = if o.header { fwin_text(r, i, [], o.lenient, mut scratch)?.trim().clone() } else { "" }
+        if name.is_empty() { name = "column_${i + 1}" }
+        let unique = name.clone()
+        let k: u64 = 2
+        while seen.contains(unique) { unique = "${name}_$k"; k += 1 }
+        seen.insert(unique.clone())
+        names.push(move unique)
+    }
+    if !o.header { data = r.start }
+    fwin_seek(mut r, data, 0)
+    (move names, data)
+}
+
+priv fn fwin_too_large(rows: u64) -> FwinFail {
+    fwin_fail("The window is larger than ${LINKED_MAX_JSON_BYTES / 1024} KB after $rows rows, which is the most a Folio companion can hold. Choose fewer columns or rows")
+}
+
+/// Load an index that still matches the file, or build and save one.
+priv fn fwin_index_for(mut r: FwinReader, fd: std.os.Fd, o: FwinOptions, data: u64, stat: std.sys.Stat, mut state: str) -> FwinIndex needs { std.sys.Fs } fails { FwinFail } {
+    if o.index.is_empty() { state = "temporary"; return fwin_index_build(mut r, fd, data)? }
+    let print = std.hash.xxh64(std.bytes.of_str("${stat.len}|${stat.modified.ns}|${stat.changed.ns}|${stat.inode}|${stat.dev}|${r.delim}|${r.quotes}|$data"), 0)
+    let there = std.sys.Fs.exists(o.index) ?? false
+    if there {
+        // Never replace a file that is not one of these indexes.
+        let info = std.sys.Fs.stat(o.index) catch { std.sys.IoError { .. } => fail fwin_fail("Could not read ${o.index}") }
+        if info.len < 8 || info.len > FWIN_INDEX_MAX_BYTES { fail fwin_fail("${o.index} is not a window index. Choose another --index path") }
+        let old = std.sys.Fs.read(o.index) catch { std.sys.IoError { .. } => fail fwin_fail("Could not read ${o.index}") }
+        if old.len() < 8 || std.bytes.cmp(old[..8], std.bytes.of_str(FWIN_INDEX_MAGIC)) != .Equal { fail fwin_fail("${o.index} is not a window index. Choose another --index path") }
+        if fwin_index_decode(old, print) is .Some(ix) { state = "reused"; return ix.clone() }
+    }
+    let ix = fwin_index_build(mut r, fd, data)?
+    fwin_unchanged(fd, stat)?
+    let temp = "${o.index}.${std.perf.now_ns()}.tmp"
+    try {
+        std.sys.Fs.write(temp, fwin_index_encode(ix, print))?
+        std.sys.Fs.rename(temp, o.index)?
+    } catch { std.sys.IoError { .. } => {
+        std.sys.Fs.remove(temp) ?? ()
+        fail fwin_fail("Could not save the index to ${o.index}")
+    } }
+    state = "built"
+    ix
+}
+
+priv fn fwin_unchanged(fd: std.os.Fd, before: std.sys.Stat) needs { std.sys.Fs } fails { FwinFail } {
+    let now = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail fwin_fail("Could not check the file after reading it") }
+    if now.len != before.len || now.modified.ns != before.modified.ns { fail fwin_fail("The file changed while it was being read. Run the command again") }
+}
+
+priv fn fwin_run(o: FwinOptions) -> FwinResult needs { std.sys.Fs } fails { FwinFail } {
+    let fd = std.sys.Fs.open(o.path, .ReadNonBlock) catch { std.sys.IoError { .. } => fail fwin_fail("Could not open ${o.path}") }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail fwin_fail("Could not read ${o.path}") }
+    if stat.kind != .File { fail fwin_fail("${o.path} is not a regular file. A window needs a file it can jump around in") }
+    let out = fwin_answer(fd, stat, o)?
+    fwin_unchanged(fd, stat)?
+    out
+}
+
+priv fn fwin_answer(fd: std.os.Fd, stat: std.sys.Stat, o: FwinOptions) -> FwinResult needs { std.sys.Fs } fails { FwinFail } {
+    let r = FwinReader { size: stat.len, quotes: o.quotes }
+    let (names, data) = fwin_header(mut r, fd, o)?
+    let out = FwinResult { bytes: stat.len, delim: r.delim, source: names.clone() }
+    let first = o.first
+    let last = if o.last == 0 { std.u64.MAX } else { o.last }
+
+    // Resolve every name before reading rows, so a typo costs nothing.
+    let picks: Vec<u64> = []
+    let aggs = fwin_aggregates(names, o.aggregates)?
+    let wheres: Vec<FwinWhere> = []
+    for w in o.wheres { wheres.push(fwin_where(names, w)?) }
+    let by: u64 = if o.by.is_empty() { std.u64.MAX } else { fwin_column(names, o.by)? }
+    if !aggs.is_empty() {
+        if by != std.u64.MAX { out.fields.push(names[by].clone()) }
+        if o.bucket > 0 { out.fields.push("first_row"); out.fields.push("last_row") }
+        for a in aggs { out.fields.push(a.name.clone()) }
+    } else if !o.info {
+        if o.numbered { out.fields.push("row") }
+        if o.columns.is_empty() {
+            for i in 0..names.len() { picks.push(i); out.fields.push(names[i].clone()) }
+        } else {
+            for item in fwin_split(o.columns) {
+                let (fresh, old) = fwin_renamed(names, item)
+                let c = fwin_column(names, old)?
+                picks.push(c)
+                out.fields.push(if fresh.is_empty() { names[c].clone() } else { fresh })
+            }
+        }
+    }
+    if out.fields.len() > IC_MAX_COLS { fail fwin_fail("The window has ${out.fields.len()} columns and Folio reads up to $IC_MAX_COLS. Choose some with --columns") }
+    fwin_unique(out.fields)?
+
+    if o.info || o.tail > 0 || !o.index.is_empty() {
+        let ix = fwin_index_for(mut r, fd, o, data, stat, mut out.index)?
+        out.total = .Some(ix.rows)
+        if o.info { return out }
+        if o.tail > 0 { first = if ix.rows > o.tail { ix.rows - o.tail + 1 } else { 1 } }
+        if first > ix.rows && (first > 1 || ix.rows == 0) {
+            if first == 1 { return fwin_finish(move out, aggs, o, [])? }
+            fail fwin_fail("Row $first is past the end. The file has ${ix.rows} rows")
+        }
+        let k = (first - 1) / ix.stride
+        fwin_seek(mut r, ix.points[k], k * ix.stride)
+    }
+    r.fields = false
+    while r.row + 1 < first {
+        if !fwin_next(mut r, fd)? { fail fwin_fail("Row $first is past the end. The file has ${r.row} rows") }
+    }
+
+    // An open range shows the first rows. A closed one must fit completely.
+    let closed = o.last > 0 || o.tail > 0
+    let limit = if o.limit > 0 { o.limit } else if closed { LINKED_MAX_VALUES } else { FWIN_DEFAULT_ROWS }
+    let groups: Vec<FwinGroup> = []
+    let keys: Map<Vec<u8>, u64> = Map.new<Vec<u8>, u64>()
+    let held: u64 = 0
+    let scratch = std.bytes.Bytes.new()
+    let span = FwinSpan {}
+    while r.row < last {
+        r.fields = (r.row + 1 - first) % o.every == 0
+        if !fwin_next(mut r, fd)? {
+            if r.row < first && first > 1 { fail fwin_fail("Row $first is past the end. The file has ${r.row} rows") }
+            out.total = .Some(r.row)
+            break
+        }
+        if !r.fields { continue }
+        out.scanned += 1
+        if r.ends.len() != names.len() {
+            if o.lenient { out.ragged += 1; continue }
+            fail fwin_fail("Row ${r.row} has ${r.ends.len()} values, but there are ${names.len()} columns. It starts at byte ${r.start}. Use --lenient to skip such rows")
+        }
+        let keep = true
+        for w in wheres {
+            if !fwin_span(r, w.column, mut scratch, mut span) { fail fwin_malformed(r, w.column, names) }
+            let value: [u8] = if span.scratch { scratch.view_of()[span.from..span.to] } else { r.buf.view_of()[span.from..span.to] }
+            if !fwin_matches(w, value) { keep = false; break }
+        }
+        if !keep { continue }
+
+        if aggs.is_empty() {
+            if out.rows.len() == limit {
+                if closed && o.limit == 0 { fail fwin_fail("The range holds more than $limit rows, which is the most Folio reads. Narrow --rows, sample with --every, or summarize with --aggregate and --bucket") }
+                out.next = r.row
+                break
+            }
+            let row: Vec<str> = []
+            if o.numbered { row.push("${r.row}") }
+            for c in picks { row.push(fwin_text(r, c, names, o.lenient, mut scratch)?) }
+            for cell in row { held += cell.len() + 1 }
+            if held > LINKED_MAX_JSON_BYTES { fail fwin_too_large(out.rows.len()) }
+            out.rows.push(move row)
+            out.matched += 1
+            continue
+        }
+
+        // Find the group this row belongs to.
+        let g: u64 = 0
+        let fresh = groups.is_empty()
+        if o.bucket > 0 {
+            let edge = first + (r.row - first) / o.bucket * o.bucket
+            fresh = fresh || groups[groups.len() - 1].first != edge
+            g = if fresh { groups.len() } else { groups.len() - 1 }
+            if fresh { groups.push(FwinGroup { first: edge }) }
+        } else if by != std.u64.MAX {
+            if !fwin_span(r, by, mut scratch, mut span) { fail fwin_malformed(r, by, names) }
+            let key: [u8] = if span.scratch { scratch.view_of()[span.from..span.to] } else { r.buf.view_of()[span.from..span.to] }
+            g = keys.index_of_slice(key) ?? std.u64.MAX
+            fresh = g == std.u64.MAX
+            if fresh {
+                g = groups.len()
+                held += key.len()
+                if held > LINKED_MAX_JSON_BYTES { fail fwin_too_large(g) }
+                keys.insert(key.to_vec(), g)
+                groups.push(FwinGroup { key: fwin_text(r, by, names, o.lenient, mut scratch)? })
+            }
+        } else if fresh { groups.push(FwinGroup {}) }
+        if fresh {
+            if groups.len() > LINKED_MAX_VALUES { fail fwin_fail("There are more than $LINKED_MAX_VALUES groups, which is the most Folio reads. Use a larger --bucket, a narrower range or another --by column") }
+            for a in aggs { groups[g].accs.push(FwinAcc {}) }
+        }
+        groups[g].last = r.row
+        groups[g].count += 1
+        out.matched += 1
+        for k in 0..aggs.len() {
+            let c = aggs[k].column
+            if c == std.u64.MAX { continue }
+            if !fwin_span(r, c, mut scratch, mut span) { fail fwin_malformed(r, c, names) }
+            let value = fwin_trim(if span.scratch { scratch.view_of()[span.from..span.to] } else { r.buf.view_of()[span.from..span.to] })
+            if value.is_empty() { continue }
+            if aggs[k].kind == .Count { groups[g].accs[k].count += 1; continue }
+            if fwin_acc_add(mut groups[g].accs[k], aggs[k].kind, value)? { continue }
+            if o.lenient { out.invalid += 1; continue }
+            fail fwin_fail("${fwin_place(r, c, names)} is not a number. Use --lenient to leave such values out")
+        }
+    }
+    fwin_finish(move out, aggs, o, groups)?
+}
+
+priv fn fwin_finish(move out: FwinResult, aggs: Vec<FwinAgg>, o: FwinOptions, groups: Vec<FwinGroup>) -> FwinResult fails { FwinFail } {
+    if aggs.is_empty() { return out }
+    for g in groups {
+        let row: Vec<str> = []
+        if !o.by.is_empty() { row.push(g.key.clone()) }
+        if o.bucket > 0 { row.push("${g.first}"); row.push("${g.last}") }
+        for k in 0..aggs.len() {
+            if aggs[k].kind == .Count { row.push(if aggs[k].column == std.u64.MAX { "${g.count}" } else { "${g.accs[k].count}" }) }
+            else { row.push(fwin_acc_text(g.accs[k], aggs[k].kind)?) }
+        }
+        out.rows.push(move row)
+    }
+    // One total still answers when nothing matched.
+    if groups.is_empty() && o.by.is_empty() && o.bucket == 0 {
+        let row: Vec<str> = []
+        for a in aggs { row.push(if a.kind == .Count { "0" } else { "" }) }
+        out.rows.push(move row)
+    }
+    out
+}

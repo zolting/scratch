@@ -1,0 +1,240 @@
+namespace scratch
+
+/// Give the active block the keyboard, if its field is on screen.
+priv fn bed_grab(mut b:Bui,mut w:ui.Scene<BMsg>)->bool {
+    let id=bui_editor_focus_id(b,w,b.active) ?? return false
+    if w.focused()!=id {
+        let .Some(pick)=w.control(id) else { return false }
+        let _=w.eph.focus_to(id)
+        w.eph.focus_owner=.Some(pick.target.owner)
+        w.invalidate()
+    }
+    b.editor.want=false
+    b.editor.focused=true
+    true
+}
+
+/// Catch up with what is on screen: sizes, fonts, colors, focus, scrolling and
+/// the input method. Call after each presented frame. True asks for another.
+priv fn bui_editor_frame(mut b:Bui,mut w:ui.Scene<BMsg>,mut sh:ui.Window)->bool needs {ui.WindowHost} {
+    if b.reset || b.editor.rows.len()!=b.s.doc.blocks.len() { return b.reset }
+    let host=sh.host_handle()
+    let again=false
+    let f=bed_font(b)
+    if f!=b.editor.font { b.editor.font=f; b.editor.measured=false }
+    if !b.editor.measured && host!=0 { bed_measure_font(mut b,host) }
+    bed_find_fields(mut b,w)
+    let moved=false
+    for i in 0..b.editor.rows.len() {
+        if b.editor.rows[i].field.is_none() { continue }
+        if b.editor.rows[i].behind { let _=bed_settle(mut b,mut w,i); again=true; moved=true; continue }
+        if bed_fit(mut b,w,i,host,mut moved) { again=true }
+    }
+    // A change of size needs a new frame before anything can be aimed at.
+    if !moved && b.panel.is_empty() {
+        if b.editor.want && bed_grab(mut b,mut w) { again=true }
+        if b.editor.reveal && bed_reveal(mut b,mut w) { again=true }
+    }
+    if (b.editor.want || !b.editor.held.is_empty()) && b.panel.is_empty() {
+        if !b.editor.held.is_empty() && bui_editor_focus_id(b,w,b.editor.held[0].i).is_some() {
+            // On screen now. The app runs these next, in the order typed.
+            for m in move std.mem.take(mut b.editor.held) { b.pending.push(move m) }
+            again=true
+        } else if b.editor.tries<12 {
+            b.editor.tries+=1
+            again=true
+        } else {
+            // A folded or previewed block has no editor to reach.
+            b.editor.want=false
+            b.editor.held=[]
+        }
+    }
+    if bed_ime(mut b,w,mut sh,host) { again=true }
+    let own=bui_editor_focus_id(b,w,b.active)
+    let focused=own.is_some() && own==.Some(w.focused())
+    // A field scrolled out of sight keeps the keyboard.
+    if !focused && !w.focused().is_none() && b.active<b.editor.rows.len() && w.focused()==b.editor.rows[b.active].field { focused=true }
+    if focused!=b.editor.focused { b.editor.focused=focused; again=true }
+    if again { w.invalidate() }
+    again
+}
+
+priv fn bed_measure_font(mut b:Bui,host:u64) needs {ui.WindowHost} {
+    let f=b.editor.font
+    let narrow=bed_run_width(host,"iiiiiiiiiiiiiiii",f)
+    let wide=bed_run_width(host,"MWMWMWMWMWMWMWMW",f)
+    if narrow is .Some(a) && wide is .Some(z) && a>0.0 {
+        f.adv=a/16.0
+        f.mono=std.f32.abs(a-z)<0.05
+        b.editor.font=f
+    }
+    b.editor.measured=true
+}
+priv fn bed_run_width(host:u64,text:str,f:BEdFont)->Option<f32> needs {ui.WindowHost} {
+    let out:Vec<f32> = []
+    if !bed_offsets(host,text,[0,text.len()],0,1,f,mut out) { return .None }
+    .Some(std.f32.abs(out[1]-out[0]))
+}
+
+/// Pair displayed fields with rows. Both are in note order.
+priv fn bed_find_fields(mut b:Bui,w:ui.Scene<BMsg>) {
+    let i:u64=0
+    let n=b.editor.rows.len()
+    for field in w.slab.v.fields {
+        let .Some(link)=field.editor else { continue }
+        let j=i
+        while j<n && b.editor.rows[j].book.owner!=link.document { j+=1 }
+        if j==n { continue }
+        for k in i..j { b.editor.rows[k].field=ui.Id.none() }
+        b.editor.rows[j].field=link.field
+        i=j+1
+    }
+    for k in i..n { b.editor.rows[k].field=ui.Id.none() }
+}
+
+/// Lay out one row for its real width, then measure and color what shows.
+priv fn bed_fit(mut b:Bui,w:ui.Scene<BMsg>,i:u64,host:u64,mut moved:bool)->bool needs {ui.WindowHost} {
+    let .Some(at)=w.rect_of(b.editor.rows[i].field) else { return false }
+    let again=false
+    let gutter=bed_gutter(b,b.editor.rows[i])
+    let row_font=b.editor.rows[i].font
+    if at.w>1.0 && (b.editor.rows[i].pic_pending || std.f32.abs(at.w-b.editor.rows[i].width)>0.25 || gutter!=b.editor.rows[i].gutter || row_font!=b.editor.font) {
+        b.editor.rows[i].width=at.w
+        b.editor.rows[i].font=b.editor.font
+        b.editor.rows[i].gutter=bed_gutter(b,b.editor.rows[i])
+        b.editor.width=at.w
+        b.editor.rows[i].pic_pending=false
+        bed_reflow(mut b.editor.rows[i])
+        bed_position_pics(mut b.editor.rows[i],b.media,b.active==i)
+        moved=true
+        again=true
+    }
+    if b.editor.rows[i].lang=="Markdown" && (b.editor.rows[i].tops.is_empty() || b.editor.rows[i].expanded!=bed_open_pic(b.editor.rows[i],b.active==i)) {
+        bed_position_pics(mut b.editor.rows[i],b.media,b.active==i)
+        again=true
+        moved=true
+    }
+    let high=b.editor.rows[i].font.line
+    let count=b.editor.rows[i].lines.len()
+    let seen=w.vp().h
+    if at.y>=seen || at.y+bed_y(b.editor.rows[i],count)<=0.0 { return again }
+    let first=bed_line_y(b.editor.rows[i],0.0-at.y)
+    let last=bed_line_y(b.editor.rows[i],seen-at.y)+1
+    let spare=(seen/high).to_u64()+2
+    if first<b.editor.rows[i].from || last>b.editor.rows[i].to {
+        b.editor.rows[i].from=first-std.num.min(first,spare)
+        b.editor.rows[i].to=last+spare
+        again=true
+    }
+    if host!=0 {
+        // Measure what shows, a bounded amount per frame.
+        let budget:u64=48
+        let l=first
+        while l<b.editor.rows[i].lines.len() && l<last && budget>0 {
+            if b.editor.rows[i].lines[l].rough {
+                budget-=1
+                let lines=std.mem.take(mut b.editor.rows[i].lines)
+                let was=lines.len()
+                let inner=bed_inner(b.editor.rows[i],b.editor.rows[i].width)
+                while l>0 && !lines[l-1].hard && !lines[l-1].cut { l-=1 }
+                let font=bed_md_font(b.editor.font,lines[l].md)
+                l+=bed_refine(host,mut lines,b.editor.rows[i].book.doc.text,l,inner,font)
+                if lines.len()!=was { moved=true }
+                b.editor.rows[i].lines=move lines
+                if b.editor.rows[i].lines.len()!=was { bed_position_pics(mut b.editor.rows[i],b.media,b.active==i) }
+                again=true
+            } else { l+=1 }
+        }
+    }
+    if b.editor.rows[i].stale {
+        // Large text waits for a frame without an edit, so typing stays quick.
+        let n=b.editor.rows[i].book.doc.text.len()
+        if n>32768 && b.editor.rows[i].seen==0 { b.editor.rows[i].seen=1; return true }
+        b.editor.rows[i].stale=false
+        b.editor.rows[i].toks=if n>BED_COLOR_MAX { [] } else { bed_colors(b.editor.rows[i].lang,b.editor.rows[i].book.doc.text) }
+        again=true
+    }
+    again
+}
+
+/// Highlights count UTF-16 units; the editor counts bytes.
+priv fn bed_colors(lang:str,text:str)->Vec<BEdTok> {
+    let out:Vec<BEdTok> = []
+    if lang=="Text" || lang=="Math" { return out }
+    let units:u64=0
+    let at:u64=0
+    let n=text.len()
+    let edge:u64=0
+    for h in highlights(lang,text) {
+        if h.start<units { continue }
+        while at<n && units<h.start { let c=text.byte(at); let k=bed_scalar(c); units+=if k==4 { 2 } else { 1 }; at+=k }
+        let start=at
+        let end=h.start+h.length
+        while at<n && units<end { let c=text.byte(at); let k=bed_scalar(c); units+=if k==4 { 2 } else { 1 }; at+=k }
+        if at>start && start>=edge { out.push(BEdTok {start,end:at,kind:h.kind}); edge=at }
+    }
+    out
+}
+priv fn bed_scalar(c:u8)->u64 { if c<0x80 { 1 } else if c<0xE0 { 2 } else if c<0xF0 { 3 } else { 4 } }
+
+/// Scroll every container around the active block until its caret shows.
+priv fn bed_reveal(mut b:Bui,mut w:ui.Scene<BMsg>)->bool {
+    b.editor.reveal=false
+    if b.active>=b.editor.rows.len() || b.editor.rows[b.active].field.is_none() { return false }
+    let id=b.editor.rows[b.active].field
+    let .Some(home)=w.rect_of(id) else { return false }
+    let .Some(node)=w.slab.v.decl.find(id) else { return false }
+    let caret=bed_caret(b.editor.rows[b.active],bed_sel(b.editor.rows[b.active]).caret)
+    let y=home.y+caret.y
+    let moved=false
+    let up=w.slab.v.decl.parent[node.to_u64()]
+    while up!=ui.NO_NODE {
+        let p=up.to_u64()
+        up=w.slab.v.decl.parent[p]
+        if !(w.slab.v.decl.kind[p] is ui.engine.Kind.Scroll) { continue }
+        let scroll=w.slab.v.decl.id[p]
+        let .Some(view)=w.rect_of(scroll) else { continue }
+        let most:f32=0.0
+        for s in w.routing.displayed.scrolls { if s.key==scroll.bits { most=s.most } }
+        let pad=std.num.min(12.0,std.num.max(0.0,(view.h-caret.h)*0.5))
+        let dy:f32=if y<view.y+pad { y-view.y-pad } else if y+caret.h>view.y+view.h-pad { y+caret.h-view.y-view.h+pad } else { 0.0 }
+        if dy==0.0 || most<=0.0 { continue }
+        let was=w.scroll_of(scroll)
+        if w.eph.scroll_by(scroll,dy,most,w.now_ns) { moved=true; y-=w.scroll_of(scroll)-was }
+    }
+    moved
+}
+
+/// Tell the system where composed text goes, so candidate windows appear at
+/// the caret and dead keys work.
+priv fn bed_ime(mut b:Bui,w:ui.Scene<BMsg>,mut sh:ui.Window,host:u64)->bool needs {ui.WindowHost} {
+    if host==0 { return false }
+    let wider=false
+    let id=bui_editor_focus_id(b,w,b.active) ?? ui.Id.none()
+    if id.is_none() || w.focused()!=id || !b.panel.is_empty() {
+        if b.editor.ime {
+            b.editor.ime=false
+            // Another field that took the keyboard has set its own.
+            if sh.core.ime_cursor.active==0 { let _=sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+        }
+        return false
+    }
+    if b.editor.unmark { b.editor.unmark=false; let _=sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+    if !b.editor.mark.is_empty() {
+        let out:Vec<f32> = []
+        if bed_offsets(host,b.editor.mark,[0,b.editor.mark.len()],0,1,b.editor.font,mut out) {
+            let wide=std.f32.abs(out[1]-out[0])
+            wider=std.f32.abs(wide-b.editor.mark_w)>0.1
+            b.editor.mark_w=wide
+        }
+    }
+    let .Some(home)=w.rect_of(id) else { return false }
+    let sel=bed_sel(b.editor.rows[b.active])
+    let at=bed_caret(b.editor.rows[b.active],sel.caret).offset(home.x,home.y)
+    let (a,_)=bed_para(b.editor.rows[b.active],bed_low(sel))
+    let from=utf16_width(b.editor.rows[b.active].book.doc.text[a..bed_low(sel)])
+    let to=from+utf16_width(b.editor.rows[b.active].book.doc.text[bed_low(sel)..bed_high(sel)])
+    let _=sh.set_ime_cursor(ui.ImeCursor.at(at,from.to_u32(),to.to_u32()))
+    b.editor.ime=true
+    wider
+}

@@ -1,0 +1,619 @@
+namespace scratch
+
+// One Folio directive becomes ordinary Markdown plus row-addressed actions.
+// Values are data; only text the author wrote in a section keeps its markup.
+
+priv struct FvRow {
+    name: str
+    fields: Vec<str>
+    cells: Vec<str>
+    hidden: Vec<bool>
+    block: u64
+    line: u64
+    directive: u64
+    changes: Vec<str>
+}
+
+priv fn folio_view(doc: Document, index: u64, bindings: Vec<FolioBinding>, line: str, source_row: u64) -> FolioPage {
+    if index >= doc.blocks.len() { return FolioPage { diagnostics: ["This block no longer exists"] } }
+    let used = 0u64
+    let st=FeState {index}
+    fv_view(doc, index, bindings, line, source_row, 0, mut used,mut st)
+}
+
+priv fn fv_view(doc: Document, index: u64, bindings: Vec<FolioBinding>, raw: str, source_row: u64, depth: u64, mut used: u64,mut st:FeState) -> FolioPage {
+    let out = FvOut { bytes: used }
+    std.mem.swap(mut st,mut out.evaluator)
+    let line = raw.trim().clone()
+    try {
+        fv_dispatch(mut out, doc, index, bindings, line, source_row, depth)?
+    } catch { FvError { message, missing } => {
+        // Discard partial output so a failed view never looks complete.
+        out = FvOut { bytes: used }
+        if missing {
+            let text = if message.starts_with("Needs ") { message.clone() } else { "Needs $message" }
+            let row = fv_push(mut out, fv_strong(text))
+            fv_jump(mut out, row, "", index, source_row)
+        } else {
+            let row = fv_push(mut out, fv_escape(line))
+            fv_jump(mut out, row, "", index, source_row)
+            out.diagnostics.push("Line $source_row: $message")
+        }
+    } }
+    if line.starts_with("::show") && line.contains(" for ") {
+        out.evaluator.known.clear()
+        out.evaluator.values.clear()
+    }
+    std.mem.swap(mut st,mut out.evaluator)
+    used = out.bytes
+    fv_done(move out)
+}
+
+priv fn fv_dispatch(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, line: str, source_row: u64, depth: u64) fails { FvError } {
+    let gap = line.find(" ") ?? line.len()
+    let rest = line[gap..].trim().clone()
+    let word = line[0..gap].clone()
+    if rest.is_empty() { fail FvError { message: "$word needs something to show" } }
+    match word {
+        "::table" => fv_table(mut out, doc, index, bindings, rest, fv_masks(doc, index, bindings))?,
+        "::sum" => fv_sum(mut out, doc, index, bindings, rest, source_row)?,
+        "::plot" => fv_plot(mut out, doc, index, bindings, rest)?,
+        "::margin" => fv_margin(mut out, doc, index, bindings, rest, source_row)?,
+        "::show" => fv_show(mut out, doc, index, bindings, rest, source_row, depth)?,
+        _ => { fail FvError { message: "$word is not a view" } },
+    }
+}
+
+priv fn fv_show(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, rest: str, source_row: u64, depth: u64) fails { FvError } {
+    if fv_find(rest, " for ", 0) is .Some(at) {
+        fv_repeat(mut out, doc, index, bindings, rest[0..at].trim(), rest[at + 5..].trim(), source_row, depth)?
+        return
+    }
+    let .Some(at) = fv_find(rest, " as ", 0) else {
+        if fv_image_block(doc, index, rest) is .Some(_) { fv_image(mut out, doc, index, rest)?; return }
+        fv_table(mut out, doc, index, bindings, rest, fv_masks(doc, index, bindings))?
+        return
+    }
+    let expr = rest[0..at].trim().clone()
+    let tail = rest[at + 4..].trim().clone()
+    let options: Vec<FvAssign> = []
+    let shape = tail.clone()
+    if fv_find(tail, " with ", 0) is .Some(using) {
+        options = fv_assigns(tail[using + 6..])?
+        shape = tail[0..using].trim().clone()
+    }
+    let field = ""
+    if fv_find(shape, " by ", 0) is .Some(by) {
+        field = shape[by + 4..].trim().clone()
+        shape = shape[0..by].trim().clone()
+    }
+    let masks = fv_masks(doc, index, bindings)
+    match shape {
+        "timeline" => fv_timeline(mut out, doc, index, bindings, expr, field, options, masks)?,
+        "recall" => fv_recall(mut out, doc, index, bindings, expr, options, masks)?,
+        "table" => fv_table(mut out, doc, index, bindings, expr, masks)?,
+        "board" => fv_board(mut out, doc, index, bindings, expr, field, masks)?,
+        "plot" => fv_plot(mut out, doc, index, bindings, "$expr by $field")?,
+        "image" => fv_image(mut out, doc, index, expr)?,
+        "work" => fv_append(mut out, folio_work(doc, index)),
+        _ => {
+            // An unfamiliar view still exposes its rows.
+            let value = fv_rows(mut out.evaluator,doc, index, bindings, expr)?
+            out.diagnostics.push("Line $source_row: There is no view named $shape. Showing its rows")
+            fv_table_rows(mut out, doc, value, fv_source_at(doc, index, bindings, expr, 0), masks, value.fields)
+        },
+    }
+}
+
+priv fn fv_append(mut out: FvOut, page: FolioPage) {
+    let offset = out.lines.len()
+    if !page.text.is_empty() { for line in page.text.split("\n") { let _ = fv_push(mut out, line) } }
+    for action in page.actions {
+        let moved = action.clone()
+        moved.row += offset
+        out.actions.push(moved)
+    }
+    for note in page.diagnostics { out.diagnostics.push(note.clone()) }
+}
+
+// ---- Images and margin notes ----------------------------------------------
+
+priv fn fv_leaf(block: Block) -> str {
+    let leaf = ""
+    if block.lang == "Image" { leaf = inline_file(block.text.trim()) }
+    else if block.images is .Some(files) {
+        for file in files { if !file.is_empty() { leaf = inline_file(file); break } }
+    }
+    if !leaf.is_empty() && attach_safe_leaf(leaf) { leaf } else { "" }
+}
+
+priv fn fv_image_block(doc: Document, index: u64, target: str) -> Option<u64> {
+    if !target.starts_with("@") || fv_ident_end(target, 1) != target.len() { return .None }
+    let found = linked_block_by_alias(doc, target[1..]) ?? return .None
+    if doc.blocks[found].lang == "Image" { .Some(found) } else { .None }
+}
+
+/// Splits @name(x%,y%) into its name and normalized coordinates.
+priv fn fv_point(target: str) -> Option<(str, str, str)> {
+    if !target.starts_with("@") || !target.ends_with(")") { return .None }
+    let end = fv_ident_end(target, 1)
+    if end == 1 || end >= target.len() || target.byte(end) != '(' { return .None }
+    let pair = target[end + 1..target.len() - 1].clone()
+    let parts = pair.split(",")
+    if parts.len() != 2 { return .None }
+    let numbers: Vec<str> = []
+    for part in parts {
+        let text = part.trim()
+        if !text.ends_with("%") || !fv_number(text[0..text.len() - 1]) { return .None }
+        let value = std.num.parse_f64(text[0..text.len() - 1]) ?? return .None
+        if value < 0.0 || value > 100.0 { return .None }
+        numbers.push(text.clone())
+    }
+    .Some((target[1..end].clone(), numbers[0].clone(), numbers[1].clone()))
+}
+
+/// End of a code span opened at `at`, or `at` when it never closes.
+priv fn fv_code_end(text: str, at: u64) -> u64 {
+    let ticks = 0u64
+    while at + ticks < text.len() && text.byte(at + ticks) == 96 { ticks += 1 }
+    let close = pg_md_find_from(text, std.text.repeat("`", ticks), at + ticks)
+    if close == std.u64.MAX { at } else { close + ticks }
+}
+
+/// Inner text of [[...]] at `at`; filters may contain single brackets.
+priv fn fv_link_end(text: str, at: u64) -> u64 {
+    let depth = 0u64
+    let quoted = false
+    for i in at + 2..text.len() {
+        let b = text.byte(i)
+        if b == 34 { quoted = !quoted }
+        if quoted { continue }
+        if b == 91 { depth += 1 }
+        if b == 93 {
+            if depth > 0 { depth -= 1; continue }
+            if i + 1 < text.len() && text.byte(i + 1) == 93 { return i }
+            return std.u64.MAX
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn fv_link(inner: str) -> (str, str) {
+    let bar = fv_find(inner, "|", 0) ?? return (inner.trim().clone(), "")
+    (inner[0..bar].trim().clone(), inner[bar + 1..].trim().clone())
+}
+
+/// Pins keep document order and lead back to the passage that placed them.
+priv fn fv_pins(mut out: FvOut, doc: Document, index: u64, alias: str) {
+    let lines = fv_lines(doc.blocks[index].text)
+    let literal = fv_literal_lines(lines)
+    let figure=FolioFigure {row:out.lines.len(),caption:alias.clone()}
+    let number = 0u64
+    for l in 0..lines.len() {
+        if literal[l] || !lines[l].contains("[[@") { continue }
+        let text = lines[l]
+        let i = 0u64
+        while i + 1 < text.len() {
+            if text.byte(i) == 92 { i += 2; continue }
+            if text.byte(i) == 96 {
+                let end = fv_code_end(text, i)
+                i = if end > i { end } else { i + 1 }
+                continue
+            }
+            if text.byte(i) == 91 && text.byte(i + 1) == 91 {
+                let end = fv_link_end(text, i)
+                if end != std.u64.MAX {
+                    let (target, label) = fv_link(text[i + 2..end])
+                    if fv_point(target) is .Some(point) {
+                        let (name, x, y) = point
+                        if name == alias {
+                            if number >= FV_MAX_ROWS { out.diagnostics.push("Only the first 512 pins are shown"); return }
+                            number += 1
+                            figure.xs.push(std.num.parse_f64(x[0..x.len()-1]) ?? 0.0)
+                            figure.ys.push(std.num.parse_f64(y[0..y.len()-1]) ?? 0.0)
+                            if number == 1 { let _ = fv_push(mut out, "") }
+                            let caption = fv_plain(if label.is_empty() { "Pin $number" } else { label })
+                            let row = fv_push(mut out, "$number. ${fv_strong(caption)} · $x across, $y down")
+                            fv_jump(mut out, row, caption, index, l + 1)
+                        }
+                    }
+                    i = end + 2
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+    if number>0 { out.figures.push(move figure) }
+}
+
+priv fn fv_image(mut out: FvOut, doc: Document, index: u64, target: str) fails { FvError } {
+    let end = fv_ident_end(target, 1)
+    if !target.starts_with("@") || end == 1 || end != target.len() { fail FvError { message: "Choose an image block, such as @plan" } }
+    let name = target[1..].clone()
+    let .Some(block) = linked_block_by_alias(doc, name) else { fail FvError { message: "There is no block named @$name" } }
+    let leaf = fv_leaf(doc.blocks[block])
+    if leaf.is_empty() { fail FvError { message: "@$name is not an image" } }
+    let row = fv_push(mut out, "![$name](.images/$leaf)")
+    fv_jump(mut out, row, "", block, 1)
+    fv_pins(mut out, doc, index, name)
+}
+
+/// Resolve images owned by the source block before showing its text elsewhere.
+priv fn fv_media(block: Block, line: str, mut slot: u64) -> str {
+    let text = line.clone()
+    if block.assets is .Some(assets) {
+        for asset in assets {
+            if attach_safe_leaf(asset.leaf) { text = text.replace("](${asset.path})", "](.images/${asset.leaf})") }
+        }
+    }
+    if !text.contains("\u{FFFC}") { return text }
+    let files = inline_leaves(block)
+    let parts = text.split("\u{FFFC}")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let leaf = if slot < files.len() { inline_file(files[slot]) } else { "" }
+        slot += 1
+        if !leaf.is_empty() && attach_safe_leaf(leaf) { out.push("![](.images/$leaf)") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn fv_slots_before(lines: Vec<str>, end: u64) -> u64 {
+    let count = 0u64
+    for i in 0..end { count += image_slots(lines[i]) }
+    count
+}
+
+priv fn fv_quote_text(line: str) -> str {
+    let (level, title) = pg_md_heading(line)
+    if level > 0 { return fv_strong(title) }
+    if line.starts_with("::") { return fv_escape(line) }
+    let item = pg_md_item(line)
+    if item.ok { return "${item.marker} ${item.rest}" }
+    line.trim().clone()
+}
+
+priv fn fv_margin(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, target: str, source_row: u64) fails { FvError } {
+    if fv_point(target) is .Some(point) {
+        let (name, x, y) = point
+        fv_image(mut out, doc, index, "@$name")?
+        let _ = fv_push(mut out, "")
+        let _ = fv_push(mut out, "Showing $x across, $y down.")
+        return
+    }
+    let source = fv_source_at(doc, index, [], target, 0)
+    if !source.found {
+        let row = fv_push(mut out, "**Choose source** for ${fv_escape(target)}")
+        fv_jump(mut out, row, "Choose source", index, source_row)
+        out.diagnostics.push("Line $source_row: Cannot find $target")
+        return
+    }
+    let block = doc.blocks[source.block]
+    let whole = source.base == target
+    if whole && source.section.is_empty() && block.lang == "Image" { fv_image(mut out, doc, index, target)?; return }
+    let written = block.lang == "Markdown" || block.lang == "Text" || block.lang == "Folio"
+    if !whole || !written {
+        let value = fv_eval_at(doc, index, bindings, target, 0)
+        if value.kind == "rows" || value.kind == "row" {
+            let rows = fv_rows(mut out.evaluator,doc, index, bindings, target)?
+            fv_table_rows(mut out, doc, rows, source, fv_masks(doc, index, bindings), rows.fields)
+            return
+        }
+        if !whole { fv_check(value, target)?; fail FvError { message: "$target is not a passage or selection" } }
+    }
+    if source.block == index && source.section.is_empty() { fail FvError { message: "A block cannot show itself in its margin" } }
+    let lines = fv_lines(block.text)
+    let from = 0u64
+    let end = lines.len()
+    if !source.section.is_empty() {
+        let (a, b) = fv_section(lines, source.section)?
+        from = a
+        end = b
+    }
+    let literal = fv_literal_lines(lines)
+    let slot = fv_slots_before(lines, from)
+    let blank = true
+    let shown = 0u64
+    for i in from..end {
+        if shown >= FV_MAX_ROWS || out.bytes > FV_MAX_BYTES { out.diagnostics.push("Only the start of $target is shown"); break }
+        let text = fv_media(block, lines[i], mut slot)
+        if literal[i] {
+            let (_, ticks, _) = linked_md_scan_fence(text)
+            if ticks > 0 { continue }
+            text = fv_escape(text)
+        } else if block.lang == "Markdown" || block.lang == "Folio" { text = fv_quote_text(text) }
+        else if !text.contains("![](.images/") { text = fv_escape(text) }
+        if text.is_empty() {
+            if !blank { let _ = fv_push(mut out, ">") }
+            blank = true
+            continue
+        }
+        blank = false
+        let row = fv_push(mut out, "> $text")
+        fv_jump(mut out, row, "", source.block, i + 1)
+        shown += 1
+    }
+    while !out.lines.is_empty() && out.lines[out.lines.len() - 1] == ">" { let _ = out.lines.pop() ?? "" }
+    if shown == 0 { let _ = fv_push(mut out, "$target is empty.") }
+}
+
+// ---- Repeated sections -----------------------------------------------------
+
+/// The evaluator reads row fields itself; a masked cell must not reach it.
+priv fn fv_guard(row: FvRow, expr: str) fails { FvError } {
+    let i = 0u64
+    let quoted = false
+    while i < expr.len() {
+        let b = expr.byte(i)
+        if quoted {
+            if b == 92 { i += 1 } else if b == 34 { quoted = false }
+            i += 1
+            continue
+        }
+        if b == 34 { quoted = true }
+        if !linked_is_ident_start(b) { i += 1; continue }
+        let end = fv_ident_end(expr, i)
+        let free = i == 0 || (expr.byte(i - 1) != '.' && expr.byte(i - 1) != '@' && expr.byte(i - 1) != '#')
+        if free && expr[i..end] == row.name && end < expr.len() && expr.byte(end) == '.' {
+            let stop = fv_ident_end(expr, end + 1)
+            for k in 0..row.fields.len() {
+                if row.hidden[k] && row.fields[k] == expr[end + 1..stop] {
+                    fail FvError { message: "${row.name}.${row.fields[k]} is a hidden answer" }
+                }
+            }
+            end = stop
+        }
+        i = end
+    }
+}
+
+/// Expands {{value}} and [[reference]] in one authored line. `raw_value` is
+/// set when escaped data appears, because emphasis cannot contain escapes.
+priv fn fv_inline(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, row: FvRow, text: str, block: u64, line: u64, mut raw_value: bool) -> str {
+    let done = ""
+    let at_row = out.lines.len() + 1
+    let valued = false
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92 && i + 1 < text.len() {
+            let end = i + 1 + pg_utf8_len(text.byte(i + 1))
+            done.push(text[i..end])
+            i = end
+            continue
+        }
+        if b == 96 {
+            let end = fv_code_end(text, i)
+            if end > i { done.push(text[i..end]); i = end; continue }
+        }
+        if b == 33 && i + 1 < text.len() && text.byte(i + 1) == 91 {
+            let middle = pg_md_find_from(text, "](", i)
+            let end = if middle == std.u64.MAX { middle } else { md_image_end(text, middle + 2) }
+            if end != std.u64.MAX { done.push(text[i..end + 1]); i = end + 1; continue }
+        }
+        if b == 93 && i + 1 < text.len() && text.byte(i + 1) == 40 {
+            let end = pg_md_find_from(text, ")", i)
+            if end != std.u64.MAX { done.push(text[i..end + 1]); i = end + 1; continue }
+        }
+        if b == 123 && i + 1 < text.len() && text.byte(i + 1) == 123 {
+            let end = pg_md_find_from(text, "}}", i + 2)
+            if end != std.u64.MAX {
+                let (shown, special) = fv_value(mut out, doc, index, bindings, row, text[i + 2..end], block, line, at_row)
+                if special { raw_value = true }
+                done.push(shown)
+                valued = true
+                i = end + 2
+                continue
+            }
+        }
+        if md_wiki_span(text, i) is .Some(link) {
+            let (end, _, _) = link
+            done.push(wiki_source(text[i..end].clone(), text.trim().starts_with("|")))
+            i = end
+            continue
+        }
+        if b == 91 && i + 1 < text.len() && text.byte(i + 1) == 91 {
+            let end = fv_link_end(text, i)
+            if end != std.u64.MAX {
+                let (target, name) = fv_link(text[i + 2..end])
+                let label = fv_plain(if name.is_empty() { target } else { name })
+                if fv_has_special(label) { raw_value = true }
+                done.push(fv_escape(label))
+                fv_reference(mut out, doc, index, bindings, target, label, at_row, line)
+                i = end + 2
+                continue
+            }
+        }
+        let mark = ""
+        for option in ["**", "__", "~~", "*", "_"] {
+            if i + option.len() <= text.len() && text.byte(i) == option.byte(0) &&
+               (option.len() == 1 || text.byte(i + 1) == option.byte(1)) { mark = option; break }
+        }
+        if !mark.is_empty() {
+            let start = i + mark.len()
+            let close = pg_md_find_from(text, mark, start)
+            if close != std.u64.MAX && close > start {
+                let inner = text[start..close].clone()
+                if inner.contains("{{") || inner.contains("[[") {
+                    let special = false
+                    let body = fv_inline(mut out, doc, index, bindings, row, inner, block, line, mut special)
+                    if special || body.contains(mark) { done.push(body); raw_value = true }
+                    else { done.push("$mark$body$mark") }
+                    i = close + mark.len()
+                    continue
+                }
+            }
+            done.push(mark)
+            i = start
+            continue
+        }
+        // A value followed by a period would otherwise start a numbered list.
+        if valued && (b == '.' || b == ')') && fv_digits(done.trim()) { done.push("\\") }
+        let end = std.num.min(text.len(), i + pg_utf8_len(b))
+        done.push(text[i..end])
+        i = end
+    }
+    done
+}
+
+priv fn fv_reference(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, raw: str, label: str, at_row: u64, line: u64) {
+    if fv_point(raw) is .Some(point) {
+        let (name, x, y) = point
+        if linked_block_by_alias(doc, name) is .Some(block) {
+            out.actions.push(FolioAction { row: at_row, label: label.clone(), kind: "jump", block, line: 1, detail: "$x,$y" })
+            return
+        }
+    }
+    let target = raw.clone()
+    let source = fv_source_at(doc, index, [], target, 0)
+    if !source.found { out.diagnostics.push("Line $line: Cannot find $raw"); return }
+    let at = 1u64
+    if !source.section.is_empty() {
+        let (start, _) = fv_section(fv_lines(doc.blocks[source.block].text), source.section) ?? (std.u64.MAX, 0)
+        if start == std.u64.MAX { out.diagnostics.push("Line $line: Cannot find $raw"); return }
+        at = start + 1
+    }
+    if source.base != target {
+        let value = fv_eval_at(doc, index, bindings, target, 0)
+        if value.keys.is_empty() { out.diagnostics.push("Line $line: Cannot find $raw"); return }
+        at = fv_row_line(fv_row_lines(doc, source), value.keys[0])
+    }
+    fv_jump(mut out, at_row, label, source.block, at)
+}
+
+priv fn fv_value(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, row: FvRow, raw: str, block: u64, line: u64, at_row: u64) -> (str, bool) {
+    let parts = fv_split(raw, "|")
+    let expr = parts[0].clone()
+    let result = try {
+        if parts.len() > 2 || (parts.len() == 2 && parts[1] != "usd") { fail FvError { message: "Unknown format in {{$raw}}" } }
+        let text = ""
+        let target = block
+        let place = line
+        let direct = std.u64.MAX
+        for i in 0..row.fields.len() { if expr == "${row.name}.${row.fields[i]}" { direct = i } }
+        if direct != std.u64.MAX {
+            target = row.block
+            place = row.line
+            if row.hidden[direct] {
+                fv_reveal(mut out, at_row, FV_HIDDEN, target, place, row.cells[direct])
+                return (FV_HIDDEN, false)
+            }
+            text = row.cells[direct].clone()
+        } else {
+            fv_guard(row, expr)?
+            let value = fv_eval(mut out.evaluator,doc, index, bindings, expr)?
+            if fv_literal(value).is_none() { fail FvError { message: "$expr is not a single value" } }
+            text = value.text.clone()
+            if row.changes.contains(expr) { target = index; place = row.directive }
+            else {
+                let (defined, _) = fv_definition(doc.blocks[index].text, expr)
+                if defined > 0 { target = index; place = defined }
+            }
+        }
+        if parts.len() == 2 {
+            let .Some(money) = fv_usd(text) else { fail FvError { message: "$expr is not a number" } }
+            text = money
+        }
+        text = fv_plain(text)
+        if !text.is_empty() { fv_jump(mut out, at_row, text, target, place) }
+        (fv_escape(text), fv_escape(text) != text)
+    } catch { FvError { message, missing } => {
+        let shown = "{{$raw}}"
+        if missing { shown = if message.starts_with("Needs ") { message.clone() } else { "Needs $message" } }
+        else { out.diagnostics.push("Line $line: $message") }
+        fv_jump(mut out, at_row, fv_plain(shown), block, line)
+        (fv_escape(shown), true)
+    } }
+    result
+}
+
+priv fn fv_repeat(mut out: FvOut, doc: Document, index: u64, bindings: Vec<FolioBinding>, target: str, clause: str, source_row: u64, depth: u64) fails { FvError } {
+    if depth >= FV_MAX_DEPTH { fail FvError { message: "Repeated sections are nested too deeply or repeat themselves" } }
+    let .Some(inside) = fv_find(clause, " in ", 0) else { fail FvError { message: "Use for name in rows to repeat a section" } }
+    let name = clause[0..inside].trim().clone()
+    if !linked_valid_alias(name) { fail FvError { message: "Use for name in rows to repeat a section" } }
+    let rows_expr = clause[inside + 4..].trim().clone()
+    let changes: Vec<FvAssign> = []
+    if fv_find(rows_expr, " with ", 0) is .Some(using) {
+        changes = fv_assigns(rows_expr[using + 6..])?
+        rows_expr = rows_expr[0..using].trim().clone()
+    }
+    let template = fv_source_at(doc, index, [], target, 0)
+    if !template.found || template.base != target || template.section.is_empty() {
+        fail FvError { message: "Choose a section to repeat, such as #part" }
+    }
+    let block = doc.blocks[template.block]
+    let lines = fv_lines(block.text)
+    let (heading, end) = fv_section(lines, template.section)?
+    let start = heading + 1
+    while start < end && lines[start].trim().is_empty() { start += 1 }
+    while end > start && lines[end - 1].trim().is_empty() { end -= 1 }
+    if template.block == index && source_row > heading && source_row <= end {
+        fail FvError { message: "A section cannot repeat itself" }
+    }
+    let literal = fv_literal_lines(lines)
+    let value = fv_rows(mut out.evaluator,doc, index, bindings, rows_expr)?
+    if value.rows.is_empty() { let _ = fv_push(mut out, "No matching rows."); return }
+    let source = fv_source_at(doc, index, bindings, rows_expr, 0)
+    let places = fv_row_lines(doc, source)
+    let masks = fv_masks(doc, index, bindings)
+    let names: Vec<str> = []
+    for change in changes { names.push(change.name.clone()) }
+    for r in 0..value.rows.len() {
+        if r >= FV_MAX_COPIES || out.bytes > FV_MAX_BYTES {
+            out.diagnostics.push("Line $source_row: Showing $r of ${value.rows.len()} copies")
+            let _ = fv_push(mut out, "")
+            let _ = fv_push(mut out, "Showing $r of ${value.rows.len()} copies.")
+            break
+        }
+        let hidden: Vec<bool> = []
+        for c in 0..value.fields.len() {
+            hidden.push(fv_masked(masks, source, value.fields[c], value.keys[r]))
+        }
+        let row = FvRow { name: name.clone(), fields: value.fields.clone(), cells: value.rows[r].clone(), hidden,
+            block: if source.found { source.block } else { index },
+            line: if source.found { fv_row_line(places, value.keys[r]) } else { source_row },
+            directive: source_row, changes: names.clone() }
+        // A row introduces a new lexical binding. Reuse the decoded tables,
+        // never a value computed in the preceding row.
+        out.evaluator.known.clear()
+        out.evaluator.values.clear()
+        let caller = bindings.clone()
+        caller.push(FolioBinding { name: name.clone(), expr: "row($rows_expr, ${value.keys[r]})" })
+        for change in changes { fv_guard(row, change.expr)? }
+        let scope = caller.clone()
+        for change in changes {
+            let v=fv_cached(mut out.evaluator,doc,index,caller,change.expr)
+            scope.push(FolioBinding {name:change.name.clone(),expr:fv_literal(v) ?? change.expr.clone()})
+        }
+        out.evaluator.known.clear()
+        out.evaluator.values.clear()
+        if r > 0 { for part in ["", "---", ""] { let _ = fv_push(mut out, part) } }
+        let slot = fv_slots_before(lines, start)
+        for i in start..end {
+            // A long section is cut at the budget even within one copy.
+            if out.bytes > FV_MAX_BYTES { out.diagnostics.push("Line $source_row: This section is too long to show in full"); break }
+            let text = fv_media(block, lines[i], mut slot)
+            if literal[i] { let _ = fv_push(mut out, text); continue }
+            if text.starts_with("::let ") || text.starts_with("::pick ") { continue }
+            if text.starts_with("::") {
+                let used = out.bytes
+                let nested = try { fv_guard(row, text)?; text.clone() } catch { FvError { message, .. } => {
+                    out.diagnostics.push("Line ${i + 1}: $message")
+                    let _ = fv_push(mut out, fv_escape(text))
+                    continue
+                } }
+                let page = fv_view(doc, index, scope, nested, i + 1, depth + 1, mut used,mut out.evaluator)
+                fv_append(mut out, page)
+                continue
+            }
+            let special = false
+            let shown = fv_inline(mut out, doc, index, scope, row, text, template.block, i + 1, mut special)
+            let at = fv_push(mut out, shown)
+            // A copied checkbox belongs to the shared section.
+            if pg_md_item(text).kind == 6 { fv_jump(mut out, at, "", template.block, i + 1) }
+        }
+    }
+}

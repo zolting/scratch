@@ -1,0 +1,468 @@
+namespace scratch
+
+// Pure Markdown layout for Blood UI, which has no mixed-style text run. A page
+// keeps every word with its measured width, so a draw at any width only adds
+// numbers. Measuring happens once per edit, in bui_media_sync.
+
+/// Slots 0 to 6 are fixed system faces. An app registers its own from 16.
+const BM_ITALIC:u8 = 40
+const BM_CODE_PAD:f32 = 4.0
+const BM_CHIP:u8 = 9
+
+/// `style` is a PgMdRun kind, or BM_CHIP for an image that is never fetched.
+priv struct BmWord {
+    text:str = ""
+    style:u8 = 0
+    run:u64 = 0
+    gap:bool = false
+    fresh:bool = false
+    href:str = ""
+    // Texture key of a picture. Pictures always take their own line.
+    image:str = ""
+    wide:u64 = 0
+    w:f32 = 0.0
+    pad:f32 = 0.0
+    space:f32 = 0.0
+}
+
+priv struct BmSeg { text:str, style:u8, run:u64, href:str, lead:f32 = 0.0, w:f32 = 0.0 }
+priv struct BmLine { gap:bool = false, fresh:bool = false, segs:Vec<BmSeg> = [], w:f32 = 0.0, picture:Option<u64> = .None }
+
+priv struct BmInk { text:str, tone:u8 }
+
+@derive(Copy, Eq)
+priv enum BmKind { Heading, Text, Code, Quote, Item, Task, Rule, Table, Diagram }
+
+priv struct BmPart {
+    kind:BmKind
+    level:u8 = 0
+    row:u64 = 0
+    marker:str = ""
+    checked:bool = false
+    words:Vec<BmWord> = []
+    source:str = ""
+    code:Vec<Vec<BmInk>> = []
+    cells:Vec<Vec<BmWord>> = []
+    columns:u64 = 0
+    aligns:Vec<u8> = []
+}
+
+priv struct BmPage {
+    key:u64 = 0
+    size:f32 = 14.0
+    parts:Vec<BmPart> = []
+    truncated:bool = false
+    // Width of one monospaced column at the code size.
+    column:f32 = 7.5
+    used:bool = false
+}
+
+priv fn bm_size(prefs:Settings)->f32 { std.num.clamp(prefs.font_size,11.0,26.0).to_f32() }
+priv fn bm_line_h(size:f32)->f32 { std.f32.round(size*1.55) }
+priv fn bm_head(size:f32,level:u8)->f32 {
+    std.f32.round(size*(match level { 1 => 1.7, 2 => 1.38, 3 => 1.18, 4 => 1.06, _ => 1.0 }))
+}
+
+priv fn bm_font(style:u8,size:f32,strong:bool)->ui.Font {
+    match style {
+        1 => ui.Font.sized(std.f32.round(size*1.8)*0.5,ui.FACE_MONO)
+        2 | 4 => ui.Font.sized(size,ui.FACE_SEMIBOLD)
+        3 => ui.Font.sized(size,if strong { ui.FACE_SEMIBOLD } else { BM_ITALIC })
+        BM_CHIP => ui.Font.sized(size-1.0,ui.FACE_REGULAR)
+        _ => ui.Font.sized(size,if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    }
+}
+
+priv fn bm_part_size(p:BmPart,size:f32)->f32 { if p.kind is .Heading { bm_head(size,p.level) } else { size } }
+
+// ---- Pictures ----
+
+/// The texture for a Markdown destination, or "" when it cannot be local.
+priv fn bm_image_key(block:Block,href:str)->str {
+    if href.starts_with("data:image/") { return "data:${href.hash()}:${href.len()}" }
+    if href.is_empty() || href.len()>1024 { return "" }
+    if block.assets is .Some(assets) {
+        for asset in assets { if asset.path==href { return "file:${asset.leaf}" } }
+    }
+    let path=md_destination(href)
+    for prefix in ["heynote-file://image/",".images/","./.images/"] {
+        if path.starts_with(prefix) { path=path[prefix.len()..].clone(); break }
+    }
+    if attach_safe_leaf(path) { "file:$path" } else { "" }
+}
+
+priv fn bm_host(url:str)->str {
+    let at=(url.find("//") ?? 0)
+    let rest=if at>0 { url[at+2..].clone() } else { url.clone() }
+    let stop=rest.find("/") ?? rest.len()
+    rest[0..stop].clone()
+}
+
+// ---- Words ----
+
+/// Splits runs at spaces. Text that touches across a style change, such as a
+/// comma after bold, stays one unbreakable group because its word has no gap.
+priv fn bm_split(runs:Vec<PgMdRun>,block:Block,mut slot:u64)->Vec<BmWord> {
+    let out:Vec<BmWord> = []
+    let gap=false
+    let fresh=false
+    for r in 0..runs.len() {
+        let kind=runs[r].kind
+        if kind==7 {
+            let href=runs[r].href
+            let alt=runs[r].text.clone()
+            let key=bm_image_key(block,href)
+            let url=md_destination(href)
+            if key.is_empty() {
+                let remote=markdown_url_safe(url)
+                if alt.is_empty() { alt=if remote { bm_host(url) } else { "Image unavailable" } }
+                out.push(BmWord { text:alt,style:BM_CHIP,run:r,gap,fresh,href:if remote { url } else { "" },pad:24.0 })
+            } else {
+                // Only an embedded payload has to travel to the decoder.
+                out.push(BmWord { text:alt,style:7,run:r,image:key,href:if href.starts_with("data:") { href.clone() } else { "" } })
+            }
+            gap=false
+            fresh=false
+            continue
+        }
+        let text=runs[r].text
+        let first=out.len()
+        let i=0u64
+        while i<text.len() {
+            let c=text.byte(i)
+            if c==10 { fresh=true; gap=false; i+=1; continue }
+            if c==32 || c==9 || c==13 { gap=true; i+=1; continue }
+            if c==0xEF && i+2<text.len() && text.byte(i+1)==0xBF && text.byte(i+2)==0xBC {
+                let ref=if block.images is .Some(files) && slot<files.len() { files[slot].clone() } else { "" }
+                slot+=1
+                i+=3
+                let leaf=inline_file(ref)
+                if attach_safe_leaf(leaf) {
+                    out.push(BmWord { style:7,run:r,image:"file:$leaf",wide:inline_width(ref) ?? 0 })
+                    gap=false
+                    fresh=false
+                }
+                continue
+            }
+            let start=i
+            while i<text.len() {
+                let k=text.byte(i)
+                if k<=32 || (k==0xEF && i+2<text.len() && text.byte(i+1)==0xBF && text.byte(i+2)==0xBC) { break }
+                i+=1
+            }
+            // A stray control byte is not a word and must still move forward.
+            if i==start { i+=1; continue }
+            out.push(BmWord { text:text[start..i].clone(),style:kind,run:r,gap,fresh,href:if kind==6 || kind==8 { runs[r].href.clone() } else { "" } })
+            gap=false
+            fresh=false
+        }
+        if kind==1 && out.len()>first {
+            out[first].pad+=BM_CODE_PAD
+            let last=out.len()-1
+            out[last].pad+=BM_CODE_PAD
+        }
+    }
+    if !out.is_empty() { out[0].gap=false; out[0].fresh=false }
+    out
+}
+
+priv fn bm_put(mut line:BmLine,word:BmWord,text:str,w:f32,lead:f32) {
+    let n=line.segs.len()
+    if n==0 { line.gap=word.gap; line.fresh=word.fresh }
+    line.w+=lead+w
+    if n>0 && line.segs[n-1].run==word.run {
+        if lead>0.0 { line.segs[n-1].text.push(" ") }
+        line.segs[n-1].text.push(text)
+        line.segs[n-1].w+=lead+w
+        return
+    }
+    line.segs.push(BmSeg { text:text.clone(),style:word.style,run:word.run,href:word.href.clone(),lead,w })
+}
+
+priv fn bm_flush(mut out:Vec<BmLine>,mut line:BmLine) {
+    if !line.segs.is_empty() { out.push(std.mem.replace(mut line,BmLine {})) }
+}
+
+/// Greedy line breaking. A word wider than the room is cut between characters.
+priv fn bm_lines(words:Vec<BmWord>,wanted:f32)->Vec<BmLine> {
+    let room=std.num.max(24.0f32,wanted)
+    let out:Vec<BmLine> = []
+    let line=BmLine {}
+    let i=0u64
+    while i<words.len() {
+        if !words[i].image.is_empty() {
+            bm_flush(mut out,mut line)
+            out.push(BmLine { picture:.Some(i) })
+            i+=1
+            continue
+        }
+        let end=i+1
+        let need=words[i].w
+        while end<words.len() && !words[end].gap && !words[end].fresh && words[end].image.is_empty() { need+=words[end].w; end+=1 }
+        let lead=if words[i].gap && !line.segs.is_empty() { words[i].space } else { 0.0 }
+        if words[i].fresh || line.w+lead+need>room { bm_flush(mut out,mut line); lead=0.0 }
+        for k in i..end {
+            let w=words[k].w
+            if line.w+lead+w<=room { bm_put(mut line,words[k],words[k].text,w,lead); lead=0.0; continue }
+            bm_flush(mut out,mut line)
+            lead=0.0
+            if w<=room { bm_put(mut line,words[k],words[k].text,w,0.0); continue }
+            let text=words[k].text.clone()
+            // Characters vary in width, so aim short of the edge.
+            let step=std.num.max(1u64,(text.len().to_f32()*room*0.86/w).to_u64())
+            let at=0u64
+            while at<text.len() {
+                let stop=if at+step>=text.len() { text.len() } else { text.floor_char_boundary(at+step) }
+                if stop<=at { stop=std.num.min(text.len(),at+md_char_bytes(text.byte(at))) }
+                let part=w*(stop-at).to_f32()/text.len().to_f32()
+                bm_put(mut line,words[k],text[at..stop].clone(),part,0.0)
+                if at>0 { line.gap=false; line.fresh=false }
+                if stop<text.len() { bm_flush(mut out,mut line) }
+                at=stop
+            }
+        }
+        i=end
+    }
+    bm_flush(mut out,mut line)
+    out
+}
+
+/// Width on one line, and the widest group that should not be broken.
+priv fn bm_natural(words:Vec<BmWord>)->(f32,f32) {
+    let all:f32=0.0
+    let best:f32=0.0
+    let least:f32=0.0
+    let run:f32=0.0
+    for w in words {
+        if !w.image.is_empty() { best=std.num.max(best,220.0f32); least=std.num.max(least,60.0f32); continue }
+        if w.fresh { all=0.0; run=0.0 }
+        if w.gap { all+=w.space; run=0.0 }
+        all+=w.w
+        run+=w.w
+        best=std.num.max(best,all)
+        least=std.num.max(least,run)
+    }
+    (best,least)
+}
+
+// ---- Tables ----
+
+/// Cells of one row. Escaped bars, code spans and note links keep theirs.
+priv fn bm_cells(raw:str)->Vec<str> {
+    let line=raw.trim()
+    let out:Vec<str> = []
+    let cell=""
+    let i=if line.starts_with("|") { 1u64 } else { 0u64 }
+    let code=false
+    let link=false
+    while i<line.len() {
+        let c=line.byte(i)
+        if c==92 && i+1<line.len() && line.byte(i+1)==124 { cell.push("|"); i+=2; continue }
+        if c==96 { code=!code }
+        if c==91 && i+1<line.len() && line.byte(i+1)==91 { link=true }
+        if c==93 { link=false }
+        if c==124 && !code && !link { out.push(cell.trim().clone()); cell=""; i+=1; continue }
+        let end=std.num.min(line.len(),i+md_char_bytes(c))
+        cell.push(line[i..end])
+        i=end
+    }
+    if !cell.trim().is_empty() { out.push(cell.trim().clone()) }
+    out
+}
+
+/// Alignment of each column: 0 start, 1 center, 2 end. Empty when the line is
+/// not a delimiter row.
+priv fn bm_rule_row(line:str)->Vec<u8> {
+    let out:Vec<u8> = []
+    if !line.contains("|") || !line.contains("-") { return out }
+    for cell in bm_cells(line) {
+        let left=cell.starts_with(":")
+        let right=cell.ends_with(":") && cell.len()>1
+        let from=if left { 1u64 } else { 0u64 }
+        let to=if right { cell.len()-1 } else { cell.len() }
+        if from>=to { return [] }
+        for k in from..to { if cell.byte(k)!=45 { return [] } }
+        out.push(if left && right { 1 } else if right { 2 } else { 0 })
+    }
+    out
+}
+
+/// Column widths for `room`, growing from what each column cannot go below.
+priv fn bm_columns(p:BmPart,room:f32,pad:f32)->Vec<f32> {
+    let n=p.columns
+    let wants:Vec<f32> = Vec.filled(n,24.0f32)
+    let needs:Vec<f32> = Vec.filled(n,24.0f32)
+    for k in 0..p.cells.len() {
+        let (best,least)=bm_natural(p.cells[k])
+        wants[k%n]=std.num.max(wants[k%n],best+2.0)
+        needs[k%n]=std.num.max(needs[k%n],std.num.min(least+2.0,160.0f32))
+    }
+    let want:f32=0.0
+    let need:f32=0.0
+    for c in 0..n { wants[c]+=pad*2.0; needs[c]+=pad*2.0; want+=wants[c]; need+=needs[c] }
+    if want<=room { return wants }
+    let out:Vec<f32> = []
+    for c in 0..n {
+        out.push(if need>=room { needs[c]*room/need } else { needs[c]+(room-need)*(wants[c]-needs[c])/std.num.max(1.0f32,want-need) })
+    }
+    out
+}
+
+// ---- Code ----
+
+priv fn bm_language(info:str)->str {
+    let word=std.text.lower(mer_first_word(info))
+    match word {
+        "js" | "javascript" | "mjs" => "JavaScript", "jsx" => "JSX", "ts" | "typescript" => "TypeScript", "tsx" => "TSX",
+        "py" | "python" => "Python", "sql" => "SQL", "blood" => "Blood", "math" => "Math", "html" => "HTML", "css" => "CSS",
+        "xml" | "svg" => "XML", "yaml" | "yml" => "YAML", "toml" => "TOML", "java" => "Java", "php" => "PHP",
+        "cpp" | "c++" | "c" | "h" | "cc" => "C++", "rust" | "rs" => "Rust", "cs" | "csharp" | "c#" => "C#", "rb" | "ruby" => "Ruby",
+        "sh" | "bash" | "zsh" | "shell" | "fish" | "console" => "Shell", "go" | "golang" => "Go", "clj" | "clojure" => "Clojure",
+        "ex" | "elixir" => "Elixir", "erl" | "erlang" => "Erlang", "swift" => "Swift", "kt" | "kotlin" => "Kotlin",
+        "lua" => "Lua", "groovy" => "Groovy", "diff" | "patch" => "Diff", "ps1" | "powershell" => "PowerShell",
+        "vue" => "Vue", "dart" => "Dart", "scala" => "Scala", "json" | "jsonc" => "JSON", "md" | "markdown" => "Markdown",
+        "mermaid" | "mmd" => "Mermaid", "csv" => "CSV", _ => "Text",
+    }
+}
+
+priv fn bm_tone(k:TokenKind)->u8 {
+    match k { .String => 1, .Keyword => 2, .Number => 3, .Comment => 4, .Heading => 5, .Key => 6 }
+}
+
+priv fn bm_ink(mut lines:Vec<Vec<BmInk>>,text:str,tone:u8) {
+    let at=0u64
+    while at<=text.len() {
+        let end=text.find_from("\n",at) ?? text.len()
+        if end>at {
+            let k=lines.len()-1
+            lines[k].push(BmInk { text:text[at..end].clone().replace("\t","    "),tone })
+        }
+        if end>=text.len() { break }
+        lines.push([])
+        at=end+1
+    }
+}
+
+/// Source lines with their syntax colours.
+priv fn bm_code(source:str,lang:str)->Vec<Vec<BmInk>> {
+    let lines:Vec<Vec<BmInk>> = [[]]
+    let at=0u64
+    if lang!="Text" {
+        for h in highlights(lang,source) {
+            let end=std.num.min(source.len(),h.start+h.length)
+            if h.start<at || end<=h.start || !source.is_char_boundary(h.start) || !source.is_char_boundary(end) { continue }
+            bm_ink(mut lines,source[at..h.start],0)
+            bm_ink(mut lines,source[h.start..end],bm_tone(h.kind))
+            at=end
+        }
+    }
+    bm_ink(mut lines,source[at..],0)
+    lines
+}
+
+priv fn bm_columns_of(text:str)->u64 {
+    let n=0u64
+    for _c in text.chars() { n+=1 }
+    n
+}
+
+/// Rows of at most `columns` characters. Blood UI scrolls one way only, so long
+/// code continues on the next row instead of running under the edge.
+priv fn bm_code_rows(line:Vec<BmInk>,columns:u64)->Vec<Vec<BmInk>> {
+    let most=std.num.max(8u64,columns)
+    let out:Vec<Vec<BmInk>> = [[]]
+    let used=0u64
+    for ink in line {
+        let rest=ink.text.clone()
+        while !rest.is_empty() {
+            let count=bm_columns_of(rest)
+            let last=out.len()-1
+            if used+count<=most { out[last].push(BmInk { text:rest,tone:ink.tone }); used+=count; break }
+            let cut=0u64
+            for _ in 0..most-used { cut+=md_char_bytes(rest.byte(cut)) }
+            // Prefer the last space, unless that would leave most of a row empty.
+            let word=cut
+            while word>0 && rest.byte(word-1)!=32 { word-=1 }
+            if word>0 && (used>0 || word*2>cut) { cut=word } else if word==0 && used*2>most { cut=0 }
+            if cut>0 { out[last].push(BmInk { text:rest[0..cut].clone(),tone:ink.tone }) }
+            rest=rest[cut..].clone()
+            out.push([])
+            used=0
+        }
+    }
+    out
+}
+
+// ---- Page ----
+
+priv fn bm_key(block:Block,size:f32)->u64 {
+    let k=block.text.hash() ^ (std.f32.to_bits(size).to_u64()*0x9E3779B1)
+    if block.images is .Some(files) { for f in files { k=std.hash.mix64(k ^ f.hash()) } }
+    if block.assets is .Some(assets) { for a in assets { k=std.hash.mix64(k ^ a.path.hash() ^ a.leaf.hash()) } }
+    k
+}
+
+priv fn bm_page(block:Block,size:f32)->BmPage {
+    let doc=md_image_parse(block.text)
+    let page=BmPage { key:bm_key(block,size),size,truncated:doc.truncated }
+    // Table rows arrive joined in one paragraph, so read them from the source.
+    let lines:Vec<str>=if block.text.len()<=PG_MD_MAX_BYTES && block.text.contains("|") { pg_split_lines(block.text) } else { [] }
+    let slot=0u64
+    for part in doc.blocks {
+        let row=part.row
+        if part.kind==2 {
+            let source=""
+            for run in part.runs { source.push(run.text) }
+            slot+=image_slots(part.marker)+image_slots(source)
+            let lang=bm_language(part.marker)
+            if lang=="Mermaid" && !source.trim().is_empty() { page.parts.push(BmPart { kind:.Diagram,row,source }) }
+            else { page.parts.push(BmPart { kind:.Code,row,marker:mer_first_word(part.marker).clone(),code:bm_code(source,lang),source }) }
+            continue
+        }
+        if part.kind==7 { page.parts.push(BmPart { kind:.Rule,row }); continue }
+        if part.kind==1 && row>0 && part.last_row>row && part.last_row<=lines.len() {
+            let aligns=bm_rule_row(lines[row])
+            let head=bm_cells(lines[row-1])
+            if !aligns.is_empty() && aligns.len()==head.len() && aligns.len()<=32 {
+                let table=BmPart { kind:.Table,row,columns:aligns.len(),aligns }
+                for k in row-1..part.last_row {
+                    if k==row { continue }
+                    let cells=if k==row-1 { head.clone() } else { bm_cells(lines[k]) }
+                    for c in 0..table.columns {
+                        table.cells.push(if c<cells.len() { bm_split(pg_md_inline(cells[c]),block,mut slot) } else { [] })
+                    }
+                }
+                page.parts.push(move table)
+                continue
+            }
+        }
+        let kind:BmKind=match part.kind { 0 => .Heading, 3 => .Quote, 4 | 5 => .Item, 6 => .Task, _ => .Text }
+        page.parts.push(BmPart { kind,level:part.level,row,marker:part.marker.clone(),checked:part.checked,words:bm_split(part.runs,block,mut slot) })
+    }
+    page
+}
+
+priv fn bm_fit(mut words:Vec<BmWord>,size:f32,strong:bool,measure:|str,ui.Font|->f32 from { measure }) {
+    let last=std.u64.MAX
+    for w in mut words {
+        if !w.image.is_empty() { continue }
+        let font=bm_font(w.style,size,strong)
+        w.w=measure(w.text,font)+w.pad
+        // The space in front of a code chip belongs to the sentence.
+        w.space=measure(" ",if w.run!=last && (w.style==1 || w.style==BM_CHIP) { bm_font(0,size,strong) } else { font })
+        last=w.run
+    }
+}
+
+/// Fill in every width. The callback is the only place a font is consulted.
+priv fn bm_measure(mut page:BmPage,measure:|str,ui.Font|->f32 from { measure }) {
+    let size=page.size
+    page.column=std.num.max(1.0f32,measure("0000000000",bm_font(1,size,false))*0.1)
+    for p in mut page.parts {
+        let own=bm_part_size(p,size)
+        let strong=p.kind is .Heading
+        bm_fit(mut p.words,own,strong,|s,f| measure(s,f))
+        let n=p.columns
+        for k in 0..p.cells.len() { bm_fit(mut p.cells[k],size-0.5,k<n,|s,f| measure(s,f)) }
+    }
+}

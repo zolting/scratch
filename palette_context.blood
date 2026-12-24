@@ -1,0 +1,195 @@
+namespace scratch
+
+// Up to three actions for the current block or selection. Every check reads a
+// bounded prefix, so opening the palette costs the same on a one-line note
+// and a multi-megabyte paste.
+
+const CONTEXT_LIMIT: u64 = 3
+const CONTEXT_PREFIX: u64 = 4096
+const CONTEXT_PARSE_MAX: u64 = 65536
+
+/// What the palette knows about the place it was opened from.
+priv struct Context {
+    selected: bool = false
+    /// The selection crosses blocks or has several ranges.
+    multiple: bool = false
+    /// The selected lines, or the line with the insertion point.
+    line: str = ""
+    folded: bool = false
+}
+
+priv struct Suggestion {
+    title: str
+    tag: u64
+}
+
+priv fn context_prefix(text: str) -> str {
+    text[0..text.floor_char_boundary(std.num.min(CONTEXT_PREFIX, text.len()))].clone()
+}
+
+priv fn context_blank(text: str) -> bool {
+    // Whitespace beyond the prefix still counts as content worth acting on.
+    text.len() <= CONTEXT_PREFIX && text.trim().is_empty()
+}
+
+priv fn context_format(block: Block) -> str {
+    if block.images.is_some() { return "" }
+    match block.lang {
+        "JSON" => {
+            // Formatting reports invalid JSON. Do not suggest it when a cheap
+            // parse already shows that it will fail.
+            if block.text.len() <= CONTEXT_PARSE_MAX {
+                let valid = try { let _ = std.json.Value.parse(block.text)?; true } catch { std.json.Bad { .. } => false }
+                if !valid { return "" }
+            }
+            "Format JSON"
+        }
+        "CSS" => "Format CSS"
+        "JavaScript" => "Format JavaScript"
+        "HTML" => "Format HTML"
+        "Markdown" => "Format Markdown"
+        _ => ""
+    }
+}
+
+priv fn context_log(prefix: str) -> bool {
+    let lines: u64 = 0
+    let levels: u64 = 0
+    for line in prefix.split("\n") {
+        if line.trim().is_empty() { continue }
+        lines += 1
+        if !(lens_log_level(line) is .Other) { levels += 1 }
+        if lines == 12 { break }
+    }
+    lines >= 3 && levels * 2 >= lines
+}
+
+priv fn context_task(text: str) -> bool {
+    for line in text.split("\n") { if md_task_line(line).ok { return true } }
+    false
+}
+
+priv fn context_label(block: Block, context: Context) -> str {
+    if context.multiple { return "Selection" }
+    if context.selected { return "Selected ${block.lang}" }
+    if block.lang == "Image" { return "Image" }
+    if context_blank(block.text) { return "Empty block" }
+    if block.alias is .Some(alias) { return "${block.lang} · @$alias" }
+    "${block.lang} block"
+}
+
+/// Candidates in order of usefulness, most specific first. Each one has been
+/// checked against this block, so choosing it does something.
+priv fn context_suggestions(doc: Document, index: u64, context: Context) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    if index >= doc.blocks.len() { return out }
+    let block = doc.blocks[index]
+    if context.multiple {
+        suggest(mut out, "Copy Selection", 153)
+        suggest(mut out, "Cut Selection", 167)
+        return out
+    }
+    if context.selected {
+        suggest(mut out, "Transform Selection…", if block.lang == "Image" { 0 } else { 1090 })
+        if (block.lang == "Markdown" || block.lang == "Folio") && context_task(context.line) { suggest(mut out, "Toggle Selected Checkboxes", 163) }
+        suggest(mut out, "Find Selection in This Buffer", PALETTE_TAG_FIND_SELECTION)
+        suggest(mut out, "Float Selection", 1002)
+        return out
+    }
+    if block.lang == "Image" {
+        suggest(mut out, "Extract Text from Image…", 1060)
+        suggest(mut out, "Crop Image…", 1061)
+        suggest(mut out, "Edit Image Inline", PALETTE_TAG_IMAGE_INLINE)
+        return out
+    }
+    if context_blank(block.text) {
+        suggest(mut out, "Choose Language", 113)
+        suggest(mut out, "Insert Image…", 127)
+        suggest(mut out, "New Drawing…", 1086)
+        return out
+    }
+    let prefix = context_prefix(block.text)
+    if querypad_candidate(block) { suggest(mut out, "Query Beside Source", QUERYPAD_TAG_QUERY) }
+    match block.lang {
+        "JSON" => suggest(mut out, "Inspect JSON…", 1010)
+        "CSV" => suggest(mut out, "Edit CSV as Table…", 1011)
+        "Markdown" => {
+            suggest(mut out, "Toggle Markdown Preview", 1032)
+            if !context.folded && context_task(context.line) { suggest(mut out, "Toggle Checkbox", 163) }
+            if linked_markdown_needs(prefix) { suggest(mut out, "Preview Linked Values…", 1041) }
+        }
+        "Folio" => {
+            suggest(mut out, "Toggle Folio Preview", 1032)
+            if !context.folded && context_task(context.line) { suggest(mut out, "Toggle Checkbox", 163) }
+        }
+        "Math" => {
+            if linked_math_text_needs(prefix) {
+                suggest(mut out, "Preview Linked Values…", 1041)
+                if block.text.len() <= CONTEXT_PARSE_MAX && !linked_plot_data(doc, index).is_empty() {
+                    suggest(mut out, "Plot Linked Data…", 1042)
+                }
+                suggest(mut out, "Show Dependencies…", 1043)
+            } else {
+                suggest(mut out, "Preview Results…", 1041)
+            }
+        }
+        "Mermaid" => suggest(mut out, "Preview Diagram…", 1085)
+        "SQL" => if querypad_source_near(doc, index) is .Some(_) { suggest(mut out, "Run on Data in This Buffer", QUERYPAD_TAG_QUERY) }
+        "Diff" => suggest(mut out, "Compare with Clipboard…", 1030)
+        "Text" | "Shell" => {
+            if lens_url_find(prefix) is .Some(_) { suggest(mut out, "Inspect URL…", 1081) }
+            if context_log(prefix) { suggest(mut out, "Inspect Logs…", 1080) }
+            else if !lens_time_scan(prefix).is_empty() { suggest(mut out, "Inspect Timestamp…", 1084) }
+        }
+        _ => ()
+    }
+    let format = context_format(block)
+    if !format.is_empty() { suggest(mut out, format, 114) }
+    let (open, _) = comment_delimiters(block.lang, false)
+    if !context.folded && !open.is_empty() && block.lang != "Markdown" && block.lang != "Folio" && block.lang != "Math" {
+        suggest(mut out, "Toggle Comment", 164)
+    }
+    if !context.folded && block.images.is_none() && block.text.len() <= 262144 {
+        suggest(mut out, if block.lang == "Text" { "Transform Text…" } else { "Transform ${block.lang}…" }, 1090)
+    }
+    if block.alias.is_none() { suggest(mut out, "Name This Block…", 1040) }
+    out
+}
+
+priv fn suggest(mut out: Vec<Suggestion>, title: str, tag: u64) {
+    if tag == 0 || out.len() >= CONTEXT_LIMIT { return }
+    for item in out { if item.tag == tag { return } }
+    out.push(Suggestion { title: title.clone(), tag })
+}
+
+/// Read the insertion point from the live editor. The lines are bounded, so a
+/// selection of the whole note is as cheap as a single word.
+priv fn palette_place(d: Desk, s: Session) -> Context needs { Mac } {
+    let i = d.active
+    if i >= d.panes.len() || i >= s.doc.blocks.len() { return Context {} }
+    let e = d.panes[i].editor
+    let folded = d.panes[i].folded
+    if d.multi.active || !d.carets.is_empty() { return Context { multiple: true, folded } }
+    if e == 0 || s.doc.blocks[i].lang == "Image" { return Context { folded } }
+    if get(get(e, c"selectedRanges"), c"count") > 1 { return Context { multiple: true, folded } }
+    let text = get(e, c"string")
+    let total = get(text, c"length")
+    let range = selected(e)
+    if range.start > total || range.length > total - range.start { return Context { folded } }
+    let line = Mac.line_range(text, Mac.sel(c"lineRangeForRange:"), range.start, std.num.min(range.length, CONTEXT_PREFIX))
+    let from = if range.start - line.start > CONTEXT_PREFIX { range.start } else { line.start }
+    let length = std.num.min(CONTEXT_PREFIX * 2, line.start + line.length - from)
+    Context { selected: range.length > 0 && !folded, line: whole_slice(text, from, length), folded }
+}
+
+/// A bounded cut must not split an emoji or a combining sequence.
+priv fn whole_slice(text: u64, start: u64, length: u64) -> str needs { Mac } {
+    let total = get(text, c"length")
+    let from = std.num.min(start, total)
+    let end = std.num.min(total, from + length)
+    let cluster = Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:")
+    if from < total { from = Mac.cluster(text, cluster, from).start }
+    if end < total { end = Mac.cluster(text, cluster, end).start }
+    if end <= from { return "" }
+    text_slice(text, from, end - from)
+}

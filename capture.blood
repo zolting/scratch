@@ -1,0 +1,744 @@
+namespace scratch
+
+// Quick Capture, clipboard append, read-only floating block snapshots,
+// pin expiry and the daily scratchpad. Wiring:
+//   capture_action(mut d, mut s, tag)       tags 1000..1003
+//   capture_event(mut d, mut s, ev, kind)   call before normal dispatch;
+//                                            returns true when consumed
+//   capture_tick(d)                         call periodically for expiry
+
+const CAPTURE_CONTROL_COMMIT: u64 = 1101
+const CAPTURE_CONTROL_CANCEL: u64 = 1102
+
+const CAPTURE_WINDOW_FLOAT: u64 = 3
+const CAPTURE_BEHAVIOR: u64 = 257 // canJoinAllSpaces | fullScreenAuxiliary
+
+const CAPTURE_PANEL_W: f64 = 560.0
+const CAPTURE_PANEL_H: f64 = 224.0
+const CAPTURE_PIN_W: f64 = 420.0
+const CAPTURE_PIN_H: f64 = 300.0
+
+const CAPTURE_MOD_SHIFT: u64 = 0x20000
+const CAPTURE_MOD_CTRL: u64 = 0x40000
+const CAPTURE_MOD_OPT: u64 = 0x80000
+
+priv fn capture_app() -> u64 needs { Mac } {
+    get(Mac.cls(c"NSApplication"), c"sharedApplication")
+}
+
+priv fn capture_panel_handle() -> u64 needs { Mac } {
+    let app = capture_app()
+    if app == 0 { return 0 }
+    Mac.assoc_get(app, Mac.sel(c"scratchCapturePanel"))
+}
+
+priv fn capture_store_panel(panel: u64) needs { Mac } {
+    let app = capture_app()
+    if app == 0 { return }
+    Mac.assoc_set(app, Mac.sel(c"scratchCapturePanel"), panel, 1)
+}
+
+priv fn capture_pins(create: bool) -> u64 needs { Mac } {
+    let app = capture_app()
+    if app == 0 { return 0 }
+    let key = Mac.sel(c"scratchCapturePins")
+    let existing = Mac.assoc_get(app, key)
+    if existing != 0 { return existing }
+    if !create { return 0 }
+    let list = make(c"NSMutableArray")
+    if list == 0 { return 0 }
+    Mac.assoc_set(app, key, list, 1)
+    list
+}
+
+priv fn capture_pin_count() -> u64 needs { Mac } {
+    let pins = capture_pins(false)
+    if pins == 0 { return 0 }
+    get(pins, c"count")
+}
+
+/// The text size/monospace font used for capture surfaces.
+priv fn capture_mono(size: f64) -> u64 needs { Mac } {
+    Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"monospacedSystemFontOfSize:weight:"), size, 0.0)
+}
+
+/// A scrollable, wrapping NSTextView. `editable` is false for pin snapshots.
+priv fn capture_text_view(parent: u64, x: f64, y: f64, w: f64, h: f64,
+                          text: str, editable: bool) -> u64 needs { Mac } {
+    let scroll = make(c"NSScrollView")
+    frame(scroll, x, y, w, h)
+    set(scroll, c"setHasVerticalScroller:", 1)
+    set(scroll, c"setAutohidesScrollers:", 1)
+    set(scroll, c"setDrawsBackground:", 0)
+    set(scroll, c"setBorderType:", 0)
+    set(scroll, c"setWantsLayer:", 1)
+    attach(parent, scroll)
+
+    let tv = make(c"NSTextView")
+    set(tv, c"setRichText:", 0)
+    set(tv, c"setImportsGraphics:", 0)
+    set(tv, c"setAllowsUndo:", if editable { 1 } else { 0 })
+    set(tv, c"setAutomaticQuoteSubstitutionEnabled:", 0)
+    set(tv, c"setAutomaticDashSubstitutionEnabled:", 0)
+    set(tv, c"setAutomaticTextReplacementEnabled:", 0)
+    set(tv, c"setAutomaticSpellingCorrectionEnabled:", 0)
+    set(tv, c"setContinuousSpellCheckingEnabled:", 0)
+    set(tv, c"setAutomaticLinkDetectionEnabled:", 0)
+    set(tv, c"setDrawsBackground:", 0)
+    set(tv, c"setFont:", capture_mono(14.0))
+    set(tv, c"setTextColor:", ink(c"labelColor"))
+    set(tv, c"setInsertionPointColor:", ink(c"controlAccentColor"))
+    set(tv, c"setEditable:", if editable { 1 } else { 0 })
+    set(tv, c"setSelectable:", 1)
+    set(tv, c"setHorizontallyResizable:", 0)
+    set(tv, c"setVerticallyResizable:", 1)
+    let container = get(tv, c"textContainer")
+    set(container, c"setWidthTracksTextView:", 1)
+    Mac.scalar(container, Mac.sel(c"setLineFragmentPadding:"), 0.0)
+    Mac.size(tv, Mac.sel(c"setTextContainerInset:"), 10.0, 10.0)
+    Mac.size(tv, Mac.sel(c"setMinSize:"), 0.0, 0.0)
+    Mac.size(tv, Mac.sel(c"setMaxSize:"), w, 10000000.0)
+    Mac.size(container, Mac.sel(c"setContainerSize:"), w, 10000000.0)
+    frame(tv, 0.0, 0.0, w, h)
+    set(scroll, c"setDocumentView:", tv)
+    set(tv, c"setString:", ns(text))
+    let length = get(ns(text), c"length")
+    Mac.two(tv, Mac.sel(c"setSelectedRange:"), length, 0u64)
+    tv
+}
+
+priv fn capture_refresh_quick(panel: u64) needs { Mac } {
+    if panel == 0 { return }
+    let tv = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureEditor"))
+    if tv == 0 { return }
+    let raw = get(tv, c"string")
+    if raw == 0 { return }
+    let length = get(raw, c"length")
+    let placeholder = Mac.assoc_get(panel, Mac.sel(c"scratchCapturePlaceholder"))
+    if placeholder != 0 { set(placeholder, c"setHidden:", if length > 0 { 1 } else { 0 }) }
+    let badge = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureBadge"))
+    if badge != 0 {
+        let text = if length > 8192 { text_slice(raw,0,Mac.cluster(raw,Mac.sel(c"rangeOfComposedCharacterSequenceAtIndex:"),8192).start) } else { read_string(raw) }
+        let label = if text.trim().is_empty() { "Auto-detect" } else { "Detected: ${capture_language(text)}" }
+        set(badge, c"setStringValue:", ns(label))
+        set(badge, c"setTextColor:", ins_muted(dark()))
+    }
+    let hint = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureHint"))
+    if hint != 0 { set(hint, c"setStringValue:", ns(CAPTURE_HINT)); set(hint, c"setToolTip:", 0) }
+}
+
+/// Create the floating quick capture panel. `activate` is false only in tests.
+priv fn capture_open_quick(mut d: Desk, mut s: Session, initial: str, activate: bool) needs { Mac, std.sys.Fs } {
+    if capture_panel_handle() != 0 { return }
+    let app = capture_app()
+    if app == 0 { return }
+    let prev = if activate {
+        let workspace = get(Mac.cls(c"NSWorkspace"), c"sharedWorkspace")
+        if workspace != 0 { get(workspace, c"frontmostApplication") } else { 0 }
+    } else { 0 }
+
+    let w = CAPTURE_PANEL_W
+    let h = CAPTURE_PANEL_H
+    let x = 180.0
+    let y = 300.0
+    if activate {
+        let point = Mac.measure(Mac.cls(c"NSEvent"),Mac.sel(c"mouseLocation"))
+        let screens = get(Mac.cls(c"NSScreen"),c"screens")
+        let screen = for i in 0..get(screens,c"count") {
+            let candidate = Mac.one(screens,Mac.sel(c"objectAtIndex:"),i)
+            let rect = Mac.rect(candidate,Mac.sel(c"frame"))
+            if point.w >= rect.x && point.w < rect.x + rect.w && point.h >= rect.y && point.h < rect.y + rect.h { break candidate }
+        } else { get(Mac.cls(c"NSScreen"), c"mainScreen") }
+        if screen != 0 {
+            let visible = Mac.rect(screen, Mac.sel(c"visibleFrame"))
+            if visible.w > w && visible.h > h {
+                x = std.num.clamp(point.w - w * 0.5, visible.x, visible.x + visible.w - w)
+                y = std.num.clamp(point.h - h + 36.0, visible.y, visible.y + visible.h - h)
+            }
+        }
+    }
+    let panel = Mac.init_window(get(Mac.cls(c"NSPanel"), c"alloc"),
+        Mac.sel(c"initWithContentRect:styleMask:backing:defer:"), x, y, w, h, 32769, 2, false)
+    if panel == 0 { return }
+    set(panel, c"setReleasedWhenClosed:", 0)
+    set(panel, c"setLevel:", CAPTURE_WINDOW_FLOAT)
+    set(panel, c"setCollectionBehavior:", CAPTURE_BEHAVIOR)
+    set(panel, c"setHidesOnDeactivate:", 0)
+    set(panel, c"setFloatingPanel:", 1)
+    set(panel, c"setBecomesKeyOnlyIfNeeded:", 0)
+    set(panel, c"setTitle:", ns("Quick Capture"))
+    set(panel, c"setTitleVisibility:", 1)
+    set(panel, c"setTitlebarAppearsTransparent:", 1)
+    set(panel, c"setMovableByWindowBackground:", 1)
+    set(panel, c"setHasShadow:", 1)
+    set(panel, c"setOpaque:", 0)
+    set(panel, c"setBackgroundColor:", ink(c"clearColor"))
+
+    let night = dark()
+    let root = make(c"NSView")
+    background(root,ins_paper(night),14.0)
+    let layer = get(root, c"layer")
+    if layer != 0 {
+        Mac.scalar(layer, Mac.sel(c"setCornerRadius:"), 14.0)
+        set(layer, c"setMasksToBounds:", 1)
+    }
+    frame(root, 0.0, 0.0, w, h)
+    capture_drop_target(panel,root,w,h)
+
+    let glyph = icon(root, "square.and.pencil", "Quick Capture")
+    frame(glyph, 20.0, 190.0, 20.0, 20.0)
+    set(glyph, c"setContentTintColor:", accent(night))
+    let title = label(root, "Quick Capture")
+    frame(title, 46.0, 187.0, 118.0, 24.0)
+    set(title, c"setFont:", page_face())
+    set(title, c"setTextColor:", ins_text(night))
+    capture_selector(panel,root,night)
+    let badge = label(root, "Auto-detect")
+    frame(badge, w - 180.0, 190.0, 160.0, 18.0)
+    set(badge, c"setAlignment:", 2)
+    set(badge, c"setFont:", caption_face())
+
+    let editor_x = 16.0
+    let editor_y = 56.0
+    let editor_w = w - 32.0
+    let editor_h = 122.0
+    let well = make(c"NSBox")
+    set(well, c"setBoxType:", 4)
+    set(well, c"setTitlePosition:", 0)
+    Mac.scalar(well, Mac.sel(c"setCornerRadius:"), 9.0)
+    set(well, c"setFillColor:", ins_card_bg(night))
+    set(well, c"setBorderColor:", ins_stroke(night))
+    Mac.scalar(well, Mac.sel(c"setBorderWidth:"), 0.5)
+    frame(well, editor_x, editor_y, editor_w, editor_h)
+    attach(root, well)
+
+    let tv = capture_text_view(root, editor_x + 1.0, editor_y + 1.0, editor_w - 2.0, editor_h - 2.0, initial, true)
+    set(tv,c"setTextColor:",ins_text(night))
+    set(tv,c"setInsertionPointColor:",accent(night))
+    set(badge,c"setTextColor:",ins_muted(night))
+    let placeholder = label(root, "Write a note, paste, or drop an image…")
+    set(placeholder,c"setTextColor:",ins_muted(night))
+    frame(placeholder, editor_x + 14.0, editor_y + editor_h - 30.0, editor_w - 28.0, 18.0)
+    set(placeholder, c"setFont:", font(13.0, 0.05))
+    set(placeholder, c"setHidden:", if initial.is_empty() { 0 } else { 1 })
+
+    let hint = label(root, CAPTURE_HINT)
+    frame(hint, 22.0, 20.0, w - 228.0, 16.0)
+    set(hint, c"setLineBreakMode:", 4)
+    set(hint, c"setFont:", caption_face())
+    set(hint,c"setTextColor:",ins_muted(night))
+    let cancel = button(root, "Cancel", "Close without appending  Esc")
+    frame(cancel, w - 198.0, 12.0, 82.0, 30.0)
+    set(cancel, c"setTag:", CAPTURE_CONTROL_CANCEL)
+    set(cancel, c"setKeyEquivalent:", ns("\u{1b}"))
+    studio_secondary(cancel,night)
+    let append = button(root, "Append", "Append  Return")
+    frame(append, w - 108.0, 12.0, 92.0, 30.0)
+    set(append, c"setTag:", CAPTURE_CONTROL_COMMIT)
+    set(append, c"setKeyEquivalent:", ns("\r"))
+    studio_primary(append,night)
+
+    Mac.assoc_set(panel, Mac.sel(c"scratchCaptureEditor"), tv, 0)
+    Mac.assoc_set(panel, Mac.sel(c"scratchCaptureBadge"), badge, 0)
+    Mac.assoc_set(panel, Mac.sel(c"scratchCapturePlaceholder"), placeholder, 0)
+    Mac.assoc_set(panel, Mac.sel(c"scratchCaptureHint"), hint, 0)
+    Mac.assoc_set(panel, Mac.sel(c"scratchCaptureAppend"), append, 0)
+    if prev != 0 { Mac.assoc_set(panel, Mac.sel(c"scratchCapturePreviousApp"), prev, 1) }
+    // The open project's Inbox, or the current buffer outside projects.
+    capture_aim(d,mut s,panel,capture_choices(d)[0])
+    if activate { Mac.assoc_set(panel, Mac.sel(c"scratchCaptureLive"), panel, 0) }
+    capture_store_panel(panel)
+    capture_refresh_quick(panel)
+    // The association owns the panel; drop the alloc/init reference.
+    call(panel, c"release")
+
+    if activate {
+        set(app, c"unhide:", 0)
+        set(app, c"activateIgnoringOtherApps:", 1)
+        set(panel, c"makeKeyAndOrderFront:", 0)
+        let _ = Mac.one(panel, Mac.sel(c"makeFirstResponder:"), tv)
+        let len = get(ns(initial), c"length")
+        Mac.two(tv, Mac.sel(c"setSelectedRange:"), len, 0u64)
+    }
+}
+
+priv fn capture_restore_previous(d: Desk, prev: u64) needs { Mac } {
+    if prev == 0 { return }
+    let current = get(Mac.cls(c"NSRunningApplication"), c"currentApplication")
+    let ours = current != 0 && (Mac.one(prev, Mac.sel(c"isEqual:"), current) & 1) != 0
+    if ours {
+        if d.window != 0 { set(d.window, c"makeKeyAndOrderFront:", 0) }
+    } else {
+        let _ = Mac.one(prev, Mac.sel(c"activateWithOptions:"), 2u64)
+    }
+}
+
+priv fn capture_dismiss_panel(mut d: Desk, restore: bool) needs { Mac } {
+    let app = capture_app()
+    if app == 0 { return }
+    let panel = Mac.assoc_get(app, Mac.sel(c"scratchCapturePanel"))
+    if panel == 0 { return }
+    let prev = Mac.assoc_get(panel, Mac.sel(c"scratchCapturePreviousApp"))
+    set(panel, c"orderOut:", 0)
+    if restore { capture_restore_previous(d, prev) }
+    Mac.assoc_set(app, Mac.sel(c"scratchCapturePanel"), 0, 1)
+}
+
+priv fn capture_quick_cancel(mut d: Desk) -> bool needs { Mac } {
+    if capture_panel_handle() == 0 { return false }
+    capture_dismiss_panel(mut d, true)
+    status(d, "Capture cancelled")
+    true
+}
+
+/// Append a block to the active buffer with one undo entry and show it.
+priv fn capture_append_and_show(mut d: Desk, mut s: Session, move block: Block) -> bool needs { Mac, std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    if block.origin.is_none() { block.origin = capture_origin(get(get(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"frontmostApplication")) }
+    let index = capture_append_block(mut s, move block)
+    d.outline.first = std.u64.MAX
+    patch_rows(mut d, s.doc, "append", index, index, 0)
+    outline_update(mut d, s.doc)
+    position(d)
+    let ok = flush(mut d, mut s)
+    if ok {
+        outline_update(mut d, s.doc)
+        position(d)
+    }
+    ok
+}
+
+/// Append text from the quick panel as one detected block.
+priv fn capture_commit_text(mut d: Desk, mut s: Session, raw: str) -> bool needs { Mac, std.sys.Fs } {
+    let clean = capture_prepare_text(raw)
+    if clean.trim().is_empty() {
+        status(d, "Nothing to capture")
+        return false
+    }
+    let block = capture_make_text_block(clean)
+    let lang = block.lang.clone()
+    let ok = capture_append_and_show(mut d, mut s, move block)
+    if ok { status(d, "Captured in ${d.name} · $lang") }
+    ok
+}
+
+priv fn capture_quick_commit(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    let panel = capture_panel_handle()
+    if panel == 0 { return false }
+    let tv = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureEditor"))
+    let raw = if tv != 0 { read_string(get(tv, c"string")) } else { "" }
+    if raw.trim().is_empty() { return false }
+    proj_capture_follow(d,panel)
+    let target = capture_target(panel)
+    let quiet = target.inbox || proj_capture_quiet(d,target)
+    // The main window can change buffers while the floating panel is open.
+    if !quiet && !capture_arrive(mut d,mut s,panel) { return false }
+    let b = capture_make_text_block(raw)
+    b.images = read_inline(tv,b.text)
+    if b.images.is_some() {
+        b.automatic = .Some(false)
+        b.lang = "Text"
+        if b.text == "\u{FFFC}" {
+            let file = inline_at(tv,0)
+            if attach_safe_leaf(file) { b = capture_make_image_block(file) }
+        }
+    }
+    b.origin = capture_origin(Mac.assoc_get(panel,Mac.sel(c"scratchCapturePreviousApp")))
+    b.uid = .Some("b_${ag_uuid()}")
+    let done = if quiet { proj_capture_commit(mut d,mut s,panel,move b) } else { capture_deliver(mut d,mut s,panel,move b) }
+    if !done { return false }
+    let title = if quiet { capture_title(target) } else { d.name.clone() }
+    let live = Mac.assoc_get(panel,Mac.sel(c"scratchCaptureLive")) != 0
+    let place = Mac.rect(panel,Mac.sel(c"frame"))
+    capture_dismiss_panel(mut d,true)
+    status(d,"Captured in $title")
+    if quiet && live { capture_toast("Captured in $title",true,place.x + 100.0,place.y + 90.0) }
+    true
+}
+
+priv fn capture_selection_text(mut d: Desk, mut s: Session) -> str needs { Mac } {
+    sync_edit(mut d, mut s)
+    let i = d.active
+    if i >= s.doc.blocks.len() || s.doc.blocks[i].lang == "Image" { return "" }
+    let editor = d.panes[i].editor
+    if editor == 0 { return "" }
+    let range = selected(editor)
+    if range.length == 0 { return "" }
+    let total = ms_utf16_len(s.doc.blocks[i].text)
+    if range.start >= total || range.length > total - range.start { return "" }
+    ms_slice_utf16(s.doc.blocks[i].text, range.start, range.length)
+}
+
+priv fn capture_quick_show(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    if capture_panel_handle() != 0 {
+        let panel = capture_panel_handle()
+        set(panel, c"makeKeyAndOrderFront:", 0)
+        let app = capture_app()
+        if app != 0 { set(app, c"activateIgnoringOtherApps:", 1) }
+        let tv = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureEditor"))
+        if tv != 0 { let _ = Mac.one(panel, Mac.sel(c"makeFirstResponder:"), tv) }
+        return
+    }
+    // Capture selected text from Scratch's active block as a convenient seed.
+    let initial = if flag(capture_app(), c"isActive") { capture_selection_text(mut d, mut s) } else { "" }
+    capture_open_quick(mut d, mut s, initial, true)
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard append
+
+priv fn capture_pasteboard(d: Desk) -> u64 needs { Mac } {
+    if d.pasteboard != 0 { return d.pasteboard }
+    get(Mac.cls(c"NSPasteboard"), c"generalPasteboard")
+}
+
+priv fn capture_pasteboard_text(pasteboard: u64) -> str needs { Mac } {
+    if pasteboard == 0 { return "" }
+    let value = Mac.one(pasteboard, Mac.sel(c"stringForType:"), ns("public.utf8-plain-text"))
+    let chosen = if value != 0 { value } else {
+        Mac.one(pasteboard, Mac.sel(c"stringForType:"), ns("NSStringPboardType"))
+    }
+    if chosen == 0 || get(chosen, c"length") == 0 { return "" }
+    read_string(chosen)
+}
+
+priv fn capture_pasteboard_image(base: str, pasteboard: u64) -> str needs { Mac, std.sys.Fs } {
+    if base.is_empty() || has_nul(base) || pasteboard == 0 { return "" }
+    let pool = Mac.pool()
+    defer Mac.drain(pool)
+    let data = Mac.one(pasteboard, Mac.sel(c"dataForType:"), ns("public.png"))
+    let chosen = if data != 0 { data } else {
+        Mac.one(pasteboard, Mac.sel(c"dataForType:"), ns("public.tiff"))
+    }
+    if chosen != 0 {
+        let png = attachment_png_data(chosen)
+        if png != 0 {
+            let leaf = attachment_save_png(base, png)
+            if !leaf.is_empty() { return leaf }
+        }
+    }
+    // Finder copies of local image files arrive as file URLs, not image data.
+    let paths = picture_collect_paths(pasteboard)
+    if paths == 0 { return "" }
+    let count = get(paths, c"count")
+    let found = ""
+    for i in 0..count {
+        let item = Mac.one(paths, Mac.sel(c"objectAtIndex:"), i)
+        if item == 0 { continue }
+        let path = read_string(item)
+        if path.is_empty() { continue }
+        let png = read_picture(path)
+        if png == 0 { continue }
+        let leaf = attachment_save_png(base, png)
+        if !leaf.is_empty() {
+            found = leaf.clone()
+            break
+        }
+    }
+    call(paths, c"release")
+    found
+}
+
+priv fn capture_append_clipboard(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let pasteboard = capture_pasteboard(d)
+    if pasteboard == 0 { status(d, "Clipboard unavailable"); return }
+    let text = capture_prepare_text(capture_pasteboard_text(pasteboard))
+    if !text.trim().is_empty() {
+        let block = capture_make_text_block(text)
+        let lang = block.lang.clone()
+        if capture_append_and_show(mut d, mut s, move block) {
+            status(d, "Appended clipboard · $lang to ${d.name}")
+        }
+        return
+    }
+    let leaf = capture_pasteboard_image(d.base, pasteboard)
+    if !leaf.is_empty() {
+        let block = capture_make_image_block(leaf)
+        if capture_append_and_show(mut d, mut s, move block) {
+            status(d, "Appended image to ${d.name}")
+        }
+        return
+    }
+    status(d, "Clipboard has no text or image")
+}
+
+// ---------------------------------------------------------------------------
+// Read-only floating pin snapshots
+
+priv fn capture_pin_frame(index: u64) -> (f64, f64) needs { Mac } {
+    let w = CAPTURE_PIN_W
+    let h = CAPTURE_PIN_H
+    let screen = get(Mac.cls(c"NSScreen"), c"mainScreen")
+    let visible = if screen != 0 { Mac.rect(screen, Mac.sel(c"visibleFrame")) } else { Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 } }
+    let step = (index % 7).to_f64() * 26.0
+    let x = visible.x + std.num.max(12.0, visible.w - w - 36.0 - step)
+    let y = visible.y + std.num.max(12.0, visible.h - h - 54.0 - step)
+    (x, y)
+}
+
+priv fn capture_pin_panel(title: str, x: f64, y: f64, w: f64, h: f64) -> u64 needs { Mac } {
+    let panel = Mac.init_window(get(Mac.cls(c"NSPanel"), c"alloc"),
+        Mac.sel(c"initWithContentRect:styleMask:backing:defer:"), x, y, w, h, 19, 2, false)
+    if panel == 0 { return 0 }
+    set(panel, c"setReleasedWhenClosed:", 0)
+    set(panel, c"setLevel:", CAPTURE_WINDOW_FLOAT)
+    set(panel, c"setCollectionBehavior:", CAPTURE_BEHAVIOR)
+    set(panel, c"setHidesOnDeactivate:", 0)
+    set(panel, c"setFloatingPanel:", 1)
+    set(panel, c"setBecomesKeyOnlyIfNeeded:", 0)
+    set(panel, c"setTitle:", ns(title))
+    set(panel, c"setHasShadow:", 1)
+    panel
+}
+
+priv fn capture_pin_register(panel: u64, expires_at: f64) needs { Mac } {
+    if expires_at > 0.0 {
+        let mark = Mac.number(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithDouble:"), expires_at)
+        if mark != 0 { Mac.assoc_set(panel, Mac.sel(c"scratchCapturePinExpires"), mark, 1) }
+    }
+    let pins = capture_pins(true)
+    if pins != 0 { set(pins, c"addObject:", panel) }
+    call(panel, c"orderFrontRegardless")
+}
+
+priv fn capture_pin_text(title: str, text: str, lang: str, expires_at: f64) needs { Mac } {
+    let pins = capture_pins(true)
+    let index = if pins != 0 { get(pins, c"count") } else { 0 }
+    let (x, y) = capture_pin_frame(index)
+    let panel = capture_pin_panel(title, x, y, CAPTURE_PIN_W, CAPTURE_PIN_H)
+    if panel == 0 { return }
+    let root = get(panel, c"contentView")
+    if root == 0 { call(panel, c"release"); return }
+    let well = make(c"NSBox")
+    set(well, c"setBoxType:", 4)
+    set(well, c"setTitlePosition:", 0)
+    Mac.scalar(well, Mac.sel(c"setCornerRadius:"), 10.0)
+    set(well, c"setFillColor:", ink(c"textBackgroundColor"))
+    set(well, c"setBorderColor:", tint(ink(c"labelColor"), 0.14))
+    Mac.scalar(well, Mac.sel(c"setBorderWidth:"), 0.5)
+    frame(well, 8.0, 8.0, CAPTURE_PIN_W - 16.0, CAPTURE_PIN_H - 16.0)
+    attach(root, well)
+    let tv = capture_text_view(root, 10.0, 10.0, CAPTURE_PIN_W - 20.0, CAPTURE_PIN_H - 20.0, text, false)
+    theme_editor(tv)
+    Mac.assoc_set(panel, Mac.sel(c"scratchCapturePinEditor"), tv, 0)
+    Mac.assoc_set(panel, Mac.sel(c"scratchCapturePinText"), ns(text), 1)
+    Mac.assoc_set(panel, Mac.sel(c"scratchCapturePinLanguage"), ns(lang), 1)
+    capture_pin_register(panel, expires_at)
+    call(panel, c"release")
+}
+
+priv fn capture_pin_image(base: str, leaf: str, expires_at: f64) needs { Mac } {
+    let image = attachment_image(base, leaf)
+    let available = image != 0
+    let text = if available { "Image · $leaf" } else { "[Image unavailable]" }
+    let w = CAPTURE_PIN_W
+    let h = CAPTURE_PIN_H
+    if available {
+        let size = Mac.measure(image, Mac.sel(c"size"))
+        let ratio = if size.w > 0.0 { size.h / size.w } else { 1.0 }
+        h = std.num.clamp(w * ratio, 160.0, 620.0)
+    }
+    let pins = capture_pins(true)
+    let index = if pins != 0 { get(pins, c"count") } else { 0 }
+    let (x, y) = capture_pin_frame(index)
+    let panel = capture_pin_panel("Pinned Image", x, y, w, h)
+    if panel == 0 { return }
+    let root = get(panel, c"contentView")
+    if root == 0 { call(panel, c"release"); return }
+    if available {
+        let view = make(c"NSImageView")
+        set(view, c"setImage:", image)
+        set(view, c"setImageScaling:", 3)
+        set(view, c"setImageAlignment:", 2)
+        frame(view, 0.0, 0.0, w, h)
+        attach(root, view)
+        Mac.assoc_set(panel, Mac.sel(c"scratchCapturePinText"), ns(text), 1)
+    } else {
+        let tv = capture_text_view(root, 0.0, 0.0, w, h, "This image is no longer available.", false)
+        let _ = tv
+        Mac.assoc_set(panel, Mac.sel(c"scratchCapturePinText"), ns(text), 1)
+    }
+    Mac.assoc_set(panel, Mac.sel(c"scratchCapturePinLanguage"), ns("Image"), 1)
+    capture_pin_register(panel, expires_at)
+    call(panel, c"release")
+}
+
+priv fn capture_float_block_with_lifetime(mut d: Desk, mut s: Session, lifetime: u64) needs { Mac } {
+    sync_edit(mut d, mut s)
+    let i = d.active
+    if i >= s.doc.blocks.len() || i >= d.panes.len() { status(d, "No block to float"); return }
+    let block = s.doc.blocks[i]
+    let expires = if lifetime > 0 { capture_now_seconds() + lifetime.to_f64() } else { 0.0 }
+    if block.lang == "Image" {
+        if attach_read_path(d.base, block.text).is_empty() {
+            status(d, "Image unavailable")
+            return
+        }
+        capture_pin_image(d.base, block.text, expires)
+        status(d, "Floating image snapshot")
+        return
+    }
+    let chosen = capture_selection_text_present(d, s, i)
+    let text = if !chosen.is_empty() { chosen } else { block.text.clone() }
+    if text.trim().is_empty() { status(d, "Nothing to float"); return }
+    let selected = !chosen.is_empty()
+    let lang = if selected { capture_language(text) } else { block.lang.clone() }
+    let label = if selected { "Pinned Selection · $lang" } else { "Pinned Block ${i + 1} · $lang" }
+    capture_pin_text(label, text, lang, expires)
+    status(d, "Floating ${if selected { "selection" } else { "block" }} snapshot")
+}
+
+/// Selection extraction without syncing the editor again.
+priv fn capture_selection_text_present(d: Desk, s: Session, i: u64) -> str needs { Mac } {
+    let editor = d.panes[i].editor
+    if editor == 0 { return "" }
+    let range = selected(editor)
+    if range.length == 0 { return "" }
+    let total = ms_utf16_len(s.doc.blocks[i].text)
+    if range.start >= total || range.length > total - range.start { return "" }
+    let text = ms_slice_utf16(s.doc.blocks[i].text, range.start, range.length)
+    if text.trim().is_empty() { return "" }
+    text
+}
+
+/// Close closed or expired pin snapshots. Called by the event loop tick and
+/// lazily before capture actions.
+priv fn capture_tick(_d: Desk) needs { Mac } {
+    capture_toast_tick()
+    let pins = capture_pins(false)
+    if pins == 0 { return }
+    let now = capture_now_seconds()
+    let app_hidden = flag(capture_app(), c"isHidden")
+    let count = get(pins, c"count")
+    let i = count
+    while i > 0 {
+        i -= 1
+        let win = Mac.one(pins, Mac.sel(c"objectAtIndex:"), i)
+        let gone = win == 0 || (!flag(win, c"isVisible") && !app_hidden && !flag(win, c"isMiniaturized"))
+        let expired = false
+        if win != 0 && !gone {
+            let mark = Mac.assoc_get(win, Mac.sel(c"scratchCapturePinExpires"))
+            if mark != 0 {
+                let due = Mac.float_value(mark, Mac.sel(c"doubleValue"))
+                if due > 0.0 && now >= due { expired = true }
+            }
+        }
+        if gone || expired {
+            if win != 0 && expired { call(win, c"close") }
+            Mac.set(pins, Mac.sel(c"removeObjectAtIndex:"), i)
+        }
+    }
+}
+
+priv fn capture_close_pins() needs { Mac } {
+    let pins = capture_pins(false)
+    if pins == 0 { return }
+    let count = get(pins, c"count")
+    for i in 0..count {
+        let win = Mac.one(pins, Mac.sel(c"objectAtIndex:"), i)
+        if win != 0 { call(win, c"close") }
+    }
+    call(pins, c"removeAllObjects")
+}
+
+// ---------------------------------------------------------------------------
+// Daily scratchpad
+
+priv fn capture_open_daily(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    if d.base.is_empty() || has_nul(d.base) { status(d, "Scratchpad path unavailable"); return }
+    let name = capture_daily_name()
+    if d.names.contains(name) {
+        if proj_visit(mut d, mut s, name) { status(d, "Opened $name") }
+        return
+    }
+    if !flush(mut d, mut s) { return }
+    let error = create_buffer(d.base, name, blank())
+    if !error.is_empty() {
+        reload_buffers(mut d)
+        if d.names.contains(name) && proj_visit(mut d, mut s, name) {
+            status(d, "Opened $name")
+            return
+        }
+        alert("Cannot open daily scratchpad", error)
+        status(d, "Daily scratchpad unavailable")
+        return
+    }
+    reload_buffers(mut d)
+    if proj_visit(mut d, mut s, name) { status(d, "Opened $name") }
+    else { status(d, "Opened $name; save current buffer to view it") }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+
+/// Tags 1000 Quick Capture, 1001 Append Clipboard, 1002 Float Block,
+/// 1003 Open Daily Scratchpad, 1104 Undo Last Capture.
+priv fn capture_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    capture_tick(d)
+    match tag {
+        CAPTURE_TAG_QUICK => capture_quick_show(mut d, mut s),
+        CAPTURE_TAG_CLIPBOARD => capture_append_clipboard(mut d, mut s),
+        CAPTURE_TAG_FLOAT => capture_float_block_with_lifetime(mut d, mut s, 0),
+        CAPTURE_TAG_DAILY => capture_open_daily(mut d, mut s),
+        CAPTURE_CONTROL_UNDO => capture_undo_action(mut d, mut s),
+        _ => (),
+    }
+}
+
+/// Event hook. Handles quick-capture keyboard commands (Escape cancels,
+/// Return commits, Command D changes the destination) and wake events posted by the panel's buttons. Returns
+/// true when the event is consumed.
+priv fn capture_event(mut d: Desk, mut s: Session, ev: u64, kind: u64) -> bool needs { Mac, std.sys.Fs } {
+    if ev == 0 { return false }
+    if kind == 15 {
+        let subtype = (get(ev, c"subtype") & 65535)
+        if subtype == 325 || subtype == 326 { return capture_receive(mut d,mut s,ev,subtype) }
+        if subtype == 317 {
+            let tag = get(ev, c"data2")
+            if tag == CAPTURE_CONTROL_COMMIT {
+                let _ = capture_quick_commit(mut d, mut s)
+                return true
+            }
+            if tag == CAPTURE_CONTROL_CANCEL {
+                let _ = capture_quick_cancel(mut d)
+                return true
+            }
+            if tag == CAPTURE_CONTROL_UNDO {
+                capture_undo_action(mut d, mut s)
+                return true
+            }
+            if tag == CAPTURE_CONTROL_DESTINATION {
+                if capture_panel_handle() != 0 { capture_choose(d, mut s, capture_panel_handle()) }
+                return true
+            }
+        }
+        return false
+    }
+    let panel = capture_panel_handle()
+    if panel == 0 { return false }
+    if kind == 10 && get(ev, c"window") == panel {
+        let tv = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureEditor"))
+        if tv == 0 { return false }
+        let code = get(ev, c"keyCode") & 65535
+        if code == 53 {
+            let _ = capture_quick_cancel(mut d)
+            return true
+        }
+        if code == 36 || code == 76 {
+            let mods = get(ev, c"modifierFlags")
+            let blocked = (mods & CAPTURE_MOD_SHIFT) != 0 || (mods & CAPTURE_MOD_OPT) != 0 || (mods & CAPTURE_MOD_CTRL) != 0
+            if !blocked && !flag(tv, c"hasMarkedText") {
+                let _ = capture_quick_commit(mut d, mut s)
+                return true
+            }
+        }
+        let mods = get(ev, c"modifierFlags")
+        if (mods & MOD_CMD) != 0 && (mods & (CAPTURE_MOD_CTRL | CAPTURE_MOD_OPT)) == 0 &&
+            std.text.lower(read_string(get(ev, c"charactersIgnoringModifiers"))) == "d" {
+            capture_cycle(d, mut s, panel, (mods & CAPTURE_MOD_SHIFT) != 0)
+            return true
+        }
+        capture_refresh_quick(panel)
+    }
+    false
+}

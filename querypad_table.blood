@@ -1,0 +1,132 @@
+namespace scratch
+
+// Tables for the query pane: JSON arrays of objects and CSV with a header row.
+// Nothing here writes to the source block.
+
+const QUERYPAD_SOURCE_LIMIT: u64 = 64
+
+/// A cheap test for blocks that hold rows. It reads leading bytes only, so
+/// broken JSON is still offered and reports its error in the pane.
+priv fn querypad_candidate(block: Block) -> bool {
+    if block.lang == "Image" || block.images.is_some() || block.text.len() > QUERYPAD_MAX_JSON_BYTES { return false }
+    if block.lang == "CSV" { return true }
+    if block.lang != "JSON" && block.lang != "Text" { return false }
+    let first = querypad_next_byte(block.text, 0)
+    if first >= block.text.len() || block.text.byte(first) != '[' { return false }
+    let second = querypad_next_byte(block.text, first + 1)
+    second < block.text.len() && block.text.byte(second) == '{'
+}
+
+priv fn querypad_next_byte(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text.byte(at) == 32 || (text.byte(at) >= 9 && text.byte(at) <= 13)) { at += 1 }
+    at
+}
+
+/// The block itself, then the fewest blocks away. Above wins a tie.
+priv fn querypad_source_near(doc: Document, index: u64) -> Option<u64> {
+    if index >= doc.blocks.len() { return .None }
+    for step in 0..std.num.max(index + 1, doc.blocks.len() - index) {
+        if step <= index && querypad_candidate(doc.blocks[index - step]) { return .Some(index - step) }
+        if index + step < doc.blocks.len() && querypad_candidate(doc.blocks[index + step]) { return .Some(index + step) }
+    }
+    .None
+}
+
+/// Numbers sort and add up as numbers. Codes such as 007, +1 and 16-digit
+/// identifiers keep their exact text.
+priv fn querypad_csv_cell(text: str) -> QCell {
+    if text.is_empty() { return QCell.Null }
+    let at: u64 = if text.byte(0) == '-' { 1 } else { 0 }
+    if at >= text.len() || !is_digit(text.byte(at)) { return QCell.Str { value: text.clone() } }
+    if text.len() > at + 1 && text.byte(at) == '0' && is_digit(text.byte(at + 1)) { return QCell.Str { value: text.clone() } }
+    let digits: u64 = 0
+    for i in at..text.len() {
+        let b = text.byte(i)
+        if is_digit(b) { digits += 1 }
+        else if b != '.' && b != 'e' && b != 'E' && b != '-' && b != '+' { return QCell.Str { value: text.clone() } }
+    }
+    if digits > 15 { return QCell.Str { value: text.clone() } }
+    let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => Option.None }
+    if parsed is .Some(value) && std.f64.is_finite(value) { return QCell.Num { value, text: text.clone() } }
+    QCell.Str { value: text.clone() }
+}
+
+priv fn querypad_csv_table(raw: str) -> QTable fails { QuerypadError } {
+    if raw.len() > QUERYPAD_MAX_JSON_BYTES { fail querypad_err("source block is larger than 512 KiB") }
+    let parsed = ic_parse(raw)
+    if parsed.empty { fail querypad_err("source block is empty") }
+    if !parsed.ok { fail querypad_err("CSV line ${parsed.error_line}: ${parsed.error}") }
+    let source = parsed.table.rows
+    if source.len() - 1 > QUERYPAD_MAX_ROWS {
+        fail querypad_err("source has ${source.len() - 1} rows; limit is ${QUERYPAD_MAX_ROWS} rows")
+    }
+    let width = parsed.table.max_cols
+    let columns: Vec<str> = []
+    for c in 0..width {
+        let base = if c < source[0].len() { source[0][c].trim().clone() } else { "" }
+        if base.is_empty() { base = "column${c + 1}" }
+        // Each column needs a name a query can reach.
+        let name = base.clone()
+        let suffix: u64 = 2
+        while columns.contains(name) { name = "${base}_$suffix"; suffix += 1 }
+        columns.push(move name)
+    }
+    let rows: Vec<Vec<QCell>> = []
+    for r in 1..source.len() {
+        let cells: Vec<QCell> = []
+        for c in 0..width { cells.push(if c < source[r].len() { querypad_csv_cell(source[r][c]) } else { QCell.Null }) }
+        rows.push(move cells)
+    }
+    QTable { columns, rows }
+}
+
+priv fn querypad_block_table(block: Block) -> QTable fails { QuerypadError } {
+    if block.lang == "CSV" { return querypad_csv_table(block.text)? }
+    querypad_load_table(block.text)?
+}
+
+priv fn querypad_query_table(table: QTable, query: str, params: str) -> QuerypadOutcome {
+    try {
+        let values = querypad_parse_params(params)?
+        QuerypadOutcome { ok: true, table: querypad_execute(table, query, values)? }
+    } catch { QuerypadError { message } => QuerypadOutcome { error: message.clone() } }
+}
+
+/// Totals for the numeric columns of a result. A column counts only when all
+/// of its values are numbers or NULL.
+priv fn querypad_totals(table: QTable) -> str {
+    let parts: Vec<str> = []
+    if table.rows.len() < 2 { return "" }
+    for c in 0..table.columns.len() {
+        let sum: f64 = 0.0
+        let numbers: u64 = 0
+        let numeric = for row in table.rows {
+            if c >= row.len() { continue }
+            match row[c] {
+                .Num { value, .. } => { sum += value; numbers += 1 }
+                .Null => ()
+                _ => break false
+            }
+        } else { true }
+        if !numeric || numbers < 2 || !std.f64.is_finite(sum) { continue }
+        parts.push("${querypad_preview_sanitize(table.columns[c], 32)} ${querypad_round(sum)}")
+    }
+    std.text.join(parts, "   ")
+}
+
+/// Hide binary fractions such as 0.30000000000000004.
+priv fn querypad_round(value: f64) -> str {
+    let size = std.f64.abs(value)
+    if size == 0.0 || size >= 1000000000.0 || size < 0.001 { return querypad_format_number(value) }
+    let scaled = std.f64.trunc(size * 1000000.0 + 0.5) / 1000000.0
+    querypad_format_number(if value < 0.0 { 0.0 - scaled } else { scaled })
+}
+
+/// The editable copy. CSV keeps repeated column names and nested values as
+/// they appear in the result.
+priv fn querypad_to_csv(table: QTable) -> str {
+    let rows: Vec<Vec<str>> = [table.columns.clone()]
+    for row in table.rows { rows.push([querypad_cell_value_text(cell) for cell in row]) }
+    ic_serialize(IcTable { rows, max_cols: table.columns.len() })
+}

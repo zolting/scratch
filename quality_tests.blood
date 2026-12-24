@@ -1,0 +1,133 @@
+namespace scratch
+
+test "edits preserve origin and block names and reject broken attachment mappings before save" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d = build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let b = Block { lang:"Text", text:"a\u{FFFC}b", alias:.Some("orders"), origin:.Some("Rex"), images:.Some(["sample.png"]) }
+        let s = Session { path:"pad.json",doc:Document{blocks:[b]},loaded:true,dirty:true }
+        assert save(mut s).ok
+        let original = std.sys.Fs.read_text(s.path)?
+        reset_views(mut d,s.doc,0,0)
+        assert !lens_commit(mut d,mut s,"a\u{FFFD}b",0)
+        assert record_replacements(mut s.history,mut s.doc,[BlockChange {index:0,text:"c\u{FFFC}d",count:2}])
+        assert s.doc.blocks[0].alias == .Some("orders") && s.doc.blocks[0].origin == .Some("Rex")
+        s.doc.blocks[0].text = "bad"
+        s.dirty = true
+        assert !save(mut s).ok && s.dirty
+        assert std.sys.Fs.read_text(s.path)? == original
+    }
+}
+
+test "mixed text and inline cut paste preserves attachments until clipboard changes" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d = build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        d.pasteboard = get(Mac.cls(c"NSPasteboard"),c"pasteboardWithUniqueName")
+        defer call(d.pasteboard,c"releaseGlobally")
+        let s = Session {path:"pad.json",doc:note("🍎\u{FFFC}xyz"),loaded:true}
+        s.doc.blocks[0].images = .Some(["a.png"])
+        reset_views(mut d,s.doc,0,0)
+        select_range(d.panes[0].editor,0,4)
+        assert copy_inline_selection(mut d,mut s,true)
+        assert s.doc.blocks[0].text == "yz" && s.doc.blocks[0].images.is_none()
+        assert paste_inline_selection(mut d,mut s)
+        assert s.doc.blocks[0].text == "🍎\u{FFFC}xyz"
+        assert s.doc.blocks[0].images == .Some(["a.png"]) && valid(s.doc)
+        ms_set_clipboard(d,"🍎\u{FFFC}x")
+        assert !paste_inline_selection(mut d,mut s)
+    }
+}
+
+test "manual versions outlive automatic eviction and move through trash with the original buffer" {
+    provide { std.sys.MemFs } {
+        let base = "pad.json"
+        let name = "Studio"
+        assert create_buffer(base,name,note("first")) == ""
+        let meta = RevisionMeta {name:"Studio"}
+        for i in 0..55 {
+            assert revision_capture(mut meta,base,name,note("draft $i"),i != 0,i.to_i64()).ok
+        }
+        assert meta.entries.len() == 50 && !meta.entries[0].automatic
+        assert library_move_to_recovery(base,name) == ""
+        assert !revision_sidecar_present(base,name)
+        assert library_restore_entry(base,1) == ""
+        let restored = revision_load_meta(base,name)
+        assert restored.ok && restored.meta.entries.len() == 50
+        assert restored.meta.entries[0].id == 1
+    }
+}
+
+test "linked scalar calculations reject silently discarding units" {
+    let accepted = try {
+        let _ = linked_numeric_result("= 5 km","distance")?
+        true
+    } catch { LinkedError { .. } => false }
+    assert !accepted
+}
+
+test "external reload is undoable and background conflicts wait for manual resolution" {
+    provide { std.sys.MemFs, Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d = build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s = Session { path:"pad.json",doc:note("original"),loaded:true,dirty:true }
+        assert save(mut s).ok
+        reset_views(mut d,s.doc,0,0)
+        std.sys.Fs.write_atomic(s.path,std.json.encode(note("external replacement")))?
+        check_external(mut d,mut s)
+        assert s.doc.blocks[0].text == "external replacement"
+        undo(mut d,mut s,false)
+        assert s.doc.blocks[0].text == "original"
+        std.sys.Fs.write_atomic(s.path,std.json.encode(note("new disk version")))?
+        assert !save_editor(mut d,mut s,false) && s.dirty && s.save_blocked
+    }
+}
+
+test "service requests survive a modal event loop and wait until the drawing is closed" {
+    provide { Mac,std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d = build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let s = Session {path:"pad.json",doc:note("original"),loaded:true}
+        reset_views(mut d,s.doc,0,0)
+        queue_service_text("first")
+        queue_service_text("second")
+        d.picture.active = true
+        drain_service_text(mut d,mut s)
+        assert s.doc.blocks.len() == 1
+        d.picture.active = false
+        drain_service_text(mut d,mut s)
+        drain_service_text(mut d,mut s)
+        assert s.doc.blocks.len() == 3 && s.doc.blocks[1].text == "first" && s.doc.blocks[2].text == "second"
+    }
+}
+
+test "long math sheets only mount answers near the current viewport" {
+    provide { Mac } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+        let d = build_desk()
+        defer { call(d.window,c"close"); call(d.window,c"release") }
+        let doc = Document { blocks:[Block {lang:"Math",text:std.text.repeat("2 + 3\n",500)}] }
+        reset_views(mut d,doc,0,0)
+        assert d.panes[0].math_rows.len() == 500
+        let answers = d.panes[0].answers
+        let labels = get(answers,c"subviews")
+        assert get(labels,c"count") > 0 && get(labels,c"count") < 80
+        show_rows(mut d,doc,6000.0)
+        let moved = get(answers,c"subviews")
+        assert get(moved,c"count") < 80 && get(get(moved,c"firstObject"),c"tag") > 600
+    }
+}

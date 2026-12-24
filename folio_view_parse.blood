@@ -1,0 +1,565 @@
+namespace scratch
+
+// Pure parsing and escaping helpers for Folio views. Cell contents never
+// become Markdown: every value passes through fv_escape or fv_strong.
+
+const FV_MAX_ROWS: u64 = 512
+const FV_MAX_COPIES: u64 = 128
+const FV_MAX_BYTES: u64 = 98304
+const FV_MAX_DEPTH: u64 = 4
+const FV_SPARK_WIDTH: u64 = 64
+const FV_DAY_MS: i64 = 86400000
+
+priv struct FvError {
+    message: str
+    missing: bool = false
+}
+
+priv struct FvOut {
+    evaluator:FeState = FeState {index:0}
+    figures: Vec<FolioFigure> = []
+    lines: Vec<str> = []
+    bytes: u64 = 0
+    actions: Vec<FolioAction> = []
+    diagnostics: Vec<str> = []
+}
+
+priv struct FvAssign {
+    name: str
+    expr: str
+}
+
+/// Where a row expression comes from. `base` selects every original row.
+priv struct FvSource {
+    found: bool = false
+    block: u64 = 0
+    section: str = ""
+    base: str = ""
+}
+
+priv fn fv_push(mut out: FvOut, line: str) -> u64 {
+    out.bytes += line.len() + 1
+    out.lines.push(line.clone())
+    out.lines.len()
+}
+
+priv fn fv_done(move out: FvOut) -> FolioPage {
+    FolioPage {
+        text: std.text.join(out.lines, "\n"),
+        figures:move out.figures,
+        actions: out.actions.clone(),
+        diagnostics: out.diagnostics.clone(),
+    }
+}
+
+priv fn fv_jump(mut out: FvOut, row: u64, label: str, block: u64, line: u64) {
+    out.actions.push(FolioAction { row, label: label.clone(), kind: "jump", block, line })
+}
+
+/// One line of data. U+FFFC would claim an inline image slot in the reader.
+priv fn fv_plain(raw: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        bytes.push_byte(if b < 32 || b == 127 { 32 } else { b })
+    }
+    let out = bytes.to_str() ?? ""
+    out.replace("\u{FFFC}", "\u{FFFD}").trim().clone()
+}
+
+priv fn fv_special(b: u8) -> bool {
+    b == 92 || b == 96 || b == 42 || b == 95 || b == 91 || b == 93 ||
+    b == 60 || b == 62 || b == 126 || b == 123 || b == 125 || b == 124
+}
+
+priv fn fv_has_special(text: str) -> bool {
+    for i in 0..text.len() { if fv_special(text.byte(i)) { return true } }
+    false
+}
+
+priv fn fv_escape(raw: str) -> str {
+    let text = fv_plain(raw)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let digits = 0u64
+    while digits < text.len() && text.byte(digits) >= 48 && text.byte(digits) <= 57 { digits += 1 }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let lead = i == 0 && (b == 35 || b == 45 || b == 43 || b == 58)
+        let ordered = digits > 0 && i == digits && (b == 46 || b == 41) &&
+            (i + 1 == text.len() || text.byte(i + 1) == 32)
+        if fv_special(b) || lead || ordered { out.push_byte(92) }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// The reader does not process escapes inside emphasis, so such values stay plain.
+priv fn fv_strong(raw: str) -> str {
+    let text = fv_plain(raw)
+    if text.is_empty() || fv_has_special(text) { return fv_escape(text) }
+    "**${text}**"
+}
+
+priv fn fv_unquote(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if text.len() < 2 || text.byte(0) != 34 { return .None }
+    let value = std.json.decode<str>(text) ?? return .None
+    .Some(value)
+}
+
+/// Find `needle` outside strings and brackets.
+priv fn fv_find(text: str, needle: str, from: u64) -> Option<u64> {
+    let depth = 0u64
+    let quoted = false
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if quoted {
+            if b == 92 { i += 2; continue }
+            if b == 34 { quoted = false }
+            i += 1
+            continue
+        }
+        if depth == 0 && i >= from && i + needle.len() <= text.len() {
+            let same = true
+            for k in 0..needle.len() { if text.byte(i + k) != needle.byte(k) { same = false; break } }
+            if same { return .Some(i) }
+        }
+        if b == 34 { quoted = true }
+        if b == 40 || b == 91 { depth += 1 }
+        if (b == 41 || b == 93) && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    .None
+}
+
+priv fn fv_split(text: str, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    while fv_find(text, needle, from) is .Some(at) {
+        out.push(text[from..at].trim().clone())
+        from = at + needle.len()
+    }
+    out.push(text[from..].trim().clone())
+    out
+}
+
+priv fn fv_unwrap(raw: str) -> str {
+    let text = raw.trim().clone()
+    while text.len() > 2 && text.byte(0) == 40 && text.byte(text.len() - 1) == 41 {
+        // The first parenthesis must close at the very end.
+        let depth = 0u64
+        let quoted = false
+        let whole = true
+        let i = 0u64
+        while i < text.len() {
+            let b = text.byte(i)
+            if quoted {
+                if b == 92 { i += 1 } else if b == 34 { quoted = false }
+            } else if b == 34 { quoted = true }
+            else if b == 40 { depth += 1 }
+            else if b == 41 {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 && i + 1 < text.len() { whole = false; break }
+            }
+            i += 1
+        }
+        if !whole { break }
+        text = text[1..text.len() - 1].trim().clone()
+    }
+    text
+}
+
+priv fn fv_assigns(text: str) -> Vec<FvAssign> fails { FvError } {
+    let out: Vec<FvAssign> = []
+    let seen: Set<str> = Set.new()
+    for part in fv_split(text, ",") {
+        let .Some(at) = fv_find(part, "=", 0) else {
+            fail FvError { message: "Expected name = value after with" }
+        }
+        let name = part[0..at].trim().clone()
+        let expr = part[at + 1..].trim().clone()
+        if !linked_valid_alias(name) || expr.is_empty() || expr.starts_with("=") {
+            fail FvError { message: "Expected name = value after with" }
+        }
+        if !seen.insert(name.clone()) { fail FvError { message: "$name is set twice" } }
+        out.push(FvAssign { name, expr })
+    }
+    out
+}
+
+priv fn fv_ident_end(text: str, from: u64) -> u64 {
+    if from >= text.len() || !linked_is_ident_start(text.byte(from)) { return from }
+    let end = from + 1
+    while end < text.len() && linked_is_ident_part(text.byte(end)) { end += 1 }
+    end
+}
+
+priv fn fv_slug(raw: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..raw.len() {
+        let b = md_lower(raw.byte(i))
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            std.text.push_byte(mut out, b)
+        } else { gap = true }
+    }
+    out
+}
+
+priv fn fv_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.ends_with("\r") { out.push(line[0..line.len() - 1].clone()) }
+        else { out.push(line.clone()) }
+    }
+    out
+}
+
+/// True for fence delimiters and everything between them.
+priv fn fv_literal_lines(lines: Vec<str>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let mark: u8 = 0
+    let width = 0u64
+    for line in lines {
+        let (c, count, bare) = linked_md_scan_fence(line)
+        if width > 0 {
+            out.push(true)
+            if c == mark && count >= width && bare { width = 0 }
+        } else {
+            out.push(count > 0)
+            if count > 0 { mark = c; width = count }
+        }
+    }
+    out
+}
+
+/// Heading line and exclusive end, both zero-based.
+priv fn fv_section(lines: Vec<str>, slug: str) -> (u64, u64) fails { FvError } {
+    let literal = fv_literal_lines(lines)
+    let start = std.u64.MAX
+    let depth: u8 = 0
+    let end = lines.len()
+    let open = false
+    for i in 0..lines.len() {
+        if literal[i] { continue }
+        let (level, title) = pg_md_heading(lines[i])
+        if level == 0 { continue }
+        if open && level <= depth { end = i; open = false }
+        if fv_slug(title) == slug {
+            if start != std.u64.MAX { fail FvError { message: "More than one heading matches #$slug" } }
+            start = i
+            depth = level
+            open = true
+        }
+    }
+    if start == std.u64.MAX { fail FvError { message: "No heading matches #$slug" } }
+    (start, end)
+}
+
+/// Line of a ::let or ::pick definition, or zero.
+priv fn fv_definition(text: str, name: str) -> (u64, str) {
+    let lines = fv_lines(text)
+    let literal = fv_literal_lines(lines)
+    for i in 0..lines.len() {
+        if literal[i] { continue }
+        for word in ["::let ", "::pick "] {
+            if !lines[i].starts_with(word) { continue }
+            let rest = lines[i][word.len()..].trim().clone()
+            let end = fv_ident_end(rest, 0)
+            if rest[0..end] != name { continue }
+            let label = ""
+            let after = rest[end..].trim().clone()
+            if after.starts_with("\"") {
+                let at = fv_find(after, "=", 0) ?? 0
+                if at > 0 { label = fv_unquote(after[0..at]) ?? "" }
+            }
+            return (i + 1, label)
+        }
+    }
+    (0, "")
+}
+
+priv fn fv_source_at(doc: Document, index: u64, bindings: Vec<FolioBinding>, expr: str, depth: u64) -> FvSource {
+    if depth > 16 { return FvSource {} }
+    let quoted = false
+    let names: Vec<str> = []
+    let i = 0u64
+    while i < expr.len() {
+        let b = expr.byte(i)
+        if quoted {
+            if b == 92 { i += 1 } else if b == 34 { quoted = false }
+            i += 1
+            continue
+        }
+        if b == 34 { quoted = true }
+        let block = index
+        let section = ""
+        let end = i
+        if b == '@' {
+            end = fv_ident_end(expr, i + 1)
+            let .Some(found) = linked_block_by_alias(doc, expr[i + 1..end]) else { return FvSource {} }
+            block = found
+        }
+        if b == '@' || b == '#' {
+            if end < expr.len() && expr.byte(end) == '#' {
+                let start = end + 1
+                end = start
+                while end < expr.len() && (linked_is_ident_part(expr.byte(end)) || expr.byte(end) == '-') { end += 1 }
+                section = expr[start..end].clone()
+            }
+            return FvSource { found: true, block, section, base: expr[i..end].clone() }
+        }
+        if linked_is_ident_start(b) {
+            let stop = fv_ident_end(expr, i)
+            if i == 0 || (expr.byte(i - 1) != '.' && expr.byte(i - 1) != '[') { names.push(expr[i..stop].clone()) }
+            i = stop
+            continue
+        }
+        i += 1
+    }
+    for name in names {
+        for k in 0..bindings.len() {
+            let binding = bindings[bindings.len() - 1 - k]
+            if binding.name != name { continue }
+            let hit = fv_source_at(doc, index, bindings, binding.expr, depth + 1)
+            if hit.found { return hit }
+            break
+        }
+    }
+    FvSource {}
+}
+
+/// One-based source line of each original row in a table, CSV or JSON block.
+priv fn fv_row_lines(doc: Document, source: FvSource) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !source.found || source.block >= doc.blocks.len() { return out }
+    let text = doc.blocks[source.block].text
+    if source.section.is_empty() && text.trim().starts_with("[") {
+        let depth = 0u64
+        let quoted = false
+        let line = 1u64
+        let i = 0u64
+        while i < text.len() {
+            let b = text.byte(i)
+            if b == 10 { line += 1 }
+            if quoted {
+                if b == 92 { i += 1 } else if b == 34 { quoted = false }
+            } else if b == 34 { quoted = true }
+            else if b == 123 || b == 91 {
+                if b == 123 && depth == 1 { out.push(line) }
+                depth += 1
+            } else if (b == 125 || b == 93) && depth > 0 { depth -= 1 }
+            i += 1
+        }
+        return out
+    }
+    let lines = fv_lines(text)
+    let from = 0u64
+    let end = lines.len()
+    if !source.section.is_empty() {
+        let (a, b) = fv_section(lines, source.section) ?? return out
+        from = a
+        end = b
+    }
+    let literal = fv_literal_lines(lines)
+    for i in from..end {
+        if i + 1 >= end || literal[i] || !lines[i].contains("|") { continue }
+        let rule = lines[i + 1]
+        if !rule.contains("-") || !rule.contains("|") { continue }
+        let clean = true
+        for k in 0..rule.len() {
+            let b = rule.byte(k)
+            if b != '|' && b != '-' && b != ':' && b != 32 && b != 9 { clean = false; break }
+        }
+        if !clean { continue }
+        for row in i + 2..end {
+            if !lines[row].contains("|") { break }
+            out.push(row + 1)
+        }
+        return out
+    }
+    if !source.section.is_empty() { return out }
+    // CSV records may span lines inside quotes.
+    let quoted = false
+    let header = true
+    for i in 0..lines.len() {
+        if !quoted && !lines[i].trim().is_empty() {
+            if header { header = false } else { out.push(i + 1) }
+        }
+        for k in 0..lines[i].len() { if lines[i].byte(k) == 34 { quoted = !quoted } }
+    }
+    out
+}
+
+priv fn fv_key(key: str) -> u64 { std.num.parse_u64(key) ?? std.u64.MAX }
+
+priv fn fv_row_line(lines: Vec<u64>, key: str) -> u64 {
+    let at = fv_key(key)
+    if at < lines.len() { lines[at] } else { 1 }
+}
+
+priv fn fv_number(text: str) -> bool {
+    let i = 0u64
+    let n = text.len()
+    if i < n && text.byte(i) == '-' { i += 1 }
+    let start = i
+    while i < n && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+    if i == start || (i > start + 1 && text.byte(start) == 48) { return false }
+    if i == n { return true }
+    if text.byte(i) != '.' { return false }
+    let dot = i
+    i += 1
+    while i < n && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+    i == n && i > dot + 1
+}
+
+priv fn fv_group(digits: str) -> str {
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        let b=digits.byte(i)
+        if b<128 { std.text.push_byte(mut out, b) } else { return digits.clone() }
+    }
+    out
+}
+
+/// Display only: half-even cents, with cents omitted for whole dollars.
+priv fn fv_usd(raw: str) -> Option<str> {
+    if !fv_number(raw) { return .None }
+    let negative = raw.starts_with("-")
+    let text = if negative { raw[1..].clone() } else { raw.clone() }
+    let dot = text.find(".") ?? text.len()
+    let digits: Vec<u8> = []
+    for i in 0..dot { digits.push(text.byte(i)) }
+    for i in 0..2 {
+        digits.push(if dot + 1 + i < text.len() { text.byte(dot + 1 + i) } else { 48 })
+    }
+    if dot + 3 < text.len() {
+        let next = text.byte(dot + 3)
+        let rest = false
+        for i in dot + 4..text.len() { if text.byte(i) != 48 { rest = true } }
+        let odd = (digits[digits.len() - 1] - 48) % 2 == 1
+        if next > 53 || (next == 53 && (rest || odd)) {
+            let at = digits.len()
+            let carry = true
+            while carry && at > 0 {
+                at -= 1
+                if digits[at] == 57 { digits[at] = 48 } else { digits[at] += 1; carry = false }
+            }
+            if carry {
+                let wider: Vec<u8> = [49]
+                for digit in digits { wider.push(digit) }
+                digits = wider
+            }
+        }
+    }
+    let whole = ""
+    let cents = ""
+    for i in 0..digits.len() {
+        let digit=digits[i]
+        if digit<128 {
+            if i + 2 < digits.len() { std.text.push_byte(mut whole, digit) }
+            else { std.text.push_byte(mut cents, digit) }
+        } else { return .None }
+    }
+    let zero = whole == "0" && cents == "00"
+    let out = if negative && !zero { "-$" } else { "$" }
+    out.push(fv_group(whole))
+    if cents != "00" { out.push("."); out.push(cents) }
+    .Some(out)
+}
+
+priv fn fv_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if text.byte(i) < 48 || text.byte(i) > 57 { return false } }
+    true
+}
+
+/// A duration in milliseconds. `unit` is seconds per source unit.
+priv fn fv_duration(raw: str, unit: i64) -> i64 fails { FvError } {
+    let text = raw.trim()
+    if text.starts_with("-") { fail FvError { message: "Durations cannot be negative" } }
+    let dot = text.find(".") ?? text.len()
+    let whole = text[0..dot].clone()
+    let part = if dot < text.len() { text[dot + 1..].clone() } else { "0" }
+    if !fv_digits(whole) || !fv_digits(part) || whole.len() > 8 {
+        fail FvError { message: "Every row needs a numeric duration" }
+    }
+    let ms = (std.num.parse_i64(whole) ?? 0) * 1000
+    let scale: i64 = 100
+    for i in 0..part.len() {
+        let digit = (part.byte(i) - 48).to_i64()
+        if i >= 3 && digit != 0 { fail FvError { message: "Durations support three decimal places" } }
+        ms += digit * scale
+        scale = scale / 10
+    }
+    ms * unit
+}
+
+priv fn fv_time(raw: str) -> Option<i64> {
+    let parts = raw.trim().split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let total: i64 = 0
+    for i in 0..parts.len() {
+        if !fv_digits(parts[i]) || parts[i].len() > 2 || (i > 0 && parts[i].len() != 2) { return .None }
+        let value = std.num.parse_i64(parts[i]) ?? return .None
+        if value >= (if i == 0 { 24 } else { 60 }) { return .None }
+        total = total * 60 + value
+    }
+    if parts.len() == 2 { total = total * 60 }
+    .Some(total * 1000)
+}
+
+priv fn fv_two(value: i64) -> str { if value < 10 { "0${value}" } else { "${value}" } }
+
+priv fn fv_fraction(ms: i64) -> str {
+    if ms == 0 { return "" }
+    let text = "${1000 + ms}"
+    let end = text.len()
+    while text.byte(end - 1) == 48 { end -= 1 }
+    ".${text[1..end]}"
+}
+
+priv fn fv_clock(ms: i64, seconds: bool) -> str {
+    let day: i64 = 0
+    let rest = ms
+    while rest < 0 { rest += FV_DAY_MS; day -= 1 }
+    day += rest / FV_DAY_MS
+    rest = rest % FV_DAY_MS
+    let out = "${fv_two(rest / 3600000)}:${fv_two(rest / 60000 % 60)}"
+    if seconds { out.push(":${fv_two(rest / 1000 % 60)}${fv_fraction(rest % 1000)}") }
+    if day != 0 {
+        let count = if day < 0 { 0 - day } else { day }
+        out.push(if day < 0 { " (−" } else { " (+" })
+        out.push("$count ${if count == 1 { "day" } else { "days" }})")
+    }
+    out
+}
+
+priv fn fv_elapsed(ms: i64, seconds: bool) -> str {
+    let hours = ms / 3600000
+    let minutes = ms / 60000 % 60
+    if !seconds { return "$hours:${fv_two(minutes)}" }
+    let tail = "${fv_two(minutes)}:${fv_two(ms / 1000 % 60)}${fv_fraction(ms % 1000)}"
+    if hours > 0 { "$hours:$tail" } else { tail }
+}
+
+priv fn fv_span(ms: i64) -> str {
+    let parts: Vec<str> = []
+    if ms >= 3600000 { parts.push("${ms / 3600000} h") }
+    if ms / 60000 % 60 > 0 { parts.push("${ms / 60000 % 60} min") }
+    if ms % 60000 > 0 || parts.is_empty() { parts.push("${ms / 1000 % 60}${fv_fraction(ms % 1000)} s") }
+    std.text.join(parts, " ")
+}
+
+priv fn fv_unit(name: str) -> i64 {
+    match std.text.ascii_lower_str(name) {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+        _ => 0,
+    }
+}

@@ -1,0 +1,261 @@
+namespace scratch
+
+// Two ways to ask how firm a result is. `combine` pools independent
+// measurements by their stated errors. `vary` replays a claim's check across
+// every setting its assumptions allow.
+
+const FX_PROBES:u64 = 61
+const FX_BAR:u64 = 41
+
+// ---- Numbers -------------------------------------------------------------
+
+/// Decimal places that show two digits of an error.
+priv fn fx_places(error:f64)->u64 {
+    if !(error>0.0) || !std.f64.is_finite(error) { return 2 }
+    let places=1.0-std.f64.floor(std.f64.log10(error))
+    std.num.clamp(places,0.0,8.0).to_u64()
+}
+priv fn fx_fixed(x:f64,places:u64)->str {
+    let scale:f64=1.0
+    for _ in 0..places { scale=scale*10.0 }
+    let size=std.f64.floor(std.f64.abs(x)*scale+0.5)
+    if !(size<1000000000000000.0) { return "$x" }
+    let digits="${size.to_u64()}"
+    while digits.len()<=places { digits="0$digits" }
+    let sign=if x<0.0 && size>0.0 { "−" } else { "" }
+    if places==0 { return "$sign$digits" }
+    let cut=digits.len()-places
+    "$sign${digits[0..cut]}.${digits[cut..]}"
+}
+priv fn fx_float(text:str)->Option<f64> {
+    let n=std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+// ---- Combining measurements ----------------------------------------------
+
+@derive(Copy)
+priv struct FxPool {
+    mean:f64 = 0.0
+    error:f64 = 0.0
+    q:f64 = 0.0          // Cochran's Q, spread beyond the stated errors.
+    share:f64 = 0.0      // I², the part of the spread those errors don't explain.
+    between:f64 = 0.0    // DerSimonian–Laird variance between measurements.
+}
+priv fn fx_weighted(xs:Vec<f64>,errors:Vec<f64>,extra:f64)->(f64,f64) {
+    let total:f64=0.0
+    let sum:f64=0.0
+    for i in 0..xs.len() {
+        let w=1.0/(errors[i]*errors[i]+extra)
+        total+=w
+        sum+=w*xs[i]
+    }
+    (sum/total,1.0/std.f64.sqrt(total))
+}
+/// Inverse-variance mean. Disagreement beyond the errors widens the result.
+priv fn fx_pool(xs:Vec<f64>,errors:Vec<f64>)->FxPool {
+    let (mean,error)=fx_weighted(xs,errors,0.0)
+    let out=FxPool {mean:mean,error:error}
+    let w1:f64=0.0
+    let w2:f64=0.0
+    for i in 0..xs.len() {
+        let w=1.0/(errors[i]*errors[i])
+        w1+=w
+        w2+=w*w
+        out.q+=w*(xs[i]-mean)*(xs[i]-mean)
+    }
+    let free=(xs.len()-1).to_f64()
+    if out.q>free && free>0.0 {
+        out.share=(out.q-free)/out.q
+        out.between=(out.q-free)/(w1-w2/w1)
+        let (wide,spread)=fx_weighted(xs,errors,out.between)
+        out.mean=wide
+        out.error=spread
+    }
+    out
+}
+priv fn fx_spot(x:f64,from:f64,to:f64)->u64 {
+    if !(to>from) { return FX_BAR/2 }
+    (std.num.clamp((x-from)/(to-from),0.0,1.0)*(FX_BAR-1).to_f64()+0.5).floor().to_u64()
+}
+/// One interval on a shared scale.
+priv fn fx_bar(low:f64,x:f64,high:f64,from:f64,to:f64,mark:str)->str {
+    let a=fx_spot(low,from,to)
+    let b=fx_spot(x,from,to)
+    let c=fx_spot(high,from,to)
+    let out=""
+    for i in 0..FX_BAR {
+        out.push(if i==b { mark.clone() } else if i==a && i==c { "│" } else if i==a { "├" } else if i==c { "┤" } else if i>a && i<c { "─" } else { " " })
+    }
+    out
+}
+priv fn fx_pad(text:str,width:u64)->str {
+    let out=text.clone()
+    for _ in std.num.min(text.len(),width)..width { out.push(" ") }
+    out
+}
+
+/// `::evidence combine a, b, c`
+priv fn fx_combine(doc:Document,scope:FolioScope,row:u64,m:FxModel,list:str,mut d:FolioDraft) {
+    let ids=fw_list(list)
+    let xs:Vec<f64> = []
+    let errors:Vec<f64> = []
+    let names:Vec<str> = []
+    let from:Vec<(str,str)> = []
+    let bad:str=if ids.len()<2 { "Combine at least two measurements, such as ::evidence combine a, b" } else { "" }
+    let wide=8u64
+    for id in ids {
+        if !bad.is_empty() { break }
+        let at=std.u64.MAX
+        if fx_link(m,id) is .Some(link) { if !link.claim { at=link.at } }
+        if at==std.u64.MAX { bad="No measurement is called “$id”"; break }
+        let e=m.evidence[at]
+        if e.kind!="measurement" { bad="$id is a ${e.kind}, not a measurement"; break }
+        if e.need!=std.u64.MAX {
+            fx_ask(scope,e.need,mut d)
+            fp_checked(scope,row,"unavailable","combine ${std.text.join(ids,", ")}",mut d)
+            return
+        }
+        if !e.trouble.is_empty() { bad="$id: ${e.trouble}"; break }
+        let .Some(x)=fx_float(e.value) else { bad="$id is not a number"; break }
+        let .Some(s)=fx_float(e.spread) else { bad="$id needs an error column to be combined"; break }
+        if !(s>0.0) { bad="The error of $id must be above zero"; break }
+        let origin=fx_origin(m,e.source)
+        for (other,same) in from {
+            // Pooling one dataset twice would shrink the error for nothing.
+            if same==origin && bad.is_empty() { bad="$other and $id both come from $origin. Combining them would count the same observations twice" }
+        }
+        from.push((id.clone(),origin))
+        names.push(id.clone())
+        wide=std.num.max(wide,id.len())
+        xs.push(x)
+        errors.push(s)
+    }
+    let pool=if bad.is_empty() { fx_pool(xs,errors) } else { FxPool {} }
+    if bad.is_empty() && !(std.f64.is_finite(pool.mean) && std.f64.is_finite(pool.error) && pool.error>0.0) { bad="These numbers are too large or too small to combine" }
+    if !bad.is_empty() {
+        fp_checked(scope,row,"failed",bad,mut d)
+        fp_push(mut d,"**Not combined** · ${fp_escape(bad,false,false)}.")
+        fp_note(doc,mut d,scope.index,row,bad)
+        return
+    }
+    let half=1.96*pool.error
+    let low=pool.mean-half
+    let high=pool.mean+half
+    let left=low
+    let right=high
+    for i in 0..xs.len() {
+        left=std.num.min(left,xs[i]-1.96*errors[i])
+        right=std.num.max(right,xs[i]+1.96*errors[i])
+    }
+    let places=fx_places(pool.error)
+    fp_checked(scope,row,"passed","combine ${std.text.join(names,", ")}: ${fx_fixed(pool.mean,places)} ± ${fx_fixed(pool.error,places)}",mut d)
+    fp_push(mut d,"**${fx_fixed(pool.mean,places)}** · 95% interval ${fx_fixed(low,places)} to ${fx_fixed(high,places)}, from ${xs.len()} independent measurements")
+    fp_push(mut d,"")
+    fp_push(mut d,"```")
+    for i in 0..xs.len() {
+        fp_push(mut d,"${fx_pad(names[i],wide)}  ${fx_bar(xs[i]-1.96*errors[i],xs[i],xs[i]+1.96*errors[i],left,right,"●")}  ${fx_fixed(xs[i],places)} ± ${fx_fixed(errors[i],places)}")
+    }
+    fp_push(mut d,"${fx_pad("combined",wide)}  ${fx_bar(low,pool.mean,high,left,right,"◆")}  ${fx_fixed(pool.mean,places)} ± ${fx_fixed(pool.error,places)}")
+    fp_push(mut d,"```")
+    fp_push(mut d,"")
+    if pool.between>0.0 {
+        fp_push(mut d,"They disagree more than their errors allow. ${fx_fixed(pool.share*100.0,0)}% of the spread is unexplained, so the interval was widened to cover it.")
+    } else { fp_push(mut d,"Their spread is no more than their errors allow.") }
+}
+
+// ---- Varying assumptions -------------------------------------------------
+
+/// Settings an assumption may take, and whether they were thinned out.
+priv fn fx_settings(doc:Document,scope:FolioScope,def:FolioDef,mut d:FolioDraft)->(Vec<str>,bool) {
+    let out:Vec<str> = []
+    if def.kind==1 || def.kind==2 { for o in def.options { out.push(o.raw.clone()) } }
+    if def.kind==3 {
+        let v=fp_eval(doc,scope,def.from,mut d)
+        if v.kind!="column" { return (out,false) }
+        for text in v.values {
+            let raw=if def.lit==2 { std.json.encode(text) } else { text.clone() }
+            if out.len()>=FX_PROBES { return (out,true) }
+            if !out.contains(raw) { out.push(raw) }
+        }
+    }
+    if def.kind==4 {
+        let count=(def.high-def.low).to_u64()+1
+        let steps=std.num.min(count,FX_PROBES)
+        for i in 0..steps {
+            // Both ends are always tried.
+            let n=if steps==1 { 0u64 } else { i*(count-1)/(steps-1) }
+            out.push("${def.low+n.to_i64()}")
+        }
+        return (out,count>steps)
+    }
+    (out,false)
+}
+/// Neighbouring settings with one outcome, as `20–57` or `5, 50`.
+priv fn fx_runs(settings:Vec<str>,held:Vec<bool>,want:bool,range:bool)->str {
+    let parts:Vec<str> = []
+    let i=0u64
+    while i<settings.len() {
+        if held[i]!=want { i+=1; continue }
+        let from=i
+        while range && i+1<settings.len() && held[i+1]==want { i+=1 }
+        parts.push(if i>from { "${fp_unquote(settings[from])}–${fp_unquote(settings[i])}" } else { fp_unquote(settings[i]) })
+        i+=1
+    }
+    std.text.join(parts,", ")
+}
+
+/// `::evidence vary claim`
+priv fn fx_vary(doc:Document,scope:FolioScope,row:u64,m:FxModel,id:str,mut d:FolioDraft) {
+    let at=std.u64.MAX
+    if fx_link(m,id) is .Some(link) { if link.claim { at=link.at } }
+    if at==std.u64.MAX { fp_verbatim(doc,scope,row,"Nothing in the claims is called “$id”",mut d); return }
+    let c=m.claims[at]
+    if c.check.is_empty() { fp_verbatim(doc,scope,row,"$id has no check to vary",mut d); return }
+    if c.need!=std.u64.MAX && c.result!="passed" && c.result!="failed" { fx_ask(scope,c.need,mut d); return }
+    let reads=FxDeps {}
+    fx_reads(doc,scope,c.check,mut d,mut reads)
+    let fixed:Vec<str> = []
+    let lines:Vec<(str,u64,str)> = []
+    let firm=true
+    for (key,_) in reads.items {
+        let .Some(k)=scope.names.lookup(key) else { continue }
+        let def=scope.defs[k]
+        if def.kind==0 {
+            // A plain number is an assumption too, but nothing says how far it could move.
+            if fp_literal(def.expr,0).end==def.expr.len() { fixed.push("${fp_prompt(def)} (${fp_clean(fp_unquote(def.expr))})") }
+            continue
+        }
+        if def.kind==5 { continue }
+        let (settings,thinned)=fx_settings(doc,scope,def,mut d)
+        let held:Vec<bool> = []
+        let tried:Vec<str> = []
+        for raw in settings {
+            let v=fp_eval(doc,scope,"(${c.check}) with ${def.name}=$raw",mut d)
+            if v.kind!="bool" { continue }
+            held.push(v.text=="true")
+            tried.push(raw.clone())
+        }
+        let lost=settings.len()-tried.len()
+        let yes=fx_runs(tried,held,true,def.kind==4 && lost==0)
+        let no=fx_runs(tried,held,false,def.kind==4 && lost==0)
+        if !no.is_empty() || lost>0 { firm=false }
+        let text=if tried.is_empty() { "could not be calculated" } else if no.is_empty() { "holds at every setting, $yes" } else if yes.is_empty() { "fails at every setting, $no" } else { "holds at $yes · fails at $no" }
+        if lost>0 && !tried.is_empty() { text.push(" · $lost could not be calculated") }
+        if thinned { text.push(" · ${settings.len()} settings sampled") }
+        lines.push((fp_prompt(def),def.line,text))
+    }
+    let head="**${if lines.is_empty() { "Nothing to vary" } else if firm { "Holds throughout" } else { "Depends on the settings" }}** · ${fp_code(c.check,false)}"
+    fp_act(mut d,FolioAction {row:fp_row(d),kind:"jump",block:scope.index,line:c.line,detail:c.id.clone()})
+    fp_push(mut d,head)
+    fp_push(mut d,"")
+    for (name,line,text) in lines {
+        fp_act(mut d,FolioAction {row:fp_row(d),label:name.clone(),kind:"jump",block:scope.index,line:line,detail:name.clone()})
+        fp_push(mut d,"- ${fp_escape(name,true,false)} · ${fp_escape(text,false,false)}")
+    }
+    if !fixed.is_empty() { fp_push(mut d,"- Not varied · ${fp_escape(std.text.join(fixed,", "),false,false)}") }
+    if lines.len()>1 {
+        fp_push(mut d,"")
+        fp_push(mut d,"Each setting was changed on its own.")
+    }
+}

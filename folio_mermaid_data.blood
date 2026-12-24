@@ -1,0 +1,633 @@
+namespace scratch
+
+// `::mermaid from ROWS KIND column=field ...` draws rows the page can already
+// read. Cells are untrusted: they only ever fill quoted text, and this file
+// picks every id, arrow, shape and number format in the generated source.
+
+const FMD_MAX_ARG:u64 = 4096
+const FMD_MAX_COLUMNS:u64 = 16
+const FMD_MAX_NAME:u64 = 120
+const FMD_MAX_NODES:u64 = MER_MAX_NODES
+const FMD_MAX_FLOWS:u64 = 160
+const FMD_FORMS:str = "::mermaid from @data pie label=team value=hours"
+
+priv struct FmdRole { name:str, columns:Vec<str> }
+priv struct FmdPlan {
+    expr:str = ""
+    kind:str = ""
+    roles:Vec<FmdRole> = []
+    flags:Vec<str> = []
+    caption:str = ""
+}
+/// Resolved rows. Each column remembers where it came from so an answer
+/// hidden by `::show ... as recall` stays hidden here too.
+priv struct FmdRows {
+    value:FolioValue = FolioValue {kind:"rows"}
+    sources:Vec<FvSource> = []
+    origins:Vec<str> = []
+    masks:Vec<FvMask> = []
+    listed:bool = false
+}
+priv struct FmdNode { key:str, line:str }
+priv struct FmdTask { id:str, state:str, name:str, after:Vec<str> }
+
+priv fn fmd_bad(message:str)->FvError { FvError {message:message.clone(),missing:false} }
+
+// ---- Untrusted words ------------------------------------------------------
+
+priv fn fmd_opens_tag(c:u32)->bool {
+    (c>=65 && c<=90) || (c>=97 && c<=122) || c==47 || c==33 || c==63
+}
+/// One line that cannot end a quoted string, start a comment, a directive, an
+/// entity, an escape or a tag. Mermaid has no escape that every reader agrees
+/// on, so the few characters it could act on become look-alikes.
+priv fn fmd_words(raw:str)->str {
+    let codes:Vec<u32> = []
+    let text=fv_plain(raw)
+    for c in text.chars() { let code:u32=c+0; codes.push(code) }
+    let out=""
+    for i in 0..codes.len() {
+        let c=codes[i]
+        let next=if i+1<codes.len() { codes[i+1] } else { 0u32 }
+        let last=if i>0 { codes[i-1] } else { 0u32 }
+        if c==34 { out.push("\u{201D}") }
+        else if c==92 { out.push("\u{2216}") }
+        else if c==96 { out.push("\u{02CB}") }
+        else if c==59 { out.push("\u{FF1B}") }
+        else if c==124 { out.push("\u{FF5C}") }
+        else if c==37 && (next==37 || last==37) { out.push("\u{FF05}") }
+        else if c==60 && fmd_opens_tag(next) { out.push("\u{2039}") }
+        else if (c>=0x80 && c<=0x9F) || c==0x2028 || c==0x2029 { out.push(" ") }
+        // Marks that hide or reorder text around them.
+        else if c==0x200B || c==0xFEFF || (c>=0x202A && c<=0x202E) || (c>=0x2066 && c<=0x2069) || c==0xFFFE || c==0xFFFF { continue }
+        else { std.text.push_scalar(mut out,c) }
+    }
+    out.trim().clone()
+}
+priv fn fmd_short(text:str,most:u64)->str {
+    if text.len()<=most { return text.clone() }
+    let cut=text.floor_char_boundary(most-3)
+    "${text[0..cut].trim()}…"
+}
+/// A name from the page or its data inside a message.
+priv fn fmd_say(text:str)->str { "“${fmd_short(fmd_words(text),48)}”" }
+
+/// Sums keep Folio's exact decimals. Only a fraction too long to draw is cut.
+priv fn fmd_digits(n:FeDec)->str fails { FvError } {
+    let text=fe_dec_text(n)
+    if text.len()<=22 { return text }
+    let dot=text.find(".") ?? text.len()
+    if dot>16 { fail fmd_bad("${fmd_say(text)} is too large to draw") }
+    text[0..22].clone()
+}
+
+// ---- The line --------------------------------------------------------------
+
+priv fn fmd_kind(word:str)->bool {
+    word=="pie" || word=="flowchart" || word=="sankey" || word=="xychart" || word=="workflow"
+}
+priv fn fmd_roles(kind:str)->Vec<str> {
+    match kind {
+        "pie" => ["label","value"],
+        "flowchart" => ["source","target","label"],
+        "sankey" => ["source","target","value"],
+        "xychart" => ["x","bar","line"],
+        _ => ["id","status","after","label","tool","latency","tokens","error"],
+    }
+}
+/// End of the word at `from`, keeping strings and brackets whole.
+priv fn fmd_word_end(text:str,from:u64)->u64 {
+    let i=from
+    let depth=0u64
+    while i<text.len() {
+        let b=text.byte(i)
+        if b=='"' {
+            let end=fp_string(text,i)
+            if end==i { return text.len() }
+            i=end
+            continue
+        }
+        if b=='(' || b=='[' { depth+=1 }
+        if (b==')' || b==']') && depth>0 { depth-=1 }
+        if depth==0 && (b==' ' || b=='\t') { return i }
+        i+=1
+    }
+    i
+}
+priv fn fmd_plan(arg:str)->FmdPlan fails { FvError } {
+    if arg.len()>FMD_MAX_ARG { fail fmd_bad("This line is longer than 4 KB") }
+    let plan=FmdPlan {}
+    let i=fp_skip(arg,0)
+    let from=i
+    let first=true
+    while i<arg.len() {
+        let end=fmd_word_end(arg,i)
+        // The first word is always the source, even one named pie.
+        if !first && fmd_kind(arg[i..end]) {
+            plan.expr=arg[from..i].trim().clone()
+            if plan.expr.ends_with(" as") { plan.expr=plan.expr[0..plan.expr.len()-3].trim().clone() }
+            plan.kind=arg[i..end].clone()
+            i=end
+            break
+        }
+        first=false
+        i=fp_skip(arg,end)
+    }
+    if plan.kind.is_empty() { fail fmd_bad("Name the rows, then pie, flowchart, sankey, xychart or workflow, such as $FMD_FORMS") }
+    let allowed=fmd_roles(plan.kind)
+    loop {
+        i=fp_skip(arg,i)
+        if i>=arg.len() { break }
+        if arg.byte(i)=='"' {
+            let end=fp_string(arg,i)
+            let title=fv_unquote(arg[i..end])
+            if title.is_none() || fp_skip(arg,end)!=arg.len() { fail fmd_bad("Put one title in double quotes at the end of the line") }
+            plan.caption=fmd_short(fmd_words(title ?? ""),200)
+            break
+        }
+        let end=fp_name(arg,i)
+        if end==i { fail fmd_bad("Unexpected ${fmd_say(arg[i..])}. Use ${std.text.join(allowed,"=, ")}= with column names") }
+        let name=arg[i..end].clone()
+        i=fp_skip(arg,end)
+        if i>=arg.len() || arg.byte(i)!='=' {
+            let word=std.text.ascii_lower_str(name)
+            let way=word=="lr" || word=="rl" || word=="td" || word=="tb" || word=="bt"
+            let fits=((plan.kind=="flowchart" || plan.kind=="workflow") && way) || (plan.kind=="flowchart" && word=="split") || (plan.kind=="xychart" && word=="horizontal")
+            if !fits { fail fmd_bad("${fmd_say(name)} doesn’t fit ${plan.kind}. Use ${std.text.join(allowed,"=, ")}= with column names") }
+            if plan.flags.contains(word) { fail fmd_bad("$name is given twice") }
+            if way { for old in plan.flags { if old!="split" { fail fmd_bad("Choose one direction") } } }
+            plan.flags.push(move word)
+            continue
+        }
+        if !allowed.contains(name) { fail fmd_bad("${plan.kind} has no $name=. Use ${std.text.join(allowed,"=, ")}=") }
+        for old in plan.roles { if old.name==name { fail fmd_bad("$name= is given twice") } }
+        let role=FmdRole {name:name.clone(),columns:[]}
+        i+=1
+        loop {
+            i=fp_skip(arg,i)
+            let start=i
+            if i<arg.len() && arg.byte(i)=='"' {
+                i=fp_string(arg,i)
+                let text=fv_unquote(arg[start..i]) ?? { fail fmd_bad("Close the quoted column name after $name=") }
+                role.columns.push(move text)
+            } else {
+                while i<arg.len() && arg.byte(i)!=' ' && arg.byte(i)!='\t' && arg.byte(i)!=',' && arg.byte(i)!='"' { i+=1 }
+                if i==start { fail fmd_bad("Give $name= a column name") }
+                role.columns.push(arg[start..i].clone())
+            }
+            let after=fp_skip(arg,i)
+            if after>=arg.len() || arg.byte(after)!=',' { break }
+            i=after+1
+        }
+        if role.columns.len()>1 && name!="bar" && name!="line" { fail fmd_bad("$name= takes one column") }
+        plan.roles.push(move role)
+    }
+    plan
+}
+
+// ---- Rows ------------------------------------------------------------------
+
+priv fn fmd_check(value:FolioValue,expr:str) fails { FvError } {
+    if value.kind=="missing" { fail fmd_bad(if value.text.is_empty() { "The rows need an answer first" } else { value.text }) }
+    if value.kind=="error" { fail fmd_bad(if value.text.is_empty() { "Cannot read ${fmd_say(expr)}" } else { value.text }) }
+}
+/// Rows as they are, or a comma list of columns and calculations as ::table
+/// takes them. Listed columns must describe the same rows.
+priv fn fmd_rows(doc:Document,scope:FolioScope,expr:str,mut d:FolioDraft)->FmdRows fails { FvError } {
+    let out=FmdRows {masks:fv_masks(doc,scope.index,scope.bindings)}
+    let parts:Vec<str> = if fv_find(expr," with ",0).is_some() { [expr.clone()] } else { fv_split(expr,",") }
+    if parts.len()>FMD_MAX_COLUMNS { fail fmd_bad("List at most $FMD_MAX_COLUMNS columns") }
+    let columns:Vec<FolioValue> = []
+    let base=FvSource {}
+    let ready=false
+    for part in parts {
+        if part.is_empty() { fail fmd_bad("A column in the list is empty") }
+        let value=fp_eval(doc,scope,part,mut d)
+        fmd_check(value,part)?
+        let from=fv_source_at(doc,scope.index,scope.bindings,part,0)
+        if value.kind=="rows" || value.kind=="row" {
+            if parts.len()>1 { fail fmd_bad("${fmd_say(part)} needs a column name in a list") }
+            if value.keys.len()!=value.rows.len() { fail fmd_bad("These rows have no origin") }
+            for row in value.rows { if row.len()!=value.fields.len() { fail fmd_bad("These rows are uneven") } }
+            for field in value.fields { out.sources.push(from.clone()); out.origins.push(field.clone()) }
+            out.value=move value
+            if out.value.rows.is_empty() { fail fmd_bad("There are no rows to draw") }
+            return out
+        }
+        if value.kind=="column" {
+            if value.keys.len()!=value.values.len() { fail fmd_bad("${fmd_say(part)} has values without rows") }
+            if !ready { out.value.keys=value.keys.clone(); base=from.clone(); ready=true }
+            else if out.value.keys!=value.keys || base.found!=from.found || base.block!=from.block || base.section!=from.section {
+                fail fmd_bad("Listed columns must come from the same rows")
+            }
+        }
+        out.value.fields.push(fv_header(part))
+        out.origins.push(fv_origin_field(scope.bindings,part,0))
+        out.sources.push(from.clone())
+        columns.push(move value)
+    }
+    if !ready { fail fmd_bad("${fmd_say(expr)} is one value. A diagram needs rows") }
+    if out.value.keys.is_empty() { fail fmd_bad("There are no rows to draw") }
+    for r in 0..out.value.keys.len() {
+        let row:Vec<str> = []
+        for c in columns { row.push(if c.kind=="column" { c.values[r].clone() } else { c.text.clone() }) }
+        out.value.rows.push(move row)
+    }
+    out.listed=true
+    out
+}
+priv fn fmd_field(rows:FmdRows,name:str)->Option<u64> {
+    let found:Option<u64> = .None
+    for i in 0..rows.value.fields.len() {
+        if rows.value.fields[i]==name { return .Some(i) }
+        if found.is_none() && std.text.ascii_lower_str(rows.value.fields[i])==name { found=.Some(i) }
+    }
+    found
+}
+priv fn fmd_given(plan:FmdPlan,role:str)->Vec<str> {
+    for r in plan.roles { if r.name==role { return r.columns.clone() } }
+    []
+}
+priv fn fmd_named(rows:FmdRows,name:str)->u64 fails { FvError } {
+    for i in 0..rows.value.fields.len() { if rows.value.fields[i]==name { return i } }
+    let names:Vec<str> = []
+    for i in 0..std.num.min(rows.value.fields.len(),8) { names.push(fmd_say(rows.value.fields[i])) }
+    if rows.value.fields.len()>8 { names.push("…") }
+    fail fmd_bad("There is no column ${fmd_say(name)}. Columns: ${std.text.join(names,", ")}")
+}
+/// The column the author names, else its place in a list, else a column that
+/// already has the role's name.
+priv fn fmd_column(plan:FmdPlan,rows:FmdRows,role:str,at:u64,names:Vec<str>)->Option<u64> fails { FvError } {
+    let given=fmd_given(plan,role)
+    if !given.is_empty() { return .Some(fmd_named(rows,given[0])?) }
+    if rows.listed && plan.roles.is_empty() { return if at<rows.value.fields.len() { .Some(at) } else { .None } }
+    for name in names { if fmd_field(rows,name) is .Some(i) { return .Some(i) } }
+    .None
+}
+priv fn fmd_need(plan:FmdPlan,rows:FmdRows,role:str,at:u64)->u64 fails { FvError } {
+    if fmd_column(plan,rows,role,at,[role.clone()])? is .Some(i) { return i }
+    let names:Vec<str> = []
+    for i in 0..std.num.min(rows.value.fields.len(),8) { names.push(fmd_say(rows.value.fields[i])) }
+    fail fmd_bad("${plan.kind} needs $role=COLUMN. Columns: ${std.text.join(names,", ")}")
+}
+priv fn fmd_cell(rows:FmdRows,r:u64,c:u64)->str fails { FvError } {
+    if !rows.masks.is_empty() && fv_masked(rows.masks,rows.sources[c],rows.origins[c],rows.value.keys[r]) {
+        fail fmd_bad("${fmd_at(rows,r,c)} is a hidden answer")
+    }
+    rows.value.rows[r][c].clone()
+}
+priv fn fmd_at(rows:FmdRows,r:u64,c:u64)->str {
+    let key=fv_key(rows.value.keys[r])
+    "Row ${if key==std.u64.MAX { r+1 } else { key+1 }}: ${fmd_say(rows.value.fields[c])}"
+}
+/// A name decides which rows belong together, so it is never shortened.
+priv fn fmd_name(rows:FmdRows,r:u64,c:u64)->str fails { FvError } {
+    let text=fmd_words(fmd_cell(rows,r,c)?)
+    if text.len()>FMD_MAX_NAME { fail fmd_bad("${fmd_at(rows,r,c)} is longer than $FMD_MAX_NAME bytes") }
+    text
+}
+priv fn fmd_named_cell(rows:FmdRows,r:u64,c:u64)->str fails { FvError } {
+    let text=fmd_name(rows,r,c)?
+    if text.is_empty() { fail fmd_bad("${fmd_at(rows,r,c)} is blank") }
+    text
+}
+/// Table numbers as Folio reads them, plus results with every decimal place.
+priv fn fmd_decimal(text:str)->Option<FeDec> {
+    if fe_table_number(text) is .Some(n) { return .Some(move n) }
+    let digits=if text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    if digits.len()>80 || !digits.starts_with("0.") || digits.contains("e") || digits.contains("E") { return .None }
+    fe_dec_parse(text)
+}
+priv fn fmd_number(rows:FmdRows,r:u64,c:u64)->FeDec fails { FvError } {
+    let text=fmd_cell(rows,r,c)?.trim().clone()
+    if text.is_empty() { fail fmd_bad("${fmd_at(rows,r,c)} is blank") }
+    let .Some(n)=fmd_decimal(text) else { fail fmd_bad("${fmd_at(rows,r,c)} is ${fmd_say(text)}, not a number") }
+    move n
+}
+priv fn fmd_amount(rows:FmdRows,r:u64,c:Option<u64>)->FeDec fails { FvError } {
+    let .Some(at)=c else { return fe_dec_u64(1) }
+    let n=fmd_number(rows,r,at)?
+    if n.neg { fail fmd_bad("${fmd_at(rows,r,at)} is negative") }
+    move n
+}
+priv fn fmd_add(a:FeDec,b:FeDec)->FeDec fails { FvError } {
+    try { fe_dec_add(a,b)? } catch { FeFail {..} => fail fmd_bad("The total is too large to draw") }
+}
+priv fn fmd_head(rows:FmdRows,c:u64)->str { fmd_short(fmd_words(rows.value.fields[c]),FMD_MAX_NAME) }
+
+// ---- Diagrams --------------------------------------------------------------
+
+priv fn fmd_pie(plan:FmdPlan,rows:FmdRows,mut caption:str)->str fails { FvError } {
+    let label=fmd_need(plan,rows,"label",0)?
+    let value=fmd_column(plan,rows,"value",1,["value"])?
+    let names:Vec<str> = []
+    let sums:Vec<FeDec> = []
+    for r in 0..rows.value.rows.len() {
+        let name=fmd_named_cell(rows,r,label)?
+        let amount=fmd_amount(rows,r,value)?
+        let at=names.len()
+        for i in 0..names.len() { if names[i]==name { at=i; break } }
+        if at<names.len() { sums[at]=fmd_add(sums[at],amount)?; continue }
+        if names.len()>=FMX_SLICES { fail fmd_bad("A pie holds up to $FMX_SLICES slices. Filter the rows or group them first") }
+        names.push(move name)
+        sums.push(move amount)
+    }
+    let out="pie showData\n"
+    for i in 0..names.len() { out.push("  \"${names[i]}\" : ${fmd_digits(sums[i])?}\n") }
+    caption="${if value is .Some(c) { fmd_head(rows,c) } else { "Rows" }} by ${fmd_head(rows,label)}"
+    out
+}
+
+priv fn fmd_sankey(plan:FmdPlan,rows:FmdRows,mut caption:str)->str fails { FvError } {
+    let source=fmd_need(plan,rows,"source",0)?
+    let target=fmd_need(plan,rows,"target",1)?
+    let value=fmd_column(plan,rows,"value",2,["value"])?
+    let flows:Vec<(str,str)> = []
+    let sums:Vec<FeDec> = []
+    for r in 0..rows.value.rows.len() {
+        let a=fmd_named_cell(rows,r,source)?
+        let b=fmd_named_cell(rows,r,target)?
+        let amount=fmd_amount(rows,r,value)?
+        // Nothing moved, so there is no ribbon.
+        if amount.digits.is_empty() { continue }
+        let at=flows.len()
+        for i in 0..flows.len() { let (x,y)=flows[i]; if x==a && y==b { at=i; break } }
+        if at<flows.len() { sums[at]=fmd_add(sums[at],amount)?; continue }
+        if flows.len()>=FMD_MAX_FLOWS { fail fmd_bad("A Sankey diagram holds up to $FMD_MAX_FLOWS flows. Filter the rows or group them first") }
+        flows.push((move a,move b))
+        sums.push(move amount)
+    }
+    if flows.is_empty() { fail fmd_bad("Every flow is zero") }
+    let out="sankey-beta\n"
+    for i in 0..flows.len() {
+        let (a,b)=flows[i]
+        out.push("\"$a\",\"$b\",${fmd_digits(sums[i])?}\n")
+    }
+    caption="${if value is .Some(c) { fmd_head(rows,c) } else { "Rows" }} from ${fmd_head(rows,source)} to ${fmd_head(rows,target)}"
+    out
+}
+
+priv fn fmd_xychart(plan:FmdPlan,rows:FmdRows,mut caption:str)->str fails { FvError } {
+    let x=fmd_need(plan,rows,"x",0)?
+    let marks:Vec<(str,u64)> = []
+    for role in plan.roles {
+        if role.name=="x" { continue }
+        for name in role.columns { marks.push((role.name.clone(),fmd_named(rows,name)?)) }
+    }
+    if rows.listed && plan.roles.is_empty() { for i in 1..rows.value.fields.len() { marks.push(("bar",i)) } }
+    if marks.is_empty() { fail fmd_bad("xychart needs bar=COLUMN or line=COLUMN") }
+    if marks.len()>FMX_SERIES { fail fmd_bad("A chart holds up to $FMX_SERIES series") }
+    if rows.value.rows.len()>FMX_VALUES { fail fmd_bad("A chart holds up to $FMX_VALUES rows, but there are ${rows.value.rows.len()}. Filter them first") }
+    let names:Vec<str> = []
+    for r in 0..rows.value.rows.len() { names.push("\"${fmd_named_cell(rows,r,x)?}\"") }
+    let out=if plan.flags.contains("horizontal") { "xychart-beta horizontal\n" } else { "xychart-beta\n" }
+    out.push("x-axis \"${fmd_head(rows,x)}\" [${std.text.join(names,", ")}]\n")
+    let titles:Vec<str> = []
+    let single=marks.len()==1
+    for (kind,c) in marks {
+        let values:Vec<str> = []
+        for r in 0..rows.value.rows.len() { values.push(fmd_digits(fmd_number(rows,r,c)?)?) }
+        let name=fmd_head(rows,c)
+        if single && !name.is_empty() { out.push("y-axis \"$name\"\n") }
+        let title=if single { "" } else { "\"$name\" " }
+        out.push("$kind $title[${std.text.join(values,", ")}]\n")
+        titles.push(move name)
+    }
+    caption="${std.text.join(titles,", ")} by ${fmd_head(rows,x)}"
+    out
+}
+
+priv fn fmd_way(plan:FmdPlan)->str {
+    for flag in plan.flags { if flag!="split" { return std.text.ascii_upper_str(flag) } }
+    "LR"
+}
+/// Ids are always n0, n1, ... so a cell can never name a keyword or a style.
+priv fn fmd_node(mut nodes:Vec<FmdNode>,key:str)->u64 fails { FvError } {
+    for i in 0..nodes.len() { if nodes[i].key==key { return i } }
+    if nodes.len()>=FMD_MAX_NODES { fail fmd_bad("A diagram holds up to $FMD_MAX_NODES names. Filter the rows first") }
+    let at=nodes.len()
+    nodes.push(FmdNode {key:key.clone(),line:"n$at[\"$key\"]"})
+    at
+}
+priv fn fmd_links(mut edges:Vec<str>,move line:str) fails { FvError } {
+    if edges.contains(line) { return }
+    if edges.len()>=MER_MAX_EDGES { fail fmd_bad("A diagram holds up to $MER_MAX_EDGES connections. Filter the rows first") }
+    edges.push(move line)
+}
+priv fn fmd_graph(plan:FmdPlan,nodes:Vec<FmdNode>,edges:Vec<str>)->str {
+    let out="flowchart ${fmd_way(plan)}\n"
+    for node in nodes { out.push("  ${node.line}\n") }
+    for edge in edges { out.push("  $edge\n") }
+    out
+}
+priv fn fmd_list(raw:str)->Vec<str> {
+    let out:Vec<str> = []
+    for part in raw.replace(";",",").split(",") {
+        let name=part.trim().clone()
+        if !name.is_empty() && !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+priv fn fmd_ends(plan:FmdPlan,rows:FmdRows,r:u64,c:u64)->Vec<str> fails { FvError } {
+    if !plan.flags.contains("split") {
+        let one=fmd_name(rows,r,c)?
+        return if one.is_empty() { [] } else { [one] }
+    }
+    let out:Vec<str> = []
+    for part in fmd_list(fmd_cell(rows,r,c)?) {
+        let name=fmd_words(part)
+        if name.len()>FMD_MAX_NAME { fail fmd_bad("${fmd_at(rows,r,c)} has a name longer than $FMD_MAX_NAME bytes") }
+        if !name.is_empty() { out.push(move name) }
+    }
+    out
+}
+priv fn fmd_flowchart(plan:FmdPlan,rows:FmdRows,mut caption:str)->str fails { FvError } {
+    let source=fmd_need(plan,rows,"source",0)?
+    let target=fmd_need(plan,rows,"target",1)?
+    let label=fmd_column(plan,rows,"label",2,["label"])?
+    let nodes:Vec<FmdNode> = []
+    let edges:Vec<str> = []
+    for r in 0..rows.value.rows.len() {
+        let from=fmd_ends(plan,rows,r,source)?
+        let to=fmd_ends(plan,rows,r,target)?
+        if from.is_empty() && to.is_empty() { fail fmd_bad("${fmd_at(rows,r,source)} and ${fmd_say(rows.value.fields[target])} are both blank") }
+        let words=if label is .Some(c) { fmd_short(fmd_words(fmd_cell(rows,r,c)?),80) } else { "" }
+        let mark=if words.is_empty() { "" } else { "|\"$words\"|" }
+        for a in from { let _=fmd_node(mut nodes,a)? }
+        for b in to { let _=fmd_node(mut nodes,b)? }
+        for a in from {
+            let i=fmd_node(mut nodes,a)?
+            for b in to { let j=fmd_node(mut nodes,b)?; fmd_links(mut edges,"n$i -->$mark n$j")? }
+        }
+    }
+    caption="${fmd_head(rows,source)} to ${fmd_head(rows,target)}: ${nodes.len()} names, ${edges.len()} connections"
+    fmd_graph(plan,nodes,edges)
+}
+
+// ---- Work ------------------------------------------------------------------
+
+/// done, active, stuck or empty. Shape repeats what the written status says.
+priv fn fmd_stage(status:str)->str {
+    let word=fw_slug(status)
+    match word {
+        "done" | "complete" | "completed" | "finished" | "settled" | "settled-accepted" | "settled-declined" | "accepted" | "merged" | "closed" | "passed" | "shipped" | "resolved" => "done",
+        "active" | "running" | "in-progress" | "working" | "started" | "doing" | "reserved" | "review" | "in-review" | "submitted" => "active",
+        "blocked" | "stuck" | "stale" | "failed" | "error" | "invalid" | "needs-correction" | "changes-requested" | "rejected" => "stuck",
+        _ => "",
+    }
+}
+priv fn fmd_queue_rows(rows:FmdRows)->bool {
+    if rows.listed || rows.sources.is_empty() || rows.sources[0].section.is_empty() { return false }
+    for name in ["id","role","reads","output","after","deliverable"] { if !rows.value.fields.contains(name) { return false } }
+    !rows.value.fields.contains("status") && !rows.value.fields.contains("state")
+}
+/// Current states of a Folio work queue, from the assignments and their ledger.
+/// The same steps as folio_work, without its page.
+priv fn fmd_queue(doc:Document,source:FvSource)->Vec<FmdTask> fails { FvError } {
+    let lines=fw_lines(doc.blocks[source.block].text)
+    let fenced=fw_fenced(lines)
+    let span=fw_section(lines,fenced,source.section)
+    if span.matches!=1 { fail fmd_bad("More than one heading matches #${source.section}") }
+    let table=fw_table(lines,fenced,span,["id","role","reads","output","after","deliverable"])
+    if !table.error.is_empty() { fail fmd_bad("The #${source.section} section ${table.error}") }
+    if table.rows.len()>FW_MAX_TASKS { fail fmd_bad("A work queue holds at most $FW_MAX_TASKS assignments") }
+    let tasks=fw_tasks(doc,source.block,table)
+    let ledger=FwTable {}
+    let area=fw_section(lines,fenced,"${source.section}-ledger")
+    if area.matches>1 { fail fmd_bad("The #${source.section}-ledger section appears more than once") }
+    if area.matches==1 {
+        ledger=fw_table(lines,fenced,area,["task","state","holder","until","basis","result","outcome","history"])
+        if !ledger.error.is_empty() { fail fmd_bad("The #${source.section}-ledger section ${ledger.error}") }
+    }
+    fw_attach(mut tasks,ledger)
+    let seen:Vec<u8> = Vec.filled(tasks.len(),0)
+    let order:Vec<u64> = []
+    let path:Vec<u64> = []
+    let loops:Vec<str> = []
+    for i in 0..tasks.len() { fw_visit(mut tasks,i,mut seen,mut path,mut order,mut loops) }
+    let reach=fw_reach(tasks,order)
+    fw_evaluate(mut tasks,order,reach,ledger)
+    let out:Vec<FmdTask> = []
+    for t in tasks { out.push(FmdTask {id:t.id.clone(),state:t.state.clone(),name:fw_state_name(ledger,t),after:t.after.clone()}) }
+    out
+}
+/// The flowchart reader tints nodes by position, which would paint finished
+/// work and blocked work alike. Tint by status, or leave a scene it draws
+/// differently alone.
+priv fn fmd_tint(mut ui:FolioComponent,stages:Vec<str>) {
+    // Generated graphs declare each task in input order before any edge.
+    // Bind status by primary shape index, independent of renderer paint.
+    for n in mut ui.nodes {
+        let tag=n.source_line
+        if tag==0 || tag>stages.len() { continue }
+        let paint=match stages[tag-1] {
+            "done" => "fill=positive/12 stroke=positive/70 thick=1.25",
+            "active" => "fill=blue/10 stroke=blue/65 thick=1.25",
+            "stuck" => "fill=orange/12 stroke=orange/75 thick=1.5",
+            _ => "fill=surface stroke=muted/40 thick=1.15",
+        }
+        fm_repaint_node(mut n,paint)
+    }
+}
+priv fn fmd_workflow(doc:Document,plan:FmdPlan,rows:FmdRows,mut caption:str,mut stages:Vec<str>,mut trace:FmtrTrace)->str fails { FvError } {
+    let id=fmd_need(plan,rows,"id",0)?
+    let native=fmd_queue_rows(rows) && fmd_given(plan,"id").is_empty() && fmd_given(plan,"status").is_empty() && fmd_given(plan,"after").is_empty()
+    let status=if native { Option<u64>.None } else { fmd_column(plan,rows,"status",1,["status","state"])? }
+    if !native && status.is_none() { fail fmd_bad("workflow needs status=COLUMN, or a Folio work queue") }
+    let after=fmd_column(plan,rows,"after",2,["after"])?
+    let label=fmd_column(plan,rows,"label",3,["label"])?
+    let taken:Vec<u64> = [id]
+    for c in [status,after,label] { if c is .Some(i) { taken.push(i) } }
+    fmtr_open(plan,rows,taken,mut trace)?
+    let queue=if native { fmd_queue(doc,rows.sources[0])? } else { [] }
+    let tasks:Vec<FmdTask> = []
+    let nodes:Vec<FmdNode> = []
+    let done=0u64
+    for r in 0..rows.value.rows.len() {
+        let name=fmd_named_cell(rows,r,id)?
+        if name.len()>64 { fail fmd_bad("${fmd_at(rows,r,id)} is longer than 64 bytes") }
+        for old in tasks { if old.id==name { fail fmd_bad("${fmd_at(rows,r,id)} repeats ${fmd_say(name)}") } }
+        let task=FmdTask {id:name.clone(),state:"",name:"",after:[]}
+        if status is .Some(c) {
+            task.name=fmd_short(fmd_words(fmd_cell(rows,r,c)?),40)
+            task.state=fmd_stage(task.name)
+        }
+        for item in queue {
+            if fmd_words(item.id)==name { task.name=item.name.clone(); task.state=fmd_stage(item.name); break }
+        }
+        if after is .Some(c) { for part in fmd_list(fmd_cell(rows,r,c)?) { let key=fmd_words(part); if !key.is_empty() { task.after.push(move key) } } }
+        if task.state=="done" { done+=1 }
+        let text=name.clone()
+        let parts:Vec<FmtrPart> = [FmtrPart {kind:"name",text:name.clone()}]
+        if label is .Some(c) {
+            // The node label limit covers the id, the status and both breaks.
+            let words=fmd_short(fmd_words(fmd_cell(rows,r,c)?),std.num.min(80,146-name.len()-task.name.len()))
+            if !words.is_empty() { text.push("<br/>$words"); parts.push(FmtrPart {kind:"label",text:move words}) }
+        }
+        if !task.name.is_empty() { text.push("<br/>${task.name}"); parts.push(FmtrPart {kind:"status",text:task.name.clone()}) }
+        if trace.on { for line in fmtr_step(plan,rows,r,task.name,move parts,mut trace)? { text.push("<br/>$line") } }
+        let at=fmd_node(mut nodes,name)?
+        nodes[at].line=match task.state {
+            "done" => "n$at([\"$text\"])",
+            "active" => "n$at(\"$text\")",
+            "stuck" => "n$at{{\"$text\"}}",
+            _ => "n$at[\"$text\"]",
+        }
+        stages.push(task.state.clone())
+        tasks.push(move task)
+    }
+    let edges:Vec<str> = []
+    for i in 0..tasks.len() {
+        for need in tasks[i].after {
+            let ready=false
+            let known=false
+            for t in tasks { if t.id==need { known=true; ready=t.state=="done"; break } }
+            if !known && need.len()>64 { fail fmd_bad("${fmd_say(tasks[i].id)} waits for a name longer than 64 bytes") }
+            let at=fmd_node(mut nodes,need)?
+            if !known { nodes[at].line="n$at[\"$need<br/>Not in these rows\"]" }
+            // Solid once the earlier step is done, dotted while it is awaited.
+            fmd_links(mut edges,"n$at ${if ready { "-->" } else { "-.->" }} n$i")?
+        }
+    }
+    while stages.len()<nodes.len() { stages.push("") }
+    caption="Work progress: $done of ${tasks.len()} done${fmtr_caption(trace)}"
+    fmd_graph(plan,nodes,edges)
+}
+
+/// Draw rows as a diagram. `arg` is what follows `::mermaid from`. Returns ""
+/// after emitting the figure, or why nothing was drawn.
+priv fn fm_data(doc:Document,scope:FolioScope,arg:str,mut d:FolioDraft)->str {
+    let trace=FmtrTrace {}
+    let error=fmd_draw(doc,scope,arg,mut trace,mut d)
+    if !trace.plain { return error }
+    // The same steps may still fit without their details.
+    trace=FmtrTrace {plain:true}
+    fmd_draw(doc,scope,arg,mut trace,mut d)
+}
+priv fn fmd_draw(doc:Document,scope:FolioScope,arg:str,mut trace:FmtrTrace,mut d:FolioDraft)->str {
+    let caption=""
+    let stages:Vec<str> = []
+    let source=try {
+        let plan=fmd_plan(arg)?
+        let rows=fmd_rows(doc,scope,plan.expr,mut d)?
+        let text=match plan.kind {
+            "pie" => fmd_pie(plan,rows,mut caption)?,
+            "flowchart" => fmd_flowchart(plan,rows,mut caption)?,
+            "sankey" => fmd_sankey(plan,rows,mut caption)?,
+            "xychart" => fmd_xychart(plan,rows,mut caption)?,
+            _ => fmd_workflow(doc,plan,rows,mut caption,mut stages,mut trace)?,
+        }
+        if !plan.caption.is_empty() { caption=plan.caption.clone() }
+        text
+    } catch { FvError {message,..} => { return message.clone() } }
+    if d.diagrams>=8 || d.figures.len()>=24 { return "Too many diagrams on this page" }
+    let result=fm_compile(source)
+    if !result.error.is_empty() && trace.on && !trace.plain { trace.plain=true; return result.error.clone() }
+    if !stages.is_empty() { fmd_tint(mut result.ui,stages); fmtr_paint(mut result.ui,stages,trace) }
+    let error=fm_publish(move result,source,fmd_short(caption,200),mut d)
+    if error.is_empty() {
+        if trace.plain { trace.notes.push("There are too many steps to show tools, times, tokens and errors. Filter the rows to see them") }
+        for note in trace.notes { if d.diagnostics.len()<FOLIO_MAX_DIAGNOSTICS { d.diagnostics.push("Mermaid: $note") } }
+    }
+    error
+}

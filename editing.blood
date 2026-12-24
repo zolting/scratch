@@ -1,0 +1,281 @@
+namespace scratch
+
+priv fn status(d: Desk, text: str) needs { Mac } {
+    // Ordinary autosaves are silent. Keep actionable messages and failures.
+    if text.is_empty() || text=="Saved" || text=="Unsaved changes" || text=="Saving…" || text=="Saving..." {
+        if get(d.saved,c"image")==0 { return }
+        set(d.saved,c"setImage:",0)
+        set(d.saved,c"setAccessibilityLabel:",0)
+        set(d.status,c"setStringValue:",ns(""))
+        set(d.status,c"setToolTip:",0)
+        return
+    }
+    if get(d.saved,c"image")==0 { set(d.saved,c"setImage:",symbol("info.circle","Status")) }
+    set(d.status,c"setStringValue:",ns(text))
+    set(d.status,c"setToolTip:",ns(text))
+}
+
+priv fn position(d: Desk) needs { Mac } {
+    mark(d)
+    let active = d.panes[d.active]
+    if tab_index(d, d.name) is .Some(tab) && active.picker != 0 {
+        tab_symbol(d.tabs[tab], read_string(get(active.picker, c"titleOfSelectedItem")))
+    }
+    let stamp = get(d.panes[d.active].label, c"toolTip")
+    set(d.position, c"setToolTip:", stamp)
+    if !d.agents.last_badge.is_empty() {
+        set(d.position,c"setStringValue:",ns("●  ${d.agents.last_badge}"))
+        set(d.position,c"setToolTip:",ns(if d.agents.pending.is_empty() { "Show agent activity" } else { "Review pending proposals" }))
+        set(d.position,c"setTextColor:",accent(d.night))
+    } else {
+        set(d.position,c"setTextColor:",role(T_MUTED,ink(c"secondaryLabelColor")))
+        set(d.position, c"setStringValue:", ns("Block ${d.active + 1} of ${d.panes.len()}"))
+    }
+}
+
+priv fn sync_edit(mut d: Desk, mut s: Session) needs { Mac } {
+    let .Some(i) = d.pending else { return }
+    if s.doc.blocks[i].lang == "Image" { d.pending = .None; return }
+    let p = d.panes[i]
+    let text = read_string(get(p.editor, c"string"))
+    let files = read_inline(p.editor, text)
+    let pictures_changed = files != s.doc.blocks[i].images
+    if s.doc.blocks[i].text != text || pictures_changed {
+        let block = s.doc.blocks[i]
+        let automatic = block.automatic ?? (block.lang == "Text")
+        let detected = if automatic && text.len() <= 262144 { detect(text) } else { "Text" }
+        let switch_lang = automatic && detected != block.lang && (detected != "Text" || text.is_empty())
+        let stamp = block.text.is_empty() && !text.is_empty()
+        if switch_lang || stamp || pictures_changed {
+            let before = s.doc.blocks.slice(i, i + 1)
+            if switch_lang {
+                set(p.picker, c"selectItemWithTitle:", ns(detected))
+                s.doc.blocks[i].lang = move detected
+                s.doc.blocks[i].automatic = .Some(true)
+            }
+            s.doc.blocks[i].images = move files
+            if stamp { s.doc.blocks[i].created = .Some(creation_time()) }
+            s.doc.blocks[i].text = move text
+            record_owned_blocks(mut s.history, i, move before, s.doc.blocks.slice(i, i + 1))
+            d.outline.first = std.u64.MAX
+            outline_update(mut d, s.doc)
+        } else {
+            record_edit(mut s.history, i, s.doc.blocks[i].text, text)
+            s.doc.blocks[i].text = move text
+            if s.doc.blocks[i].alias.is_none() { outline_edit(d.outline, i, s.doc.blocks[i].text) }
+        }
+        s.dirty = true
+        decorate(mut d.panes[i], s.doc,i, d.settings,d.base)
+        if s.doc.blocks[i].lang == "Math" { outline_answer(d, i, s.doc.blocks[i].text) }
+        folio_refresh(mut d,s.doc,.Some(i))
+        linked_refresh(d,s.doc)
+        refresh_reference(d,s.doc)
+        if switch_lang { update_language_font(mut d, i, s.doc.blocks[i].lang) }
+        if stamp || switch_lang { position(d) }
+    } else if p.color_to != 0 && p.tokens.is_empty() {
+        // Typing and deleting before idle invalidates the painted range
+        // even if the final text is identical to the saved block.
+        syntax(mut d.panes[i], s.doc.blocks[i])
+    }
+    d.pending = .None
+}
+
+priv fn flush(mut d: Desk, mut s: Session) -> bool needs { Mac, std.sys.Fs } {
+    save_editor(mut d,mut s,true)
+}
+
+priv fn save_editor(mut d: Desk, mut s: Session, interactive: bool) -> bool needs { Mac, std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    if !d.base.is_empty() && s.path != buffer_path(d.base, d.name) {
+        status(d, "Save stopped · active buffer path changed")
+        return false
+    }
+    let r = save(mut s)
+    s.save_blocked = !r.ok
+    if !r.ok && disk_changed(s) {
+        if !interactive { status(d,"File changed on disk · save manually to resolve"); return false }
+        // Recovery can activate a new buffer. Abort the originating
+        // command so it cannot delete, rename or move either version.
+        let _ = save_conflict_copy(mut d, mut s)
+        return false
+    }
+    status(d, if r.ok { "Saved" } else { r.error })
+    r.ok
+}
+
+priv fn changed(mut d: Desk, mut s: Session) needs { Mac } {
+    let notification = get(d.changes, c"representedObject")
+    if notification == 0 { return }
+    let obj = get(notification, c"object")
+    set(d.changes, c"setRepresentedObject:", 0)
+    for i in d.live {
+        if d.panes[i].editor != obj { continue }
+        if d.pending is .Some(prev) && prev != i { sync_edit(mut d, mut s) }
+        d.active = i
+        set(d.panes[i].answers, c"setHidden:", 1)
+        set(d.panes[i].hint, c"setHidden:", if get(get(obj, c"string"), c"length") == 0 { 0 } else { 1 })
+        if d.pending.is_none() && !s.save_blocked { status(d, "") }
+        d.pending = .Some(i)
+        // Cached UTF-16 offsets expire on the first keystroke.
+        if !d.panes[i].tokens.is_empty() { d.panes[i].tokens = [] }
+        // An edit invalidates an unfinished cold layout. TextKit already
+        // knows the changed paragraph, so settle the rest on idle.
+        let h = if d.panes[i].layout_next != 0 || (heavy(d.panes[i]) && get(get(obj,c"string"),c"length") >= 131072) {
+            d.measuring = true
+            d.panes[i].layout_next = 1
+            estimated(d.panes[i])
+        } else { measured(obj) }
+        if h != d.panes[i].height {
+            let offset = scroll_offset(d)
+            d.panes[i].height = h
+            if d.tiling.tokens.is_empty() {
+                reflow_live(mut d, offset)
+                d.last_y = -1.0
+            } else { tile_reframe(mut d,i) }
+            let r = selected(obj)
+            Mac.two(obj, Mac.sel(c"scrollRangeToVisible:"), r.start, r.length)
+        }
+        return
+    }
+}
+
+priv fn command(mut d: Desk, mut s: Session, op: str, i: u64, lang: str) needs { Mac, std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    if !d.tiling.tokens.is_empty() && (op=="up" || op=="down") {
+        if (op=="up" && i>0) || (op=="down" && i+1<d.panes.len()) {
+            tile_swap(mut d,mut s,i,if op=="up" {i-1} else {i+1})
+        }
+        return
+    }
+    let editor = d.panes[i].editor
+    let sel = selected(editor)
+    let cursor = sel.start
+    let request = req(op, i, "", lang, "")
+    if op == "split" && s.doc.blocks[i].lang == "Image" {
+        command(mut d, mut s, "below", i, "")
+        return
+    }
+    if op == "above" || op == "below" || op == "append" || op == "image" || op == "split" || op == "duplicate" {
+        request.created = .Some(creation_time())
+    }
+    if op == "split" {
+        let string = get(editor, c"string")
+        request.text = read_string(Mac.one(string, Mac.sel(c"substringToIndex:"), cursor))
+        request.tail = read_string(Mac.one(string, Mac.sel(c"substringFromIndex:"), cursor))
+        cursor = 0
+    }
+    if op == "merge" && i > 0 { cursor = get(ns(s.doc.blocks[i - 1].text), c"length") }
+    if op == "append" || op == "format" || op == "below" || op == "above" || op == "delete" || op == "image" { cursor = 0 }
+    let r = handle(mut s, request)
+    if !r.ok {
+        status(d, r.error)
+        return
+    }
+    if s.doc.tiles.is_some() { ag_ensure(mut s.doc) }
+    d.outline.first = std.u64.MAX
+    if op == "resize" {
+        let offset = scroll_offset(d)
+        d.panes[i].picture_width = (s.doc.blocks[i].width ?? 0).to_f64()
+        d.panes[i].height = pane_height(d.panes[i])
+        reflow_live(mut d, offset)
+        d.last_y = -1.0
+        focus(mut d, i, 0, 0)
+    } else if op == "language" {
+        set(d.panes[i].picker, c"selectItemWithTitle:", ns(s.doc.blocks[i].lang))
+        decorate(mut d.panes[i], s.doc,i, d.settings,d.base)
+        update_language_font(mut d, i, s.doc.blocks[i].lang)
+        focus(mut d, i, cursor, sel.length)
+    } else {
+        patch_rows(mut d, s.doc, op, i, r.index, cursor)
+    }
+    folio_refresh(mut d,s.doc,.None)
+    linked_refresh(d,s.doc)
+    refresh_reference(d,s.doc)
+    position(d)
+    status(d, if s.dirty { "Unsaved changes" } else { "Saved" })
+}
+
+priv fn undo(mut d: Desk, mut s: Session, redo: bool) needs { Mac } {
+    if find_undo(mut d, mut s, redo) { return }
+    sync_edit(mut d, mut s)
+    let .Some(i) = undo_change(mut s.history, mut s.doc, redo) else {
+        status(d, if redo { "Nothing to redo" } else { "Nothing to undo" })
+        return
+    }
+    s.dirty = true
+    let kind = if redo { s.history.undo[s.history.undo.len() - 1].kind }
+        else { s.history.redo[s.history.redo.len() - 1].kind }
+    if kind == 3 && !d.tiling.tokens.is_empty() {
+        reset_views(mut d,s.doc,i,0)
+    } else if kind == 3 {
+        let source = if redo { s.history.undo[s.history.undo.len() - 1].index } else { s.history.redo[s.history.redo.len() - 1].destination }
+        reorder_views(mut d, s.doc, source, i)
+    } else if kind == 2 {
+        let pos = utf16_width(s.doc.blocks[i].text)
+        if redo { restore_replacement_views(mut d, s.doc, s.history.undo, i, pos) }
+        else { restore_replacement_views(mut d, s.doc, s.history.redo, i, pos) }
+    } else if kind == 0 && d.panes[i].editor != 0 {
+        // History has already applied the text delta. Keep native editors,
+        // folds and scroll position for the rest of the document intact.
+        clear_carets(mut d)
+        let editor = d.panes[i].editor
+        let text = ns(s.doc.blocks[i].text)
+        set(editor, c"setString:", text)
+        restore_inline(editor, d.base, s.doc.blocks[i])
+        decorate(mut d.panes[i], s.doc,i, d.settings,d.base)
+        let height = pane_height(d.panes[i])
+        if height != d.panes[i].height {
+            let offset = scroll_offset(d)
+            d.panes[i].height = height
+            reflow_live(mut d, offset)
+            d.last_y = -1.0
+        }
+        focus(mut d, i, get(text, c"length"), 0)
+        if s.doc.blocks[i].alias.is_none() { outline_edit(d.outline, i, s.doc.blocks[i].text) }
+        if s.doc.blocks[i].lang == "Math" { outline_answer(d, i, s.doc.blocks[i].text) }
+        outline_update(mut d, s.doc)
+    } else {
+        reset_views(mut d, s.doc, i, get(ns(s.doc.blocks[i].text), c"length"))
+    }
+    if kind==0 { folio_refresh(mut d,s.doc,.Some(i)) }
+    else if kind==3 { folio_refresh(mut d,s.doc,.None) }
+    linked_refresh(d,s.doc)
+    refresh_reference(d,s.doc)
+    position(d)
+    status(d, if s.dirty { "Unsaved changes" } else { "Saved" })
+}
+
+priv fn clipboard(mut d: Desk, mut s: Session, paste: bool) needs { Mac, std.sys.Fs } {
+    let i = d.active
+    let e = get(d.window, c"firstResponder")
+    if e == d.panes[i].editor {
+        if !paste && copy_inline_selection(mut d,mut s,false) { return }
+        if paste {
+            if paste_inline_selection(mut d,mut s) { return }
+            let leaf = paste_image(d.base)
+            if !leaf.is_empty() {
+                if flag(e, c"isEditable") { insert_inline(mut d, mut s, leaf) }
+                else { command(mut d, mut s, "image", i, leaf) }
+                return
+            }
+        }
+        if !paste && s.doc.blocks[i].images.is_some() {
+            let r = selected(e)
+            if r.length <= 1 {
+                let file = inline_at(e, r.start)
+                if file.is_empty() && r.length == 0 && r.start > 0 { file = inline_at(e, r.start - 1) }
+                if !file.is_empty() && copy_image(d.base, file) { return }
+            }
+        }
+        if s.doc.blocks[i].lang == "Image" {
+            if paste {
+                let text = ms_read_clipboard(d)
+                if !text.is_empty() { image_inline(mut d, mut s, text) }
+            }
+            else { status(d, if copy_image(d.base, s.doc.blocks[i].text) { "Image copied" } else { "Cannot copy image" }) }
+            return
+        }
+    }
+    let action = if paste { Mac.sel(c"paste:") } else { Mac.sel(c"copy:") }
+    if Mac.one(e, Mac.sel(c"respondsToSelector:"), action) & 1 == 1 { Mac.set(e, action, 0) }
+}

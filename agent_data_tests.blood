@@ -1,0 +1,314 @@
+namespace scratch
+
+priv fn ag_data_test_args(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) ?? .Null
+}
+
+priv fn ag_data_test_result(reply: str) -> std.json.Value {
+    let obj = std.json.Value.parse(reply) ?? return .Null
+    ag_get(obj, "result")
+}
+
+priv fn ag_data_test_access(name: str) -> str {
+    for m in ag_data_methods() {
+        if m.name == name { return m.access.clone() }
+    }
+    ""
+}
+
+test "agent data catalog exposes image and data tools with scoped access" {
+    let list = ag_data_methods()
+    assert list.len() == 9
+    let names: Set<str> = Set.new()
+    for m in list {
+        assert names.insert(m.name.clone())
+        assert !m.args.is_empty() && !m.info.is_empty()
+        assert m.access == "read" || m.access == "write"
+    }
+    assert ag_data_test_access("image.insert") == "write"
+    assert ag_data_test_access("image.resize") == "write"
+    assert ag_data_test_access("image.ocr") == "read"
+    assert ag_data_test_access("image.export") == "read"
+    assert ag_data_test_access("image.crop") == "write"
+    assert ag_data_test_access("image.annotate") == "write"
+    assert ag_data_test_access("data.query") == "read"
+    assert ag_data_test_access("data.math") == "read"
+    assert ag_data_test_access("data.transform") == "read"
+}
+
+test "agent data math transform and query stay read-only previews" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let s = Session {
+            path: "pad",
+            loaded: true,
+            doc: Document { blocks: [
+                Block { lang: "Text", text: "b\na\n" },
+                Block { lang: "Math", text: "1 + 2\nans * 3" },
+                Block { lang: "JSON", text: "[{\"name\":\"b\",\"n\":5},{\"name\":\"a\",\"n\":2}]" }
+            ] },
+        }
+        reset_views(mut d, s.doc, 0, 0)
+        let reply = ag_data(mut d, mut s, "data.math", ag_data_test_args("{\"text\":\"1 + 2\\nans * 3\"}"))
+        assert ag_good(reply)
+        let math = ag_data_test_result(reply)
+        assert ag_str(math, "text") == "= 9"
+        assert ag_str(math, "result") == "= 9"
+        let reply2 = ag_data(mut d, mut s, "data.math", ag_data_test_args("{\"index\":1}"))
+        assert ag_good(reply2)
+        assert ag_str(ag_data_test_result(reply2), "text") == "= 9"
+        let bad_math = ag_data(mut d, mut s, "data.math", ag_data_test_args("{\"text\":\"1 +\"}"))
+        assert !ag_good(bad_math)
+
+        let reply3 = ag_data(mut d, mut s, "data.transform", ag_data_test_args("{\"text\":\"b\\na\\n\",\"steps\":[\"Sort Lines\"]}"))
+        assert ag_good(reply3)
+        let transformed = ag_data_test_result(reply3)
+        assert ag_str(transformed, "text") == "a\nb\n"
+        assert ag_str(transformed, "result") == "a\nb\n"
+        assert s.doc.blocks[0].text == "b\na\n"
+        let reply4 = ag_data(mut d, mut s, "data.transform", ag_data_test_args("{\"steps\":[\"UPPERCASE\"]}"))
+        assert ag_good(reply4)
+        assert ag_str(ag_data_test_result(reply4), "text") == "B\nA\n"
+        let bad_step = ag_data(mut d, mut s, "data.transform", ag_data_test_args("{\"text\":\"x\",\"steps\":[\"No Such Operation\"]}"))
+        assert !ag_good(bad_step)
+
+        let json_text = "[{\"name\":\"b\",\"n\":5},{\"name\":\"a\",\"n\":2}]"
+        let query = "SELECT name, n FROM data WHERE n > 2 ORDER BY n DESC"
+        let raw = "{\"json\":${std.json.encode(json_text)},\"query\":${std.json.encode(query)}}"
+        let reply5 = ag_data(mut d, mut s, "data.query", ag_data_test_args(raw))
+        assert ag_good(reply5)
+        let result = ag_data_test_result(reply5)
+        assert ag_num(result, "row_count", 0) == 1 && ag_num(result, "column_count", 0) == 2
+        assert ag_str(result, "tsv") == "name\tn\nb\t5\n"
+        assert ag_str(result, "preview").contains("b")
+        let by_block = ag_data(mut d, mut s, "data.query", ag_data_test_args("{\"index\":2,\"query\":\"SELECT name FROM data WHERE n = :value\",\"params\":\"value = 2\"}"))
+        assert ag_good(by_block)
+        assert ag_str(ag_data_test_result(by_block), "tsv") == "name\na\n"
+        let bad_query = ag_data(mut d, mut s, "data.query", ag_data_test_args("{\"index\":2,\"query\":\"SELECT nope FROM data\"}"))
+        assert !ag_good(bad_query)
+        assert s.doc.blocks[0].text == "b\na\n" && s.doc.blocks[1].text == "1 + 2\nans * 3"
+        assert s.doc.blocks[2].text == json_text
+        assert !s.dirty && s.history.undo.is_empty()
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "agent image transforms validate and return base64 PNGs" {
+    provide { Mac, std.sys.Host } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let s = Session { path: "pad", loaded: true, doc: Document { blocks: [Block { lang: "Text", text: "" }] } }
+
+        let export_args = ag_data_test_args("{\"png\":${std.json.encode(VISION_TEST_QUAD_PNG)}}")
+        let exported = ag_data(mut d, mut s, "image.export", export_args)
+        assert ag_good(exported)
+        let e = ag_data_test_result(exported)
+        assert ag_num(e, "width", 0) == 4 && ag_num(e, "height", 0) == 4
+        let baseline = ag_str(e, "png")
+        assert baseline.starts_with("iVBORw0KGgo")
+
+        let bad_png = ag_data(mut d, mut s, "image.export", ag_data_test_args("{\"png\":\"bm90IGEgcG5n\"}"))
+        assert !ag_good(bad_png)
+        let missing = ag_data(mut d, mut s, "image.export", ag_data_test_args("{}"))
+        assert !ag_good(missing)
+
+        let resized_args = ag_data_test_args("{\"png\":${std.json.encode(PICTURE_TEST_8X6)},\"width\":4}")
+        let resized = ag_data(mut d, mut s, "image.resize", resized_args)
+        assert ag_good(resized)
+        let r = ag_data_test_result(resized)
+        assert ag_num(r, "width", 0) == 4 && ag_num(r, "height", 0) == 3
+        assert ag_str(r, "png") != PICTURE_TEST_8X6
+        let bad_size = ag_data(mut d, mut s, "image.resize", ag_data_test_args("{\"png\":${std.json.encode(PICTURE_TEST_8X6)},\"width\":0}"))
+        assert !ag_good(bad_size)
+
+        let crop_args = ag_data_test_args("{\"png\":${std.json.encode(VISION_TEST_QUAD_PNG)},\"x\":0,\"y\":0,\"width\":2,\"height\":2}")
+        let cropped = ag_data(mut d, mut s, "image.crop", crop_args)
+        assert ag_good(cropped)
+        let c = ag_data_test_result(cropped)
+        assert ag_num(c, "width", 0) == 2 && ag_num(c, "height", 0) == 2
+        assert ag_str(c, "png").starts_with("iVBORw0KGgo")
+        let out_of_bounds = ag_data(mut d, mut s, "image.crop", ag_data_test_args("{\"png\":${std.json.encode(VISION_TEST_QUAD_PNG)},\"x\":3,\"y\":0,\"width\":2,\"height\":2}"))
+        assert !ag_good(out_of_bounds)
+
+        let stroke_text = "[{\"points\":[[0.2,0.2],[0.8,0.8]],\"color\":\"#F42525\",\"width\":4}]"
+        let annotate_raw = "{\"png\":${std.json.encode(PICTURE_TEST_8X6)},\"strokes\":${std.json.encode(stroke_text)}}"
+        let annotated = ag_data(mut d, mut s, "image.annotate", ag_data_test_args(annotate_raw))
+        assert ag_good(annotated)
+        let a = ag_data_test_result(annotated)
+        assert ag_num(a, "width", 0) == 8 && ag_num(a, "height", 0) == 6
+        let base8 = ag_data(mut d, mut s, "image.export", ag_data_test_args("{\"png\":${std.json.encode(PICTURE_TEST_8X6)}}"))
+        assert ag_good(base8)
+        assert ag_str(a, "png") != ag_str(ag_data_test_result(base8), "png")
+        let rectangle = ag_data(mut d, mut s, "image.annotate", ag_data_test_args("{\"png\":${std.json.encode(PICTURE_TEST_8X6)},\"x\":1,\"y\":1,\"width\":3,\"height\":2,\"color\":\"blue\"}"))
+        assert ag_good(rectangle)
+        assert ag_num(ag_data_test_result(rectangle), "width", 0) == 8
+        let bad_strokes = ag_data(mut d, mut s, "image.annotate", ag_data_test_args("{\"png\":${std.json.encode(PICTURE_TEST_8X6)},\"strokes\":\"not-json\"}"))
+        assert !ag_good(bad_strokes)
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "agent image ocr reads base64 PNG on device" {
+    provide { Mac, std.sys.Host } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let d = build_desk()
+        let s = Session { path: "pad", loaded: true, doc: Document { blocks: [Block { lang: "Text", text: "" }] } }
+        let reply = ag_data(mut d, mut s, "image.ocr", ag_data_test_args("{\"png\":${std.json.encode(VISION_TEST_OCR_PNG)}}"))
+        assert ag_good(reply)
+        let text = ag_str(ag_data_test_result(reply), "text")
+        assert text.contains("HELLO") && text.contains("42")
+        let none = ag_data(mut d, mut s, "image.ocr", ag_data_test_args("{\"png\":${std.json.encode(VISION_TEST_QUAD_PNG)}}"))
+        assert !ag_good(none)
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "agent image mutations are undoable and preserve original content and files" {
+    provide { Mac, std.sys.Host } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let tmp = std.r#test.TempDir.with_prefix("scratch-agent-data")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = build_desk()
+        d.base = "${tmp.path()}/pad.json"
+        let s = Session {
+            path: d.base.clone(),
+            loaded: true,
+            doc: Document { blocks: [
+                Block { lang: "Text", text: "Before" },
+                Block { lang: "Text", text: "After" }
+            ] },
+        }
+        reset_views(mut d, s.doc, 0, 0)
+        let insert_raw = "{\"png\":${std.json.encode(PICTURE_TEST_8X6)},\"index\":0}"
+        let inserted = ag_data(mut d, mut s, "image.insert", ag_data_test_args(insert_raw))
+        assert ag_good(inserted)
+        let ir = ag_data_test_result(inserted)
+        let id = ag_str(ir, "id")
+        assert !id.is_empty()
+        assert ag_num(ir, "index", 999) == 1
+        assert s.doc.blocks.len() == 3 && s.doc.blocks[1].lang == "Image"
+        assert s.doc.blocks[0].text == "Before" && s.doc.blocks[2].text == "After"
+        let leaf1 = s.doc.blocks[1].text.clone()
+        assert attach_safe_leaf(leaf1)
+        assert std.sys.Fs.exists(attachment_path(d.base, leaf1))?
+        assert s.dirty && d.active == 1 && s.history.undo.len() == 1
+        undo(mut d, mut s, false)
+        assert s.doc.blocks.len() == 2 && s.doc.blocks[0].text == "Before" && s.doc.blocks[1].text == "After"
+        undo(mut d, mut s, true)
+        assert s.doc.blocks.len() == 3 && s.doc.blocks[1].uid == .Some(id.clone()) && d.active == 1
+
+        let resize_raw = "{\"id\":${std.json.encode(id)},\"width\":320}"
+        let resized = ag_data(mut d, mut s, "image.resize", ag_data_test_args(resize_raw))
+        assert ag_good(resized)
+        assert ag_num(ag_data_test_result(resized), "display_width", 0) == 320
+        assert s.doc.blocks[1].width == .Some(320u64)
+        assert d.panes[1].picture_width == 320.0
+        assert s.history.undo.len() == 2
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[1].width.is_none()
+        undo(mut d, mut s, true)
+        assert s.doc.blocks[1].width == .Some(320u64)
+
+        let original_bytes = std.sys.Fs.read(attachment_path(d.base, leaf1))?
+        let crop_raw = "{\"id\":${std.json.encode(id)},\"x\":0,\"y\":0,\"width\":4,\"height\":3}"
+        let cropped = ag_data(mut d, mut s, "image.crop", ag_data_test_args(crop_raw))
+        assert ag_good(cropped)
+        let cr = ag_data_test_result(cropped)
+        assert ag_num(cr, "width", 0) == 4 && ag_num(cr, "height", 0) == 3
+        let leaf2 = s.doc.blocks[1].text.clone()
+        assert leaf2 != leaf1 && attach_safe_leaf(leaf2)
+        assert std.sys.Fs.read(attachment_path(d.base, leaf1))? == original_bytes
+        assert std.sys.Fs.read(attachment_path(d.base, leaf2))?.len() > 0
+        assert s.history.undo.len() == 3
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[1].text == leaf1
+        undo(mut d, mut s, true)
+        assert s.doc.blocks[1].text == leaf2
+
+        let leaf2_bytes = std.sys.Fs.read(attachment_path(d.base, leaf2))?
+        let strokes = "[{\"points\":[[0.2,0.2],[0.8,0.8]],\"color\":\"#1E6FD9\",\"width\":4}]"
+        let annotate_raw = "{\"id\":${std.json.encode(id)},\"strokes\":${std.json.encode(strokes)}}"
+        let annotated = ag_data(mut d, mut s, "image.annotate", ag_data_test_args(annotate_raw))
+        assert ag_good(annotated)
+        let ar = ag_data_test_result(annotated)
+        assert ag_num(ar, "width", 0) == 4 && ag_num(ar, "height", 0) == 3
+        let leaf3 = s.doc.blocks[1].text.clone()
+        assert leaf3 != leaf2 && attach_safe_leaf(leaf3)
+        assert std.sys.Fs.read(attachment_path(d.base, leaf2))? == leaf2_bytes
+        assert ag_str(ar, "png") != ag_str(ag_data_test_result(cropped), "png")
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[1].text == leaf2
+        undo(mut d, mut s, true)
+        assert s.doc.blocks[1].text == leaf3
+
+        let exported = ag_data(mut d, mut s, "image.export", ag_data_test_args("{\"id\":${std.json.encode(id)}}"))
+        assert ag_good(exported)
+        let er = ag_data_test_result(exported)
+        assert ag_num(er, "width", 0) == 4 && ag_num(er, "height", 0) == 3
+        assert ag_str(er, "png") == ag_str(ar, "png")
+        assert s.doc.blocks[0].text == "Before" && s.doc.blocks[2].text == "After"
+        assert ag_str(ir, "leaf") == leaf1
+        let unknown = ag_data(mut d, mut s, "image.export", ag_data_test_args("{\"id\":\"b_missing\"}"))
+        assert !ag_good(unknown)
+        let unknown_method = ag_data(mut d, mut s, "image.nope", ag_data_test_args("{}"))
+        assert !ag_good(unknown_method)
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "agent image resize and crop update selected inline image undoably" {
+    provide { Mac, std.sys.Host } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let tmp = std.r#test.TempDir.with_prefix("scratch-agent-inline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = build_desk()
+        d.base = "${tmp.path()}/pad.json"
+        let leaf = vision_test_image(d.base, PICTURE_TEST_8X6)
+        assert !leaf.is_empty()
+        let original_bytes = std.sys.Fs.read(attachment_path(d.base, leaf))?
+        let s = Session {
+            path: d.base.clone(),
+            loaded: true,
+            doc: Document { blocks: [Block { lang: "Text", text: "\u{1F34E}ok" }] },
+        }
+        reset_views(mut d, s.doc, 0, 2)
+        insert_inline(mut d, mut s, leaf)
+        insert_inline(mut d, mut s, leaf)
+        assert s.doc.blocks[0].text == "\u{1F34E}\u{FFFC}\u{FFFC}ok"
+        assert s.doc.blocks[0].images == .Some([leaf.clone(), leaf.clone()])
+        let resized = ag_data(mut d, mut s, "image.resize", ag_data_test_args("{\"width\":200}"))
+        assert ag_good(resized)
+        assert ag_num(ag_data_test_result(resized), "display_width", 0) == 200
+        let after_resize = s.doc.blocks[0].images ?? []
+        assert after_resize.len() == 2 && after_resize[0] == leaf && after_resize[1] == "$leaf\t200"
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].images == .Some([leaf.clone(), leaf.clone()])
+        undo(mut d, mut s, true)
+        assert s.doc.blocks[0].images == .Some([leaf.clone(), "$leaf\t200"])
+        select_range(d.panes[0].editor, 3, 0)
+        let cropped = ag_data(mut d, mut s, "image.crop", ag_data_test_args("{\"x\":0,\"y\":0,\"width\":4,\"height\":3}"))
+        assert ag_good(cropped)
+        let after_crop = s.doc.blocks[0].images ?? []
+        assert after_crop.len() == 2 && after_crop[0] == leaf
+        let new_leaf = inline_file(after_crop[1])
+        assert new_leaf != leaf && attach_safe_leaf(new_leaf)
+        assert after_crop[1].contains("\t200")
+        assert std.sys.Fs.read(attachment_path(d.base, leaf))? == original_bytes
+        undo(mut d, mut s, false)
+        assert s.doc.blocks[0].images == .Some([leaf.clone(), "$leaf\t200"])
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

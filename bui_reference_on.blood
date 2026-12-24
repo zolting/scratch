@@ -1,0 +1,319 @@
+namespace scratch
+
+// Actions for bui_reference.blood and the References panel, and Back and
+// Forward. Opening a note stays with the store: this only queues "open", which
+// saves first and switches to the project that owns the note.
+
+const BREF_HISTORY:u64 = 64
+
+// ---- The column ------------------------------------------------------------
+
+priv fn bref_layout(b:Bui)->NamedLayout {
+    if bui_store_project(b.book,b.book.active) is .Some(i) { b.book.items[i].layout.clone() } else { b.book.home.clone() }
+}
+
+/// Each project keeps its own reference, in the fields the native window uses.
+priv fn bref_keep(mut b:Bui) needs {std.sys.Fs} {
+    if b.store.book_broken || b.book.items.is_empty() { return }
+    let layout=bref_layout(b)
+    let r=b.reference
+    if r.open {
+        if layout.mode==WS_NONE { layout.mode=WS_RIGHT }
+        layout.secondary=r.mark.name.clone()
+        layout.secondary_id=r.mark.uid.clone()
+        layout.reference_block=if r.whole {""} else {r.mark.block.clone()}
+        layout.reference_index=if r.whole {0} else {r.at}
+        layout.reference_at=0
+    } else {
+        layout.mode=WS_NONE
+        layout.secondary=""
+        layout.secondary_id=""
+        layout.reference_block=""
+        layout.reference_index=0
+        layout.reference_at=0
+    }
+    if bui_store_project(b.book,b.book.active) is .Some(i) { b.book.items[i].layout=move layout } else { b.book.home=move layout }
+    let _=bui_store_book(mut b)
+}
+
+priv fn bref_put(mut b:Bui,move found:BRefFound,whole:bool) {
+    b.reference.open=true
+    b.reference.problem=if found.lost {""} else {found.problem.clone()}
+    b.reference.stale=false
+    b.reference.whole=whole
+    b.reference.at=found.index
+    b.reference.mark=found.mark.clone()
+    b.reference.doc=move found.doc
+    b.reference.rev+=1
+}
+
+priv fn bref_shut_column(mut b:Bui) {
+    b.reference.open=false
+    b.reference.mark=BRefMark {}
+    b.reference.doc=Document {blocks:[]}
+    b.reference.problem=""
+    b.reference.stale=false
+    b.reference.whole=true
+    b.reference.at=0
+    b.reference.rev+=1
+}
+
+/// Bring back the reference of the project now on screen.
+priv fn bref_home(mut b:Bui) needs {std.sys.Fs} {
+    if b.reference.home is .Some(id) && id==b.book.active { return }
+    b.reference.home=.Some(b.book.active.clone())
+    if b.book.items.is_empty() { return }
+    let layout=bref_layout(b)
+    if layout.mode==WS_NONE || layout.secondary.is_empty() { bref_shut_column(mut b); return }
+    let found=bref_read(b,BRefMark {name:layout.secondary.clone(),uid:layout.secondary_id.clone(),block:layout.reference_block.clone()})
+    if found.lost { found.index=layout.reference_index }
+    bref_put(mut b,move found,layout.reference_block.is_empty())
+}
+
+/// Read the source again and keep the reader's place.
+priv fn bref_reload(mut b:Bui,search:bool) needs {Mac,std.sys.Fs} {
+    let r=b.reference
+    let mark=r.mark.clone()
+    let place=r.at
+    let whole=r.whole
+    // While a whole note is shown, only the note itself has to be there.
+    if whole { mark.block="" }
+    let found=if search { bref_find(b,mark,!whole) } else { bref_read(b,mark) }
+    if found.lost { found.index=place }
+    if whole { found.mark.block=b.reference.mark.block.clone(); found.index=place }
+    bref_put(mut b,move found,whole)
+}
+
+/// A file that had no ID gets one in memory when it opens. Take it while the
+/// file is known to be the same, so later edits are recognized. Follow a rename
+/// only while the note itself is open and its old name is gone.
+priv fn bref_claim(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if !b.reference.open || !b.s.loaded { return }
+    let mark=b.reference.mark.clone()
+    if b.name==mark.name {
+        if mark.disk.is_some() && b.s.disk==mark.disk {
+            ag_ensure(mut b.s.doc)
+            b.reference.mark.uid=b.s.doc.uid.clone() ?? ""
+        }
+        return
+    }
+    if mark.uid.is_empty() || (b.s.doc.uid ?? "")!=mark.uid { return }
+    if mark.name!="Scratchpad" && library_buffer_file_path(b.base,mark.name).is_none() {
+        b.reference.mark.name=b.name.clone()
+        bref_keep(mut b)
+    }
+}
+
+/// Follow the source. True when the window has to redraw. An unchanged source
+/// costs one file stamp, so the parent can call this every second.
+priv fn bui_reference_tick(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    if !b.store.ready { return false }
+    let rev=b.reference.rev
+    bref_home(mut b)
+    // A project's own reference may just have come back, or gone.
+    let turned=rev!=b.reference.rev
+    if !b.reference.open { return turned }
+    rev=b.reference.rev
+    let name=b.reference.mark.name.clone()
+    bref_claim(mut b)
+    if bref_live(b) {
+        let changed=!b.reference.problem.is_empty() || b.reference.stale || name!=b.reference.mark.name
+        b.reference.problem=""
+        b.reference.stale=false
+        if !b.s.dirty { b.reference.mark.disk=b.s.disk }
+        return changed || turned
+    }
+    let now:Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(buffer_path(b.base,b.reference.mark.name))?) } catch { std.sys.IoError {..} => .None }
+    let was=b.reference.mark.disk
+    if if b.reference.problem.is_empty() { now==was } else { now==b.reference.seen } { return turned }
+    if now is .Some(stat) && stat.len>REFERENCE_FILE_BYTES && b.reference.problem.is_empty() {
+        let fresh=!b.reference.stale
+        b.reference.stale=true
+        return fresh || turned
+    }
+    let problem=b.reference.problem.clone()
+    bref_reload(mut b,false)
+    b.reference.seen=now
+    if !problem.is_empty() && problem==b.reference.problem { b.reference.rev=rev; return turned }
+    true
+}
+
+priv fn bref_text_shown(b:Bui,doc:Document)->str {
+    if bref_whole(b.reference,doc) { return std.text.join([block.text.clone() for block in doc.blocks if block.lang!="Image"],"\n\n") }
+    let at=bref_at(b.reference,doc)
+    if at<doc.blocks.len() && doc.blocks[at].lang!="Image" { doc.blocks[at].text.clone() } else { "" }
+}
+
+priv fn bref_block_shown(b:Bui)->str {
+    if b.reference.whole { return "" }
+    if bref_live(b) { workspace_uid(b.s.doc,bref_at(b.reference,b.s.doc)) } else { workspace_uid(b.reference.doc,bref_at(b.reference,b.reference.doc)) }
+}
+
+/// Show a found source beside the editor. On a problem the column is unchanged.
+priv fn bref_beside(mut b:Bui,move found:BRefFound)->bool needs {Mac,std.sys.Fs} {
+    if !found.problem.is_empty() { b.error=found.problem.clone(); return false }
+    let whole=found.mark.block.is_empty()
+    bref_put(mut b,move found,whole)
+    bref_claim(mut b)
+    bref_keep(mut b)
+    if !b.panel.is_empty() { b.pending.push(BMsg {op:"panel"}) }
+    if bui_reference_width(b)==0.0 { b.pending.push(BMsg {op:"notice",text:"Widen the window to see the reference."}) }
+    true
+}
+
+/// Queue "open" for a found source. Its last place returns if `block` is empty.
+priv fn bref_open(mut b:Bui,found:BRefFound)->bool {
+    let problem=if found.problem.is_empty() { bref_shut(b,found.mark.name) } else { found.problem.clone() }
+    if !problem.is_empty() { b.error=move problem; return false }
+    b.pending.push(BMsg {op:"open",text:found.mark.name.clone(),value:found.mark.block.clone()})
+    true
+}
+
+/// What is known about a note that another part of the app names. Its ID comes
+/// from the column or the project's sources, so a replacement is noticed.
+priv fn bref_named(b:Bui,name:str,block:str)->BRefMark {
+    let r=b.reference
+    if r.open && r.mark.name==name { return BRefMark {name:name.clone(),uid:r.mark.uid.clone(),block:block.clone(),disk:r.mark.disk} }
+    if !block.is_empty() {
+        for p in b.book.items { for item in p.refs {
+            if item.note==name && item.block==block { return BRefMark {name:name.clone(),uid:item.uid.clone(),block:block.clone()} }
+        } }
+    }
+    BRefMark {name:name.clone(),block:block.clone()}
+}
+
+/// Follow a note link in the open note, or in the column.
+priv fn bref_follow(mut b:Bui,link:str,column:bool,beside:bool) needs {Mac,std.sys.Fs} {
+    let from=if column && b.reference.open { b.reference.mark.name.clone() } else { b.name.clone() }
+    let (name,key)=bref_target(b,from,link)
+    if name.is_empty() { b.notice="No single note matches “$link”. Use its folder path."; return }
+    let found=bref_read(b,BRefMark {name})
+    if found.problem.is_empty() && !key.is_empty() {
+        let .Some(i)=proj_wiki_block(found.doc,key) else { b.notice="“$key” is no longer in “${found.mark.name}”."; return }
+        found.index=i
+        found.mark.block=workspace_uid(found.doc,i)
+    }
+    if beside { let _=bref_beside(mut b,move found) } else { let _=bref_open(mut b,found) }
+}
+
+// ---- Back and Forward ------------------------------------------------------
+
+priv fn bref_push(mut list:Vec<BRefMark>,move mark:BRefMark) {
+    list.push(move mark)
+    while list.len()>BREF_HISTORY { let _=list.try_remove(0) }
+}
+
+/// Go to the nearest earlier or later note that is still the same note. Ones
+/// that are gone, replaced or archived are skipped, and the last is named.
+priv fn bref_go(mut b:Bui,forward:bool) needs {Mac,std.sys.Fs} {
+    if b.reference.trip.is_some() { return }
+    let why=""
+    loop {
+        let mark=if forward { b.reference.ahead.pop() ?? break } else { b.reference.back.pop() ?? break }
+        let found=bref_find(b,mark,false)
+        let problem=if found.problem.is_empty() || found.lost { bref_shut(b,found.mark.name) } else { found.problem.clone() }
+        if !problem.is_empty() { why=move problem; continue }
+        if found.mark.name==b.name { continue }
+        // The block may be gone while its note is fine.
+        let block=if found.lost {""} else {mark.block.clone()}
+        b.pending.push(BMsg {op:"open",text:found.mark.name.clone(),value:move block})
+        b.reference.trip=.Some(BRefTrip {mark:BRefMark {name:found.mark.name.clone(),uid:mark.uid.clone(),block:mark.block.clone(),disk:mark.disk},forward})
+        break
+    }
+    // Opening clears the last notice, so this one has to come after it.
+    if !why.is_empty() { b.pending.push(BMsg {op:"notice",text:move why}) }
+    if b.reference.trip.is_some() { b.pending.push(BMsg {op:"reference-settle"}) }
+}
+
+/// Call after a different note has opened, with the one that was left.
+priv fn bui_reference_record(mut b:Bui,name:str,uid:str,block:str) needs {Mac,std.sys.Fs} {
+    let mark=BRefMark {name:name.clone(),uid:uid.clone(),block:block.clone()}
+    if bui_store_place(b,name) is .Some(i) { mark.disk=b.store.places[i].disk }
+    let trip=std.mem.replace(mut b.reference.trip,.None)
+    if trip is .Some(on) && on.mark.name==b.name {
+        if on.forward { bref_push(mut b.reference.back,move mark) } else { bref_push(mut b.reference.ahead,move mark) }
+    } else {
+        bref_push(mut b.reference.back,move mark)
+        b.reference.ahead.clear()
+    }
+    bref_home(mut b)
+    bref_claim(mut b)
+    // The editor drew the source until now. From here on it comes from disk.
+    if b.reference.open && b.reference.mark.name==name { bref_reload(mut b,false) }
+    bref_brief(mut b)
+}
+
+// ---- Actions ---------------------------------------------------------------
+
+priv fn bui_reference_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs} {
+    bref_home(mut b)
+    match m.op {
+        "reference-open" => {
+            if m.text.is_empty() {
+                if !b.reference.open { return }
+                m.text=b.reference.mark.name.clone()
+                m.value=bref_block_shown(b)
+            }
+            let mark=bref_named(b,m.text,m.value)
+            let _=bref_open(mut b,bref_read(b,mark))
+        }
+        "reference-beside" => {
+            // A note picked by name is taken as it is now.
+            if m.text.is_empty() { m.text=b.name.clone() }
+            let _=bref_beside(mut b,bref_read(b,BRefMark {name:m.text.clone(),block:m.value.clone()}))
+        }
+        "reference-close" => { bref_shut_column(mut b); bref_keep(mut b) }
+        "reference-refresh" => {
+            if !b.reference.open { return }
+            bref_reload(mut b,true)
+            bref_claim(mut b)
+            if b.reference.problem.is_empty() { bref_keep(mut b) } else { b.notice="The original was not found in this library." }
+        }
+        "reference-step" => {
+            if !b.reference.open { return }
+            let i=m.i
+            let id=if bref_live(b) { workspace_uid(b.s.doc,i) } else { workspace_uid(b.reference.doc,i) }
+            b.reference.whole=false
+            b.reference.at=i
+            b.reference.mark.block=move id
+            bref_keep(mut b)
+        }
+        "reference-whole" => { b.reference.whole=true; if b.reference.open { bref_keep(mut b) } }
+        "reference-copy" => {
+            if !b.reference.open { return }
+            let text=if bref_live(b) { bref_text_shown(b,b.s.doc) } else { bref_text_shown(b,b.reference.doc) }
+            if text.is_empty() { b.notice="There is no text to copy." }
+            else if !pg_clipboard_copy(text) { b.error="The text could not be copied." }
+        }
+        "reference-swap" => {
+            if !b.reference.open { return }
+            if b.reference.mark.name==b.name { b.notice="This note is already open in the editor."; return }
+            let found=bref_read(b,bref_named(b,b.reference.mark.name,bref_block_shown(b)))
+            let here=b.name.clone()
+            let target=found.mark.name.clone()
+            if !bref_open(mut b,found) { return }
+            b.reference.swap=move target
+            b.pending.push(BMsg {op:"reference-swapped",text:move here})
+        }
+        "reference-swapped" => {
+            let target=std.mem.replace(mut b.reference.swap,"")
+            // The note that was left goes beside only once the other is open.
+            if target.is_empty() || b.name!=target { return }
+            let uid=""
+            if b.reference.back.len()>0 && b.reference.back[b.reference.back.len()-1].name==m.text { uid=b.reference.back[b.reference.back.len()-1].uid.clone() }
+            let disk:Option<std.sys.Stat> = if bui_store_place(b,m.text) is .Some(i) { b.store.places[i].disk } else { .None }
+            let _=bref_beside(mut b,bref_read(b,BRefMark {name:m.text.clone(),uid:move uid,disk}))
+        }
+        "reference-link" => bref_follow(mut b,m.text,m.i==1,m.value=="beside")
+        "reference-url" => { if m.text.starts_with("https://") || m.text.starts_with("http://") { md_open_url(m.text) } }
+        "reference-back" => bref_go(mut b,false)
+        "reference-forward" => bref_go(mut b,true)
+        "reference-settle" => {
+            // Still set when the note did not open. Keep the step for later.
+            if std.mem.replace(mut b.reference.trip,.None) is .Some(on) {
+                if on.forward { bref_push(mut b.reference.ahead,on.mark.clone()) } else { bref_push(mut b.reference.back,on.mark.clone()) }
+            }
+        }
+        _ => bref_panel_on(mut b,move m)
+    }
+}

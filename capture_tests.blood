@@ -1,0 +1,269 @@
+namespace scratch
+
+extern service CaptureTestInput {
+    fn key_event(cls: u64, sel: u64, kind: u64, x: f64, y: f64, mods: u64, time: f64, window: u64,
+                 ctx: u64, chars: u64, ignoring: u64, repeat_: bool, code: u16) -> u64 = "objc_msgSend";
+}
+
+priv fn capture_test_png_data(text: str) -> u64 needs { Mac } {
+    let alloc = Mac.get(Mac.cls(c"NSData"), Mac.sel(c"alloc"))
+    let data = Mac.pair(alloc, Mac.sel(c"initWithBase64EncodedString:options:"), ns(text), 0)
+    if data != 0 { let _ = Mac.get(data, Mac.sel(c"autorelease")) }
+    data
+}
+
+priv fn capture_test_key(panel: u64, mods: u64, code: u16) -> u64 needs { Mac, CaptureTestInput } {
+    let win = get(panel, c"windowNumber")
+    CaptureTestInput.key_event(Mac.cls(c"NSEvent"),
+        Mac.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+        10, 0.0, 0.0, mods, 0.0, win, 0, ns(""), ns(""), false, code)
+}
+
+priv fn capture_test_wake(subtype: i16, data1: u64, data2: u64) -> u64 needs { Mac } {
+    Mac.wake(Mac.cls(c"NSEvent"),
+        Mac.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        15, 0.0, 0.0, 0, 0.0, 0, 0, subtype, data1, data2)
+}
+
+test "capture core cleans text, detects language and appends as one undo entry" {
+    provide { Mac } {
+        assert capture_prepare_text("  hello\n\n") == "  hello"
+        assert capture_prepare_text("a\r\n") == "a"
+        assert capture_prepare_text("keep  ") == "keep  "
+        assert capture_prepare_text("no newline") == "no newline"
+        assert capture_text_empty(" \n\t\r")
+        assert !capture_text_empty("{\"a\":1}")
+        assert capture_language("{\"a\":1}") == "JSON"
+        assert capture_language("   ") == "Text"
+        assert capture_daily_buffer_name("2026-12-23") == "Daily/2026-12-23"
+        let today = capture_daily_name()
+        assert today.starts_with("Daily/")
+        assert today.len() == 16
+
+        let s = Session { path: "", doc: blank(), loaded: true }
+        let idx = capture_append_text(mut s, "{\"a\":1}\n") ?? 999
+        assert idx == 1
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[1].lang == "JSON"
+        assert s.doc.blocks[1].text == "{\"a\":1}"
+        assert s.doc.blocks[1].automatic == .Some(true)
+        assert s.doc.blocks[1].created.is_some()
+        assert s.dirty
+        assert s.history.undo.len() == 1
+        assert capture_append_text(mut s, " \n\t\n").is_none()
+        assert s.doc.blocks.len() == 2
+        let first = undo_change(mut s.history, mut s.doc, false)
+        assert first.is_some()
+        assert s.doc.blocks.len() == 1
+        assert s.doc.blocks[0].text == ""
+        assert s.history.undo.len() == 0
+        assert s.history.redo.len() == 1
+        let second = undo_change(mut s.history, mut s.doc, true)
+        assert second.is_some()
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[1].lang == "JSON"
+        assert s.doc.blocks[1].text == "{\"a\":1}"
+        assert s.history.undo.len() == 1
+        assert s.history.redo.len() == 0
+    }
+}
+
+test "capture clipboard text and daily scratchpad use isolated storage" {
+    provide { Mac, std.sys.MemFs } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        reload_buffers(mut d)
+        reset_views(mut d, s.doc, 0, 0)
+        let pb = get(Mac.cls(c"NSPasteboard"), c"pasteboardWithUniqueName")
+        assert pb != 0
+        defer call(pb, c"releaseGlobally")
+        d.pasteboard = pb
+        let _ = get(pb, c"clearContents")
+        let wrote = Mac.pair(pb, Mac.sel(c"setString:forType:"), ns("{\"k\":true}\n"), ns("public.utf8-plain-text"))
+        assert wrote != 0
+        capture_action(mut d, mut s, CAPTURE_TAG_CLIPBOARD)
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[1].lang == "JSON"
+        assert s.doc.blocks[1].text == "{\"k\":true}"
+        assert s.history.undo.len() == 1
+        assert d.active == 1
+        assert read_string(get(d.panes[1].editor, c"string")) == "{\"k\":true}"
+        undo(mut d, mut s, false)
+        assert s.doc.blocks.len() == 1
+        assert s.history.undo.len() == 0
+        undo(mut d, mut s, true)
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[1].lang == "JSON"
+
+        // An empty clipboard leaves the buffer untouched.
+        let _ = get(pb, c"clearContents")
+        capture_action(mut d, mut s, CAPTURE_TAG_CLIPBOARD)
+        assert s.doc.blocks.len() == 2
+
+        // Daily scratchpad is created once and then reopened.
+        capture_action(mut d, mut s, CAPTURE_TAG_DAILY)
+        let daily = capture_daily_name()
+        assert d.name == daily
+        assert d.names.contains(daily)
+        assert s.path == buffer_path(d.base, daily)
+        assert s.doc.blocks.len() == 1
+        assert d.tabs.len() >= 2
+        let before = d.tabs.len()
+        capture_action(mut d, mut s, CAPTURE_TAG_DAILY)
+        assert d.name == daily
+        assert d.tabs.len() == before
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "quick capture commits with Return, cancels with Escape and floats selection" {
+    provide { Mac, std.sys.MemFs, CaptureTestInput } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        d.base = "pad.json"
+        let s = Session { path: "pad.json", doc: blank(), loaded: true }
+        reload_buffers(mut d)
+        reset_views(mut d, s.doc, 0, 0)
+
+        capture_open_quick(mut d, mut s, "", false)
+        let panel = capture_panel_handle()
+        assert panel != 0
+        let tv = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureEditor"))
+        assert tv != 0
+        set(tv, c"setString:", ns("{\"ok\":true}\n"))
+        capture_refresh_quick(panel)
+        let badge = Mac.assoc_get(panel, Mac.sel(c"scratchCaptureBadge"))
+        assert read_string(get(badge, c"stringValue")) == "Detected: JSON"
+        let ret = capture_test_key(panel, 0, 36)
+        assert capture_event(mut d, mut s, ret, 10)
+        assert capture_panel_handle() == 0
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[1].lang == "JSON"
+        assert s.doc.blocks[1].text == "{\"ok\":true}"
+        assert s.history.undo.len() == 1
+        undo(mut d, mut s, false)
+        assert s.doc.blocks.len() == 1
+        undo(mut d, mut s, true)
+        assert s.doc.blocks.len() == 2
+
+        // Escape dismisses without touching the document or history.
+        capture_open_quick(mut d, mut s, "draft", false)
+        let panel2 = capture_panel_handle()
+        assert panel2 != 0
+        let history_before = s.history.undo.len()
+        let esc = capture_test_key(panel2, 0, 53)
+        assert capture_event(mut d, mut s, esc, 10)
+        assert capture_panel_handle() == 0
+        assert s.doc.blocks.len() == 2
+        assert s.history.undo.len() == history_before
+
+        // Shift-Return is left to the text view for a newline.
+        capture_open_quick(mut d, mut s, "", false)
+        let panel3 = capture_panel_handle()
+        assert panel3 != 0
+        let newline = capture_test_key(panel3, CAPTURE_MOD_SHIFT, 36)
+        assert !capture_event(mut d, mut s, newline, 10)
+        assert capture_panel_handle() == panel3
+        // Button wake events are consumed too.
+        let cancel = capture_test_wake(317, 0, CAPTURE_CONTROL_CANCEL)
+        assert capture_event(mut d, mut s, cancel, 15)
+        assert capture_panel_handle() == 0
+
+        // A selected text snapshot is independent of later block edits.
+        s.doc.blocks[0].text = "alpha beta"
+        reset_views(mut d, s.doc, 0, 0)
+        select_range(d.panes[0].editor, 6, 4)
+        assert capture_selection_text(mut d, mut s) == "beta"
+        capture_float_block_with_lifetime(mut d, mut s, 0)
+        assert capture_pin_count() == 1
+        let pins = capture_pins(false)
+        let win = Mac.one(pins, Mac.sel(c"objectAtIndex:"), 0u64)
+        assert win != 0
+        assert get(win, c"level") == CAPTURE_WINDOW_FLOAT
+        let snapshot = Mac.assoc_get(win, Mac.sel(c"scratchCapturePinText"))
+        assert snapshot != 0
+        assert read_string(snapshot) == "beta"
+        let pin_editor = Mac.assoc_get(win, Mac.sel(c"scratchCapturePinEditor"))
+        assert pin_editor != 0
+        assert !flag(pin_editor, c"isEditable")
+        assert read_string(get(pin_editor, c"string")) == "beta"
+        s.doc.blocks[0].text = "changed later"
+        assert read_string(snapshot) == "beta"
+        capture_close_pins()
+        assert capture_pin_count() == 0
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}
+
+test "capture clipboard image and pin expiry work with native attachments" {
+    provide { Mac, std.sys.Host } {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        let tmp = std.r#test.TempDir.with_prefix("scratch-capture")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+        let d = build_desk()
+        let base = "${tmp.path()}/pad.json"
+        d.base = base.clone()
+        let s = Session { path: base.clone(), doc: blank(), loaded: true }
+        reset_views(mut d, s.doc, 0, 0)
+        let pb = get(Mac.cls(c"NSPasteboard"), c"pasteboardWithUniqueName")
+        assert pb != 0
+        defer call(pb, c"releaseGlobally")
+        d.pasteboard = pb
+        let _ = get(pb, c"clearContents")
+        let png = capture_test_png_data("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        assert png != 0
+        let wrote = Mac.pair(pb, Mac.sel(c"setData:forType:"), png, ns("public.png"))
+        assert wrote != 0
+        capture_action(mut d, mut s, CAPTURE_TAG_CLIPBOARD)
+        assert s.doc.blocks.len() == 2
+        assert s.doc.blocks[1].lang == "Image"
+        let leaf = s.doc.blocks[1].text.clone()
+        assert attach_safe_leaf(leaf)
+        assert std.sys.Fs.exists(attachment_path(base, leaf))?
+        assert s.history.undo.len() == 1
+        assert d.active == 1
+        assert !flag(d.panes[1].editor, c"isEditable")
+        capture_action(mut d, mut s, CAPTURE_TAG_FLOAT)
+        assert capture_pin_count() == 1
+        let pins = capture_pins(false)
+        let win = Mac.one(pins, Mac.sel(c"objectAtIndex:"), 0u64)
+        assert win != 0
+        let pin_text = read_string(Mac.assoc_get(win, Mac.sel(c"scratchCapturePinText")))
+        assert pin_text.starts_with("Image")
+        capture_close_pins()
+        assert capture_pin_count() == 0
+
+        // Pin expiry: a future expiry survives a tick, a past expiry closes.
+        s.doc.blocks[0].text = "temporary"
+        // Set up a fresh text view for block 0.
+        reset_views(mut d, s.doc, 0, 0)
+        d.active = 0
+        s.doc.blocks[0].text = "temporary"
+        capture_float_block_with_lifetime(mut d, mut s, 60)
+        assert capture_pin_count() == 1
+        let live_pin = Mac.one(capture_pins(false), Mac.sel(c"objectAtIndex:"), 0u64)
+        assert live_pin != 0
+        capture_tick(d)
+        assert capture_pin_count() == 1
+        // Push the expiry into the past and tick again.
+        let past = Mac.number(Mac.cls(c"NSNumber"), Mac.sel(c"numberWithDouble:"), 1.0)
+        Mac.assoc_set(live_pin, Mac.sel(c"scratchCapturePinExpires"), past, 1)
+        capture_tick(d)
+        assert capture_pin_count() == 0
+
+        call(d.window, c"close")
+        call(d.window, c"release")
+    }
+}

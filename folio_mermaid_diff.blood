@@ -1,0 +1,487 @@
+namespace scratch
+
+// Structural comparison of two Mermaid sources. Flowcharts and state diagrams
+// become one drawing of everything either side contains. Other diagram types
+// show both drawings with their changes marked, above the edited lines.
+// Graphs too large to draw become a short list of changes.
+
+const FMDIFF_MAX_ROWS:u64 = 48
+/// Rows below a pair of drawings, which come first when space is short.
+const FMDIFF_BRIEF_ROWS:u64 = 12
+const FMDIFF_NONE:u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv enum FmDiffMark { Same, Added, Removed, Changed }
+
+priv struct FmDiffNode {
+    item:FmDiffItem
+    mark:FmDiffMark = .Same
+    // What an edited node used to be, one fact to a line.
+    was:str = ""
+}
+
+priv struct FmDiffUnion {
+    title:str = ""
+    state:bool = false
+    direction:CanvasDir = .TD
+    nodes:Vec<FmDiffNode> = []
+    edges:Vec<FmDiffEdge> = []
+    groups:Vec<FmDiffGroup> = []
+    notes:Vec<str> = []
+}
+
+priv struct FmDiffRow {
+    // Empty for an unchanged line that gives the next change its context.
+    mark:FmDiffMark = .Same
+    text:str
+}
+
+priv struct FmDiffSource {
+    kind:str = ""
+    body:str = ""
+    title:str = ""
+    error:str = ""
+}
+
+priv fn fm_diff(before:str,after:str)->FmResult {
+    let a=fmdiff_open(before)
+    if !a.error.is_empty() { return fm_fail("Before: ${a.error}") }
+    let b=fmdiff_open(after)
+    if !b.error.is_empty() { return fm_fail("After: ${b.error}") }
+    let notes:Vec<str>=[]
+    if a.title!=b.title { notes.push(fmdiff_turn("Title",a.title,b.title)) }
+    if a.kind==b.kind && (a.kind=="flowchart" || a.kind=="state") {
+        let f=fmdiff_side(a.kind,a.body)
+        if !f.error.is_empty() { return fm_fail("Before: ${f.error}") }
+        let g=fmdiff_side(b.kind,b.body)
+        if !g.error.is_empty() { return fm_fail("After: ${g.error}") }
+        let u=fmdiff_union(f,g)
+        for n in u.notes { notes.push(n.clone()) }
+        let moved=false
+        for n in u.nodes { if !(n.mark is .Same) { moved=true } }
+        for e in u.edges { if !(e.mark is .Same) { moved=true } }
+        if !moved && notes.is_empty() && fmdiff_lines(a)!=fmdiff_lines(b) { notes.push("Only styling or the way the source is written differs") }
+        u.notes=move notes
+        return fmdiff_flow_result(u)
+    }
+    let left=fm_compile(before)
+    let fault=fmdiff_fault(a,left)
+    if !fault.is_empty() { return fm_fail("Before: $fault") }
+    let right=fm_compile(after)
+    fault=fmdiff_fault(b,right)
+    if !fault.is_empty() { return fm_fail("After: $fault") }
+    if a.kind!=b.kind { notes.push(fmdiff_turn("Type",a.kind,b.kind)) }
+    let lines=fmdiff_rows(a,b)
+    if !lines.error.is_empty() { return fm_fail(lines.error) }
+    let rows=lines.rows.clone()
+    let counts=lines.counts.clone()
+    // The first line of both sides is the header.
+    if a.kind==b.kind && counts[0]>0 { counts[0]-=1 }
+    let title=if b.title.is_empty() { fmdiff_kind_name(b.kind) } else { fv_plain(b.title) }
+    fmsc_compare(fmdiff_list(title,rows,counts,notes,FMDIFF_MAX_ROWS),fmdiff_list(title,rows,counts,notes,FMDIFF_BRIEF_ROWS),left,right,a.kind,b.kind,lines.edits)
+}
+
+priv struct FmDiffLines {
+    rows:Vec<FmDiffRow> = []
+    // Unchanged, added, removed and changed.
+    counts:Vec<u64> = [0,0,0,0]
+    // Lines that read as one edited line, old and new.
+    edits:Vec<(str,str)> = []
+    error:str = ""
+}
+
+/// The source of both sides, line by line.
+priv fn fmdiff_rows(a:FmDiffSource,b:FmDiffSource)->FmDiffLines {
+    let d=pg_diff_compute(fmdiff_lines(a),fmdiff_lines(b))
+    if !d.ok { return FmDiffLines {error:d.error.clone()} }
+    let counts=[0u64,0,0,0]
+    let rows:Vec<FmDiffRow>=[]
+    let edits:Vec<(str,str)>=[]
+    let i=0u64
+    while i<d.ops.len() {
+        if d.ops[i].kind==0 { counts[0]+=1; i+=1; continue }
+        // A line keeps its meaning next to the line above it.
+        if i>1 && d.ops[i-1].kind==0 { rows.push(FmDiffRow {text:d.ops[i-1].text.clone()}) }
+        let gone:Vec<str>=[]
+        let come:Vec<str>=[]
+        while i<d.ops.len() && d.ops[i].kind!=0 {
+            if d.ops[i].kind==1 { gone.push(d.ops[i].text.clone()) } else { come.push(d.ops[i].text.clone()) }
+            i+=1
+        }
+        let next=0u64
+        for line in gone {
+            let at=next
+            while at<come.len() && !fmdiff_alike(line,come[at]) { at+=1 }
+            if at<come.len() {
+                for k in next..at { rows.push(FmDiffRow {mark:.Added,text:come[k].clone()}); counts[1]+=1 }
+                rows.push(FmDiffRow {mark:.Changed,text:"${line.trim_end()}  →  ${come[at].trim()}"})
+                edits.push((line.trim().clone(),come[at].trim().clone()))
+                counts[3]+=1
+                next=at+1
+            } else { rows.push(FmDiffRow {mark:.Removed,text:line.clone()}); counts[2]+=1 }
+        }
+        for k in next..come.len() { rows.push(FmDiffRow {mark:.Added,text:come[k].clone()}); counts[1]+=1 }
+    }
+    FmDiffLines {rows:move rows,counts:[counts[0],counts[1],counts[2],counts[3]],edits:move edits}
+}
+
+/// A graph only has to parse. How its own drawing would turn out is no matter here.
+priv fn fmdiff_fault(s:FmDiffSource,drawn:FmResult)->str {
+    if s.kind=="flowchart" || s.kind=="state" { return fmdiff_side(s.kind,s.body).error.clone() }
+    drawn.error.clone()
+}
+
+priv fn fmdiff_kind_name(kind:str)->str {
+    match kind {
+        "sequencediagram" => "Sequence diagram", "classdiagram" => "Class diagram", "erdiagram" => "Entity diagram",
+        "gitgraph" => "Git graph", "mindmap" => "Mind map", "gantt" => "Gantt chart", "pie" => "Pie chart", "flowchart" => "Flowchart", "state" => "State diagram",
+        "requirementdiagram" => "Requirement diagram", "timeline" => "Timeline", "journey" => "Journey",
+        "xychart" | "xychart-beta" => "XY chart", "quadrantchart" => "Quadrant chart", "sankey" | "sankey-beta" => "Sankey diagram",
+        _ => "Diagram",
+    }
+}
+
+priv fn fmdiff_turn(what:str,old:str,new:str)->str {
+    if old.is_empty() { return "$what added: ${fmdiff_flat(new)}" }
+    if new.is_empty() { return "$what removed: ${fmdiff_flat(old)}" }
+    "$what: ${fmdiff_flat(old)} → ${fmdiff_flat(new)}"
+}
+
+/// One printable line, however the label was broken up.
+priv fn fmdiff_flat(text:str)->str {
+    let out=""
+    for line in fmdiff_breaks(text).split("\n") {
+        let part=line.trim()
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(part)
+    }
+    fv_plain(out)
+}
+
+priv fn fmdiff_breaks(text:str)->str {
+    text.replace("<br/>","\n").replace("<br />","\n").replace("<br>","\n").replace("<BR/>","\n").replace("<BR>","\n")
+}
+
+// Same preamble rules as fm_compile. Directives only restyle, so they are skipped.
+priv fn fmdiff_open(raw:str)->FmDiffSource {
+    let out=FmDiffSource {}
+    if raw.len()>MER_MAX_SOURCE { out.error="Diagram exceeds 128 KiB"; return out }
+    let source=raw.trim().replace("\r\n","\n")
+    let at=0u64
+    if source.starts_with("---\n") {
+        let end=source.find_from("\n---",3) ?? { out.error="Unclosed Mermaid front matter"; return out }
+        let front=source[4..std.num.max(4u64,end)].clone()
+        for line in front.split("\n") {
+            if line.trim().starts_with("title:") { out.title=mer_pipe_label(line.trim()[6..].trim()) }
+        }
+        at=source.find_from("\n",end+1) ?? source.len()
+    }
+    at=mer_skip_ws(source,at)
+    while mer_at(source,at,"%%") {
+        let stop=if mer_at(source,at,"%%{") { source.find_from("}%%",at) ?? at } else { at }
+        at=mer_skip_ws(source,source.find_from("\n",stop) ?? source.len())
+    }
+    if at>=source.len() { out.error="Expected a diagram type, for example flowchart LR"; return out }
+    out.body=source[at..].clone()
+    let word=mer_first_word(out.body)
+    let kind=std.text.lower(word[0..word.find(";") ?? word.len()])
+    out.kind=if kind=="graph" { "flowchart" } else if kind=="statediagram" || kind=="statediagram-v2" { "state" } else { kind }
+    out
+}
+
+/// Lines without comments, blanks or the indent they all share.
+priv fn fmdiff_lines(s:FmDiffSource)->str {
+    let lines:Vec<str>=[]
+    let shared=FMDIFF_NONE
+    for raw in s.body.split("\n") {
+        let line=raw[0..mer_comment_at(raw)].trim_end().replace("\t","  ")
+        if line.trim().is_empty() { continue }
+        if !lines.is_empty() { shared=std.num.min(shared,line.len()-line.trim_start().len()) }
+        lines.push(line)
+    }
+    // Only in a mind map does the indent itself say something.
+    let deep=s.kind=="mindmap"
+    let out=""
+    for k in 0..lines.len() {
+        let line=lines[k]
+        if k>0 && deep { out.push(line[shared..]) } else { out.push(line.trim()) }
+        out.push("\n")
+    }
+    out
+}
+
+/// Whether two lines read as one edited line: half of the shorter is shared.
+priv fn fmdiff_alike(a:str,b:str)->bool {
+    let x=a.trim()
+    let y=b.trim()
+    let least=std.num.min(x.len(),y.len())
+    if least==0 { return false }
+    let start=pg_common_prefix_bytes(x,y)
+    (start+pg_common_suffix_bytes(x,y,start))*2>=least
+}
+
+// ---- Matching ----
+
+/// The after index of every before node. Ids decide first. A label that only
+/// one unmatched node on each side carries then follows a renamed id.
+priv fn fmdiff_match(a:FmDiffSide,b:FmDiffSide,mut notes:Vec<str>)->Vec<u64> {
+    let out:Vec<u64>=[]
+    let taken:Vec<bool>=Vec.filled(b.nodes.len(),false)
+    for n in a.nodes {
+        let hit=FMDIFF_NONE
+        for k in 0..b.nodes.len() { if b.nodes[k].id==n.id { hit=k; break } }
+        if hit!=FMDIFF_NONE { taken[hit]=true }
+        out.push(hit)
+    }
+    for i in 0..out.len() {
+        let n=a.nodes[i]
+        if out[i]!=FMDIFF_NONE || n.label==n.id || n.label.is_empty() { continue }
+        let hit=FMDIFF_NONE
+        let count=0u64
+        for k in 0..b.nodes.len() { if !taken[k] && b.nodes[k].label==n.label && b.nodes[k].id!=n.label { hit=k; count+=1 } }
+        for k in 0..a.nodes.len() { if k!=i && out[k]==FMDIFF_NONE && a.nodes[k].label==n.label { count+=1 } }
+        if count!=1 || hit==FMDIFF_NONE { continue }
+        out[i]=hit
+        taken[hit]=true
+        notes.push("Id renamed: ${fv_plain(n.id)} → ${fv_plain(b.nodes[hit].id)}")
+    }
+    out
+}
+
+/// The after group of every before group, by id, by name and then by the
+/// nodes they share.
+priv fn fmdiff_match_groups(a:FmDiffSide,b:FmDiffSide,pair:Vec<u64>)->Vec<u64> {
+    let out:Vec<u64>=Vec.filled(a.groups.len(),FMDIFF_NONE)
+    let taken:Vec<bool>=Vec.filled(b.groups.len(),false)
+    for pass in 0..2u64 {
+        for i in 0..out.len() {
+            for k in 0..b.groups.len() {
+                if out[i]!=FMDIFF_NONE || taken[k] { continue }
+                if if pass==0 { a.groups[i].id==b.groups[k].id } else { a.groups[i].name==b.groups[k].name } { out[i]=k; taken[k]=true }
+            }
+        }
+    }
+    for i in 0..out.len() {
+        if out[i]!=FMDIFF_NONE { continue }
+        let size=0u64
+        let shared:Vec<u64>=Vec.filled(b.groups.len(),0)
+        for n in 0..a.nodes.len() {
+            if a.nodes[n].group!=i { continue }
+            size+=1
+            if pair[n]!=FMDIFF_NONE && b.nodes[pair[n]].group!=FMDIFF_NONE { shared[b.nodes[pair[n]].group]+=1 }
+        }
+        let best=0u64
+        let hit=FMDIFF_NONE
+        for k in 0..shared.len() { if !taken[k] && shared[k]>best { best=shared[k]; hit=k } }
+        if hit==FMDIFF_NONE || best*2<size { continue }
+        out[i]=hit
+        taken[hit]=true
+    }
+    out
+}
+
+priv fn fmdiff_union(a:FmDiffSide,b:FmDiffSide)->FmDiffUnion {
+    let notes:Vec<str>=[]
+    if a.title!=b.title { notes.push(fmdiff_turn("Title",a.title,b.title)) }
+    let from=canvas_dir_label(a.direction)
+    let to=canvas_dir_label(b.direction)
+    if from!=to { notes.push("Direction: $from → $to") }
+    let pair=fmdiff_match(a,b,mut notes)
+    let gpair=fmdiff_match_groups(a,b,pair)
+    let groups:Vec<FmDiffGroup>=[]
+    for g in b.groups { groups.push(FmDiffGroup {mark:.Added,..g.clone()}) }
+    // Union index of every before group.
+    let gat:Vec<u64>=[]
+    for i in 0..gpair.len() {
+        let name=a.groups[i].name.clone()
+        let g=gpair[i]
+        if g==FMDIFF_NONE { gat.push(groups.len()); groups.push(FmDiffGroup {mark:.Removed,..a.groups[i].clone()}); continue }
+        gat.push(g)
+        groups[g].mark=if groups[g].name==name { .Same } else { .Changed }
+        if groups[g].name!=name { notes.push("Group renamed: $name → ${groups[g].name}"); groups[g].was=name }
+    }
+    for i in 0..gpair.len() {
+        let up=fmdiff_through(gat,a.groups[i].parent)
+        let g=gat[i]
+        if gpair[i]==FMDIFF_NONE { groups[g].parent=up; continue }
+        if groups[g].parent!=up { notes.push("Group ${groups[g].name} moved ${if groups[g].parent==FMDIFF_NONE { "out of ${groups[up].name}" } else { "into ${groups[groups[g].parent].name}" }}") }
+    }
+    let nodes:Vec<FmDiffNode>=[]
+    for n in b.nodes { nodes.push(FmDiffNode {item:n.clone(),mark:.Added}) }
+    for i in 0..pair.len() {
+        let k=pair[i]
+        if k==FMDIFF_NONE { continue }
+        let one=a.nodes[i]
+        let two=b.nodes[k]
+        let g=fmdiff_through(gat,one.group)
+        let was:Vec<str>=[]
+        let old=fmdiff_flat(one.label)
+        if old!=fmdiff_flat(two.label) { was.push(if old.is_empty() { "was unlabeled" } else { "was $old" }) }
+        if one.shape!=two.shape { was.push("was ${fmdiff_shape_name(one.shape)}") }
+        if g!=two.group { was.push(if g==FMDIFF_NONE { "was outside" } else { "was in ${groups[g].name}" }) }
+        if one.aside!=two.aside { was.push(if one.aside.is_empty() { "note added" } else if two.aside.is_empty() { "note removed" } else { "note changed" }) }
+        nodes[k].mark=if was.is_empty() { .Same } else { .Changed }
+        nodes[k].was=std.text.join(was,"\n")
+        if !was.is_empty() && fmf_silent(two.shape) { notes.push("${fmdiff_name(nodes[k].item)}: ${nodes[k].was.replace("\n",", ")}") }
+    }
+    // Slot each removed node in behind the one it used to follow.
+    let order:Vec<u64>=[]
+    for i in 0..nodes.len() { order.push(i) }
+    let place:Vec<u64>=[]
+    for i in 0..pair.len() {
+        if pair[i]!=FMDIFF_NONE { place.push(pair[i]); continue }
+        let id=nodes.len()
+        nodes.push(FmDiffNode {item:FmDiffItem {group:fmdiff_through(gat,a.nodes[i].group),..a.nodes[i].clone()},mark:.Removed})
+        order.push(id)
+        let k=order.len()-1
+        let stop=if i==0 { FMDIFF_NONE } else { place[i-1] }
+        while k>0 && order[k-1]!=stop { order.swap(k,k-1); k-=1 }
+        place.push(id)
+    }
+    let rank:Vec<u64>=Vec.filled(nodes.len(),0)
+    let sorted:Vec<FmDiffNode>=[]
+    for k in 0..order.len() { rank[order[k]]=k; sorted.push(nodes[order[k]].clone()) }
+
+    let edges:Vec<FmDiffEdge>=[]
+    for e in b.edges { edges.push(FmDiffEdge {mark:.Added,..e.clone()}) }
+    let fresh=edges.len()
+    let gone:Vec<FmDiffEdge>=[]
+    for e in a.edges {
+        let old=FmDiffEdge {from:place[e.from],to:place[e.to],from_group:fmdiff_through(gat,e.from_group),to_group:fmdiff_through(gat,e.to_group),mark:.Removed,..e.clone()}
+        let hit=false
+        for k in 0..fresh {
+            if edges[k].mark is .Added && fmdiff_joins(edges[k],old) && edges[k].label==old.label && fmdiff_line_kind(edges[k])==fmdiff_line_kind(old) && edges[k].head==old.head && edges[k].tail==old.tail { edges[k].mark=.Same; hit=true; break }
+        }
+        if !hit { gone.push(move old) }
+    }
+    // What is left between the same two ends is an edited connection.
+    for old in gone {
+        let hit=FMDIFF_NONE
+        for k in 0..fresh { if hit==FMDIFF_NONE && edges[k].mark is .Added && fmdiff_joins(edges[k],old) { hit=k } }
+        if hit==FMDIFF_NONE { edges.push(old.clone()); continue }
+        let was:Vec<str>=[]
+        if edges[hit].label!=old.label { was.push(if old.label.is_empty() { "was unlabeled" } else { "was ${old.label}" }) }
+        if fmdiff_line_kind(edges[hit])!=fmdiff_line_kind(old) { was.push("was ${fmdiff_line_kind(old)}") }
+        if edges[hit].head!=old.head || edges[hit].tail!=old.tail { was.push("was ${fmdiff_arrow_kind(old)}") }
+        edges[hit].mark=.Changed
+        edges[hit].was=std.text.join(was,"\n")
+    }
+    for e in mut edges { e.from=rank[e.from]; e.to=rank[e.to] }
+    for k in 0..groups.len() {
+        if !(groups[k].mark is .Removed) { continue }
+        let empty=true
+        for n in sorted { if n.item.group==k { empty=false } }
+        if empty { notes.push("Group removed: ${groups[k].name}") }
+    }
+    FmDiffUnion {title:b.title.clone(),state:b.state,direction:b.direction,nodes:move sorted,edges:move edges,groups:move groups,notes:move notes}
+}
+
+priv fn fmdiff_through(map:Vec<u64>,at:u64)->u64 { if at==FMDIFF_NONE { at } else { map[at] } }
+
+/// Whether two connections have the same ends. A group stands for itself, so
+/// it does not matter which node inside comes first.
+priv fn fmdiff_joins(a:FmDiffEdge,b:FmDiffEdge)->bool {
+    a.from_group==b.from_group && a.to_group==b.to_group && (a.from_group!=FMDIFF_NONE || a.from==b.from) && (a.to_group!=FMDIFF_NONE || a.to==b.to)
+}
+
+priv fn fmdiff_slot(m:FmDiffMark)->u64 { match m { .Same => 0, .Added => 1, .Removed => 2, .Changed => 3 } }
+priv fn fmdiff_hue(m:FmDiffMark)->str { match m { .Same => "muted", .Added => "green", .Removed => "red", .Changed => "orange" } }
+priv fn fmdiff_sign(m:FmDiffMark)->str { match m { .Same => "", .Added => "+", .Removed => "−", .Changed => "~" } }
+
+priv fn fmdiff_flow_result(u:FmDiffUnion)->FmResult {
+    let counts=[0u64,0,0,0]
+    for n in u.nodes { counts[fmdiff_slot(n.mark)]+=1 }
+    for e in u.edges { counts[fmdiff_slot(e.mark)]+=1 }
+    for g in u.groups { if !(g.mark is .Same) { counts[fmdiff_slot(g.mark)]+=1 } }
+    let title=if !u.title.is_empty() { fv_plain(u.title) } else if u.state { "State diagram" } else { "Flowchart" }
+    let ui=fmdiff_draw(u)
+    if ui.diagnostics.is_empty() {
+        fmdiff_legend(mut ui,counts,u.notes)
+        if ui.nodes.len()<=FUD_MAX_NODES { return FmResult {ui:move ui,title:fmdiff_title(title,counts,u.notes)} }
+    }
+    let rows:Vec<FmDiffRow>=[]
+    for g in u.groups { if !(g.mark is .Same) { rows.push(FmDiffRow {mark:g.mark,text:"Group ${g.name}"}) } }
+    for n in u.nodes {
+        if n.mark is .Same { continue }
+        rows.push(FmDiffRow {mark:n.mark,text:fmdiff_with(fmdiff_name(n.item),n.was)})
+    }
+    for e in u.edges {
+        if e.mark is .Same { continue }
+        let label=if e.label.is_empty() { "" } else { ": ${e.label}" }
+        rows.push(FmDiffRow {mark:e.mark,text:fmdiff_with("${fmdiff_ends(u,e)}$label",e.was)})
+    }
+    fmdiff_list(title,rows,counts,u.notes,FMDIFF_MAX_ROWS)
+}
+
+priv fn fmdiff_with(text:str,was:str)->str { if was.is_empty() { text.clone() } else { "$text (${was.replace("\n",", ")})" } }
+
+priv fn fmdiff_name(n:FmDiffItem)->str {
+    if !n.label.is_empty() { return fmdiff_flat(n.label) }
+    if n.shape is .Start { "Start" } else if n.shape is .Framed { "End" } else { fv_plain(n.id) }
+}
+priv fn fmdiff_ends(u:FmDiffUnion,e:FmDiffEdge)->str {
+    let a=if e.from_group!=FMDIFF_NONE { u.groups[e.from_group].name.clone() } else { fmdiff_name(u.nodes[e.from].item) }
+    let b=if e.to_group!=FMDIFF_NONE { u.groups[e.to_group].name.clone() } else { fmdiff_name(u.nodes[e.to].item) }
+    "$a → $b"
+}
+
+priv fn fmdiff_title(title:str,counts:[u64],notes:Vec<str>)->str {
+    let parts:Vec<str>=["$title changes"]
+    if counts[1]>0 { parts.push("${counts[1]} added") }
+    if counts[2]>0 { parts.push("${counts[2]} removed") }
+    if counts[3]>0 { parts.push("${counts[3]} changed") }
+    if parts.len()==1 { return if notes.is_empty() { "$title · no changes" } else { "$title · ${notes[0]}" } }
+    std.text.join(parts," · ")
+}
+
+priv fn fmdiff_push(mut ui:FolioComponent,parent:u64,kind:str,style:str,text:str) {
+    ui.nodes.push(FolioNode {parent,kind:kind.clone(),style:style.clone(),text:text.clone()})
+}
+
+// Outside the canvas, so it stays at reading size when the drawing shrinks.
+priv fn fmdiff_legend(mut ui:FolioComponent,counts:[u64],notes:Vec<str>) {
+    let box=ui.nodes.len()
+    fmdiff_push(mut ui,0,"stack","gap=8","")
+    let row=ui.nodes.len()
+    fmdiff_push(mut ui,box,"row","gap=8 align=center","")
+    for m in [FmDiffMark.Added,.Removed,.Changed] {
+        if counts[fmdiff_slot(m)]==0 { continue }
+        let word=match m { .Added => "added", .Removed => "removed", _ => "changed" }
+        fmdiff_push(mut ui,row,"badge","color=${fmdiff_hue(m)}","${fmdiff_sign(m)} ${counts[fmdiff_slot(m)]} $word")
+    }
+    if counts[1]+counts[2]+counts[3]==0 { fmdiff_push(mut ui,row,"badge","color=muted","No changes") }
+    else if counts[0]>0 { fmdiff_push(mut ui,row,"badge","color=muted","${counts[0]} unchanged") }
+    for k in 0..std.num.min(notes.len(),6u64) { fmdiff_push(mut ui,box,"caption","",notes[k]) }
+    if notes.len()>6 { fmdiff_push(mut ui,box,"caption","","${notes.len()-6} more notes") }
+}
+
+priv fn fmdiff_list(title:str,rows:Vec<FmDiffRow>,counts:[u64],notes:Vec<str>,most:u64)->FmResult {
+    let ui=FolioComponent {nodes:[FolioNode {kind:"stack",style:"gap=12"}]}
+    let shown=0u64
+    let all=counts[1]+counts[2]+counts[3]
+    if !rows.is_empty() {
+        fmdiff_push(mut ui,0,"card","gap=5","")
+        for r in rows {
+            if shown==most { break }
+            let row=ui.nodes.len()
+            fmdiff_push(mut ui,1,"row","gap=6 align=start","")
+            fmdiff_push(mut ui,row,"text","width=12 size=13 weight=bold color=${fmdiff_hue(r.mark)}",if r.mark is .Same { "·" } else { fmdiff_sign(r.mark) })
+            let ink=if r.mark is .Same { "muted" } else { "text" }
+            fmdiff_push(mut ui,row,"text","grow=1 size=13 color=$ink",fmdiff_inset(r.text))
+            if !(r.mark is .Same) { shown+=1 }
+        }
+        if all>shown { fmdiff_push(mut ui,1,"caption","","${all-shown} more changes") }
+    }
+    fmdiff_legend(mut ui,counts,notes)
+    FmResult {ui:move ui,title:fmdiff_title(title,counts,notes)}
+}
+
+/// Keep a line's indent through text trimming.
+priv fn fmdiff_inset(text:str)->str {
+    let body=text.trim_start()
+    let out=""
+    for _ in 0..std.num.min(text.len()-body.len(),12u64) { out.push("\u{00A0}") }
+    out.push(fv_plain(if body.len()>400 { "${body[0..body.floor_char_boundary(400)]}…" } else { body.clone() }))
+    out
+}

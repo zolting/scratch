@@ -1,0 +1,472 @@
+namespace scratch
+
+// One palette, several scopes. The model below never touches AppKit, so ranking
+// can be tested and measured without a window.
+
+const SCOPE_ALL: u64 = 0
+const SCOPE_COMMANDS: u64 = 1
+const SCOPE_BUFFERS: u64 = 2
+const SCOPE_BLOCKS: u64 = 3
+/// The rest exist only in a library with projects. Go To is what ⌘P opens
+/// there: projects, buffers and the blocks of this buffer.
+const SCOPE_PROJECTS: u64 = 4
+const SCOPE_ARCHIVED: u64 = 5
+const SCOPE_GOTO: u64 = 6
+
+const RANK_NONE: u64 = 7
+const KIND_SLOTS: u64 = 9
+
+@derive(Copy)
+priv enum ChoiceKind { Command, Workspace, Buffer, Block, Create, Find, Search, Project, Archive }
+
+priv struct Choice {
+    title: str
+    search: str
+    /// Menu tag for a command, block index for a block, icon tag for a buffer.
+    tag: u64
+    kind: ChoiceKind = .Command
+    /// Right-hand column: a shortcut, menu name, block language or folder.
+    detail: str = ""
+    glyph: str = ""
+    /// Contextual actions lead an empty query. Their menu command represents
+    /// them once typing starts, so an action is never listed twice.
+    suggested: bool = false
+    covered: bool = false
+    /// Bytes of `search` that hold the lowercase title.
+    title_end: u64 = 0
+    /// The project a row stands for, or that owns an archived buffer.
+    project: str = ""
+    /// Belongs to the open project, so it wins a tie with one that does not.
+    local: bool = false
+    /// Listed only in the Archived scope.
+    archived: bool = false
+}
+
+priv fn scope_name(scope: u64) -> str {
+    match scope {
+        SCOPE_COMMANDS => "Commands"
+        SCOPE_BUFFERS => "Buffers"
+        SCOPE_BLOCKS => "Blocks"
+        SCOPE_PROJECTS => "Projects"
+        SCOPE_ARCHIVED => "Archived"
+        SCOPE_GOTO => "Go To"
+        _ => "All"
+    }
+}
+
+/// Modes 0 and 1 share the unified palette. Mode 0 is its Buffers scope, or
+/// Go To in a library with projects.
+priv fn palette_scope(p: Palette) -> u64 {
+    if p.mode == 0 { return if p.scope == SCOPE_GOTO { SCOPE_GOTO } else { SCOPE_BUFFERS } }
+    p.scope
+}
+
+priv fn palette_unified(p: Palette) -> bool { p.mode <= 1 }
+
+priv fn set_palette_scope(mut p: Palette, scope: u64) {
+    p.scope = scope
+    p.mode = if scope == SCOPE_BUFFERS || scope == SCOPE_GOTO { 0 } else { 1 }
+}
+
+/// A leading > or @ narrows a query typed in All or Go To, as in other editors.
+priv fn scoped_query(p: Palette, query: str) -> (u64, str) {
+    let scope = palette_scope(p)
+    if (scope != SCOPE_ALL && scope != SCOPE_GOTO) || !palette_unified(p) { return (scope, query.trim().clone()) }
+    let text = query.trim()
+    if text.starts_with(">") { return (SCOPE_COMMANDS, text[1..].trim().clone()) }
+    if text.starts_with("@") { return (SCOPE_BLOCKS, text[1..].trim().clone()) }
+    (scope, text.clone())
+}
+
+priv fn choice_in_scope(kind: ChoiceKind, scope: u64) -> bool {
+    match kind {
+        .Command | .Workspace => scope == SCOPE_ALL || scope == SCOPE_COMMANDS
+        .Buffer => scope == SCOPE_ALL || scope == SCOPE_BUFFERS || scope == SCOPE_GOTO
+        .Block => scope == SCOPE_ALL || scope == SCOPE_BLOCKS || scope == SCOPE_GOTO
+        .Project => scope == SCOPE_ALL || scope == SCOPE_PROJECTS || scope == SCOPE_GOTO
+        _ => false
+    }
+}
+
+/// Archived projects and their buffers never mix with active ones.
+priv fn item_in_scope(item: Choice, scope: u64) -> bool {
+    if item.archived || scope == SCOPE_ARCHIVED { return item.archived && scope == SCOPE_ARCHIVED }
+    choice_in_scope(item.kind, scope)
+}
+
+/// Preserve literal matches and their ordering. Abbreviations are a fallback
+/// for commands and themes only, so typing a new buffer name still creates it.
+priv fn abbreviated(text: str, query: str) -> bool {
+    let chars = query.chars()
+    let wanted = chars.next()
+    for ch in text.chars() {
+        let .Some(needle) = wanted else { return true }
+        if needle == ch {
+            wanted = chars.next()
+            if wanted is .None { return true }
+        }
+    }
+    wanted is .None
+}
+
+priv fn word_byte(b: u8) -> bool {
+    b >= 128 || is_digit(b) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+/// Does `word` begin at a word boundary of `text`?
+priv fn starts_a_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(word, from) ?? return false
+        if at == 0 || !word_byte(text.byte(at - 1)) { return true }
+        from = at + 1
+        while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+        if from >= text.len() { return false }
+    }
+}
+
+/// Lower is better. The rank depends only on the choice and the query. It
+/// never uses recency or the current block, so a query always lists the same
+/// results in the same order. The open project only settles ties.
+///   0 whole title   1 title prefix   2 word starts   3 inside the title
+///   4 menu name or keyword
+priv fn choice_rank(search: str, title_end: u64, query: str, words: Vec<str>) -> u64 {
+    let title: view str = search[0..title_end]
+    if title == query { return 0 }
+    if title.starts_with(query) { return 1 }
+    let rank: u64 = 2
+    for word in words {
+        if word.is_empty() { continue }
+        if rank == 2 && !starts_a_word(title, word) { rank = 3 }
+        if rank == 3 && !title.contains(word) { rank = 4 }
+        if rank == 4 && !search.contains(word) { return RANK_NONE }
+    }
+    rank
+}
+
+// A project path is still searchable in full. Compare the final component
+// without allocating a lowercase path or splitting it on each keystroke.
+priv fn goto_rank(item:Choice,query:str,words:Vec<str>)->u64 {
+    if item.kind is .Buffer && !query.contains("/") {
+        let i=item.title_end
+        while i>0 && item.search.byte(i-1)!=47 { i-=1 }
+        if i>0 {
+            let leaf:view str=item.search[i..item.title_end]
+            if leaf==query { return 0 }
+            if leaf.starts_with(query) { return 1 }
+        }
+    }
+    choice_rank(item.search,item.title_end,query,words)
+}
+
+/// Order within a rank. An exact project name comes before anything else, and
+/// the open project's buffers and blocks before the rest of the library.
+priv fn kind_order(item: Choice, rank: u64) -> u64 {
+    match item.kind {
+        .Project => if rank == 0 { 0 } else { 3 }
+        .Command => 1
+        .Workspace => 2
+        .Buffer => if item.local { 4 } else { 6 }
+        .Block => if item.local { 5 } else { 7 }
+        _ => 8
+    }
+}
+
+priv fn total_rows(p: Palette) -> u64 { p.matches.len() + p.extras.len() }
+
+priv fn row_choice(p: Palette, row: u64) -> Option<Choice> {
+    if row < p.matches.len() { return .Some(p.items[p.matches[row]].clone()) }
+    p.extras.get_cloned(row - p.matches.len())
+}
+
+/// Rows that act on the query itself. They follow every real match.
+priv fn query_rows(mut p: Palette, scope: u64, text: str) {
+    p.extras.clear()
+    if p.mode > 2 { return }
+    if text.is_empty() {
+        if p.mode == 0 && (scope == SCOPE_BUFFERS || scope == SCOPE_GOTO) {
+            p.extras.push(Choice { title: "New buffer…", search: "", tag: 101 })
+        }
+        return
+    }
+    if palette_unified(p) && scope != SCOPE_ARCHIVED { archived_row(mut p, scope, text) }
+    if p.mode == 1 && scope == SCOPE_ALL {
+        p.extras.push(Choice { title: "Find “$text” in This Buffer", search: text.clone(), tag: 120, kind: .Find })
+        p.extras.push(Choice { title: "Search All Buffers for “$text”", search: text.clone(), tag: 125, kind: .Search })
+    }
+    if scope != SCOPE_BUFFERS && scope != SCOPE_ALL && scope != SCOPE_GOTO && p.mode != 2 { return }
+    if p.mode != 2 { create_in_project(mut p, text) }
+    create_row(mut p, text)
+    // Blocks of other buffers are not indexed, so offer their full text.
+    if scope == SCOPE_GOTO { p.extras.push(Choice { title: "Search All Buffers for “$text”", search: text.clone(), tag: 125, kind: .Search }) }
+}
+
+priv fn create_row(mut p: Palette, text: str) {
+    if !safe_name(text) { return }
+    let lower = std.text.lower(text)
+    if p.mode == 2 && lower == std.text.lower(p.buffer) { return }
+    for item in p.items {
+        if item.kind is .Buffer && item.search[0..item.title_end] == lower { return }
+    }
+    p.extras.push(Choice {
+        title: if p.mode == 2 { "Move to New Buffer “$text”" } else { "Create Buffer “$text”" }
+        search: text.clone(), tag: 101, kind: .Create
+    })
+}
+
+priv fn filter_choices(mut p: Palette, query: str) {
+    p.query = query.clone()
+    p.index = 0
+    p.first = 0
+    p.matches.clear()
+    let unified = palette_unified(p)
+    let (scope, text) = scoped_query(p, query)
+    p.shown_scope = scope
+    let grouped = scope == SCOPE_GOTO || scope == SCOPE_ARCHIVED
+    p.lead = 0
+    query_rows(mut p, scope, text)
+    let lower = std.text.lower(text)
+    if lower.is_empty() {
+        if unified && scope == SCOPE_ALL {
+            for i in 0..p.items.len() { if p.items[i].suggested { p.matches.push(i) } }
+            p.lead = p.matches.len()
+        }
+        if unified && grouped { lead_projects(mut p, scope) }
+        for i in 0..p.items.len() {
+            let item = p.items[i]
+            if !unified { p.matches.push(i); continue }
+            // An empty All query is an action list. Buffers and blocks have
+            // their own scopes and appear here as soon as someone types.
+            let wanted = if scope == SCOPE_ALL { SCOPE_COMMANDS } else { scope }
+            if item.suggested || !item_in_scope(item, wanted) { continue }
+            if grouped && !(item.kind is .Buffer) { continue }
+            if p.lead > 0 && suggested_tag(p, item.tag) { continue }
+            p.matches.push(i)
+        }
+        return
+    }
+    let words = lower.split(" ")
+    if !unified {
+        // Pickers with their own meaningful order keep it.
+        for i in 0..p.items.len() {
+            let accept = for word in words {
+                if !word.is_empty() && !p.items[i].search.contains(word) { break false }
+            } else { true }
+            if accept { p.matches.push(i) }
+        }
+    } else {
+        // Counting sort: linear in the number of choices, stable within a rank.
+        let ranks: Vec<u64> = Vec.with_capacity(p.items.len())
+        let counts: Vec<u64> = Vec.filled(RANK_NONE * KIND_SLOTS, 0u64)
+        for item in p.items {
+            let rank = if !item_in_scope(item, scope) || item.covered { RANK_NONE }
+                else if project_path_is(item, lower) { 0 }
+                else { goto_rank(item,lower,words) }
+            let slot = if rank == RANK_NONE { std.u64.MAX } else { rank * KIND_SLOTS + kind_order(item, rank) }
+            if slot != std.u64.MAX { counts[slot] += 1 }
+            ranks.push(slot)
+        }
+        let at: u64 = 0
+        for slot in mut counts {
+            let count = slot
+            slot = at
+            at += count
+        }
+        p.matches = Vec.filled(at, 0u64)
+        for i in 0..ranks.len() {
+            if ranks[i] == std.u64.MAX { continue }
+            p.matches[counts[ranks[i]]] = i
+            counts[ranks[i]] += 1
+        }
+    }
+    let commands = p.mode == 0 && scope == SCOPE_COMMANDS
+    if !p.matches.is_empty() || (p.mode != 1 && p.mode != 3 && p.mode != 4 && !commands) { return }
+    let needle = lower.replace(" ", "")
+    if needle.len() < 2 { return }
+    if !unified {
+        for i in 0..p.items.len() { if abbreviated(p.items[i].search, needle) { p.matches.push(i) } }
+        return
+    }
+    // tfm is Toggle Focus Mode. Scattered letters such as t…f…m count only in
+    // Commands, so Return on an ordinary word in All searches for that word.
+    for exact in [true, false] {
+        if !exact && scope != SCOPE_COMMANDS { break }
+        for i in 0..p.items.len() {
+            let item = p.items[i]
+            if item.covered || !(item.kind is .Command) || !choice_in_scope(item.kind, scope) { continue }
+            let title: view str = item.search[0..item.title_end]
+            let first = initials(title).starts_with(needle)
+            if first == exact && (first || abbreviated(title, needle)) { p.matches.push(i) }
+        }
+    }
+}
+
+priv fn initials(text: str) -> str {
+    let out = ""
+    for word in text.split(" ") {
+        if word.is_empty() || !word_byte(word.byte(0)) { continue }
+        let end: u64 = 1
+        while end < word.len() && !word.is_char_boundary(end) { end += 1 }
+        out.push(word[0..end])
+    }
+    out
+}
+
+priv fn suggested_tag(p: Palette, tag: u64) -> bool {
+    for item in p.items { if item.suggested && item.tag == tag { return true } }
+    false
+}
+
+/// Pretty-printed data starts with a line that is only a bracket. Show what
+/// follows it, so two JSON blocks do not look the same.
+priv fn choice_block_title(text: str) -> str {
+    let title = outline_title(text)
+    for i in 0..title.len() { if word_byte(title.byte(i)) { return title } }
+    let cut: str = text[0..text.floor_char_boundary(std.num.min(240, text.len()))].clone()
+    let head = cut.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let words: Vec<str> = []
+    for word in head.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    let out = std.text.join(words, " ")
+    if out.is_empty() { title } else { lens_clip(out, 72) }
+}
+
+/// Index titles only. Matching the full text belongs to Find, and would make
+/// each keystroke proportional to the size of the note.
+priv fn index_blocks(mut p: Palette, doc: Document) {
+    if p.blocks_ready { return }
+    p.blocks_ready = true
+    for i in 0..doc.blocks.len() {
+        let block = doc.blocks[i]
+        let title = if block.lang == "Image" { "Image" }
+            else if block.text.is_empty() { "Empty block" }
+            else if block.lang=="Folio" { pga_content_title(block) } else { choice_block_title(block.text) }
+        if block.alias is .Some(alias) { title = "@$alias  $title" }
+        let search = std.text.lower(title)
+        let title_end = search.len()
+        search.push(" ")
+        search.push(std.text.lower(block.lang))
+        search.push(" block ${i + 1}")
+        p.items.push(Choice {
+            title: move title, search: move search, tag: i, kind: .Block, title_end
+            detail: "${block.lang} · ${i + 1}", glyph: lang_icon(block.lang), local: p.local
+        })
+    }
+}
+
+/// Filter the unified palette, reading block titles the first time a query
+/// or scope can show them.
+priv fn palette_query(mut p: Palette, doc: Document, query: str) {
+    if palette_unified(p) {
+        let (scope, text) = scoped_query(p, query)
+        if scope == SCOPE_BLOCKS || ((scope == SCOPE_ALL || scope == SCOPE_GOTO) && !text.is_empty()) { index_blocks(mut p, doc) }
+    }
+    filter_choices(mut p, query)
+    if palette_unified(p) && p.shown_scope == SCOPE_BLOCKS && scoped_query(p, query).1.is_empty() {
+        p.index = std.num.min(p.here, std.num.max(1u64, p.matches.len()) - 1)
+    }
+}
+
+priv fn add_choice(mut p: Palette, title: str, tag: u64) {
+    let search = std.text.lower(title)
+    let title_end = search.len()
+    p.items.push(Choice { title: title.clone(), search: move search, tag, title_end })
+}
+
+priv fn add_buffer_choice(mut p: Palette, name: str, tag: u64) {
+    add_choice(mut p, name, tag)
+    let last = p.items.len() - 1
+    p.items[last].kind = .Buffer
+    p.items[last].detail = if tag == 147 { "Favorite" } else if tag == 148 { "Recent" } else { "Buffer" }
+    p.items[last].glyph = choice_symbol(tag, "")
+}
+
+/// Saved workspaces open by name, like buffers.
+priv fn add_workspace_choice(mut p: Palette, name: str) {
+    let title = "Open Workspace “$name”"
+    let search = std.text.lower(name)
+    let title_end = search.len()
+    search.push(std.text.lower(" $title"))
+    p.items.push(Choice {
+        title: move title, search: move search, tag: 0, kind: .Workspace, detail: name.clone()
+        glyph: "rectangle.split.2x2", title_end
+    })
+}
+
+/// A contextual action. Its title names the result for this block, while the
+/// tag runs the same menu command as everywhere else.
+priv fn add_suggestion(mut p: Palette, title: str, tag: u64) {
+    if suggested_tag(p, tag) { return }
+    let covered = for item in p.items {
+        if item.kind is .Command && item.tag == tag { break true }
+    } else { false }
+    add_choice(mut p, title, tag)
+    let last = p.items.len() - 1
+    p.items[last].suggested = true
+    p.items[last].covered = covered
+    p.items[last].detail = key_hint(tag)
+    p.items[last].glyph = choice_symbol(tag, "")
+}
+
+priv fn add_command_choice(mut p:Palette,title:str,tag:u64,category:str) {
+    add_menu_choice(mut p,title,tag,category,"")
+}
+
+/// A command can sit in two menus. Keep the first entry and let the other
+/// menu's words find it too.
+priv fn add_menu_choice(mut p: Palette, title: str, tag: u64, category: str, shortcut: str) {
+    for item in mut p.items {
+        if item.kind is .Command && !item.suggested && item.tag == tag {
+            item.search.push(std.text.lower(" $title $category"))
+            return
+        }
+    }
+    let caption = title.clone()
+    let extra = ""
+    if tag >= 1120 && tag <= 1130 {
+        extra.push(" tile tiles layout arrange")
+        if tag <= 1125 { caption = "Layout · $title" }
+        if tag == 1126 || tag == 1127 { extra.push(" split") }
+    }
+    extra.push(choice_keywords(tag))
+    let known = key_hint(tag)
+    let hint = if known.is_empty() { shortcut.clone() } else { known }
+    let search = std.text.lower(caption)
+    let title_end = search.len()
+    search.push(std.text.lower(" $title $category$extra"))
+    p.items.push(Choice {
+        title: move caption, search: move search, tag, title_end
+        detail: if hint.is_empty() { category.clone() } else { hint }
+        glyph: choice_symbol(tag, category)
+    })
+}
+
+/// Words people try for an action whose title uses a different one.
+priv fn choice_keywords(tag: u64) -> str {
+    match tag {
+        TILE_REX => " rex keymap keyboard bindings hotkeys split panes"
+        TILE_NEW_LEFT | TILE_NEW_ABOVE | TILE_BEST => " split pane block layout arrange"
+        TILE_MOVE_LEFT | TILE_MOVE_RIGHT | TILE_MOVE_UP | TILE_MOVE_DOWN => " swap pane layout rearrange"
+        QUERYPAD_TAG_QUERY => " query data beside source sql select filter sum total table"
+        QUERYPAD_TAG_SNAPSHOT => " query snapshot editable block"
+        1110 | 1111 | 1112 | 1113 | 1114 | 1400 | 1401 | 1402 | 1403 | 1404 => " agent mcp connection"
+        1201 | 1202 | 1204 => " split reference beside"
+        1012 | 1013 | 1016 | 1205 => " layout workspace"
+        1250 | 1251 | 1252 | 1253 | 1254 | 1255 => " tile tiles layout"
+        1010 => " tree value path"
+        1032 => " render"
+        1041 => " math value"
+        1060 => " ocr"
+        1090 => " convert sort case extract recipe"
+        1002 | 1006 => " pin window"
+        108 => " tab"
+        113 => " syntax type"
+        114 => " prettify beautify indent"
+        120 => " search"
+        170 => " switch go to"
+        6100 | 6101 => " add folder promote"
+        6103 => " restore unarchive"
+        6111 => " switch resume"
+        6112 => " home"
+        _ => ""
+    }
+}

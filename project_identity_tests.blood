@@ -1,0 +1,300 @@
+namespace scratch
+
+/// Tide and Nightfall, each opened once so their notes are known by ID.
+priv fn pid_open(base:str)->(Desk,Session,str,str) needs { Mac,std.sys.Fs } {
+    wsv_library(base)
+    for name in ["Tide/Plan","Tide/Sub/Cost","Night/Quote"] {
+        let key=leaf_name(name)
+        assert create_buffer(base,name,wsv_doc("d_$key",[wsv_block("b_${key}_1",wsv_long(key)),wsv_block("b_${key}_2","$key ending")])).is_empty()
+    }
+    let (d,s)=wsv_launch(base,1200.0,760.0)
+    proj_load(mut d)
+    let tide=proj_create(mut d,mut s,"Tide")
+    let night=proj_create(mut d,mut s,"Night")
+    assert !tide.is_empty() && !night.is_empty()
+    (move d,move s,tide,night)
+}
+
+/// Rewrite a file with a new inode, the way a sync tool does.
+priv fn pid_swap(path:str,text:str) needs { std.sys.Fs } {
+    let ok=try { std.sys.Fs.write_atomic(path,text)?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+}
+
+priv fn pid_copies(base:str)->Vec<str> needs { std.sys.Fs } {
+    let dir=base[0..base.len()-8].clone()
+    let out:Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] { if entry.name.starts_with("pad.json.projects.copy-") { out.push("$dir/${entry.name}") } }
+    out
+}
+
+priv fn pid_folder(d:Desk,id:str)->str {
+    let .Some(i)=proj_index(d,id) else { return "" }
+    d.projects.book.items[i].folder.clone()
+}
+
+test "an identical rewrite of the project list never blocks a switch" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,tide,night)=pid_open(base)
+        assert proj_open(mut d,mut s,tide)
+        let path="$base.projects"
+        let old=d.projects.stamp.clone()
+        pid_swap(path,std.sys.Fs.read_text(path)?)
+        assert search_stamp_key(std.sys.Fs.lstat(path)?)!=old
+        assert proj_open(mut d,mut s,night) && !d.projects.conflict && !d.projects.dirty
+        assert d.name=="Night/Brief"
+        pid_swap(path,std.sys.Fs.read_text(path)?)
+        assert proj_visit(mut d,mut s,"Scratchpad") && !d.projects.conflict
+        assert proj_decode(std.sys.Fs.read_text(path)?).is_some() && pid_copies(base).is_empty()
+        wstest_close(mut d)
+    }
+}
+
+test "a real change to the project list leaves navigation free and both versions recoverable" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,tide,night)=pid_open(base)
+        assert proj_open(mut d,mut s,tide)
+        let path="$base.projects"
+        let .Some(book)=proj_decode(std.sys.Fs.read_text(path)?) else { assert false; return }
+        book.items[1].epoch=9
+        book.items[1].expanded=["Night"]
+        let theirs=std.json.encode(book)
+        pid_swap(path,theirs)
+        // Nothing is overwritten and nobody is stuck.
+        assert proj_open(mut d,mut s,night) && d.name=="Night/Brief"
+        assert d.projects.conflict && d.projects.dirty && wsv_status(d).contains("changed outside")
+        assert std.sys.Fs.read_text(path)?==theirs
+        assert proj_open(mut d,mut s,tide) && std.sys.Fs.read_text(path)?==theirs
+        // Keeping this session copies theirs, and access they revoked stays revoked.
+        assert proj_keep_session(mut d) && !d.projects.conflict
+        let copies=pid_copies(base)
+        assert copies.len()==1 && std.sys.Fs.read_text(copies[0])?==theirs
+        assert d.projects.book.items[1].epoch==9
+        assert proj_open(mut d,mut s,night) && !d.projects.conflict
+        // Reloading copies ours. The open project is gone from theirs, so go home.
+        let .Some(fewer)=proj_decode(std.sys.Fs.read_text(path)?) else { assert false; return }
+        fewer.active=""
+        let _=fewer.items.try_remove(1)
+        pid_swap(path,std.json.encode(fewer))
+        assert !proj_write(mut d) && d.projects.conflict
+        assert proj_take_disk(mut d,mut s) && !d.projects.conflict
+        assert d.projects.book.items.len()==1 && d.projects.book.active.is_empty() && proj_owner(d,d.name).is_empty()
+        assert pid_copies(base).len()==2 && proj_open(mut d,mut s,tide)
+        let kept=false
+        for copy in pid_copies(base) { if std.sys.Fs.read_text(copy)?.contains(night) && std.sys.Fs.read_text(copy)?!=theirs { kept=true } }
+        assert kept
+        // A list that can't be read, or was deleted, can still be replaced.
+        pid_swap(path,"not projects")
+        assert !proj_write(mut d) && !proj_take_disk(mut d,mut s) && std.sys.Fs.read_text(path)?=="not projects"
+        assert proj_keep_session(mut d) && proj_decode(std.sys.Fs.read_text(path)?).is_some()
+        std.sys.Fs.remove(path)?
+        assert !proj_write(mut d) && d.projects.conflict && proj_keep_session(mut d) && std.sys.Fs.exists(path)?
+        wstest_close(mut d)
+    }
+}
+
+test "unsaved note text still stops a switch" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,tide,_)=pid_open(base)
+        s.doc.blocks=[]
+        s.dirty=true
+        assert !proj_open(mut d,mut s,tide)
+        assert d.projects.book.active.is_empty() && s.dirty && wsv_status(d).contains("unsaved")
+        wstest_close(mut d)
+    }
+}
+
+test "a replaced Brief keeps its project closed instead of opening the replacement" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,_,night)=pid_open(base)
+        std.sys.Fs.remove(buffer_path(base,"Night/Quote"))?
+        reload_buffers(mut d)
+        assert proj_open(mut d,mut s,night) && d.name=="Night/Brief"
+        let brief=s.doc.uid.clone()
+        assert proj_open(mut d,mut s,"")
+        let real=std.sys.Fs.read_text(buffer_path(base,"Night/Brief"))?
+        wsv_write(base,"Night/Brief",wsv_doc("d_other",[wsv_block("b_other","Impostor")]))
+        for _ in 0..2 {
+            assert !proj_open(mut d,mut s,night)
+            assert d.projects.book.active.is_empty() && proj_owner(d,d.name).is_empty() && d.projects.lost==night
+            assert wsv_status(d).contains("missing or replaced")
+        }
+        let .Some(entry)=resume_layout(d,night) else { assert false; return }
+        assert entry.buffers.len()==1 && brief==.Some(entry.buffers[0].id.clone())
+        assert wsv_read(base,"Night/Brief").uid==.Some("d_other")
+        // The same holds at launch.
+        d.projects.book.active=night.clone()
+        proj_start(mut d,mut s)
+        assert d.projects.book.active.is_empty() && !rsm_names(d).contains("Night/Brief")
+        // A note nobody has a claim on may stand in. The replacement may not.
+        assert create_buffer(base,"Night/Zebra",wsv_doc("d_zebra",[wsv_block("b_zebra","Loose")])).is_empty()
+        reload_buffers(mut d)
+        assert proj_open(mut d,mut s,night) && d.name=="Night/Zebra" && d.projects.lost.is_empty()
+        assert proj_open(mut d,mut s,"")
+        pid_swap(buffer_path(base,"Night/Brief"),real)
+        assert proj_open(mut d,mut s,night)
+        assert rsm_names(d).contains("Night/Brief") && d.workspace.missing.is_empty()
+        wstest_close(mut d)
+    }
+}
+
+test "starting again takes an explicit choice and keeps the missing notes listed" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,_,night)=pid_open(base)
+        std.sys.Fs.remove(buffer_path(base,"Night/Quote"))?
+        reload_buffers(mut d)
+        assert proj_open(mut d,mut s,night)
+        let brief=s.doc.uid.clone() ?? ""
+        assert proj_open(mut d,mut s,"")
+        std.sys.Fs.remove(buffer_path(base,"Night/Brief"))?
+        reload_buffers(mut d)
+        assert !proj_open(mut d,mut s,night) && !std.sys.Fs.exists(buffer_path(base,"Night/Brief"))?
+        assert proj_restart(mut d,mut s,night) && d.name=="Night/Brief" && s.doc.uid!=.Some(brief.clone())
+        assert d.projects.fresh.is_empty()
+        assert proj_open(mut d,mut s,"")
+        let .Some(entry)=resume_layout(d,night) else { assert false; return }
+        let lost=for item in entry.buffers { if item.id==brief && item.absent { break true } } else { false }
+        assert lost
+        wstest_close(mut d)
+    }
+}
+
+test "a folder renamed in Finder is never made again and reconnects by ID" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,tide,night)=pid_open(base)
+        assert proj_open(mut d,mut s,tide) && switch_to(mut d,mut s,"Tide/Sub/Cost") && switch_to(mut d,mut s,"Tide/Plan")
+        rsm_select(mut d,mut s,1,2,3)
+        d.outline.favorites=["Tide/Plan"]
+        assert proj_open(mut d,mut s,night)
+        let .Some(n)=proj_index(d,night) else { assert false; return }
+        d.projects.book.items[n].refs.push(ProjectRef {note:"Tide/Sub/Cost",uid:"d_Cost",block:"b_Cost_2"})
+        let root=buffers_dir(base)
+        std.sys.Fs.rename("$root/Tide","$root/Moon")?
+        // One note was renamed as well, and a new one took its place.
+        std.sys.Fs.rename("$root/Moon/Sub/Cost.json","$root/Moon/Sub/Costs.json")?
+        wsv_write(base,"Moon/Sub/Cost",wsv_doc("d_new",[wsv_block("b_new","New")]))
+        reload_buffers(mut d)
+        assert !proj_open(mut d,mut s,tide) && d.projects.book.active==night
+        assert !std.sys.Fs.exists("$root/Tide")? && wsv_status(d).contains("Locate Folder")
+        proj_start(mut d,mut s)
+        assert !std.sys.Fs.exists("$root/Tide")?
+        // Folders without the project's IDs are refused, whatever their files are called.
+        assert create_buffer(base,"Fake/Plan",wsv_doc("d_fake",[wsv_block("b_fake","Fake")])).is_empty()
+        assert !proj_relocate(mut d,mut s,tide,"Fake").is_empty() && !proj_relocate(mut d,mut s,tide,"Night").is_empty()
+        assert pid_folder(d,tide)=="Tide"
+        assert proj_relocate(mut d,mut s,tide,"Moon").is_empty()
+        assert pid_folder(d,tide)=="Moon" && d.projects.lost.is_empty() && !std.sys.Fs.exists("$root/Tide")?
+        assert d.projects.book.items[n].refs[0].note=="Moon/Sub/Costs" && d.outline.favorites==["Moon/Plan"]
+        assert proj_open(mut d,mut s,tide)
+        assert d.name=="Moon/Plan" && d.active==1 && selected(d.panes[1].editor).start==2
+        assert rsm_names(d)==["Moon/Brief","Moon/Sub/Costs","Moon/Plan"] && d.workspace.missing.is_empty()
+        let .Some(saved)=proj_decode(std.sys.Fs.read_text("$base.projects")?) else { assert false; return }
+        assert saved.items[0].folder=="Moon" && saved.items[0].id==tide
+        wstest_close(mut d)
+    }
+}
+
+test "locating the open project carries unsaved text to the same file" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,tide,_)=pid_open(base)
+        assert proj_open(mut d,mut s,tide) && switch_to(mut d,mut s,"Tide/Plan") && proj_save_view(mut d,mut s)
+        let root=buffers_dir(base)
+        std.sys.Fs.rename("$root/Tide","$root/Moon")?
+        reset_views(mut d,s.doc,1,0)
+        set(d.panes[1].editor,c"insertText:",ns("Edited "))
+        changed(mut d,mut s)
+        sync_edit(mut d,mut s)
+        assert s.dirty
+        assert proj_relocate(mut d,mut s,tide,"Moon").is_empty()
+        assert d.name=="Moon/Plan" && s.path==buffer_path(base,"Moon/Plan") && !s.dirty
+        assert wsv_read(base,"Moon/Plan").blocks[1].text=="Edited Plan ending"
+        assert d.projects.book.active==tide && rsm_names(d)==["Moon/Brief","Moon/Plan"] && !std.sys.Fs.exists("$root/Tide")?
+        // If the file changed too, both versions stay and nothing moves.
+        std.sys.Fs.rename("$root/Moon","$root/Star")?
+        wsv_write(base,"Star/Plan",wsv_doc("d_Plan",[wsv_block("b_Plan_1","Theirs"),wsv_block("b_Plan_2","Theirs")]))
+        set(d.panes[1].editor,c"insertText:",ns("Mine "))
+        changed(mut d,mut s)
+        sync_edit(mut d,mut s)
+        assert proj_relocate(mut d,mut s,tide,"Star").contains("unsaved")
+        assert s.dirty && pid_folder(d,tide)=="Moon" && s.doc.blocks[1].text.contains("Mine")
+        assert wsv_read(base,"Star/Plan").blocks[0].text=="Theirs"
+        wstest_close(mut d)
+    }
+}
+
+test "a failed save of the project list undoes a repair" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,tide,_)=pid_open(base)
+        assert proj_open(mut d,mut s,tide) && proj_open(mut d,mut s,"")
+        let root=buffers_dir(base)
+        std.sys.Fs.rename("$root/Tide","$root/Moon")?
+        pid_swap("$base.projects","changed elsewhere")
+        assert proj_relocate(mut d,mut s,tide,"Moon").contains("changed outside")
+        assert pid_folder(d,tide)=="Tide" && std.sys.Fs.read_text("$base.projects")?=="changed elsewhere"
+        wstest_close(mut d)
+    }
+}
+
+test "a project can change only the case of its name, in Scratch or in Finder" {
+    provide { Mac,std.sys.Host } {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("scratch-identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base="${dir.path()}/pad.json"
+        let (d,s,tide,_)=pid_open(base)
+        assert proj_open(mut d,mut s,tide) && switch_to(mut d,mut s,"Tide/Plan")
+        assert !proj_rename(mut d,mut s,"night")
+        assert proj_rename(mut d,mut s,"TIDE")
+        assert pid_folder(d,tide)=="TIDE" && d.name=="TIDE/Plan" && proj_exact_folder(base,"TIDE")
+        assert d.names.contains("TIDE/Sub/Cost") && rsm_names(d)==["TIDE/Brief","TIDE/Plan"]
+        assert proj_open(mut d,mut s,"")
+        let root=buffers_dir(base)
+        std.sys.Fs.rename("$root/TIDE","$root/tide")?
+        reload_buffers(mut d)
+        assert !proj_open(mut d,mut s,tide)
+        assert proj_relocate(mut d,mut s,tide,"tide").is_empty()
+        assert proj_open(mut d,mut s,tide) && d.name=="tide/Plan" && d.workspace.missing.is_empty()
+        wstest_close(mut d)
+    }
+}

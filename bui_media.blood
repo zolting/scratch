@@ -1,0 +1,575 @@
+namespace scratch
+
+// Pictures and diagrams reach the GPU as textures. bui_media_sync is the only
+// place that decodes, renders or uploads. The draws look a texture up by key.
+
+/// Card padding and border on both sides.
+const BM_GAP:f32 = 26.0
+/// Prose stops here, so lines stay readable in a wide window.
+const BM_PROSE:f32 = 760.0
+const BM_TEXTURE:u64 = 2400
+/// The host holds 256 textures for the whole window.
+const BM_SHOTS:u64 = 160
+
+/// One texture. `w` and `h` are points: natural size for a picture, laid out
+/// size for a diagram.
+priv struct BmShot {
+    key:str
+    image:ui.ImageId = ui.ImageId.none()
+    w:f32 = 0.0
+    h:f32 = 0.0
+    stamp:u64 = 0
+    title:str = ""
+    error:str = ""
+    used:bool = true
+}
+
+/// A compiled diagram and where its camera is. `view` is empty when the
+/// diagram has no drawing to move around in.
+priv struct BmScene {
+    key:str
+    ui:FolioComponent = FolioComponent {}
+    title:str = ""
+    error:str = ""
+    view:Vec<f64> = []
+    camera:FmCamera = FmCamera {}
+    used:bool = true
+}
+
+priv struct BmAsk { source:str, width:f32 }
+/// `from` is the width when the drag began.
+priv struct BmGrip { i:u64, width:f32, from:f32 }
+
+priv struct BMedia {
+    pages:Vec<BmPage> = []
+    shots:Vec<BmShot> = []
+    scenes:Vec<BmScene> = []
+    asks:Vec<BmAsk> = []
+    // Width of the picture being resized, before it is committed.
+    grip:Option<BmGrip> = .None
+    // Where the pointer was at the last pan step.
+    drag_x:f32 = 0.0
+    drag_y:f32 = 0.0
+    faces:bool = false
+}
+
+// ---- Lookups shared with the draws ----
+
+priv fn bm_shot(m:BMedia,key:str)->Option<u64> {
+    for k in 0..m.shots.len() { if m.shots[k].key==key { return .Some(k) } }
+    .None
+}
+priv fn bm_scene(m:BMedia,key:str)->Option<u64> {
+    for k in 0..m.scenes.len() { if m.scenes[k].key==key { return .Some(k) } }
+    .None
+}
+priv fn bm_diagram_key(source:str)->str { "diagram:${source.hash()}" }
+priv fn bm_picture_key(block:Block)->str {
+    let leaf=block.text.trim()
+    if attach_safe_leaf(leaf) { "file:$leaf" } else { "" }
+}
+
+/// Room inside block `i`, the same sums the block layout does. A picture needs
+/// its size before layout, so it cannot simply fill.
+priv fn bm_room(b:Bui,window:ui.Size,i:u64)->f32 {
+    let gap:f32=if b.prefs.compact { 4.0 } else { 8.0 }
+    let wide=bui_blocks_width(b,window.w)
+    if tile_enabled(b.s.doc) {
+        let plan=bui_blocks_plan(b,tile_ids(b.s.doc),wide-gap,bui_blocks_height(b,window.h)-gap)
+        if plan.tiled {
+            for slot in plan.slots { if slot.i==i { return std.num.max(80.0f32,std.f32.floor(slot.w-gap-BM_GAP)) } }
+        }
+    }
+    std.num.max(80.0f32,std.f32.floor(wide-gap*2.0-BM_GAP))
+}
+/// A Folio page may set its own width and has a widest one.
+priv fn bm_diagram_room(b:Bui,window:ui.Size,i:u64)->f32 {
+    if i>=b.s.doc.blocks.len() || b.s.doc.blocks[i].lang!="Folio" { return bm_room(b,window,i) }
+    if b.folio.width>0.0 { b.folio.width } else { std.num.min(bm_room(b,window,i),BFO_MAX_WIDTH.to_f32()) }
+}
+
+priv fn bm_night(t:ui.Theme)->bool { t.bg.r+t.bg.g+t.bg.b<t.text.r+t.text.g+t.text.b }
+priv fn bm_rgb(c:ui.Color)->u64 {
+    ui.linear_to_srgb_u8(c.r).to_u64()*65536+ui.linear_to_srgb_u8(c.g).to_u64()*256+ui.linear_to_srgb_u8(c.b).to_u64()
+}
+priv fn bm_hex(c:ui.Color)->str {
+    let n=bm_rgb(c)
+    let digits="0123456789abcdef"
+    let out="#"
+    for shift in [1048576u64,65536,4096,256,16,1] { let d=(n/shift)%16; out.push(digits[d..d+1]) }
+    out
+}
+priv fn bm_theme_key(t:ui.Theme)->u64 {
+    let k=0u64
+    for c in [t.bg,t.surface,t.border,t.text,t.muted,t.subtle,t.accent] { k=std.hash.mix64(k ^ bm_rgb(c)) }
+    k
+}
+
+// ---- Pixels ----
+
+priv struct BmPixels { rgba:std.bytes.Bytes = std.bytes.Bytes.new(), w:u64 = 0, h:u64 = 0 }
+
+/// Straight-alpha sRGB from a bitmap rep, averaged down to BM_TEXTURE.
+priv fn bm_pixels(source:u64)->BmPixels needs { Mac } {
+    let none=BmPixels {}
+    if source==0 { return none }
+    let rep=source
+    let space=get(Mac.cls(c"NSColorSpace"),c"sRGBColorSpace")
+    let converted=Mac.pair(rep,Mac.sel(c"bitmapImageRepByConvertingToColorSpace:renderingIntent:"),space,0)
+    if converted!=0 { rep=converted }
+    // Float, packed and planar layouts all settle into plain samples as PNG.
+    let format=get(rep,c"bitmapFormat")
+    let bits=get(rep,c"bitsPerSample")
+    if (bits!=8 && bits!=16) || format/4%2==1 || flag(rep,c"isPlanar") || get(rep,c"bitsPerPixel")!=get(rep,c"samplesPerPixel")*bits {
+        let png=Mac.pair(rep,Mac.sel(c"representationUsingType:properties:"),4,0)
+        if png==0 { return none }
+        rep=Mac.one(Mac.cls(c"NSBitmapImageRep"),Mac.sel(c"imageRepWithData:"),png)
+        if rep==0 { return none }
+        format=get(rep,c"bitmapFormat")
+    }
+    let w=get(rep,c"pixelsWide")
+    let h=get(rep,c"pixelsHigh")
+    let parts=get(rep,c"samplesPerPixel")
+    let deep=get(rep,c"bitsPerSample")/8
+    let stride=get(rep,c"bytesPerRow")
+    // A decoded RGB bitmap can pad each three-channel pixel to four bytes.
+    let pixel=get(rep,c"bitsPerPixel")/8
+    let bytes=get(rep,c"bitmapData")
+    if w==0 || h==0 || parts==0 || parts>4 || deep==0 || deep>2 || bytes==0 || pixel<parts*deep || pixel>8 || stride<w*pixel || h>160000000/stride { return none }
+    let data=Mac.pair(Mac.cls(c"NSData"),Mac.sel(c"dataWithBytes:length:"),bytes,stride*h)
+    if data==0 { return none }
+    let held=std.bytes.Bytes.zeroed(stride*h)
+    let _=Mac.copy_text(data,Mac.sel(c"getBytes:length:"),mut held.slice_mut(0,stride*h),0)
+    let raw=held.view_of()
+    let first=format%2==1
+    let straight=format/2%2==1
+    // Wide samples are in host order unless flagged big-endian, so the high
+    // byte comes second. A little-endian pixel is stored back to front.
+    let high=if deep==2 && format/1024%2==0 { 1u64 } else { 0u64 }
+    let back=deep==1 && parts==4 && format/512%2==1
+    let step=std.num.max(1u64,(std.num.max(w,h)+BM_TEXTURE-1)/BM_TEXTURE)
+    let tw=w/step
+    let th=h/step
+    if tw==0 || th==0 { return none }
+    let has_alpha=parts==2 || parts==4
+    let colour=parts>=3
+    let alpha_at=if first { 0u64 } else { parts-1 }
+    let red_at=if first && has_alpha { 1u64 } else { 0u64 }
+    let at_r=if back { 3-red_at } else { red_at }
+    let at_g=if !colour { at_r } else if back { 2-red_at } else { red_at+1 }
+    let at_b=if !colour { at_r } else if back { 1-red_at } else { red_at+2 }
+    let at_a=if back { 3-alpha_at } else { alpha_at }
+    let area=step*step
+    let out=std.bytes.Bytes.zeroed(tw*th*4)
+    for y in 0..th {
+        for x in 0..tw {
+            let r=0u64
+            let g=0u64
+            let bl=0u64
+            let a=0u64
+            for dy in 0..step {
+                let p=(y*step+dy)*stride+x*step*pixel
+                for _ in 0..step {
+                    let alpha=if has_alpha { raw[p+at_a*deep+high].to_u64() } else { 255 }
+                    let weight=if has_alpha && straight { alpha } else { 255 }
+                    // Weigh by alpha, so clear pixels never darken an edge.
+                    r+=raw[p+at_r*deep+high].to_u64()*weight
+                    g+=raw[p+at_g*deep+high].to_u64()*weight
+                    bl+=raw[p+at_b*deep+high].to_u64()*weight
+                    a+=alpha
+                    p+=pixel
+                }
+            }
+            let q=(y*tw+x)*4
+            if a>0 {
+                out.set(q,std.num.min(255u64,(r+a/2)/a).to_u8())
+                out.set(q+1,std.num.min(255u64,(g+a/2)/a).to_u8())
+                out.set(q+2,std.num.min(255u64,(bl+a/2)/a).to_u8())
+                out.set(q+3,((a+area/2)/area).to_u8())
+            }
+        }
+    }
+    BmPixels {rgba:move out,w:tw,h:th}
+}
+
+priv fn bm_upload(mut sh:ui.Window,mut shot:BmShot,pixels:BmPixels) needs { ui.WindowHost } {
+    let bytes=pixels.rgba.view_of()
+    shot.image=if shot.image.is_none() { sh.upload_image(bytes,pixels.w,pixels.h) } else { sh.replace_image(shot.image,bytes,pixels.w,pixels.h) }
+    if shot.image.is_none() { shot.error="Not enough graphics memory for this image" }
+}
+
+priv fn bm_load_picture(mut sh:ui.Window,mut shot:BmShot,base:str,href:str) needs { Mac,ui.WindowHost } {
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    let image=if shot.key.starts_with("file:") { attachment_image(base,shot.key[5..]) } else { md_data_image(href) }
+    if image==0 { shot.error="Image unavailable"; return }
+    let reps=get(image,c"representations")
+    let rep=if get(reps,c"count")>0 { Mac.one(reps,Mac.sel(c"objectAtIndex:"),0) } else { 0 }
+    if rep==0 || get(rep,c"pixelsWide")>16384 || get(rep,c"pixelsHigh")>16384 || Mac.one(rep,Mac.sel(c"isKindOfClass:"),Mac.cls(c"NSBitmapImageRep"))%256!=1 {
+        shot.error="This image format is not supported"
+        return
+    }
+    let size=Mac.measure(image,Mac.sel(c"size"))
+    let pixels=bm_pixels(rep)
+    if pixels.w==0 { shot.error="Image unavailable"; return }
+    shot.w=std.num.max(1.0f64,size.w).to_f32()
+    shot.h=std.num.max(1.0f64,size.h).to_f32()
+    shot.error=""
+    bm_upload(mut sh,mut shot,pixels)
+}
+
+/// Let the block show through a diagram's own ground. Blocks change fill as
+/// they gain and lose focus, which should not cost a new drawing.
+priv fn bm_clear_paper(mut p:BmPixels,paper:ui.Color) {
+    let r=ui.linear_to_srgb_u8(paper.r).to_i64()
+    let g=ui.linear_to_srgb_u8(paper.g).to_i64()
+    let b=ui.linear_to_srgb_u8(paper.b).to_i64()
+    for k in 0..p.w*p.h {
+        let q=k*4
+        if (p.rgba.byte(q).to_i64()-r).abs()<=1 && (p.rgba.byte(q+1).to_i64()-g).abs()<=1 && (p.rgba.byte(q+2).to_i64()-b).abs()<=1 { p.rgba.set(q+3,0) }
+    }
+}
+
+/// Draw a compiled diagram through the Folio renderer in this theme's colours.
+priv fn bm_load_diagram(mut sh:ui.Window,mut shot:BmShot,scene:BmScene,t:ui.Theme,width:f64) needs { Mac,ui.WindowHost } {
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    let ui=fm_camera_scene(scene.ui,scene.camera,width)
+    ui.nodes[0].style.push(" ink=${bm_hex(t.text)} paper=${bm_hex(t.surface)} accent=${bm_hex(t.accent)}")
+    let (image,_)=folio_ui_draw(ui,width,bm_night(t))
+    if image==0 { shot.error="This diagram could not be drawn"; return }
+    let size=Mac.measure(image,Mac.sel(c"size"))
+    let shape=Mac.three(image,Mac.sel(c"CGImageForProposedRect:context:hints:"),0,0,0)
+    if shape==0 { shot.error="This diagram could not be drawn"; return }
+    let rep=Mac.one(get(Mac.cls(c"NSBitmapImageRep"),c"alloc"),Mac.sel(c"initWithCGImage:"),shape)
+    if rep==0 { shot.error="This diagram could not be drawn"; return }
+    defer call(rep,c"release")
+    let pixels=bm_pixels(rep)
+    if pixels.w==0 { shot.error="This diagram could not be drawn"; return }
+    bm_clear_paper(mut pixels,t.surface)
+    shot.w=size.w.to_f32()
+    shot.h=size.h.to_f32()
+    shot.error=""
+    bm_upload(mut sh,mut shot,pixels)
+}
+
+// ---- Sync ----
+
+priv fn bm_want_picture(mut m:BMedia,mut sh:ui.Window,base:str,key:str,href:str) needs { Mac,ui.WindowHost } {
+    if key.is_empty() { return }
+    let at=bm_shot(m,key) ?? m.shots.len()
+    if at<m.shots.len() {
+        m.shots[at].used=true
+        // A picture that failed is tried again, in case its file came back.
+        if !m.shots[at].image.is_none() { return }
+    } else {
+        if m.shots.len()>=BM_SHOTS*2 { return }
+        m.shots.push(BmShot {key:key.clone()})
+    }
+    bm_load_picture(mut sh,mut m.shots[at],base,href)
+}
+
+priv fn bm_want_diagram(mut m:BMedia,mut sh:ui.Window,t:ui.Theme,source:str,width:f32) needs { Mac,ui.WindowHost } {
+    let key=bm_diagram_key(source)
+    let s=bm_scene(m,key) ?? m.scenes.len()
+    if s==m.scenes.len() {
+        let result=fm_compile(source)
+        let scene=BmScene {key:key.clone(),title:result.title.clone(),error:result.error.clone()}
+        if scene.error.is_empty() && result.ui.nodes.is_empty() { scene.error="This diagram is empty" }
+        if scene.error.is_empty() {
+            if fm_camera_canvas(result.ui) is .Some(at) {
+                let view=fm_camera_view(result.ui,at)
+                if view.len()==4 { scene.view=move view }
+            }
+            scene.ui=result.ui.clone()
+        }
+        m.scenes.push(move scene)
+    }
+    m.scenes[s].used=true
+    let at=bm_shot(m,key) ?? m.shots.len()
+    let fresh=at==m.shots.len()
+    if fresh { m.shots.push(BmShot {key:key.clone(),title:m.scenes[s].title.clone()}) }
+    // The same diagram twice on a page shares its widest texture.
+    let page=std.num.clamp(std.f32.round(if !fresh && m.shots[at].used { std.num.max(width,m.shots[at].w) } else { width }),100.0,1600.0)
+    m.shots[at].used=true
+    if !m.scenes[s].error.is_empty() { m.shots[at].error=m.scenes[s].error.clone(); return }
+    let c=m.scenes[s].camera
+    let stamp=bm_theme_key(t) ^ std.hash.mix64(page.to_u64())
+    for part in [c.z,c.x,c.y] { stamp=std.hash.mix64(stamp ^ std.f64.to_bits(part)) }
+    if m.shots[at].stamp==stamp && !m.shots[at].image.is_none() { return }
+    m.shots[at].stamp=stamp
+    bm_load_diagram(mut sh,mut m.shots[at],m.scenes[s],t,page.to_f64())
+}
+
+/// Have the texture for a diagram that is not in the open note, or that is
+/// drawn at another width, ready by the next sync. Asks last one sync.
+priv fn bui_media_ask(mut b:Bui,source:str,width:f32) {
+    if b.media.asks.len()<64 { b.media.asks.push(BmAsk {source:source.clone(),width}) }
+}
+
+/// Measure, decode and upload what the previews on screen need, and release
+/// the rest. Everything is cached by content, so an unchanged note costs a
+/// hash of each previewed block.
+priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.WindowHost } {
+    if !sh.is_open() { return }
+    if !b.media.faces {
+        if !sh.font(BM_ITALIC,".AppleSystemUIFontItalic",0) { let _=sh.font(BM_ITALIC,"HelveticaNeue-Italic",0) }
+        b.media.faces=true
+    }
+    let m=std.mem.replace(mut b.media,BMedia {})
+    for p in mut m.pages { p.used=false }
+    for s in mut m.shots { s.used=false }
+    for s in mut m.scenes { s.used=false }
+    let size=bm_size(b.prefs)
+    let window=ui.Size {w:b.width,h:b.height}
+    for i in 0..b.s.doc.blocks.len() {
+        let block=b.s.doc.blocks[i]
+        if (block.folded ?? false) && (block.lang!="Image" || b.folio.pages.is_empty()) { continue }
+        if !(block.preview ?? false) && i<b.editor.rows.len() {
+            bed_sync_pics(mut b.editor.rows[i],block)
+            for pic in b.editor.rows[i].pics {
+                bm_want_picture(mut m,mut sh,b.base,pic.word.image,pic.word.href)
+            }
+            if !b.editor.rows[i].behind { bed_position_pics(mut b.editor.rows[i],m,b.active==i) }
+        }
+        if block.lang!="Markdown" && !(block.preview ?? false) && block.images is .Some(files) {
+            for ref in files {
+                let leaf=inline_file(ref)
+                if attach_safe_leaf(leaf) { bm_want_picture(mut m,mut sh,b.base,"file:$leaf","") }
+            }
+        }
+        if block.lang=="Image" { bm_want_picture(mut m,mut sh,b.base,bm_picture_key(block),""); continue }
+        if !(block.preview ?? false) { continue }
+        if block.lang=="Mermaid" { bm_want_diagram(mut m,mut sh,b.t,block.text,bm_room(b,window,i)); continue }
+        if block.lang!="Markdown" { continue }
+        let key=bm_key(block,size)
+        let at=m.pages.len()
+        for k in 0..m.pages.len() { if m.pages[k].key==key { at=k; break } }
+        if at==m.pages.len() {
+            let page=bm_page(block,size)
+            let known:Map<str,f32> = Map.new()
+            bm_measure(mut page,|text,font| {
+                let id="${font.face} ${font.size_pt} $text"
+                if known.lookup(id) is .Some(w) { w } else {
+                    let w=sh.measure_bytes(text,font.size_pt,font.face,"")
+                    known.insert(id,w)
+                    w
+                }
+            })
+            m.pages.push(move page)
+        }
+        m.pages[at].used=true
+        let room=std.num.min(BM_PROSE,bm_room(b,window,i))
+        for p in 0..m.pages[at].parts.len() {
+            if m.pages[at].parts[p].kind is .Diagram {
+                let source=m.pages[at].parts[p].source.clone()
+                bm_want_diagram(mut m,mut sh,b.t,source,room)
+            }
+            for w in 0..m.pages[at].parts[p].words.len() {
+                if m.pages[at].parts[p].words[w].image.is_empty() { continue }
+                let word=m.pages[at].parts[p].words[w].clone()
+                bm_want_picture(mut m,mut sh,b.base,word.image,word.href)
+            }
+            for c in 0..m.pages[at].parts[p].cells.len() {
+                for w in 0..m.pages[at].parts[p].cells[c].len() {
+                    if m.pages[at].parts[p].cells[c][w].image.is_empty() { continue }
+                    let word=m.pages[at].parts[p].cells[c][w].clone()
+                    bm_want_picture(mut m,mut sh,b.base,word.image,word.href)
+                }
+            }
+        }
+    }
+    // bui_folio_sync has just projected these.
+    for page in b.folio.pages {
+        for figure in page.figures {
+            if !figure.mermaid.is_empty() { bm_want_diagram(mut m,mut sh,b.t,figure.mermaid,bm_diagram_room(b,window,page.index)) }
+        }
+    }
+    let asks=std.mem.replace(mut m.asks,[])
+    for ask in asks { bm_want_diagram(mut m,mut sh,b.t,ask.source,ask.width) }
+    bm_sweep(mut m,mut sh)
+    b.media=move m
+    if !b.read.root.is_none() {
+        let i=b.read.i
+        if i>=b.s.doc.blocks.len() || b.s.doc.blocks[i].lang!="Markdown" || !(b.s.doc.blocks[i].preview ?? false)
+            || (b.s.doc.blocks[i].folded ?? false) || bm_key(b.s.doc.blocks[i],size)!=b.read.key {
+            b.read=BRead {}
+        }
+    }
+}
+
+/// Drop everything the last pass did not mark.
+priv fn bm_sweep(mut m:BMedia,mut sh:ui.Window) needs { ui.WindowHost } {
+    let pages:Vec<BmPage> = []
+    let old=std.mem.replace(mut m.pages,[])
+    for p in move old { if p.used { pages.push(move p) } }
+    m.pages=move pages
+    let shots:Vec<BmShot> = []
+    let had=std.mem.replace(mut m.shots,[])
+    for s in move had {
+        if s.used { shots.push(move s) } else if !s.image.is_none() { sh.release_image(s.image) }
+    }
+    m.shots=move shots
+    let scenes:Vec<BmScene> = []
+    let drawn=std.mem.replace(mut m.scenes,[])
+    for s in move drawn { if s.used { scenes.push(move s) } }
+    m.scenes=move scenes
+}
+
+// ---- Actions ----
+
+/// Flip the box on source row `row`, counted from 1. "" when it has none.
+priv fn bm_task_toggle(text:str,row:u64)->str {
+    let at=0u64
+    for _ in 1..row { at=(text.find_from("\n",at) ?? return "")+1 }
+    let end=text.find_from("\n",at) ?? text.len()
+    while at<end && (text.byte(at)<=32 || text.byte(at)==62) { at+=1 }
+    let mark=at
+    while at<end && text.byte(at)>=48 && text.byte(at)<=57 { at+=1 }
+    if at>=end { return "" }
+    let c=text.byte(at)
+    if !(if at>mark { c==46 || c==41 } else { c==45 || c==42 || c==43 }) { return "" }
+    at+=1
+    while at<end && text.byte(at)<=32 { at+=1 }
+    if at+2>=end || text.byte(at)!=91 || text.byte(at+2)!=93 { return "" }
+    let was=text.byte(at+1)
+    if was!=32 && was!=120 && was!=88 { return "" }
+    "${text[0..at+1]}${if was==32 { "x" } else { " " }}${text[at+2..]}"
+}
+
+/// The note a link names, from the folder that holds the link outwards.
+priv fn bm_note(b:Bui,title:str)->str needs { Mac } {
+    if title.is_empty() { return "" }
+    if reserved_name(title) { return "Scratchpad" }
+    if !safe_name(title) { return "" }
+    let folder=""
+    for p in b.book.items { if p.id==b.book.active { folder=p.folder.clone() } }
+    for exact in [true,false] {
+        let keys:Vec<str> = []
+        for name in b.names { keys.push(if exact { name.clone() } else { proj_wiki_fold(name) }) }
+        let want=if exact { title.clone() } else { proj_wiki_fold(title) }
+        for base in [tree_parent(b.name),folder.clone(),""] {
+            let path=if base.is_empty() { title.clone() } else { "$base/$title" }
+            let (n,name)=proj_wiki_pick(b.names,keys,if exact { path } else { proj_wiki_fold(path) },false)
+            if n==1 { return name }
+            if n>1 { return "" }
+        }
+        let (n,name)=proj_wiki_pick(b.names,keys,want,true)
+        if n==1 { return name }
+        if n>1 { return "" }
+    }
+    ""
+}
+
+priv fn bm_open_note(mut b:Bui,target:str) needs { Mac,std.sys.Fs } {
+    // A name may hold a #, so the whole target is tried before its block.
+    let name=bm_note(b,target.trim())
+    let key=""
+    if name.is_empty() {
+        let at=target.len()
+        while at>0 && target.byte(at-1)!=35 { at-=1 }
+        if at==1 { name=b.name.clone() } else if at>1 { name=bm_note(b,target[0..at-1].trim()) }
+        if at>0 { key=target[at..].trim().clone() }
+    }
+    if name.is_empty() { b.pending.push(BMsg {op:"notice",text:"No single note matches “$target”. Use its folder path."}); return }
+    let block=""
+    if !key.is_empty() {
+        let uid:Option<str> = .None
+        if name==b.name {
+            if proj_wiki_block(b.s.doc,key) is .Some(at) { uid=b.s.doc.blocks[at].uid.clone() }
+        } else {
+            let probe=Session {path:buffer_path(b.base,name),doc:blank()}
+            if read_snapshot(mut probe).ok {
+                if proj_wiki_block(probe.doc,key) is .Some(at) { uid=probe.doc.blocks[at].uid.clone() }
+            }
+        }
+        if uid is .Some(id) { block=id.clone() } else { b.pending.push(BMsg {op:"notice",text:"Block $key is not in $name"}) }
+    }
+    b.pending.push(BMsg {op:"open",text:name,value:block})
+}
+
+priv fn bm_open_link(mut b:Bui,href:str) needs { Mac,std.sys.Fs } {
+    let url=md_destination(href)
+    if markdown_url_safe(url) { md_open_url(url); return }
+    if url.contains(":") || url.is_empty() { b.pending.push(BMsg {op:"notice",text:"Only web and note links can be opened"}); return }
+    let path=cv_url_decode(url) ?? url
+    if path.starts_with("./") { path=path[2..].clone() }
+    let stop=path.find("#") ?? path.len()
+    if path[0..stop].ends_with(".md") { path="${path[0..stop-3]}${path[stop..]}" }
+    bm_open_note(mut b,path)
+}
+
+priv fn bm_resize(mut b:Bui,i:u64,width:Option<u64>) {
+    if b.s.doc.blocks[i].lang!="Image" || b.s.doc.blocks[i].width==width { return }
+    let old=b.s.doc.blocks.slice(i,i+1)
+    b.s.doc.blocks[i].width=width
+    record_owned_blocks(mut b.s.history,i,move old,b.s.doc.blocks.slice(i,i+1))
+    bui_changed(mut b,i)
+}
+
+priv fn bm_copy_text(text:str) needs { Mac } {
+    let board=get(Mac.cls(c"NSPasteboard"),c"generalPasteboard")
+    if board==0 { return }
+    call(board,c"clearContents")
+    let _=Mac.pair(board,Mac.sel(c"setString:forType:"),ns(text),ns("public.utf8-plain-text"))
+}
+
+/// Move a diagram's camera. The next sync draws it, before the next frame.
+priv fn bm_camera(mut b:Bui,m:BMsg) {
+    let s=bm_scene(b.media,m.text) ?? return
+    if b.media.scenes[s].view.is_empty() { return }
+    let at=bm_shot(b.media,m.text) ?? return
+    let w=b.media.shots[at].w.to_f64()
+    let h=b.media.shots[at].h.to_f64()
+    if w<1.0 || h<1.0 { return }
+    let c=b.media.scenes[s].camera
+    let next=match m.op {
+        "media-zoom" => fm_camera_settle(fm_camera_zoom(c,b.media.scenes[s].view,w,h,w*0.5,h*0.5,if m.value=="in" { 1.25 } else { 0.8 }))
+        "media-pan" => {
+            let x=bm_point(m.i)
+            let y=bm_point(m.j)
+            let dx=x-b.media.drag_x
+            let dy=y-b.media.drag_y
+            b.media.drag_x=x
+            b.media.drag_y=y
+            if m.value=="start" { return }
+            fm_camera_pan(c,b.media.scenes[s].view,w,h,dx.to_f64(),dy.to_f64())
+        }
+        _ => FmCamera {}
+    }
+    if next.z==c.z && next.x==c.x && next.y==c.y { return }
+    b.media.scenes[s].camera=next
+    b.reset=true
+}
+
+/// A signed coordinate in the unsigned slot of a message, to 1/16 point.
+priv fn bm_pack(v:f32)->u64 { ((std.num.clamp(v,-60000.0,60000.0)+65536.0)*16.0).to_u64() }
+priv fn bm_point(n:u64)->f32 { n.to_f32()/16.0-65536.0 }
+
+priv fn bui_media_on(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs } {
+    if m.op=="media-link" { bm_open_link(mut b,m.text); return }
+    if m.op=="media-wiki" { bm_open_note(mut b,m.text); return }
+    if m.op=="media-copy" { bm_copy_text(m.text); return }
+    if m.op=="media-pan" || m.op=="media-zoom" || m.op=="media-reset" { bm_camera(mut b,m); return }
+    if m.i>=b.s.doc.blocks.len() { return }
+    match m.op {
+        "media-task" => {
+            let text=bm_task_toggle(b.s.doc.blocks[m.i].text,m.j)
+            if !text.is_empty() { b.pending.push(BMsg {op:"replace",i:m.i,text}) }
+        }
+        "media-copy-image" => {
+            let key=bm_picture_key(b.s.doc.blocks[m.i])
+            if key.is_empty() || !copy_image(b.base,key[5..]) { b.pending.push(BMsg {op:"error",text:"This image could not be copied"}) }
+        }
+        "media-grip" => {
+            let from=m.j.to_f32()
+            if b.media.grip is .Some(grip) { if grip.i==m.i { from=grip.from } }
+            b.media.grip=if m.j==0 { .None } else { .Some(BmGrip {i:m.i,width:m.j.to_f32(),from}) }
+        }
+        "media-size" => {
+            b.media.grip=.None
+            bm_resize(mut b,m.i,if m.j==0 { .None } else { .Some(std.num.clamp(m.j,40u64,16384u64)) })
+        }
+        _ => ()
+    }
+}

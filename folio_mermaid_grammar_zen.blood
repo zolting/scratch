@@ -1,0 +1,894 @@
+namespace scratch
+
+// ZenUML reader. Calls with nested bodies become the events of an ordinary
+// sequence diagram, so columns, rows, bars and arrows come from
+// folio_mermaid_sequence.blood.
+
+const FMZ_NONE:u64 = 0xFFFFFFFF
+const FMZ_MAX_DEPTH:u64 = 32
+
+// What a participant carries besides its name.
+priv struct FmzWho { kind:str = "", glyph:str = "" }
+priv struct FmzRead {
+    s:str
+    at:u64 = 0
+    // Line number at `seen`, moved forward as reading goes on.
+    seen:u64 = 0
+    line:u64 = 1
+    m:FmsModel = FmsModel {}
+    who:Vec<FmzWho> = []
+    remark:str = ""
+    glyph:str = ""
+    starter:u64 = FMZ_NONE
+    // The unnamed caller of a call that nobody is shown making.
+    outside:u64 = FMZ_NONE
+    frames:u64 = 0
+    begun:bool = false
+}
+
+priv fn fmz_line(mut z:FmzRead)->u64 {
+    while z.seen<z.at && z.seen<z.s.len() { if z.s.byte(z.seen)==10 { z.line+=1 }; z.seen+=1 }
+    z.line
+}
+/// Report once, and stop reading.
+priv fn fmz_error(mut z:FmzRead,message:str) {
+    let line=fmz_line(mut z)
+    fms_error(mut z.m,line,message)
+    z.at=z.s.len()
+}
+priv fn fmz_ok(z:FmzRead)->bool { z.m.error.is_empty() }
+
+// ---- Characters ----
+
+priv fn fmz_byte(z:FmzRead)->u8 { if z.at<z.s.len() { z.s.byte(z.at) } else { 0 } }
+priv fn fmz_after(z:FmzRead,n:u64)->u8 { if z.at+n<z.s.len() { z.s.byte(z.at+n) } else { 0 } }
+priv fn fmz_opens(c:u8)->bool { fmg_letter(c) || c==95 || c==36 || c>=128 }
+/// End of a name at `at`, or `at`. Digits alone are a number, not a name.
+priv fn fmz_word_end(s:str,at:u64)->u64 {
+    let i=at
+    while i<s.len() && fmg_digit(s.byte(i)) { i+=1 }
+    if i>=s.len() || !fmz_opens(s.byte(i)) { return at }
+    while i<s.len() {
+        let c=s.byte(i)
+        if fmz_opens(c) || fmg_digit(c) { i+=1; continue }
+        if c==45 && i+1<s.len() && (fmz_opens(s.byte(i+1)) || fmg_digit(s.byte(i+1))) { i+=1; continue }
+        break
+    }
+    i
+}
+priv fn fmz_word(z:FmzRead)->str { z.s[z.at..fmz_word_end(z.s,z.at)].clone() }
+
+/// Blanks and `%%` or `/* */` comments on this line.
+priv fn fmz_gap(mut z:FmzRead) {
+    while z.at<z.s.len() {
+        let c=z.s.byte(z.at)
+        if c==32 || c==9 { z.at+=1 }
+        else if mer_at(z.s,z.at,"%%{") { fmz_error(mut z,"Mermaid theme settings aren't supported. Diagrams use the page's colors.") }
+        else if mer_at(z.s,z.at,"%%") { z.at=z.s.find_from("\n",z.at) ?? z.s.len() }
+        else if mer_at(z.s,z.at,"/*") {
+            let end=z.s.find_from("*/",z.at+2) ?? FMZ_NONE
+            if end==FMZ_NONE { fmz_error(mut z,"This comment never closes."); return }
+            z.at=end+2
+        } else { return }
+    }
+}
+/// Everything between statements. `// words` wait for the statement they describe.
+priv fn fmz_space(mut z:FmzRead) {
+    while true {
+        fmz_gap(mut z)
+        let c=fmz_byte(z)
+        if c==10 || c==59 { z.at+=1; continue }
+        if mer_at(z.s,z.at,"//") {
+            let end=z.s.find_from("\n",z.at) ?? z.s.len()
+            let words=z.s[z.at+2..end].trim()
+            if !words.is_empty() { z.remark=if z.remark.is_empty() { words } else { "${z.remark}\n$words" } }
+            z.at=end
+            continue
+        }
+        if c==64 {
+            let end=fmz_word_end(z.s,z.at+1)
+            let word=std.text.lower(z.s[z.at+1..end])
+            if word=="startuml" || word=="enduml" || word=="startzenuml" || word=="endzenuml" { z.at=end; continue }
+        }
+        return
+    }
+}
+/// Whether only blanks come before this on its line.
+priv fn fmz_fresh(z:FmzRead)->bool {
+    let i=z.at
+    while i>0 {
+        let c=z.s.byte(i-1)
+        if c==10 { return true }
+        if c!=32 && c!=9 { return false }
+        i-=1
+    }
+    true
+}
+priv fn fmz_rest(z:FmzRead)->str {
+    let end=z.s.find_from("\n",z.at) ?? z.s.len()
+    let words=z.s[z.at..end].trim()
+    if words.is_empty() { "the end of the line" } else { "\"${fms_clip(words)}\"" }
+}
+
+// ---- Words ----
+
+priv fn fmz_emoji(name:str)->str {
+    match name {
+        "check" => "✅", "x" => "❌", "warning" => "⚠️", "exclamation" => "❗", "question" => "❓", "bulb" => "💡", "eyes" => "👀",
+        "rocket" => "🚀", "fire" => "🔥", "zap" | "cache" => "⚡", "boom" => "💥", "sparkles" => "✨", "tada" => "🎉", "confetti_ball" => "🎊",
+        "lock" => "🔒", "unlock" => "🔓", "key" => "🔑", "gear" | "service" => "⚙️", "hammer" => "🔨", "wrench" => "🔧", "package" | "container" => "📦",
+        "email" => "📧", "link" => "🔗", "clipboard" => "📋", "bookmark" => "🔖", "speech_balloon" => "💬", "thought_balloon" => "💭",
+        "bell" => "🔔", "megaphone" => "📣", "cloud" => "☁️", "sun" => "☀️", "star" => "⭐", "globe" | "network" => "🌐",
+        "arrow_right" => "➡️", "arrow_left" => "⬅️", "arrow_up" => "⬆️", "arrow_down" => "⬇️", "wave" => "👋", "thumbsup" => "👍", "thumbsdown" => "👎",
+        "computer" => "💻", "iphone" => "📱", "robot" => "🤖", "bug" => "🐛", "database" => "🗄️", "server" => "🖥️", "api" => "🔌", "gateway" => "🚪",
+        "queue" => "📬", "processor" => "🔄", "store" => "🏪", "worker" => "👷", "chart" => "📊", "chart_with_upwards_trend" => "📈",
+        "chart_with_downwards_trend" => "📉", "inbox_tray" => "📥", "outbox_tray" => "📤", "file_folder" => "📁", "hourglass" => "⏳", "clock" => "🕐",
+        "stopwatch" => "⏱️", "heavy_check_mark" => "✔️", "heavy_multiplication_x" => "✖️", "red_circle" => "🔴", "green_circle" => "🟢",
+        "blue_circle" => "🔵", "white_circle" => "⚪", "black_circle" => "⚫", "heart" => "❤️", "shield" => "🛡️", "coffee" => "☕", "pizza" => "🍕",
+        "car" => "🚗", "bus" => "🚌", "airplane" => "✈️", "ship" => "🚢", "floppy_disk" => "💾", "cd" => "💿", "satellite" => "🛰️", "factory" => "🏭",
+        "hospital" => "🏥", "bank" => "🏦", "construction" => "🚧", "recycle" => "♻️", "receipt" => "🧾", "cart" => "🛒", "cylinder" => "🪨", "dollar" => "💵",
+        _ => "",
+    }
+}
+/// `[rocket]` becomes its picture. Other brackets stay as written.
+priv fn fmz_text(raw:str)->str {
+    let s=fms_text(raw)
+    if !s.contains("[") { return s }
+    let out=""
+    let i=0u64
+    while i<s.len() {
+        let open=s.find_from("[",i) ?? s.len()
+        out.push(s[i..open])
+        if open==s.len() { break }
+        let close=s.find_from("]",open) ?? open
+        let glyph=if close>open { fmz_emoji(s[open+1..close].trim()) } else { "" }
+        if glyph.is_empty() { out.push("["); i=open+1 } else { out.push(glyph); i=close+1 }
+    }
+    out
+}
+
+priv fn fmz_reserved(word:str)->bool {
+    match word {
+        "zenuml" | "as" | "group" | "new" | "return" | "if" | "else" | "while" | "for" | "forEach" | "foreach" | "loop" | "opt" | "par" | "try" | "catch" |
+        "finally" | "critical" | "section" | "frame" | "ref" | "const" | "readonly" | "static" | "await" | "true" | "false" | "null" | "nil" => true,
+        _ => false,
+    }
+}
+/// A `"…"` that must close on its own line.
+priv fn fmz_quote(mut z:FmzRead)->str {
+    let end=fmg_quote_end(z.s,z.at,true)
+    if end==0 || z.s[z.at..end].contains("\n") { fmz_error(mut z,"This quoted text needs a closing \"."); return "" }
+    let text=fmg_unquote(z.s[z.at..end],true)
+    z.at=end
+    text
+}
+/// `[rocket]` in front of a name. Kept in z.glyph until the name is used.
+priv fn fmz_glyph(mut z:FmzRead) {
+    z.glyph=""
+    if fmz_byte(z)!=91 { return }
+    let end=z.s.find_from("\n",z.at) ?? z.s.len()
+    let close=z.s.find_from("]",z.at) ?? end
+    let word=if close<end { z.s[z.at+1..close].trim() } else { "" }
+    if word.is_empty() || word.contains("[") { fmz_error(mut z,"Write a picture before a name as [rocket]Name."); return }
+    let glyph=fmz_emoji(word)
+    z.glyph=if glyph.is_empty() { word } else { glyph }
+    z.at=close+1
+    fmz_gap(mut z)
+}
+/// A bare or quoted name. `what` completes "Expected …".
+priv fn fmz_name(mut z:FmzRead,what:str)->str {
+    fmz_gap(mut z)
+    fmz_glyph(mut z)
+    if !fmz_ok(z) { return "" }
+    if fmz_byte(z)==34 { return fmz_quote(mut z) }
+    let word=fmz_word(z)
+    if word.is_empty() || fmz_reserved(word) {
+        let found=fmz_rest(z)
+        fmz_error(mut z,if word.is_empty() { "Expected $what, but found $found." } else { "\"$word\" is a ZenUML keyword. Put it in quotes to use it as a name." })
+        return ""
+    }
+    z.at+=word.len()
+    word
+}
+/// The words inside ( ), which may run over lines.
+priv fn fmz_paren(mut z:FmzRead)->str {
+    let open=z.at
+    let i=z.at+1
+    let deep=1u64
+    while i<z.s.len() {
+        let c=z.s.byte(i)
+        if c==34 {
+            let end=fmg_quote_end(z.s,i,true)
+            if end==0 { fmz_error(mut z,"This quoted text needs a closing \"."); return "" }
+            i=end
+            continue
+        }
+        if c==40 { deep+=1 }
+        if c==41 { deep-=1; if deep==0 { let raw=z.s[open+1..i].clone(); z.at=i+1; return fmg_squeeze(raw) } }
+        i+=1
+    }
+    fmz_error(mut z,"This ( needs a closing ).")
+    ""
+}
+
+// ---- Participants ----
+
+priv fn fmz_person(mut z:FmzRead,name:str)->u64 {
+    if !fmz_ok(z) { return 0 }
+    let glyph=std.mem.take(mut z.glyph)
+    let k=fms_find(z.m,name) ?? z.m.people.len()
+    if k==z.m.people.len() {
+        if name.trim().is_empty() || name.len()>200 { fmz_error(mut z,"A participant name needs 1 to 200 characters."); return 0 }
+        if k>=FMS_MAX_PEOPLE { fmz_error(mut z,"Too many participants. A diagram holds up to $FMS_MAX_PEOPLE."); return 0 }
+        z.m.people.push(FmsPerson { id:name.clone(),name:fms_text(name) })
+        z.who.push(FmzWho {})
+    }
+    if z.who[k].glyph.is_empty() { z.who[k].glyph=glyph }
+    k
+}
+/// Whoever makes a call written outside any other call.
+priv fn fmz_top(mut z:FmzRead)->u64 {
+    if z.starter!=FMZ_NONE { return z.starter }
+    if z.outside==FMZ_NONE {
+        z.m.people.push(FmsPerson { id:"\n",name:"" })
+        z.who.push(FmzWho {})
+        z.outside=z.m.people.len()-1
+    }
+    z.outside
+}
+
+/// `@Actor Name as "Label" #color 120`, with any part but the name left out.
+priv fn fmz_declare(mut z:FmzRead,group:u64) {
+    z.remark=""
+    let kind=""
+    let shape:FmsShape=.Plain
+    let starts=false
+    while fmz_ok(z) {
+        fmz_gap(mut z)
+        if fmz_byte(z)==64 {
+            let end=fmz_word_end(z.s,z.at+1)
+            let word=z.s[z.at+1..end].clone()
+            let low=std.text.lower(word)
+            if word.is_empty() { fmz_error(mut z,"Write a participant type as @Actor or @Database."); return }
+            if low=="starter" { starts=true } else if fms_shape(low) is .Some(known) { shape=known } else { kind=word }
+            z.at=end
+        } else if mer_at(z.s,z.at,"<<") {
+            let end=z.s.find_from(">>",z.at) ?? FMZ_NONE
+            if end==FMZ_NONE || z.s[z.at..end].contains("\n") { fmz_error(mut z,"This << needs a closing >>."); return }
+            kind=fms_text(z.s[z.at+2..end])
+            z.at=end+2
+        } else { break }
+    }
+    let name=fmz_name(mut z,"a participant name")
+    let k=fmz_person(mut z,name)
+    if !fmz_ok(z) { return }
+    fmz_gap(mut z)
+    if fmz_word(z)=="as" {
+        z.at+=2
+        fmz_gap(mut z)
+        let label=if fmz_byte(z)==34 { fmz_quote(mut z) } else { let word=fmz_word(z); z.at+=word.len(); word }
+        if !fmz_ok(z) { return }
+        if label.is_empty() || label.len()>200 { fmz_error(mut z,"A participant label needs 1 to 200 characters."); return }
+        z.m.people[k].name=fms_text(label)
+    }
+    if !(shape is .Plain) { z.m.people[k].shape=shape }
+    if starts { z.starter=k }
+    if !kind.is_empty() { z.who[k].kind=kind }
+    if group!=FMS_NONE && z.m.people[k].boxed==FMS_NONE { z.m.people[k].boxed=group }
+    // A name's own color and width belong to the page.
+    while true {
+        fmz_gap(mut z)
+        let end=z.at
+        if fmz_byte(z)==35 { end+=1; while end<z.s.len() && (fmg_letter(z.s.byte(end)) || fmg_digit(z.s.byte(end))) { end+=1 } }
+        else if fmz_word(z).is_empty() { while end<z.s.len() && fmg_digit(z.s.byte(end)) { end+=1 } }
+        if end==z.at { break }
+        z.at=end
+    }
+    let c=fmz_byte(z)
+    if c==0 || c==10 || c==59 || c==123 || c==125 || c==34 || c==64 || c==91 || c==47 || mer_at(z.s,z.at,"<<") || !fmz_word(z).is_empty() { return }
+    let found=fmz_rest(z)
+    fmz_error(mut z,"Can't read $found after a participant.")
+}
+
+priv fn fmz_group(mut z:FmzRead) {
+    z.remark=""
+    let name=""
+    let tint=""
+    while fmz_ok(z) {
+        fmz_gap(mut z)
+        let c=fmz_byte(z)
+        if c==35 {
+            let from=z.at
+            z.at+=1
+            while z.at<z.s.len() && (fmg_letter(z.s.byte(z.at)) || fmg_digit(z.s.byte(z.at))) { z.at+=1 }
+            tint=fms_color(z.s[from..z.at])
+            continue
+        }
+        if c!=34 && c!=91 && fmz_word(z).is_empty() { break }
+        let word=fmz_name(mut z,"a group name")
+        let glyph=std.mem.take(mut z.glyph)
+        name=fmg_squeeze("$name $glyph $word")
+    }
+    fmz_space(mut z)
+    z.remark=""
+    if !fmz_ok(z) { return }
+    if fmz_byte(z)!=123 { fmz_error(mut z,"Give this group its participants in { }."); return }
+    z.at+=1
+    let k=z.m.boxes.len()
+    let line=fmz_line(mut z)
+    z.m.boxes.push(FmsBox { line:line,label:fms_text(name),tint:tint })
+    while fmz_ok(z) {
+        fmz_space(mut z)
+        let c=fmz_byte(z)
+        if c==125 {
+            z.at+=1
+            z.remark=""
+            // Nobody new inside leaves nothing to draw around.
+            let some=false
+            for who in z.m.people { if who.boxed==k { some=true } }
+            if !some { z.m.boxes.truncate(k) }
+            return
+        }
+        if c==0 { fmz_error(mut z,"This group needs a closing }."); return }
+        if fmz_word(z)=="group" { fmz_error(mut z,"Groups can't sit inside other groups."); return }
+        fmz_declare(mut z,k)
+    }
+}
+
+// ---- Events ----
+
+priv fn fmz_push(mut z:FmzRead,move e:FmsEvent) {
+    if !fmz_ok(z) { return }
+    e.line=fmz_line(mut z)
+    z.begun=true
+    fms_push(mut z.m,move e)
+}
+/// The `//` words above a statement. FMZ_NONE spans everyone.
+priv fn fmz_remark(mut z:FmzRead,a:u64,b:u64) {
+    let words=std.mem.take(mut z.remark)
+    if words.is_empty() { return }
+    fmz_push(mut z,FmsEvent { kind:.Note,a:a,b:b,text:fmz_text(words.replace("**","").replace("`","")),word:"remark" })
+}
+priv fn fmz_message(mut z:FmzRead,a:u64,b:u64,text:str,dashed:bool,head:FmsHead) {
+    fmz_push(mut z,FmsEvent { kind:.Message,a:a,b:b,text:fmz_text(text),dashed:dashed,head:head })
+}
+
+/// A call, its body and its reply. `keep` names the variable the reply fills.
+priv fn fmz_call(mut z:FmzRead,a:u64,b:u64,text:str,made:bool,born:bool,keep:str,depth:u64) {
+    if !fmz_ok(z) { return }
+    fmz_remark(mut z,a,b)
+    let words=if a==b && !keep.is_empty() { "$keep = $text" } else { text.clone() }
+    fmz_push(mut z,FmsEvent { kind:.Message,a:a,b:b,text:fmz_text(words),dashed:made,head:if made { .Open } else { .Filled },plus:true,born:born })
+    fmz_gap(mut z)
+    if fmz_byte(z)==123 { z.at+=1; fmz_block(mut z,b,a,depth+1) }
+    if !keep.is_empty() && a!=b && !made { fmz_message(mut z,b,a,keep,true,.Open) }
+    fmz_push(mut z,FmsEvent { kind:.Deactivate,a:b,b:b })
+}
+
+/// `m`, `m(x)` or `m1().m2(x)`, starting at the first method.
+priv fn fmz_chain(mut z:FmzRead)->str {
+    let out=""
+    while fmz_ok(z) {
+        fmz_gap(mut z)
+        fmz_glyph(mut z)
+        let glyph=std.mem.take(mut z.glyph)
+        if !fmz_ok(z) { return "" }
+        let name=if fmz_byte(z)==34 { fmz_quote(mut z) } else { let word=fmz_word(z); z.at+=word.len(); word }
+        if !fmz_ok(z) { return "" }
+        if name.is_empty() { let found=fmz_rest(z); fmz_error(mut z,"Expected a method name, but found $found."); return "" }
+        out.push(glyph)
+        out.push(name)
+        fmz_gap(mut z)
+        if fmz_byte(z)==40 { let args=fmz_paren(mut z); out.push("($args)"); fmz_gap(mut z) }
+        if fmz_byte(z)!=46 { break }
+        z.at+=1
+        out.push(".")
+    }
+    out
+}
+
+priv fn fmz_new(mut z:FmzRead,who:u64,keep:str,depth:u64) {
+    z.at+=3
+    let kind=fmz_name(mut z,"what to create")
+    if !fmz_ok(z) { return }
+    // Two objects of one type stay apart by the variable that holds them.
+    let last=keep.clone()
+    if keep.contains(":") { last=keep[0..keep.find(":") ?? 0].clone() }
+    let b=fmz_person(mut z,if last.is_empty() { kind.clone() } else { "$last:$kind" })
+    // Its name waits for this call, unless it already took part.
+    let known=false
+    for e in z.m.events { if (e.kind is .Message | .Note) && (e.a==b || e.b==b) { known=true } }
+    let a=if who==FMZ_NONE { fmz_top(mut z) } else { who }
+    fmz_gap(mut z)
+    let args=if fmz_byte(z)==40 { "(${fmz_paren(mut z)})" } else { "" }
+    fmz_call(mut z,a,b,"new $kind$args",true,!known && a!=b,"",depth)
+}
+
+/// What stands right of `=`, or after `await`.
+priv fn fmz_value(mut z:FmzRead,who:u64,keep:str,depth:u64) {
+    fmz_gap(mut z)
+    if fmz_word(z)=="await" { z.at+=5; fmz_gap(mut z) }
+    if fmz_word(z)=="new" { fmz_new(mut z,who,keep,depth); return }
+    let from=z.at
+    let name=fmz_name(mut z,"a call")
+    if !fmz_ok(z) { return }
+    fmz_gap(mut z)
+    if mer_at(z.s,z.at,"->") {
+        let a=fmz_person(mut z,name)
+        z.at+=2
+        fmz_gap(mut z)
+        if fmz_word(z)=="new" { fmz_new(mut z,a,keep,depth); return }
+        let to=fmz_name(mut z,"a participant after ->")
+        fmz_gap(mut z)
+        if fmz_byte(z)!=46 && fmz_ok(z) { fmz_error(mut z,"Only a call can be assigned. Write it as A->B.method().") }
+        fmz_to(mut z,a,to,keep,depth)
+        return
+    }
+    if fmz_byte(z)==46 { fmz_to(mut z,who,name,keep,depth); return }
+    z.at=from
+    fmz_self(mut z,who,keep,depth)
+}
+/// `B.method()`, standing at the dot.
+priv fn fmz_to(mut z:FmzRead,who:u64,name:str,keep:str,depth:u64) {
+    let b=fmz_person(mut z,name)
+    if !fmz_ok(z) { return }
+    let a=if who==FMZ_NONE { fmz_top(mut z) } else { who }
+    z.at+=1
+    let text=fmz_chain(mut z)
+    fmz_call(mut z,a,b,text,false,false,keep,depth)
+}
+priv fn fmz_self(mut z:FmzRead,who:u64,keep:str,depth:u64) {
+    let a=if who==FMZ_NONE { fmz_top(mut z) } else { who }
+    let text=fmz_chain(mut z)
+    fmz_call(mut z,a,a,text,false,false,keep,depth)
+}
+
+/// The words after `:`, to the end of the line or of the block around it.
+priv fn fmz_said(mut z:FmzRead,inside:bool)->str {
+    fmz_gap(mut z)
+    if fmz_byte(z)!=58 { return "" }
+    let from=z.at+1
+    let end=z.s.find_from("\n",from) ?? z.s.len()
+    if inside {
+        let deep=0u64
+        for i in from..end {
+            if z.s.byte(i)==123 { deep+=1 }
+            if z.s.byte(i)==125 { if deep==0 { end=i; break }; deep-=1 }
+        }
+    }
+    z.at=end
+    z.s[from..end].trim()
+}
+priv fn fmz_say(mut z:FmzRead,a:u64,name:str,dashed:bool,depth:u64) {
+    let b=fmz_person(mut z,name)
+    if !fmz_ok(z) { return }
+    fmz_remark(mut z,a,b)
+    let text=fmz_said(mut z,depth>0)
+    fmz_message(mut z,a,b,text,dashed,.Open)
+}
+/// `A->B: words`, `A->B.call()` or `A->new B()`, standing at the arrow.
+priv fn fmz_arrow(mut z:FmzRead,name:str,reply:bool,depth:u64) {
+    let a=fmz_person(mut z,name)
+    let back=mer_at(z.s,z.at,"-->")
+    z.at+=if back { 3 } else { 2 }
+    fmz_gap(mut z)
+    if fmz_word(z)=="new" && !reply && !back { fmz_new(mut z,a,"",depth); return }
+    let to=fmz_name(mut z,"a participant after the arrow")
+    if !fmz_ok(z) { return }
+    fmz_gap(mut z)
+    if fmz_byte(z)==46 && !reply && !back { fmz_to(mut z,a,to,"",depth); return }
+    fmz_say(mut z,a,to,reply || back,depth)
+}
+
+priv fn fmz_return(mut z:FmzRead,who:u64,up:u64) {
+    z.at+=6
+    fmz_gap(mut z)
+    let from=z.at
+    while z.at<z.s.len() {
+        let c=z.s.byte(z.at)
+        if c==10 || c==59 || c==125 || mer_at(z.s,z.at,"//") || mer_at(z.s,z.at,"%%") { break }
+        if c==34 { let _=fmz_quote(mut z); continue }
+        z.at+=1
+    }
+    if !fmz_ok(z) { return }
+    let text=z.s[from..z.at].trim()
+    if text.len()>1 && text.byte(0)==34 && fmg_quote_end(text,0,true)==text.len() { text=fmg_unquote(text,true) }
+    let a=if who==FMZ_NONE { fmz_top(mut z) } else { who }
+    let b=if up==FMZ_NONE { a } else { up }
+    fmz_remark(mut z,a,b)
+    fmz_message(mut z,a,b,text,true,.Open)
+}
+
+// ---- Frames ----
+
+/// Statements up to the closing }, which it takes.
+priv fn fmz_block(mut z:FmzRead,who:u64,up:u64,depth:u64) {
+    if depth>FMZ_MAX_DEPTH { fmz_error(mut z,"Calls can nest up to $FMZ_MAX_DEPTH deep."); return }
+    let line=fmz_line(mut z)
+    while fmz_ok(z) {
+        fmz_space(mut z)
+        if !fmz_ok(z) { return }
+        let c=fmz_byte(z)
+        if c==125 {
+            z.remark=""
+            if depth==0 { fmz_error(mut z,"This } has nothing to close."); return }
+            z.at+=1
+            return
+        }
+        if z.at>=z.s.len() {
+            z.remark=""
+            if depth>0 { fms_error(mut z.m,line,"This { needs a closing }.") }
+            return
+        }
+        fmz_statement(mut z,who,up,depth)
+    }
+}
+priv fn fmz_body(mut z:FmzRead,who:u64,up:u64,depth:u64,what:str) {
+    fmz_space(mut z)
+    z.remark=""
+    if !fmz_ok(z) { return }
+    if fmz_byte(z)!=123 { fmz_error(mut z,"Give \"$what\" its steps in { }."); return }
+    z.at+=1
+    fmz_block(mut z,who,up,depth+1)
+}
+/// Takes `word` when it comes next, past line breaks.
+priv fn fmz_then(mut z:FmzRead,word:str)->bool {
+    let at=z.at
+    fmz_space(mut z)
+    if fmz_ok(z) && fmz_word(z)==word { z.at+=word.len(); z.remark=""; fmz_gap(mut z); return true }
+    z.remark=""
+    if fmz_ok(z) { z.at=at }
+    false
+}
+priv fn fmz_condition(mut z:FmzRead)->str { fmz_gap(mut z); if fmz_byte(z)==40 { fmz_paren(mut z) } else { "" } }
+
+priv fn fmz_frame(mut z:FmzRead,word:str,who:u64,up:u64,depth:u64) {
+    fmz_remark(mut z,FMZ_NONE,FMZ_NONE)
+    if z.frames>=FMS_MAX_DEPTH { fmz_error(mut z,"Frames can nest up to $FMS_MAX_DEPTH deep."); return }
+    z.frames+=1
+    let tag=match word { "if" => "alt", "while" | "for" | "forEach" | "foreach" => "loop", "frame" | "{" => "section", _ => word.clone() }
+    if word!="{" { z.at+=word.len() }
+    fmz_gap(mut z)
+    let text=""
+    if word=="if" {
+        if fmz_byte(z)!=40 { fmz_error(mut z,"Write the condition as if(condition)."); return }
+        text=fmz_paren(mut z)
+    } else if word!="try" && word!="{" {
+        if fmz_byte(z)==40 { text=fmz_paren(mut z) }
+        while fmz_ok(z) && (fmz_byte(z)==34 || fmz_byte(z)==91 || !fmz_word(z).is_empty()) {
+            let name=fmz_name(mut z,"a label")
+            let glyph=std.mem.take(mut z.glyph)
+            text=fmg_squeeze("$text $glyph $name")
+            fmz_gap(mut z)
+        }
+    }
+    fmz_push(mut z,FmsEvent { kind:.Begin,text:fmz_text(text),word:tag })
+    fmz_body(mut z,who,up,depth,if word=="{" { "section" } else { word })
+    if word=="if" {
+        while fmz_ok(z) && fmz_then(mut z,"else") {
+            let more=fmz_word(z)=="if"
+            let when="else"
+            if more {
+                z.at+=2
+                fmz_gap(mut z)
+                if fmz_byte(z)!=40 { fmz_error(mut z,"Write the condition as else if(condition)."); return }
+                when="else if ${fmz_paren(mut z)}"
+            }
+            fmz_push(mut z,FmsEvent { kind:.Section,text:fmz_text(when) })
+            fmz_body(mut z,who,up,depth,"else")
+            if !more { break }
+        }
+    }
+    if word=="try" {
+        while fmz_ok(z) && fmz_then(mut z,"catch") {
+            let what=fmz_condition(mut z)
+            fmz_push(mut z,FmsEvent { kind:.Section,text:fmz_text(if what.is_empty() { "catch" } else { "catch $what" }) })
+            fmz_body(mut z,who,up,depth,"catch")
+        }
+        if fmz_ok(z) && fmz_then(mut z,"finally") {
+            fmz_push(mut z,FmsEvent { kind:.Section,text:"finally" })
+            fmz_body(mut z,who,up,depth,"finally")
+        }
+    }
+    fmz_push(mut z,FmsEvent { kind:.End })
+    z.frames-=1
+}
+
+/// `ref("Title", A, B)`: another diagram, across the lifelines it covers.
+priv fn fmz_ref(mut z:FmzRead) {
+    fmz_remark(mut z,FMZ_NONE,FMZ_NONE)
+    z.at+=3
+    fmz_gap(mut z)
+    if fmz_byte(z)!=40 { fmz_error(mut z,"Write a reference as ref(\"Title\", A, B)."); return }
+    let a=FMZ_NONE
+    let b=0u64
+    let title=""
+    let first=true
+    let c:u8=44
+    while c==44 && fmz_ok(z) {
+        z.at+=1
+        fmz_space(mut z)
+        if !first && fmz_byte(z)==41 { c=41; break }
+        let name=fmz_name(mut z,if first { "a title" } else { "a participant" })
+        if !fmz_ok(z) { return }
+        if first { title=name } else { let k=fmz_person(mut z,name); a=std.num.min(a,k); b=std.num.max(b,k) }
+        first=false
+        fmz_space(mut z)
+        c=fmz_byte(z)
+    }
+    if !fmz_ok(z) { return }
+    if c!=41 { let found=fmz_rest(z); fmz_error(mut z,"Expected , or ) in this reference, but found $found. Put a title of several words in quotes."); return }
+    z.at+=1
+    z.remark=""
+    fmz_gap(mut z)
+    if fmz_byte(z)==34 { fmz_error(mut z,"Put the title first, as in ref(\"Title\", A, B)."); return }
+    // The first row belongs to the tag.
+    fmz_push(mut z,FmsEvent { kind:.Note,a:a,b:if a==FMZ_NONE { a } else { b },text:"\n${fmz_text(title)}",word:"ref" })
+}
+
+// ---- Statements ----
+
+priv fn fmz_heading(mut z:FmzRead,depth:u64)->bool {
+    let word=fmz_word(z)
+    let next=z.at+word.len()
+    let end=z.s.find_from("\n",next) ?? z.s.len()
+    let rest=z.s[next..end].trim()
+    if word=="title" && fmz_fresh(z) {
+        for mark in ["=",".","(",":","->","-->"] { if rest.starts_with(mark) { return false } }
+        if end>next && z.s.byte(next)>32 { return false }
+        z.m.title=fmz_text(rest)
+        z.at=end
+    } else if (word=="accTitle" || word=="accDescr") && rest.starts_with(":") {
+        if word=="accTitle" && z.m.title.is_empty() { z.m.title=fmz_text(rest[1..rest.len()]) }
+        if word=="accDescr" { z.m.about=fms_text(rest[1..rest.len()]) }
+        z.at=end
+    } else if word=="accDescr" && rest.starts_with("{") {
+        let close=z.s.find_from("}",next) ?? FMZ_NONE
+        if close==FMZ_NONE { fmz_error(mut z,"accDescr needs a closing }."); return true }
+        z.m.about=fmg_squeeze(fms_text(z.s[(z.s.find_from("{",next) ?? next)+1..close]))
+        z.at=close+1
+    } else { return false }
+    z.remark=""
+    true
+}
+
+priv fn fmz_at(mut z:FmzRead,depth:u64) {
+    let end=fmz_word_end(z.s,z.at+1)
+    let word=std.text.lower(z.s[z.at+1..end])
+    if word=="return" || word=="reply" {
+        z.at=end
+        fmz_space(mut z)
+        let name=fmz_name(mut z,"the participant who replies")
+        fmz_gap(mut z)
+        if !fmz_ok(z) { return }
+        if !mer_at(z.s,z.at,"->") && !mer_at(z.s,z.at,"-->") { fmz_error(mut z,"Write a reply as @return and then A->B: words."); return }
+        fmz_arrow(mut z,name,true,depth)
+        return
+    }
+    if word=="starter" && end<z.s.len() && z.s.byte(end)==40 {
+        z.remark=""
+        z.at=end+1
+        fmz_space(mut z)
+        let name=fmz_name(mut z,"who starts")
+        let k=fmz_person(mut z,name)
+        fmz_space(mut z)
+        if !fmz_ok(z) { return }
+        if fmz_byte(z)!=41 { fmz_error(mut z,"This ( needs a closing )."); return }
+        z.at+=1
+        z.starter=k
+        // Bare names after this are calls the starter makes.
+        z.begun=true
+        return
+    }
+    fmz_declare(mut z,FMS_NONE)
+}
+
+priv fn fmz_statement(mut z:FmzRead,who:u64,up:u64,depth:u64) {
+    let c=fmz_byte(z)
+    if c==64 { fmz_at(mut z,depth); return }
+    if c==123 { fmz_frame(mut z,"{",who,up,depth); return }
+    if mer_at(z.s,z.at,"<<") { fmz_declare(mut z,FMS_NONE); return }
+    if mer_at(z.s,z.at,"==") && fmz_fresh(z) {
+        let end=z.s.find_from("\n",z.at) ?? z.s.len()
+        let text=z.s[z.at+2..end].trim()
+        if text.ends_with("==") { text=text[0..text.len()-2].trim() }
+        fmz_remark(mut z,FMZ_NONE,FMZ_NONE)
+        fmz_push(mut z,FmsEvent { kind:.Note,a:FMZ_NONE,b:FMZ_NONE,text:if text.is_empty() { " " } else { fmz_text(text) },word:"divider" })
+        z.at=end
+        return
+    }
+    if fmz_heading(mut z,depth) { return }
+    let word=if c==34 || c==91 { "" } else { fmz_word(z) }
+    match word {
+        "if" | "while" | "for" | "forEach" | "foreach" | "loop" | "opt" | "par" | "critical" | "section" | "frame" | "try" => { fmz_frame(mut z,word,who,up,depth); return }
+        "group" => { if depth>0 { fmz_error(mut z,"Put a group outside every call and frame.") } else { z.at+=5; fmz_group(mut z) }; return }
+        "ref" => { fmz_ref(mut z); return }
+        "return" => { fmz_return(mut z,who,up); return }
+        "new" => { fmz_new(mut z,who,"",depth); return }
+        "await" => { fmz_value(mut z,who,"",depth); return }
+        "const" | "readonly" | "static" => { z.at+=word.len(); fmz_gap(mut z); if !fmz_assigned(mut z,who,depth) { fmz_error(mut z,"Write this as $word name = A.method().") }; return }
+        "else" | "catch" | "finally" => { fmz_error(mut z,"\"$word\" goes straight after the } it belongs to."); return }
+        _ => {}
+    }
+    if c!=34 && c!=91 && word.is_empty() {
+        let found=fmz_rest(z)
+        fmz_error(mut z,"Can't read $found. Write a call as A.method() or a message as A->B: text.")
+        return
+    }
+    let from=z.at
+    let name=fmz_name(mut z,"a name")
+    if !fmz_ok(z) { return }
+    fmz_gap(mut z)
+    let next=fmz_byte(z)
+    if mer_at(z.s,z.at,"->") || mer_at(z.s,z.at,"-->") { fmz_arrow(mut z,name,false,depth); return }
+    if next==58 { let a=if who==FMZ_NONE { fmz_top(mut z) } else { who }; fmz_say(mut z,a,name,false,depth); return }
+    if next==46 { fmz_to(mut z,who,name,"",depth); return }
+    let styled=fmz_word(z)=="as" || next==35 || (fmg_digit(next) && fmz_word(z).is_empty())
+    z.at=from
+    if next==40 { fmz_self(mut z,who,"",depth); return }
+    if fmz_assigned(mut z,who,depth) { return }
+    if styled || (depth==0 && !z.begun) { fmz_declare(mut z,FMS_NONE); return }
+    fmz_self(mut z,who,"",depth)
+}
+
+/// `a = …` or `Type a = …`. Leaves the place alone when it is neither.
+priv fn fmz_assigned(mut z:FmzRead,who:u64,depth:u64)->bool {
+    let from=z.at
+    let name=fmz_name(mut z,"a variable name")
+    if !fmz_ok(z) { return true }
+    z.glyph=""
+    fmz_gap(mut z)
+    let kind=""
+    let second=fmz_word(z)
+    if !second.is_empty() && !fmz_reserved(second) { kind=name; name=second.clone(); z.at+=second.len(); fmz_gap(mut z) }
+    if fmz_byte(z)!=61 || fmz_after(z,1)==61 { z.at=from; return false }
+    z.at+=1
+    fmz_value(mut z,who,if kind.is_empty() { name } else { "$name:$kind" },depth)
+    true
+}
+
+priv fn fmz_parse(source:str)->FmzRead {
+    let z=FmzRead { s:source.replace("\r\n","\n").replace("\r","\n") }
+    if source.len()>FMS_MAX_SOURCE { z.m.error="Diagram too long. Split it into smaller diagrams."; return z }
+    let after=if z.s.len()>6 { z.s.byte(6) } else { 10u8 }
+    if !z.s.starts_with("zenuml") || !(after<=32 || after==59 || after==37 || after==47) { fmz_error(mut z,"Start with zenuml on its own line."); return z }
+    z.at=6
+    fmz_gap(mut z)
+    let c=fmz_byte(z)
+    if fmz_ok(z) && c!=0 && c!=10 && c!=59 && c!=47 { fmz_error(mut z,"Start with zenuml on its own line."); return z }
+    fmz_block(mut z,FMZ_NONE,FMZ_NONE,0)
+    if !fmz_ok(z) { return z }
+    if z.m.people.is_empty() { z.m.error="Empty diagram. Add a call such as A.method() or a message such as A->B: Hello."; return z }
+    fmz_settle(mut z)
+    z
+}
+
+/// Puts the unnamed caller first, and gives page-wide notes their ends.
+priv fn fmz_settle(mut z:FmzRead) {
+    let o=z.outside
+    if o!=FMZ_NONE && o>0 {
+        let people:Vec<FmsPerson>=[z.m.people[o].clone()]
+        let who:Vec<FmzWho>=[z.who[o].clone()]
+        for i in 0..z.m.people.len() { if i!=o { people.push(z.m.people[i].clone()); who.push(z.who[i].clone()) } }
+        z.m.people=people
+        z.who=who
+        for i in 0..z.m.events.len() {
+            z.m.events[i].a=fmz_moved(z.m.events[i].a,o)
+            z.m.events[i].b=fmz_moved(z.m.events[i].b,o)
+        }
+        z.outside=0
+    }
+    let wide:Vec<u64>=[]
+    for i in 0..z.m.events.len() { if z.m.events[i].kind is .Note && z.m.events[i].a==FMZ_NONE { wide.push(i); z.m.events[i].a=0; z.m.events[i].b=0 } }
+    for i in 0..z.m.events.len() {
+        if !(z.m.events[i].kind is .Note) { continue }
+        let a=z.m.events[i].a
+        let b=z.m.events[i].b
+        z.m.events[i].a=std.num.min(a,b)
+        z.m.events[i].b=std.num.max(a,b)
+    }
+    for i in 0..z.m.people.len() {
+        let name=z.m.people[i].name.clone()
+        if !z.who[i].glyph.is_empty() { name="${z.who[i].glyph} $name" }
+        if !z.who[i].kind.is_empty() { name="«${z.who[i].kind}»\n$name" }
+        z.m.people[i].name=name
+    }
+    fms_gather(mut z.m)
+    let last=z.m.people.len()-1
+    for i in wide {
+        z.m.events[i].a=if z.outside==0 && last>0 { 1 } else { 0 }
+        z.m.events[i].b=last
+    }
+}
+priv fn fmz_moved(k:u64,o:u64)->u64 { if k==FMZ_NONE { k } else if k==o { 0 } else if k<o { k+1 } else { k } }
+
+// ---- Drawing ----
+
+priv fn fmz_note(mut ui:FolioComponent,e:FmsEvent) {
+    let x=(e.left+e.right)*0.5
+    let y=e.y+e.h*0.5
+    let w=fms_width(e.text,FMS_TEXT)+16.0
+    if e.word=="divider" {
+        fm_line(mut ui,e.left,y,e.right,y,"stroke=muted/70 thick=1")
+        if e.text.trim().is_empty() { return }
+        fm_rect(mut ui,x-w*0.5-4.0,e.y+2.0,w+8.0,e.h-4.0,"radius=9 fill=paper stroke=muted/55 thick=1")
+        fm_label(mut ui,x,y,e.text,"size=13 weight=semibold color=muted")
+    } else if e.word=="ref" {
+        fm_rect(mut ui,e.left,e.y,e.right-e.left,e.h,"radius=7 fill=paper stroke=muted/70 thick=1.2")
+        fm_rect(mut ui,e.left,e.y,40.0,22.0,"radius=7 fill=surface stroke=muted/70 thick=1.2")
+        fm_label(mut ui,e.left+20.0,e.y+11.0,"ref","size=13 weight=semibold color=accent")
+        let words=if e.text.len()>1 { e.text[1..e.text.len()].clone() } else { "" }
+        if !words.trim().is_empty() { fm_label(mut ui,x,y+FMS_LEAD*0.5,words,"size=13 weight=medium color=text") }
+    } else {
+        fm_rect(mut ui,x-w*0.5,e.y+3.0,w,e.h-6.0,"radius=5 fill=paper")
+        fm_label(mut ui,x,y,e.text,"size=13 color=muted")
+    }
+}
+
+priv fn fmz_diagram(source:str)->FmResult {
+    let z=fmz_parse(source)
+    if !fmz_ok(z) { return fm_fail(z.m.error) }
+    let m=z.m.clone()
+    let events=m.events.clone()
+    let boxes=m.boxes.clone()
+    let p=fms_boxed_columns(m.people,mut events,mut boxes,220.0)
+    // Wrap tighter before growing past a page column.
+    for wrap in [170.0f64,125.0] {
+        if p.right-p.left+FMS_EDGE*2.0<=FMS_WIDE { break }
+        events=m.events.clone()
+        boxes=m.boxes.clone()
+        p=fms_boxed_columns(m.people,mut events,mut boxes,wrap)
+    }
+    let w=std.num.max(FMG_LEAST,(p.right-p.left).ceil()+FMS_EDGE*2.0)
+    let shift=((w-(p.right-p.left))*0.5-p.left).floor()
+    for i in 0..p.xs.len() { p.xs[i]+=shift }
+    for i in 0..events.len() { events[i].left+=shift; events[i].right+=shift }
+    let band=0.0
+    for i in 0..boxes.len() {
+        boxes[i].left+=shift
+        boxes[i].right+=shift
+        band=std.num.max(band,16.0+fms_rows(boxes[i].label)*FMS_LEAD)
+    }
+    let late:Vec<bool>=[]
+    for _ in p.xs { late.push(false) }
+    for e in events { if e.born { late[e.b]=true } }
+    let rows=1.0
+    let figures=false
+    for i in 0..p.names.len() {
+        rows=std.num.max(rows,fms_rows(p.names[i]))
+        if fms_figure(fms_look(m.people[i])) && !late[i] { figures=true }
+    }
+    p.tall=rows*FMS_NAME_LEAD+17.0
+    let top=band+(if figures { 44.0 } else { FMS_EDGE })
+    let bars:Vec<FmsBar>=[]
+    let (end,wrong)=fms_lives(m,mut p,mut events,mut bars,top+p.tall)
+    if !wrong.is_empty() { return fm_fail(wrong) }
+    // A caller stays busy until every call made inside it is over. Later bars start later.
+    for back in 0..bars.len() {
+        let i=bars.len()-1-back
+        for k in i+1..bars.len() { if bars[k].y1<=bars[i].y2 && bars[k].y2>bars[i].y2 { bars[i].y2=bars[k].y2 } }
+    }
+    let repeat=end>FMS_TALL
+    let bottom=(if repeat { end+p.tall } else { end })+(if boxes.is_empty() { 0.0 } else { 8.0 })
+    let h=bottom+FMS_EDGE
+    if h>FUD_MAX_HEIGHT || w*h>FUD_MAX_AREA { return fm_fail("Diagram too large. Split it into smaller diagrams.") }
+    let ui=fm_canvas(w,h)
+    fms_boxes(mut ui,boxes,bottom-FMS_EDGE)
+    fms_frames(mut ui,events)
+    for i in 0..p.xs.len() { fm_line(mut ui,p.xs[i],p.starts[i],p.xs[i],end,"stroke=muted/60 thick=1 dash=3,4") }
+    for b in bars { fm_rect(mut ui,p.xs[b.who]-5.0+b.level.to_f64()*5.0,b.y1,10.0,b.y2-b.y1,"radius=3 fill=surface stroke=accent/75 thick=1.2") }
+    fms_captions(mut ui,p,events)
+    for e in events { if e.kind is .Note { fmz_note(mut ui,e) } }
+    for e in events { if e.kind is .Message { fms_message_line(mut ui,boxes,p,e) } }
+    for i in 0..p.xs.len() {
+        // A call from outside starts at a dot.
+        if i==z.outside { fm_draw(mut ui,"circle","x=${p.xs[i]} y=${p.starts[i]} r=5 fill=muted",""); continue }
+        let symbol=fms_figure(fms_look(m.people[i]))
+        fms_name(mut ui,m,p,i,if p.births[i]<0.0 { top } else if symbol { p.births[i]+15.0 } else { p.births[i]-p.tall*0.5 },true)
+        if repeat { fms_name(mut ui,m,p,i,end,false) }
+    }
+    if !ui.diagnostics.is_empty() { return fm_fail(ui.diagnostics[0]) }
+    let title=if m.title.is_empty() { "Sequence diagram" } else { m.title.clone() }
+    if !m.about.is_empty() { title="$title: ${m.about}" }
+    FmResult { ui:ui,title:title }
+}

@@ -1,0 +1,565 @@
+namespace scratch
+
+@derive(Copy)
+priv struct LensRgba {
+    r: u64
+    g: u64
+    b: u64
+    a: u64
+}
+
+@derive(Copy)
+priv struct LensColorToken {
+    start: u64
+    end: u64
+    rgba: LensRgba
+}
+
+priv struct LensColorGroup {
+    key: str
+    display: str
+    rgba: LensRgba
+    count: u64
+    first: u64
+}
+
+@derive(Copy)
+priv struct LensSwatchUi {
+    root: u64
+    label: u64
+}
+
+const COLOR_HIT_SWATCH: u64 = 7200
+const COLOR_HIT_APPLY: u64 = 7201
+const COLOR_HIT_INSERT: u64 = 7202
+const COLOR_SWATCH_W: f64 = 82.0
+const COLOR_SWATCH_H: f64 = 46.0
+const COLOR_COLS: u64 = 7
+
+priv fn lens_color_byte(v: f64) -> u64 {
+    std.num.clamp(std.f64.floor(v * 255.0 + 0.5), 0.0, 255.0).to_u64()
+}
+
+priv fn lens_color_hex_digit(v: u64) -> u8 {
+    let n = v & 15
+    if n < 10 { 48 + n.to_u8() } else { 55 + n.to_u8() }
+}
+
+priv fn lens_color_hex(rgba: LensRgba, alpha: bool) -> str {
+    let chars = "0123456789ABCDEF"
+    let out = "#"
+    for value in [rgba.r, rgba.g, rgba.b] {
+        let hi = (value >> 4) & 15
+        let lo = value & 15
+        out.push(chars[hi..hi + 1].clone())
+        out.push(chars[lo..lo + 1].clone())
+    }
+    if alpha {
+        let hi = (rgba.a >> 4) & 15
+        let lo = rgba.a & 15
+        out.push(chars[hi..hi + 1].clone())
+        out.push(chars[lo..lo + 1].clone())
+    }
+    out
+}
+
+priv fn lens_color_key(rgba: LensRgba) -> str {
+    lens_color_hex(rgba, true)
+}
+
+priv fn lens_hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn lens_parse_hex_color(text: str) -> Option<LensRgba> {
+    let s = text.trim()
+    if s.starts_with("#") { s = s[1..s.len()].clone() }
+    let n = s.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let short = n <= 4
+    let vals: [u64; 4] = [0u64, 0, 0, 0]
+    for i in 0..n {
+        let .Some(d) = lens_hex_value(s.byte(i)) else { return .None }
+        let j = if short { i } else { i / 2 }
+        if short { vals[j] = d * 17 } else { vals[j] = vals[j] * 16 + d }
+    }
+    if n <= 6 { vals[3] = 255 }
+    .Some(LensRgba { r: vals[0], g: vals[1], b: vals[2], a: vals[3] })
+}
+
+priv fn lens_color_token_valid_boundary(text: str, pos: u64, total: u64) -> bool {
+    if pos == 0 { return true }
+    let b = text.byte(pos - 1)
+    let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '#'
+    !word && pos < total
+}
+
+priv fn lens_color_scan_hex(text: str, start: u64, end_limit: u64) -> Option<u64> {
+    let i = start + 1
+    while i < end_limit && i < start + 10 {
+        let b = text.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { break }
+        i += 1
+    }
+    let n = i - start - 1
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    if i < end_limit {
+        let b = text.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if word { return .None }
+    }
+    .Some(i)
+}
+
+priv fn lens_color_fn_at(text: str, pos: u64, total: u64) -> Option<u64> {
+    let limit = std.num.min(total, pos + 100)
+    let found = text.find_from("(", pos) ?? std.u64.MAX
+    if found == std.u64.MAX || found >= limit { return .None }
+    let name = std.text.lower(text[pos..found].clone())
+    if name != "rgb" && name != "rgba" && name != "hsl" && name != "hsla" { return .None }
+    let close = text.find_from(")", found + 1) ?? std.u64.MAX
+    if close == std.u64.MAX || close >= limit { return .None }
+    for i in found + 1..close {
+        let b = text.byte(i)
+        if b == 10 || b == 13 || b == 40 || b == 41 { return .None }
+    }
+    .Some(close + 1)
+}
+
+priv fn lens_color_extract(text: str) -> Vec<LensColorToken> {
+    let tokens: Vec<LensColorToken> = []
+    let total = lens_limit(text)
+    let i: u64 = 0
+    while i < total && tokens.len() < 512 {
+        let b = text.byte(i)
+        if b == 35 && lens_color_token_valid_boundary(text, i, total) {
+            if lens_color_scan_hex(text, i, total) is .Some(end) {
+                if parse_swatch(text[i..end].clone()) is .Some(sw) {
+                    let rgba = LensRgba {
+                        r: lens_color_byte(sw.r), g: lens_color_byte(sw.g),
+                        b: lens_color_byte(sw.b), a: lens_color_byte(sw.a)
+                    }
+                    tokens.push(LensColorToken { start: i, end, rgba })
+                    i = end
+                    continue
+                }
+            }
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            if lens_color_token_valid_boundary(text, i, total) {
+                if lens_color_fn_at(text, i, total) is .Some(end) {
+                    if parse_swatch(text[i..end].clone()) is .Some(sw) {
+                        let rgba = LensRgba {
+                            r: lens_color_byte(sw.r), g: lens_color_byte(sw.g),
+                            b: lens_color_byte(sw.b), a: lens_color_byte(sw.a)
+                        }
+                        tokens.push(LensColorToken { start: i, end, rgba })
+                        i = end
+                        continue
+                    }
+                }
+            }
+            while i < total && ((text.byte(i) >= 'a' && text.byte(i) <= 'z') || (text.byte(i) >= 'A' && text.byte(i) <= 'Z')) { i += 1 }
+            continue
+        }
+        i += 1
+    }
+    tokens
+}
+
+priv fn lens_color_groups(tokens: Vec<LensColorToken>) -> Vec<LensColorGroup> {
+    let groups: Vec<LensColorGroup> = []
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        let key = lens_color_key(tok.rgba)
+        let found: Option<u64> = .None
+        for g in 0..groups.len() {
+            if groups[g].key == key { found = .Some(g); break }
+        }
+        if found is .Some(index) {
+            groups[index].count += 1
+        } else if groups.len() < 64 {
+            let display = lens_color_hex(tok.rgba, tok.rgba.a < 255)
+            groups.push(LensColorGroup { key, display, rgba: tok.rgba, count: 1, first: i })
+        }
+    }
+    groups
+}
+
+priv fn lens_color_visible(groups: Vec<LensColorGroup>, filter: str) -> Vec<u64> {
+    let q = std.text.lower(filter.trim())
+    let out: Vec<u64> = []
+    if q.is_empty() {
+        for i in 0..groups.len() { out.push(i) }
+        return out
+    }
+    for i in 0..groups.len() {
+        if std.text.lower(groups[i].key.clone()).contains(q) || std.text.lower(groups[i].display.clone()).contains(q) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn lens_color_swatch_color(rgba: LensRgba) -> u64 needs { Mac } {
+    Mac.rgba(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"),
+        rgba.r.to_f64() / 255.0, rgba.g.to_f64() / 255.0, rgba.b.to_f64() / 255.0, rgba.a.to_f64() / 255.0)
+}
+
+priv fn lens_color_make_swatches(paper: u64, groups: Vec<LensColorGroup>) -> Vec<LensSwatchUi> needs { Mac } {
+    let out: Vec<LensSwatchUi> = []
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let root = make(c"NSView")
+        frame(root, 0.0, 0.0, COLOR_SWATCH_W, COLOR_SWATCH_H)
+        background(root, lens_color_swatch_color(g.rgba), 7.0)
+        attach(paper, root)
+        let luma = (g.rgba.r * 299 + g.rgba.g * 587 + g.rgba.b * 114) / 1000
+        let ink_color = if luma > 138 { ink(c"blackColor") } else { ink(c"whiteColor") }
+        let raw = g.display.clone()
+        let title = if g.count > 1 { "$raw  ×${g.count}" } else { raw }
+        let lab = lens_text(root, title, 9.5, 0.12, ink_color)
+        set(lab, c"setFont:", lens_mono(9.5, 0.12))
+        set(lab, c"setAlignment:", 1)
+        frame(lab, 2.0, 14.0, COLOR_SWATCH_W - 4.0, 16.0)
+        out.push(LensSwatchUi { root, label: lab })
+    }
+    out
+}
+
+priv fn lens_color_clear_swatches(rows: Vec<LensSwatchUi>) needs { Mac } {
+    for row in rows { call(row.root, c"removeFromSuperview") }
+}
+
+priv fn lens_color_layout_swatches(paper: u64, rows: Vec<LensSwatchUi>, groups: Vec<LensColorGroup>, filter: str,
+    width: f64, view_h: f64, selected_key: str) needs { Mac } {
+    let visible = lens_color_visible(groups, filter)
+    let lines = if visible.is_empty() { 0 } else { (visible.len() - 1) / COLOR_COLS + 1 }
+    let paper_h = std.num.max(view_h, lines.to_f64() * (COLOR_SWATCH_H + 6.0) + 4.0)
+    frame(paper, 0.0, 0.0, width, paper_h)
+    let cols = std.num.max(1u64, (width / (COLOR_SWATCH_W + 6.0)).to_u64())
+    let used = std.num.min(cols, COLOR_COLS)
+    let pos: u64 = 0
+    for i in 0..rows.len() {
+        if !visible.contains(i) || i >= groups.len() {
+            set(rows[i].root, c"setHidden:", 1)
+            continue
+        }
+        set(rows[i].root, c"setHidden:", 0)
+        let col = pos % used
+        let line = pos / used
+        let x = col.to_f64() * (COLOR_SWATCH_W + 6.0)
+        let y = paper_h - (line + 1).to_f64() * (COLOR_SWATCH_H + 6.0) - 2.0
+        frame(rows[i].root, x, y, COLOR_SWATCH_W, COLOR_SWATCH_H)
+        let selected = groups[i].key == selected_key
+        let layer = get(rows[i].root, c"layer")
+        Mac.scalar(layer, Mac.sel(c"setBorderWidth:"), if selected { 2.5 } else { 1.0 })
+        set(layer, c"setBorderColor:", get(if selected { accent(false) } else { ink(c"whiteColor") }, c"CGColor"))
+        pos += 1
+    }
+}
+
+priv fn lens_slider(parent: u64, value: u64, x: f64, y: f64, w: f64) -> u64 needs { Mac } {
+    let slider = make(c"NSSlider")
+    Mac.scalar(slider, Mac.sel(c"setMinValue:"), 0.0)
+    Mac.scalar(slider, Mac.sel(c"setMaxValue:"), 255.0)
+    set(slider, c"setContinuous:", 1)
+    set(slider, c"setIntegerValue:", value)
+    frame(slider, x, y, w, 22.0)
+    attach(parent, slider)
+    slider
+}
+
+priv fn lens_color_refresh_preview(preview: u64, rgba: LensRgba) needs { Mac } {
+    background(preview, lens_color_swatch_color(rgba), 8.0)
+    let layer = get(preview, c"layer")
+    Mac.scalar(layer, Mac.sel(c"setBorderWidth:"), 1.0)
+    set(layer, c"setBorderColor:", get(themed(T_STROKE, if false { 0x4B4C56 } else { 0xD0D0D6 }), c"CGColor"))
+}
+
+priv fn lens_color_reload_ui(paper: u64, row_ui: Vec<LensSwatchUi>, tokens: Vec<LensColorToken>) -> (Vec<LensSwatchUi>, Vec<LensColorGroup>) needs { Mac } {
+    lens_color_clear_swatches(row_ui)
+    let groups = lens_color_groups(tokens)
+    let rows = lens_color_make_swatches(paper, groups)
+    (rows, groups)
+}
+
+priv fn lens_color(mut d: Desk, mut s: Session) needs { Mac } {
+    sync_edit(mut d, mut s)
+    let index = d.active
+    let text0 = if index < s.doc.blocks.len() && s.doc.blocks[index].lang != "Image" { s.doc.blocks[index].text.clone() } else { "" }
+    let tokens = lens_color_extract(text0)
+    let groups = lens_color_groups(tokens)
+    let p = lens_begin(mut d, "paintpalette", "Color lens", "${groups.len()} colors · ${tokens.len()} tokens", "Filter palette")
+    let body = lens_body(p)
+    let top = body.y + body.h
+    let palette_title = lens_label(p.content, "Palette extraction", 12.0, 0.1, role(T_TEXT, ink(c"labelColor")))
+    frame(palette_title, body.x, top - 16.0, body.w, 16.0)
+    let palette_scroll = make(c"NSScrollView")
+    set(palette_scroll, c"setHasVerticalScroller:", 1)
+    set(palette_scroll, c"setAutohidesScrollers:", 1)
+    set(palette_scroll, c"setDrawsBackground:", 0)
+    set(palette_scroll, c"setBorderType:", 0)
+    set(palette_scroll, c"setAutomaticallyAdjustsContentInsets:", 0)
+    let scroll_h = std.num.clamp(body.h * 0.38, 110.0, 170.0)
+    frame(palette_scroll, body.x, top - 26.0 - scroll_h, body.w, scroll_h)
+    attach(p.content, palette_scroll)
+    let paper = make(c"NSView")
+    set(palette_scroll, c"setDocumentView:", paper)
+    let empty_label = lens_label(p.content, "No color tokens found in this block. Pick a color below to insert one.", 12.0, 0.0, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(empty_label, body.x + 4.0, top - 26.0 - scroll_h + scroll_h * 0.5, body.w - 8.0, 18.0)
+    set(empty_label, c"setHidden:", if tokens.is_empty() { 0 } else { 1 })
+    let swatch_ui = lens_color_make_swatches(paper, groups)
+
+    let box_y = body.y + 46.0
+    let box_h = top - 26.0 - scroll_h - 10.0 - box_y
+    let box = make(c"NSBox")
+    set(box, c"setBoxType:", 4)
+    set(box, c"setTitlePosition:", 0)
+    Mac.scalar(box, Mac.sel(c"setBorderWidth:"), 0.0)
+    Mac.scalar(box, Mac.sel(c"setCornerRadius:"), 10.0)
+    set(box, c"setFillColor:", tint(ink(c"labelColor"), if p.night { 0.075 } else { 0.045 }))
+    frame(box, body.x, box_y, body.w, std.num.max(150.0, box_h))
+    attach(p.content, box)
+    let box_top = box_y + std.num.max(150.0, box_h)
+    let preview = make(c"NSView")
+    frame(preview, 16.0, box_top - 92.0, 64.0, 64.0)
+    attach(box, preview)
+    let sel_label = lens_label(box, "Picker", 11.0, 0.06, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(sel_label, 16.0, box_top - 112.0, 64.0, 16.0)
+    let hex_label = lens_label(box, "Hex", 11.0, 0.06, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(hex_label, 96.0, box_top - 34.0, 30.0, 16.0)
+    let hex_field = lens_field(box, "#FFFFFF", "Hex color", 128.0, box_top - 40.0, 148.0, 26.0, true)
+    let orig_label = lens_label(box, "", 11.0, 0.0, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(orig_label, 292.0, box_top - 35.0, body.w - 308.0, 16.0)
+    let r_label = lens_label(box, "R", 11.5, 0.12, role(T_TEXT, ink(c"labelColor")))
+    frame(r_label, 96.0, box_top - 78.0, 16.0, 16.0)
+    let r_slider = lens_slider(box, 255, 114.0, box_top - 82.0, 166.0)
+    let r_val = lens_label(box, "255", 11.0, 0.0, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(r_val, 286.0, box_top - 77.0, 34.0, 16.0)
+    let g_label = lens_label(box, "G", 11.5, 0.12, role(T_TEXT, ink(c"labelColor")))
+    frame(g_label, 334.0, box_top - 78.0, 16.0, 16.0)
+    let g_slider = lens_slider(box, 255, 352.0, box_top - 82.0, 166.0)
+    let g_val = lens_label(box, "255", 11.0, 0.0, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(g_val, body.w - 62.0, box_top - 77.0, 34.0, 16.0)
+    let b_label = lens_label(box, "B", 11.5, 0.12, role(T_TEXT, ink(c"labelColor")))
+    frame(b_label, 96.0, box_top - 112.0, 16.0, 16.0)
+    let b_slider = lens_slider(box, 255, 114.0, box_top - 116.0, 166.0)
+    let b_val = lens_label(box, "255", 11.0, 0.0, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(b_val, 286.0, box_top - 111.0, 34.0, 16.0)
+    let a_label = lens_label(box, "A", 11.5, 0.12, role(T_TEXT, ink(c"labelColor")))
+    frame(a_label, 334.0, box_top - 112.0, 16.0, 16.0)
+    let a_slider = lens_slider(box, 255, 352.0, box_top - 116.0, 166.0)
+    let a_val = lens_label(box, "255", 11.0, 0.0, role(T_MUTED, ink(c"secondaryLabelColor")))
+    frame(a_val, body.w - 62.0, box_top - 111.0, 34.0, 16.0)
+    let note = lens_label(box, "Click a swatch to pick its color. Sliders or hex update the picker.", 11.0, 0.0, role(T_MUTED, ink(c"tertiaryLabelColor")))
+    frame(note, 16.0, box_y + 10.0, body.w - 32.0, 16.0)
+
+    let apply = lens_button(p.content, "Apply to Block", "Replace the selected token in the block", true)
+    frame(apply, body.x + body.w - 118.0, body.y + 2.0, 118.0, 28.0)
+    let insert = lens_button(p.content, "Insert Hex", "Insert the picked hex color at the cursor", false)
+    frame(insert, body.x + body.w - 230.0, body.y + 2.0, 104.0, 28.0)
+    set(p.footer, c"setStringValue:", ns("Esc Close    Click swatch Pick    Apply/Insert edits the block"))
+
+    let selection = if index < d.panes.len() && d.panes[index].editor != 0 { selected(d.panes[index].editor) } else { Range { start: 0, length: 0 } }
+    let insert_at = selection.start
+    let insert_len = selection.length
+    let rgba = if groups.is_empty() { LensRgba { r: 255, g: 255, b: 255, a: 255 } } else { groups[0].rgba }
+    let selected_token: u64 = if tokens.is_empty() { std.u64.MAX } else { 0 }
+    let selected_group: u64 = if groups.is_empty() { std.u64.MAX } else { 0 }
+    let last_hex = ""
+    lens_color_refresh_preview(preview, rgba)
+    lens_color_layout_swatches(paper, swatch_ui, groups, "", body.w - 12.0, scroll_h, if groups.is_empty() { "" } else { groups[0].key.clone() })
+    set(hex_field, c"setStringValue:", ns(lens_color_hex(rgba, rgba.a < 255)))
+    set(r_slider, c"setIntegerValue:", rgba.r)
+    set(g_slider, c"setIntegerValue:", rgba.g)
+    set(b_slider, c"setIntegerValue:", rgba.b)
+    set(a_slider, c"setIntegerValue:", rgba.a)
+    let filter = ""
+    let dirty = true
+    let closed = false
+    let app = get(Mac.cls(c"NSApplication"), c"sharedApplication")
+    let _ = Mac.one(d.window, Mac.sel(c"makeFirstResponder:"), p.search)
+    while !closed {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        // Picker synchronization: hex field and sliders edit the same color.
+        let hex_now = read_string(get(hex_field, c"stringValue"))
+        if hex_now != last_hex {
+            if lens_parse_hex_color(hex_now) is .Some(parsed) {
+                rgba = parsed
+                set(r_slider, c"setIntegerValue:", rgba.r)
+                set(g_slider, c"setIntegerValue:", rgba.g)
+                set(b_slider, c"setIntegerValue:", rgba.b)
+                set(a_slider, c"setIntegerValue:", rgba.a)
+                last_hex = lens_color_hex(rgba, rgba.a < 255)
+                lens_color_refresh_preview(preview, rgba)
+                set(r_val, c"setStringValue:", ns("${rgba.r}"))
+                set(g_val, c"setStringValue:", ns("${rgba.g}"))
+                set(b_val, c"setStringValue:", ns("${rgba.b}"))
+                set(a_val, c"setStringValue:", ns("${rgba.a}"))
+            }
+        }
+        let sr = get(r_slider, c"integerValue")
+        let sg = get(g_slider, c"integerValue")
+        let sb = get(b_slider, c"integerValue")
+        let sa = get(a_slider, c"integerValue")
+        if sr != rgba.r || sg != rgba.g || sb != rgba.b || sa != rgba.a {
+            rgba = LensRgba { r: sr, g: sg, b: sb, a: sa }
+            let formatted = lens_color_hex(rgba, rgba.a < 255)
+            set(hex_field, c"setStringValue:", ns(formatted))
+            last_hex = formatted
+            lens_color_refresh_preview(preview, rgba)
+            set(r_val, c"setStringValue:", ns("${rgba.r}"))
+            set(g_val, c"setStringValue:", ns("${rgba.g}"))
+            set(b_val, c"setStringValue:", ns("${rgba.b}"))
+            set(a_val, c"setStringValue:", ns("${rgba.a}"))
+        }
+        let area = bounds(get(d.window, c"contentView"))
+        if area.w != p.width || area.h != p.height {
+            lens_layout_base(mut p, area.w, area.h)
+            let next_body = lens_body(p)
+            let next_top = next_body.y + next_body.h
+            let next_scroll_h = std.num.clamp(next_body.h * 0.38, 110.0, 170.0)
+            frame(palette_title, next_body.x, next_top - 16.0, next_body.w, 16.0)
+            frame(palette_scroll, next_body.x, next_top - 26.0 - next_scroll_h, next_body.w, next_scroll_h)
+            frame(empty_label, next_body.x + 4.0, next_top - 26.0 - next_scroll_h / 2.0, next_body.w - 8.0, 18.0)
+            let next_box_y = next_body.y + 46.0
+            let next_box_h = std.num.max(150.0, next_top - 26.0 - next_scroll_h - 10.0 - next_box_y)
+            frame(box, next_body.x, next_box_y, next_body.w, next_box_h)
+            frame(apply, next_body.x + next_body.w - 118.0, next_body.y + 2.0, 118.0, 28.0)
+            frame(insert, next_body.x + next_body.w - 230.0, next_body.y + 2.0, 104.0, 28.0)
+            body = next_body
+            top = next_top
+            scroll_h = next_scroll_h
+            dirty = true
+        }
+        let typed = read_string(get(p.search, c"stringValue"))
+        if typed != filter {
+            filter = typed
+            dirty = true
+        }
+        if dirty {
+            dirty = false
+            let selected_key = if selected_group != std.u64.MAX && selected_group < groups.len() { groups[selected_group].key.clone() } else { "" }
+            lens_color_layout_swatches(paper, swatch_ui, groups, filter, body.w - 12.0, scroll_h, selected_key)
+            let visible = lens_color_visible(groups, filter)
+            set(empty_label, c"setHidden:", if groups.is_empty() { 0 } else { 1 })
+            set(sel_label, c"setStringValue:", ns(if selected_group != std.u64.MAX && selected_group < groups.len() { "Selected" } else { "Picker" }))
+            set(orig_label, c"setStringValue:", ns(if selected_token != std.u64.MAX && selected_token < tokens.len() {
+                "Original: ${text0[tokens[selected_token].start..tokens[selected_token].end].clone()}"
+            } else { "No token selected" }))
+            set(p.subtitle_view, c"setStringValue:", ns("${groups.len()} colors · ${tokens.len()} tokens${if visible.len() != groups.len() { " · ${visible.len()} shown" } else { "" }}"))
+            set(apply, c"setEnabled:", if selected_token != std.u64.MAX { 1 } else { 0 })
+            lens_hits_clear(mut p)
+            lens_hit(mut p, apply, COLOR_HIT_APPLY, 0)
+            lens_hit(mut p, insert, COLOR_HIT_INSERT, 0)
+            for i in 0..swatch_ui.len() {
+                if visible.contains(i) { lens_hit(mut p, swatch_ui[i].root, COLOR_HIT_SWATCH, i) }
+            }
+        }
+        if !flag(d.window, c"isVisible") { closed = true; break }
+        let ev = lens_next_event(app)
+        if ev != 0 {
+            let kind = get(ev, c"type")
+            let code = if kind == 10 { lens_key_code(ev) } else { 0 }
+            let mods = if kind == 10 { lens_key_mods(ev) } else { 0 }
+            let cmd = (mods & 0x100000) != 0
+            let key = if kind == 10 { lens_key_char(ev, cmd) } else { "" }
+            if kind == 10 && (code == 53 || (cmd && key == "w")) {
+                closed = true
+            } else if kind == 1 {
+                if lens_hit_at(p, ev) is .Some(hit) {
+                    if hit.code == COLOR_HIT_SWATCH && hit.arg < groups.len() {
+                        selected_group = hit.arg
+                        selected_token = groups[hit.arg].first
+                        rgba = groups[hit.arg].rgba
+                        set(r_slider, c"setIntegerValue:", rgba.r)
+                        set(g_slider, c"setIntegerValue:", rgba.g)
+                        set(b_slider, c"setIntegerValue:", rgba.b)
+                        set(a_slider, c"setIntegerValue:", rgba.a)
+                        let formatted = lens_color_hex(rgba, rgba.a < 255)
+                        set(hex_field, c"setStringValue:", ns(formatted))
+                        last_hex = formatted
+                        lens_color_refresh_preview(preview, rgba)
+                        set(r_val, c"setStringValue:", ns("${rgba.r}"))
+                        set(g_val, c"setStringValue:", ns("${rgba.g}"))
+                        set(b_val, c"setStringValue:", ns("${rgba.b}"))
+                        set(a_val, c"setStringValue:", ns("${rgba.a}"))
+                        dirty = true
+                    } else if hit.code == COLOR_HIT_APPLY {
+                        if selected_token != std.u64.MAX && selected_token < tokens.len() {
+                            sync_edit(mut d, mut s);
+                            let cur = s.doc.blocks[index].text.clone()
+                            let tok = tokens[selected_token]
+                            if tok.end <= cur.len() && tok.start <= tok.end {
+                                let hex = lens_color_hex(rgba, rgba.a < 255)
+                                let next = ""
+                                next.push(cur[0..tok.start].clone())
+                                next.push(hex.clone())
+                                next.push(cur[tok.end..cur.len()].clone())
+                                let cursor = lens_utf16_at(next, tok.start + hex.len())
+                                if lens_commit(mut d, mut s, next, cursor) {
+                                    let after = s.doc.blocks[index].text.clone()
+                                    text0 = after.clone()
+                                    let fresh = lens_color_extract(after)
+                                    let (new_rows, new_groups) = lens_color_reload_ui(paper, swatch_ui, fresh)
+                                    tokens = fresh
+                                    groups = new_groups
+                                    swatch_ui = new_rows
+                                    selected_token = std.u64.MAX
+                                    selected_group = std.u64.MAX
+                                    set(p.status, c"setStringValue:", ns("Color replaced · ⌘Z undo"))
+                                } else { set(p.status, c"setStringValue:", ns("Same color")) }
+                            }
+                            lens_focus(p.search)
+                            dirty = true
+                        }
+                    } else if hit.code == COLOR_HIT_INSERT {
+                        sync_edit(mut d, mut s);
+                        let cur = s.doc.blocks[index].text.clone()
+                        let hex = lens_color_hex(rgba, rgba.a < 255)
+                        let start_b = std.num.min(cur.len(), lens_byte_at(cur, insert_at))
+                        let end_b = std.num.min(cur.len(), lens_byte_at(cur, insert_at + insert_len))
+                        let start_b = if start_b > end_b { end_b } else { start_b }
+                        let next = ""
+                        next.push(cur[0..start_b].clone())
+                        next.push(hex.clone())
+                        next.push(cur[end_b..cur.len()].clone())
+                        let cursor = lens_utf16_at(next, start_b + hex.len())
+                        if lens_commit(mut d, mut s, next, cursor) {
+                            insert_at = cursor
+                            insert_len = 0
+                            let after = s.doc.blocks[index].text.clone()
+                            text0 = after.clone()
+                            let fresh = lens_color_extract(after)
+                            let (new_rows, new_groups) = lens_color_reload_ui(paper, swatch_ui, fresh)
+                            tokens = fresh
+                            groups = new_groups
+                            swatch_ui = new_rows
+                            set(p.status, c"setStringValue:", ns("Hex inserted · ⌘Z undo"))
+                        }
+                        lens_focus(p.search)
+                        dirty = true
+                    }
+                } else if !lens_inside_card(p, ev) {
+                    closed = true
+                } else {
+                    lens_send(app, ev)
+                    dirty = true
+                }
+            } else if kind == 10 {
+                lens_send(app, ev)
+                dirty = true
+            } else if kind != 15 && kind != 13 {
+                lens_send(app, ev)
+                dirty = true
+            }
+        }
+    }
+    lens_close(mut d, p)
+}

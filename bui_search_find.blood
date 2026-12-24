@@ -1,0 +1,371 @@
+namespace scratch
+
+// Find and replace. Matching, counting and replacing are the find bar's own,
+// and "All notes" is the library search. This keeps the results as a list.
+
+const BSF_NOTE:u64 = 0
+const BSF_BLOCK:u64 = 1
+const BSF_ALL:u64 = 2
+/// Matches listed. The count above the list is always the full total.
+const BSF_LISTED:u64 = 1000
+const BSF_BEFORE:u64 = 28
+const BSF_AFTER:u64 = 160
+
+/// `start` and `length` are UTF-16 units in the block, `from` and `to` bytes
+/// in the excerpt.
+priv struct BSearchHit {
+    block:u64
+    start:u64
+    length:u64
+    line:u64
+    text:str
+    from:u64
+    to:u64
+}
+
+priv struct BSearchFind {
+    scope:u64 = BSF_NOTE
+    options:FindOptions = FindOptions {}
+    replacing:bool = false
+    with:ui.TextField = ui.TextField {}
+    hits:Vec<BSearchHit> = []
+    total:u64 = 0
+    bad:bool = false
+    /// What the last replacement did, and whether Undo still takes it back.
+    said:str = ""
+    undoable:bool = false
+    /// `Bui.generation` the hits belong to.
+    seen:u64 = 0
+    query:str = ""
+    notes:SearchResults = SearchResults {}
+}
+
+/// A match for the parent to select, once its note is open.
+@derive(Copy)
+priv struct BSearchSpan {
+    block:u64
+    /// UTF-16 units, as in `BStore.cursor`.
+    start:u64
+    length:u64
+    /// The same range in UTF-8 bytes.
+    from:u64
+    to:u64
+}
+
+/// Read a "reveal" message against the open note. None if the text has moved.
+priv fn bui_search_span(doc:Document,m:BMsg)->Option<BSearchSpan> {
+    let length=std.num.parse_u64(m.text) ?? return .None
+    if m.i>=doc.blocks.len() || doc.blocks[m.i].lang=="Image" { return .None }
+    let text=doc.blocks[m.i].text
+    let from=byte_at_utf16(text,m.j)
+    let to=from+byte_at_utf16(text[from..].clone(),length)
+    if to>text.len() || (from==to && length>0) { return .None }
+    .Some(BSearchSpan {block:m.i,start:m.j,length,from,to})
+}
+
+priv fn bsr_find_begin(mut b:Bui,seed:str,all:bool) needs {Mac,std.sys.Fs} {
+    b.search.find.scope=if all {BSF_ALL} else {BSF_NOTE}
+    b.search.find.said=""
+    b.search.find.undoable=false
+    if seed.is_empty() { b.search.field.set(b.search.find.query) } else { b.search.field.set(seed) }
+    b.search.field.select_all()
+    bsr_scan(mut b)
+}
+
+// ---- Scanning --------------------------------------------------------------
+
+/// Reads forward through a block, so placing every match stays linear.
+@derive(Copy)
+priv struct BSearchWalk { byte:u64 = 0, unit:u64 = 0, line:u64 = 1, start:u64 = 0 }
+
+priv fn bsr_walk(mut w:BSearchWalk,text:str,unit:u64) {
+    let raw:[u8] = text
+    while w.unit<unit && w.byte<raw.len() {
+        let c=raw[w.byte]
+        if c<128 {
+            w.byte+=1
+            if c==10 { w.line+=1; w.start=w.byte }
+            w.unit+=1
+        } else if c<0xE0 { w.byte+=2; w.unit+=1 }
+        else if c<0xF0 { w.byte+=3; w.unit+=1 }
+        else { w.byte+=4; w.unit+=2 }
+    }
+    if w.byte>raw.len() { w.byte=raw.len() }
+}
+
+/// The matched line around a match, without its indentation.
+priv fn bsr_excerpt(text:str,start:u64,from:u64,to:u64)->(str,u64,u64) {
+    let raw:[u8] = text
+    let left=start
+    while left<from && (raw[left]==32 || raw[left]==9) { left+=1 }
+    let cut=from-left>BSF_BEFORE
+    if cut {
+        left=text.floor_char_boundary(from-BSF_BEFORE)
+        // Start at a word, unless the text has no words to speak of.
+        for i in left..from-BSF_BEFORE/2 { if raw[i]==32 { left=i+1; break } }
+    }
+    let right=from
+    let most=std.num.min(text.len(),from+BSF_AFTER)
+    while right<most && raw[right]!=10 && raw[right]!=13 { right+=1 }
+    right=text.floor_char_boundary(right)
+    let end=std.num.max(from,std.num.min(to,right))
+    let out=if cut {"…"} else {""}
+    out.push(text[left..from])
+    let a=out.len()
+    if to>from && end==from { out.push("↵") } else { out.push(text[from..end]) }
+    let z=out.len()
+    if right>end { out.push(text[end..right]) }
+    // One byte each, so the offsets hold.
+    (out.replace("\t"," "),a,z)
+}
+
+priv fn bsr_scan_block(mut f:BSearchFind,pattern:u64,index:u64,text:str) needs {Mac} {
+    let pool=Mac.pool()
+    defer Mac.drain(pool)
+    let source=ns(text)
+    let size=get(source,c"length")
+    let empties=f.options.regex && may_match_empty(f.query)
+    let first=Mac.sel(c"firstMatchInString:options:range:")
+    let range=Mac.sel(c"range")
+    let w=BSearchWalk {}
+    let at=0u64
+    while at<size && f.hits.len()<BSF_LISTED {
+        let inner=Mac.pool()
+        defer Mac.drain(inner)
+        for _ in 0..MATCH_BATCH {
+            if at>=size || f.hits.len()>=BSF_LISTED { break }
+            let found=Mac.matches(pattern,first,source,24,at,size-at)
+            if found==0 { at=size; break }
+            let hit=Mac.range(found,range)
+            if hit.length==0 { at=after_empty(source,hit.start,size); continue }
+            at=hit.start+hit.length
+            bsr_walk(mut w,text,hit.start)
+            let line=w.line
+            let start=w.start
+            let from=w.byte
+            bsr_walk(mut w,text,at)
+            let (excerpt,a,z)=bsr_excerpt(text,start,from,w.byte)
+            f.hits.push(BSearchHit {block:index,start:hit.start,length:hit.length,line,text:move excerpt,from:a,to:z})
+            f.total+=1
+        }
+    }
+    if at<size {
+        // Past the list only the total matters. Restart the count at the
+        // beginning, so context such as \b sees the whole block.
+        let listed=0u64
+        for hit in f.hits { if hit.block==index { listed+=1 } }
+        f.total+=count_hits(pattern,source,size,empties)-listed
+    }
+}
+
+/// Look again, and select the first match from the caret on.
+priv fn bsr_scan(mut b:Bui) needs {Mac,std.sys.Fs} {
+    let query=b.search.field.value.clone()
+    if query!=b.search.find.query { b.search.find.said=""; b.search.find.undoable=false }
+    b.search.find.query=query
+    b.search.find.bad=false
+    b.search.find.total=0
+    b.search.find.hits=[]
+    b.search.find.seen=b.generation
+    if b.search.find.scope==BSF_ALL {
+        b.search.find.notes.query=b.search.find.query.clone()
+        b.search.find.notes.case_sensitive=b.search.find.options.match_case
+        b.search.find.notes.whole_word=b.search.find.options.words
+        b.search.find.notes.regex=b.search.find.options.regex
+        let names=bsr_searched(b)
+        search_library(mut b.search.find.notes,b.base,names,b.name,b.s.doc)
+        // Pages are bounded. Go on past the empty ones, within reason.
+        for _ in 0..6 {
+            if b.search.find.notes.result_count>0 || !b.search.find.notes.cursor.active { break }
+            if !search_library_more(mut b.search.find.notes,b.base,names,b.name,b.s.doc) { break }
+        }
+        b.search.find.bad=!b.search.find.notes.error.is_empty()
+        bsr_find_rows(mut b)
+        bsr_rows_done(mut b,0)
+        return
+    }
+    if !b.search.find.query.is_empty() {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let o=b.search.find.options.clone()
+        let pattern=compile_find(b.search.find.query,o.regex,o.words,o.match_case)
+        if pattern==0 { b.search.find.bad=true }
+        else {
+            let probe=if o.regex {""} else {literal_probe(b.search.find.query)}
+            for i in 0..b.s.doc.blocks.len() {
+                if b.search.find.scope==BSF_BLOCK && i!=b.active { continue }
+                let block=b.s.doc.blocks[i]
+                if block.lang=="Image" || !might_contain(block.text,probe) { continue }
+                bsr_scan_block(mut b.search.find,pattern,i,block.text)
+            }
+        }
+    }
+    bsr_find_rows(mut b)
+    let cursor=b.store.cursor
+    bsr_find_at(mut b,b.active,cursor)
+}
+
+/// Rows for the matches, and the first at or after a place selected.
+priv fn bsr_find_at(mut b:Bui,block:u64,start:u64) {
+    let row=for i in 0..b.search.rows.len() {
+        let r=b.search.rows[i]
+        if r.kind!=BSR_HIT { continue }
+        let hit=b.search.find.hits[r.at]
+        if hit.block>block || (hit.block==block && hit.start>=start) { break i }
+    } else {0}
+    bsr_rows_done(mut b,row)
+}
+
+priv fn bsr_find_rows(mut b:Bui) {
+    b.search.rows=[]
+    b.search.heads=[]
+    if b.search.find.scope==BSF_ALL {
+        for g in 0..b.search.find.notes.groups.len() {
+            let name=b.search.find.notes.groups[g].name.clone()
+            bsr_head(mut b,leaf_name(name),tree_parent(name))
+            for h in 0..b.search.find.notes.groups[g].hits.len() { b.search.rows.push(BSearchRow {kind:BSR_FOUND,at:g,sub:h}) }
+        }
+        return
+    }
+    let last=std.u64.MAX
+    for i in 0..b.search.find.hits.len() {
+        let block=b.search.find.hits[i].block
+        if block!=last && b.search.find.scope==BSF_NOTE && b.s.doc.blocks.len()>1 {
+            bsr_head(mut b,"Block ${block+1}",b.s.doc.blocks[block].lang)
+        }
+        last=block
+        b.search.rows.push(BSearchRow {kind:BSR_HIT,at:i})
+    }
+}
+
+/// The open note and every other, in the order they are listed.
+priv fn bsr_searched(b:Bui)->Vec<str> {
+    let out:Vec<str> = []
+    for name in ["Scratchpad"] { if !b.names.contains(name) { out.push(name.clone()) } }
+    for name in b.names { out.push(name.clone()) }
+    out
+}
+
+/// Continue a library search that stopped at its page limit.
+priv fn bsr_more(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if b.search.find.scope!=BSF_ALL || b.search.find.notes.cursor.finished || !b.search.find.notes.cursor.active { return }
+    let names=bsr_searched(b)
+    if !search_library_more(mut b.search.find.notes,b.base,names,b.name,b.s.doc) { return }
+    let row=b.search.row
+    let scroll=b.search.scroll
+    bsr_find_rows(mut b)
+    bsr_rows_done(mut b,row)
+    b.search.scroll=bsr_clamp(b,scroll)
+}
+
+// ---- What the panel says ---------------------------------------------------
+
+/// The count beside the field, or why there isn't one.
+priv fn bsr_find_count(b:Bui)->str {
+    let f=b.search.find
+    if f.query.is_empty() { return "" }
+    if f.bad { return if f.scope==BSF_ALL && !f.notes.error.contains("regular") {"Too long"} else {"Invalid pattern"} }
+    if f.scope==BSF_ALL {
+        if !search_query_ready(f.query) { return "" }
+        if f.notes.result_count==0 { return if f.notes.limited {"No results so far"} else {"No results"} }
+        return if f.notes.limited {"${grouped(f.notes.result_count)}+"} else {counted(f.notes.result_count,"line","lines")}
+    }
+    if f.total==0 { return "No results" }
+    if b.search.row<b.search.rows.len() && b.search.rows[b.search.row].kind==BSR_HIT {
+        return "${grouped(b.search.rows[b.search.row].at+1)} of ${grouped(f.total)}"
+    }
+    grouped(f.total)
+}
+
+// ---- Acting ----------------------------------------------------------------
+
+/// An agent or another window can edit the note while the panel is up.
+priv fn bsr_fresh(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    if b.search.find.seen==b.generation { return true }
+    bsr_scan(mut b)
+    false
+}
+
+/// Close the panel and hand the parent the selected match.
+priv fn bsr_reveal(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if !bsr_fresh(mut b) { return }
+    let r=b.search.rows[b.search.row]
+    if r.kind==BSR_FOUND {
+        let name=b.search.find.notes.groups[r.at].name.clone()
+        let hit=b.search.find.notes.groups[r.at].hits[r.sub]
+        let show=BMsg {op:"reveal",i:hit.block,j:hit.offset,text:"${hit.length}",value:name.clone()}
+        if name!=b.name { b.pending.push(BMsg {op:"open",text:move name}) } else { b.pending.push(BMsg {op:"panel"}) }
+        b.pending.push(move show)
+        return
+    }
+    let hit=b.search.find.hits[r.at]
+    let show=BMsg {op:"reveal",i:hit.block,j:hit.start,text:"${hit.length}",value:b.name.clone()}
+    bsr_go(mut b,"",move show)
+}
+
+priv fn bsr_replace(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if b.search.find.scope==BSF_ALL || !bsr_fresh(mut b) || b.search.row>=b.search.rows.len() { return }
+    let r=b.search.rows[b.search.row]
+    if r.kind!=BSR_HIT { return }
+    let hit=b.search.find.hits[r.at]
+    let block=hit.block
+    let start=hit.start
+    let o=b.search.find.options.clone()
+    let done=replace_next(mut b.s.history,mut b.s.doc,block,false,start,b.search.find.query,b.search.find.with.value,o.regex,o.words,o.match_case)
+    if !done.ok { b.search.find.said=done.error.clone(); b.search.find.undoable=false; return }
+    if done.changed { bui_changed(mut b,block) }
+    let after=start+done.new_length
+    bsr_scan(mut b)
+    bsr_find_rows(mut b)
+    bsr_find_at(mut b,block,after)
+    b.search.find.said=if done.changed {"Replaced"} else {"Already the same"}
+    b.search.find.undoable=done.changed
+}
+
+/// One undo step, however many matches.
+priv fn bsr_replace_all(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if b.search.find.scope==BSF_ALL || b.search.find.query.is_empty() || !bsr_fresh(mut b) { return }
+    let whole=b.search.find.scope==BSF_NOTE
+    let o=b.search.find.options.clone()
+    let active=b.active
+    let done=replace_all(mut b.s.history,mut b.s.doc,active,whole,b.search.find.query,b.search.find.with.value,o.regex,o.words,o.match_case)
+    if !done.ok { b.search.find.said=done.error.clone(); b.search.find.undoable=false; return }
+    if done.changed { bui_changed(mut b,active) }
+    bsr_scan(mut b)
+    b.search.find.said=if done.changed {"Replaced ${counted(done.count,"match","matches")}"} else {"Nothing to replace"}
+    b.search.find.undoable=done.changed
+}
+
+priv fn bsr_find_on(mut b:Bui,m:BMsg) needs {Mac,std.sys.Fs} {
+    match m.op {
+        "search-option" => {
+            match m.text {
+                "case" => b.search.find.options.match_case=!b.search.find.options.match_case
+                "words" => b.search.find.options.words=!b.search.find.options.words
+                _ => b.search.find.options.regex=!b.search.find.options.regex
+            }
+            bsr_scan(mut b)
+            b.focus=bui_search_focus(b)
+        }
+        "search-replacing" => {
+            b.search.find.replacing=!b.search.find.replacing
+            if b.search.find.replacing && b.search.find.scope==BSF_ALL { b.search.find.scope=BSF_NOTE; bsr_scan(mut b) }
+            b.focus=if b.search.find.replacing {bsr_with_id()} else {bui_search_focus(b)}
+        }
+        "search-replace" => {
+            if m.text=="all" { bsr_replace_all(mut b) } else { bsr_replace(mut b) }
+            b.focus=bsr_with_id()
+        }
+        "search-undo" => {
+            if !b.search.find.undoable { return }
+            b.search.find.undoable=false
+            b.search.find.said=""
+            b.pending.push(BMsg {op:"undo"})
+            b.pending.push(BMsg {op:"search-refresh"})
+            b.focus=bsr_with_id()
+        }
+        "search-refresh" => if b.panel=="find" { bsr_scan(mut b) }
+        "search-more" => bsr_more(mut b)
+        _ => ()
+    }
+}

@@ -1,0 +1,271 @@
+namespace scratch
+
+// Reads a large note, or the record of a visit, in pieces small enough for an
+// idle turn. The scanner only finds where the elements of one array begin and
+// end. The JSON decoder still checks every byte: each element on its own, long
+// text in slices, and what is left as a shell with an empty array.
+//
+// Hashes match the ones a whole decode gives, so older records stay valid.
+
+const PACR_SMALL:u64 = 65536         // Decoded in one go up to this size.
+const PACR_CUT:u64 = 32768           // Slice of a long text.
+const PACR_LOAD:u64 = 524288         // Bytes read from disk at a time.
+const PACR_SCAN:u64 = 131072         // Bytes scanned at a time.
+const PACR_HEAD:u64 = 11             // Length of {"blocks":[
+const PACT_BLOCKS:u64 = 8192         // Block details kept for one note.
+
+@derive(Copy)
+priv struct PactSum { len:u64 = 0, hash:u64 = std.hash.FNV_BASIS }
+priv fn pacr_add(mut sum:PactSum,bytes:[u8]) {
+    sum.len+=bytes.len()
+    sum.hash=std.hash.fnv1a_from(sum.hash,bytes)
+}
+priv fn pacr_text(sum:PactSum)->str { "${sum.len}:${sum.hash}" }
+
+/// phase: 0 loading, 1 scanning, 2 inside a long text, 3 done, 4 unusable
+priv struct PactRead {
+    path:str
+    stamp:str                        // The file must still be this one.
+    size:u64
+    array:str                        // "blocks" for a note, "notes" for a visit.
+    phase:u8 = 0
+    raw:Vec<u8> = []
+    pos:u64 = 0
+    depth:u64 = 0
+    quoted:bool = false
+    value:bool = false               // A colon was the last mark.
+    high:bool = false                // After half of a surrogate pair.
+    word_from:u64 = 0
+    word_to:u64 = 0
+    string_from:u64 = 0
+    inside:bool = false
+    met:bool = false
+    turn:u8 = 0                      // 0 empty array, 1 after an element, 2 after a comma
+    open:u64 = 0                     // End of the shell's first half.
+    close:u64 = 0
+    from:u64 = 0
+    long:bool = false                // Inside the text of an element.
+    text_from:u64 = 0
+    text_to:u64 = 0
+    cuts:Vec<u64> = []
+    cut:u64 = 0
+    slots:u64 = 0
+    count:u64 = 0
+    sum:PactSum = PactSum {}
+    part:PactSum = PactSum {}
+    tail:str = ""
+    block:Block = Block {lang:"Text",text:""}
+    note:PactNote = PactNote {name:""}
+    visit:PactVisit = PactVisit {}
+}
+
+priv fn pacr_slice(r:PactRead,from:u64,to:u64)->str fails { std.Malformed } {
+    std.text.from_utf8_slice(r.raw.view_of()[from..to])?
+}
+
+priv fn pacr_load(mut r:PactRead) needs { std.sys.Fs } {
+    if r.raw.len()==0 { std.Vec.reserve_u8(mut r.raw,r.size) }
+    let want=std.num.min(PACR_LOAD,r.size-r.raw.len())
+    let fd=std.sys.Fs.open(r.path,.ReadNonBlockNoFollow) ?? { r.phase=4; return }
+    let got=try std.sys.Fs.read_exact_at(fd,r.raw.len(),want)
+    std.sys.Fs.close_quiet(move fd)
+    match move got {
+        .Ok(bytes) => std.Vec.append_copy(mut r.raw,bytes),
+        .Err(_) => { r.phase=4; return }
+    }
+    if r.raw.len()==r.size {
+        r.phase=1
+        if r.array=="blocks" { pacr_add(mut r.sum,"{\"blocks\":[") }
+    }
+}
+
+/// Scan up to the end of the next element, the end of the budget or the end
+/// of the file, whichever comes first.
+priv fn pacr_scan(mut r:PactRead) {
+    let stop=std.num.min(r.size,r.pos+PACR_SCAN)
+    let ended=false
+    let bad=false
+    {
+        let b:[u8]=r.raw
+        let pos=r.pos
+        while pos<stop {
+            let c=b[pos]
+            if r.quoted {
+                if r.long && (c&0xC0)!=0x80 && !r.high && pos>=r.cut { r.cuts.push(pos); r.cut=pos+PACR_CUT }
+                if c==92 {
+                    r.high=false
+                    if pos+1>=r.size { bad=true; break }
+                    if b[pos+1]!=117 { pos+=2; continue }
+                    if pos+6>r.size { bad=true; break }
+                    let hex=b[pos+3]
+                    r.high=(b[pos+2]==68 || b[pos+2]==100) && (hex==56 || hex==57 || hex==65 || hex==66 || hex==97 || hex==98)
+                    pos+=6
+                    continue
+                }
+                r.high=false
+                if c==34 {
+                    r.quoted=false
+                    if r.long { r.long=false; r.text_to=pos }
+                    else if !r.value { r.word_from=r.string_from; r.word_to=pos }
+                }
+                pos+=1
+                continue
+            }
+            if c==34 {
+                if r.inside && r.depth==2 { bad=true; break }
+                r.quoted=true
+                r.high=false
+                r.string_from=pos+1
+                if r.inside && r.depth==3 && r.value && pacr_word(b,r.word_from,r.word_to,"text") {
+                    if r.text_from>0 { bad=true; break }
+                    r.long=true
+                    r.text_from=pos+1
+                    r.cut=pos+1+PACR_CUT
+                }
+            } else if c==123 || c==91 {
+                if r.depth==1 && c==91 && r.value && pacr_word(b,r.word_from,r.word_to,r.array) {
+                    if r.met { bad=true; break }
+                    r.met=true
+                    r.inside=true
+                    r.open=pos+1
+                } else if r.inside && r.depth==2 {
+                    if c!=123 || r.turn==1 { bad=true; break }
+                    r.from=pos
+                    r.text_from=0
+                    r.text_to=0
+                    r.cuts.clear()
+                }
+                r.depth+=1
+                r.value=false
+                if r.depth>32 { bad=true; break }
+            } else if c==125 || c==93 {
+                if r.depth==0 { bad=true; break }
+                r.depth-=1
+                r.value=false
+                if r.inside && r.depth==2 { r.turn=1; pos+=1; ended=true; break }
+                if r.inside && r.depth==1 {
+                    if r.turn==2 { bad=true; break }
+                    r.inside=false
+                    r.close=pos
+                }
+            } else if c==58 { r.value=true }
+            else if c==44 {
+                r.value=false
+                if r.inside && r.depth==2 { if r.turn!=1 { bad=true; break }; r.turn=2 }
+            } else if r.inside && r.depth==2 && c!=32 && c!=10 && c!=13 && c!=9 { bad=true; break }
+            pos+=1
+        }
+        r.pos=std.num.min(pos,r.size)
+    }
+    if bad { r.phase=4; return }
+    if ended { pacr_element(mut r) ?? { r.phase=4 }; return }
+    if r.pos>=r.size { pacr_shell(mut r) ?? { r.phase=4 } }
+}
+priv fn pacr_word(b:[u8],from:u64,to:u64,word:str)->bool {
+    if to<from || to-from!=word.len() { return false }
+    for i in 0..word.len() { if b[from+i]!=word.byte(i) { return false } }
+    true
+}
+
+priv fn pacr_element(mut r:PactRead) fails { std.Malformed } {
+    r.count+=1
+    if r.array=="notes" {
+        if r.count>PACT_NOTES { fail std.Malformed {at:r.from} }
+        let raw=pacr_slice(r,r.from,r.pos)?
+        let note:PactNote=std.json.decode(raw) ?? { fail std.Malformed {at:r.from} }
+        r.visit.notes.push(move note)
+        return
+    }
+    if r.count>1 { pacr_add(mut r.sum,",") }
+    if r.pos-r.from<=PACR_SMALL || r.text_from==0 {
+        let raw=pacr_slice(r,r.from,r.pos)?
+        let block:Block=std.json.decode(raw) ?? { fail std.Malformed {at:r.from} }
+        let doc=Document {blocks:[move block]}
+        if !valid(doc) { fail std.Malformed {at:r.from} }
+        let out=encode_document(doc)
+        pacr_add(mut r.sum,out.view_of()[PACR_HEAD..out.len()-2])
+        if r.count<=PACT_BLOCKS { r.note.blocks.push(PactBlock {id:doc.blocks[0].uid.clone() ?? "",hash:pact_hash(doc.blocks[0]),lang:doc.blocks[0].lang.clone()}) }
+        return
+    }
+    // Everything but the text is decoded now. The text follows in slices, in
+    // the place where both encodings have it.
+    let raw=pacr_slice(r,r.from,r.text_from)?
+    raw.push(pacr_slice(r,r.text_to,r.pos)?)
+    let block:Block=std.json.decode(raw) ?? { fail std.Malformed {at:r.from} }
+    if !block.text.is_empty() { fail std.Malformed {at:r.from} }
+    let out=encode_document(Document {blocks:[block.clone()]})
+    let body=std.text.from_utf8_slice(out.view_of()[PACR_HEAD..out.len()-2])?
+    let mark=",\"text\":\""
+    let at=(body.find(mark) ?? { fail std.Malformed {at:r.from} })+mark.len()
+    pacr_add(mut r.sum,body[0..at])
+    r.tail=body[at..].clone()
+    let bare=pact_bare(block)
+    if !bare.ends_with("\"text\":\"\"}") { fail std.Malformed {at:r.from} }
+    r.part=PactSum {}
+    pacr_add(mut r.part,bare[0..bare.len()-2])
+    r.block=move block
+    r.slots=0
+    r.cuts.push(r.text_to)
+    r.cuts.reverse()
+    r.phase=2
+}
+
+/// One slice of a long text, decoded and written back the way Scratch does.
+priv fn pacr_piece(mut r:PactRead) fails { std.Malformed } {
+    if r.cuts.try_pop() is .Some(to) {
+        let raw="\""
+        raw.push(pacr_slice(r,r.text_from,to)?)
+        raw.push("\"")
+        let text:str=std.json.decode(raw) ?? { fail std.Malformed {at:r.text_from} }
+        let out=std.bytes.Bytes.with_capacity(raw.len()+16)
+        std.json.push_str_with(mut out,text,std.json.PutStrOptions {})
+        pacr_add(mut r.sum,out.view_of()[1..out.len()-1])
+        pacr_add(mut r.part,out.view_of()[1..out.len()-1])
+        r.slots+=image_slots(text)
+        r.text_from=to
+        return
+    }
+    // A stand-in with as many image marks satisfies the same checks.
+    let probe=r.block.clone()
+    if probe.images.is_some() { probe.text=std.text.repeat("\u{FFFC}",r.slots) }
+    if r.block.lang=="Image" || !valid(Document {blocks:[move probe]}) { fail std.Malformed {at:r.from} }
+    pacr_add(mut r.sum,r.tail)
+    pacr_add(mut r.part,"\"}")
+    if r.count<=PACT_BLOCKS { r.note.blocks.push(PactBlock {id:r.block.uid.clone() ?? "",hash:pacr_text(r.part),lang:r.block.lang.clone()}) }
+    r.phase=1
+}
+
+priv fn pacr_shell(mut r:PactRead) fails { std.Malformed } {
+    if r.quoted || r.depth!=0 || !r.met || r.close<r.open { fail std.Malformed {at:r.pos} }
+    let raw=pacr_slice(r,0,r.open)?
+    raw.push(pacr_slice(r,r.close,r.size)?)
+    if r.array=="notes" {
+        let visit:PactVisit=std.json.decode(raw) ?? { fail std.Malformed {at:0} }
+        visit.notes=std.mem.replace(mut r.visit.notes,[])
+        r.visit=move visit
+    } else {
+        if r.count==0 { fail std.Malformed {at:0} }
+        let doc:Document=std.json.decode(raw) ?? { fail std.Malformed {at:0} }
+        let out=encode_document(doc)
+        pacr_add(mut r.sum,out.view_of()[PACR_HEAD..out.len()])
+        r.note.uid=doc.uid.clone() ?? ""
+        r.note.sig=pacr_text(r.sum)
+        r.note.stamp=r.stamp.clone()
+        if r.count>PACT_BLOCKS { r.note.blocks=[] }
+    }
+    r.phase=3
+}
+
+/// Do one small piece of work. False once the phase says done or unusable.
+priv fn pacr_step(mut r:PactRead)->bool needs { std.sys.Fs } {
+    if r.phase==0 { pacr_load(mut r) }
+    else if r.phase==1 { pacr_scan(mut r) }
+    else if r.phase==2 { pacr_piece(mut r) ?? { r.phase=4 } }
+    if r.phase==3 && pacr_key(r.path)!=r.stamp { r.phase=4 }
+    r.phase<3
+}
+/// Empty for anything that is not a regular file.
+priv fn pacr_key(path:str)->str needs { std.sys.Fs } {
+    let st=std.sys.Fs.lstat(path) ?? return ""
+    if st.kind is .File { search_stamp_key(st) } else { "" }
+}

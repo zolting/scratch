@@ -1,0 +1,913 @@
+namespace scratch
+
+// Opt-in persistent revisions live beside the user's library file in
+// `<base>.revisions`. Buffer names are hashed to flat directory names so a
+// crafted name cannot escape the sidecar, and every traversed path is checked
+// with lstat before use. Nothing here runs unless a buffer was explicitly
+// opted in, except an explicit manual snapshot action.
+
+const REVISION_VERSION: u64 = 1
+const REVISION_MAX_SNAPSHOTS: u64 = 50
+const REVISION_MAX_DOC_BYTES: u64 = 8388608
+const REVISION_MAX_TOTAL_BYTES: u64 = 16777216
+const REVISION_MAX_META_BYTES: u64 = 1048576
+const REVISION_MAX_UNDO_BYTES: u64 = 8388608
+const REVISION_MAX_UNDO_FILE_BYTES: u64 = 12582912
+
+@derive(std.Json)
+priv struct RevisionEntry {
+    id: u64
+    at: i64 = 0
+    bytes: u64 = 0
+    blocks: u64 = 0
+    automatic: bool = false
+    agent_start: Option<i64> = .None
+    hash: str = ""
+}
+
+@derive(std.Json)
+priv struct RevisionMeta {
+    version: u64 = 1
+    name: str
+    enabled: bool = false
+    next_id: u64 = 1
+    total_bytes: u64 = 0
+    updated: i64 = 0
+    entries: Vec<RevisionEntry> = []
+}
+
+priv struct RevisionLoaded {
+    ok: bool = true
+    present: bool = false
+    meta: RevisionMeta
+}
+
+priv struct RevisionResult {
+    ok: bool = false
+    created: bool = false
+    error: str = ""
+    count: u64 = 0
+    id: u64 = 0
+    bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct SavedReplacement {
+    index: u64
+    old: Block
+    new: Block
+}
+
+@derive(std.Json)
+priv struct SavedChange {
+    project_move: Option<str> = .None
+    destination: u64 = 0
+    replacements: Vec<SavedReplacement> = []
+    index: u64 = 0
+    kind: u8 = 0
+    prefix: u64 = 0
+    suffix: u64 = 0
+    removed: str = ""
+    inserted: str = ""
+    before: Vec<Block> = []
+    after: Vec<Block> = []
+    metadata_changed: bool = false
+    before_metadata: Option<str> = .None
+    after_metadata: Option<str> = .None
+    source_changed: bool = false
+    before_source: Option<str> = .None
+    after_source: Option<str> = .None
+    bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct SavedHistory {
+    version: u64 = 1
+    doc_sig: str
+    undo: Vec<SavedChange> = []
+    redo: Vec<SavedChange> = []
+    bytes: u64 = 0
+}
+
+priv fn revision_fail(message: str) -> RevisionResult {
+    RevisionResult { ok: false, created: false, error: message.clone(), count: 0, id: 0, bytes: 0 }
+}
+
+priv fn revision_context_ok(base: str, name: str) -> bool {
+    if base.is_empty() || has_nul(base) { return false }
+    if name.is_empty() || has_nul(name) || name.len() > 750 { return false }
+    if name == "Scratchpad" { return true }
+    if reserved_name(name) { return false }
+    safe_name(name)
+}
+
+priv fn revision_kind(path: str) -> u8 needs { std.sys.Fs } {
+    // 0 missing/unreadable, 1 directory, 2 regular file, 3 other (including links)
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    if st.kind is .Dir { return 1 }
+    if st.kind is .File { return 2 }
+    3
+}
+
+priv fn revision_hash_text(text: str) -> u64 {
+    let bytes: [u8] = text
+    std.hash.fnv1a(bytes)
+}
+
+priv fn revision_signature(text: str) -> str {
+    let out = ""
+    std.text.push_u64(mut out, text.len())
+    out.push(":")
+    std.text.push_u64(mut out, revision_hash_text(text))
+    out
+}
+
+priv fn revision_doc_signature(doc: Document) -> str {
+    let bytes = encode_document(doc)
+    let text = std.bytes.Bytes.into_str(move bytes) ?? return ""
+    if text.is_empty() { return "" }
+    revision_signature(text)
+}
+
+priv fn revision_root(base: str) -> str {
+    let root = base.clone()
+    root.push(".revisions")
+    root
+}
+
+priv fn revision_buffer_dir(base: str, name: str) -> str {
+    let dir = revision_root(base)
+    dir.push("/b-")
+    std.text.push_u64(mut dir, revision_hash_text(name))
+    dir
+}
+
+priv fn revision_meta_path(base: str, name: str) -> str {
+    let path = revision_buffer_dir(base, name)
+    path.push("/meta.json")
+    path
+}
+
+priv fn revision_snapshot_path(base: str, name: str, id: u64) -> str {
+    let path = revision_buffer_dir(base, name)
+    path.push("/s-")
+    std.text.push_u64(mut path, id)
+    path.push(".json")
+    path
+}
+
+priv fn revision_undo_path(base: str, name: str) -> str {
+    let path = revision_buffer_dir(base, name)
+    path.push("/undo.json")
+    path
+}
+
+priv fn revision_make_dir(path: str) -> bool needs { std.sys.Fs } {
+    let state = revision_kind(path)
+    if state == 1 { return true }
+    if state != 0 { return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
+    revision_kind(path) == 1
+}
+
+priv fn revision_ensure_buffer_dir(base: str, name: str) -> bool needs { std.sys.Fs } {
+    if !revision_context_ok(base, name) { return false }
+    let root = revision_root(base)
+    if !revision_make_dir(root) { return false }
+    let dir = revision_buffer_dir(base, name)
+    revision_make_dir(dir)
+}
+
+priv fn revision_sidecar_present(base: str, name: str) -> bool needs { std.sys.Fs } {
+    if !revision_context_ok(base, name) { return false }
+    let root = revision_root(base)
+    if revision_kind(root) != 1 { return false }
+    let dir = revision_buffer_dir(base, name)
+    if revision_kind(dir) != 1 { return false }
+    revision_kind(revision_meta_path(base, name)) == 2
+}
+
+priv fn revision_validate_meta(meta: RevisionMeta, name: str) -> bool {
+    if meta.version != REVISION_VERSION { return false }
+    if meta.name != name { return false }
+    if meta.entries.len() > REVISION_MAX_SNAPSHOTS { return false }
+    let total: u64 = 0
+    let previous: u64 = 0
+    for entry in meta.entries {
+        if entry.id == 0 || entry.id <= previous { return false }
+        if entry.bytes == 0 || entry.bytes > REVISION_MAX_DOC_BYTES { return false }
+        if entry.hash.is_empty() { return false }
+        total += entry.bytes
+        if total > REVISION_MAX_TOTAL_BYTES { return false }
+        previous = entry.id
+    }
+    if meta.entries.len() > 0 && meta.next_id <= previous { return false }
+    if meta.total_bytes != total { return false }
+    true
+}
+
+priv fn revision_load_meta(base: str, name: str) -> RevisionLoaded needs { std.sys.Fs } {
+    let loaded = RevisionLoaded { ok: true, present: false, meta: RevisionMeta { name: name.clone() } }
+    if !revision_context_ok(base, name) { loaded.ok = false; return loaded }
+    let root = revision_root(base)
+    let root_state = revision_kind(root)
+    if root_state == 0 { return loaded }
+    if root_state != 1 { loaded.ok = false; return loaded }
+    let dir = revision_buffer_dir(base, name)
+    let dir_state = revision_kind(dir)
+    if dir_state == 0 { return loaded }
+    if dir_state != 1 { loaded.ok = false; return loaded }
+    let path = revision_meta_path(base, name)
+    let state = revision_kind(path)
+    if state == 0 { return loaded }
+    if state != 2 { loaded.ok = false; return loaded }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => { loaded.ok = false; return loaded }
+    }
+    if st.len > REVISION_MAX_META_BYTES { loaded.ok = false; return loaded }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { loaded.ok = false; return loaded },
+        std.Malformed { .. } => { loaded.ok = false; return loaded },
+    }
+    let meta: RevisionMeta = std.json.decode(raw) catch {
+        std.json.Bad { .. } => { loaded.ok = false; return loaded }
+    }
+    if !revision_validate_meta(meta, name) { loaded.ok = false; return loaded }
+    loaded.present = true
+    loaded.meta = move meta
+    loaded
+}
+
+priv fn revision_write_meta(base: str, name: str, meta: RevisionMeta) -> bool needs { std.sys.Fs } {
+    if !revision_context_ok(base, name) { return false }
+    if !revision_ensure_buffer_dir(base, name) { return false }
+    let path = revision_meta_path(base, name)
+    let state = revision_kind(path)
+    if state != 0 && state != 2 { return false }
+    let encoded = std.json.encode(meta)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    revision_kind(path) == 2
+}
+
+priv fn revision_delete_file_quiet(path: str) needs { std.sys.Fs } {
+    if revision_kind(path) != 2 { return }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn revision_delete_snapshot_quiet(base: str, name: str, id: u64) needs { std.sys.Fs } {
+    revision_delete_file_quiet(revision_snapshot_path(base, name, id))
+}
+
+priv fn revision_next_id(mut meta: RevisionMeta, base: str, name: str) -> u64 needs { std.sys.Fs } {
+    let id = if meta.next_id == 0 { 1 } else { meta.next_id }
+    let tries: u64 = 0
+    while tries < 256 {
+        let path = revision_snapshot_path(base, name, id)
+        if revision_kind(path) == 0 {
+            meta.next_id = id + 1
+            return id
+        }
+        id += 1
+        tries += 1
+    }
+    0
+}
+
+priv fn revision_capture(mut meta: RevisionMeta, base: str, name: str, doc: Document, automatic: bool, at: i64) -> RevisionResult needs { std.sys.Fs } {
+    return revision_capture_save(mut meta,base,name,doc,automatic,at,false)
+}
+priv fn revision_capture_save(mut meta: RevisionMeta, base: str, name: str, doc: Document, automatic: bool, at: i64, agent:bool) -> RevisionResult needs { std.sys.Fs } {
+    if !revision_context_ok(base, name) { return revision_fail("Versions require a library buffer.") }
+    if !valid(doc) { return revision_fail("Cannot snapshot an invalid document.") }
+    let bytes = encode_document(doc)
+    let encoded = std.bytes.Bytes.into_str(move bytes) ?? return revision_fail("Cannot encode snapshot.")
+    if encoded.len() == 0 || encoded.len() > REVISION_MAX_DOC_BYTES {
+        return revision_fail("Buffer is too large for a version snapshot.")
+    }
+    let sig = revision_signature(encoded)
+    if meta.entries.len() > 0 {
+        let last = meta.entries[meta.entries.len() - 1].clone()
+        if last.hash == sig {
+            if !automatic && last.automatic {
+                meta.entries[meta.entries.len()-1].automatic = false
+                if !revision_write_meta(base,name,meta) { return revision_fail("Cannot mark the version as manual.") }
+            }
+            return RevisionResult { ok: true, created: false, error: "", count: meta.entries.len(), id: last.id, bytes: last.bytes }
+        }
+    }
+    if !revision_ensure_buffer_dir(base, name) { return revision_fail("Cannot prepare version storage.") }
+    let id = revision_next_id(mut meta, base, name)
+    if id == 0 { return revision_fail("Version storage is full.") }
+    let path = revision_snapshot_path(base, name, id)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { .. } => return revision_fail("Cannot write version snapshot.")
+    }
+    if revision_kind(path) != 2 {
+        revision_delete_snapshot_quiet(base, name, id)
+        return revision_fail("Cannot write version snapshot.")
+    }
+    meta.version = REVISION_VERSION
+    meta.name = name.clone()
+    // Keep the last snapshot before the burst. Replace only our own most
+    // recent automatic version, and retire its file after metadata commits.
+    let retired: Vec<u64> = []
+    let start:Option<i64> = .None
+    if agent && automatic && at>0 {
+        start=.Some(at)
+        if !meta.entries.is_empty() {
+            let i=meta.entries.len()-1
+            let last=meta.entries[i].clone()
+            if last.automatic && last.agent_start is .Some(t) && t>0 && t<=at && at-t<60000000000 && last.bytes<=meta.total_bytes {
+                start=.Some(t)
+                let _=meta.entries.try_remove(i)
+                meta.total_bytes-=last.bytes
+                retired.push(last.id)
+            }
+        }
+    }
+    meta.entries.push(RevisionEntry {
+        id, at, bytes: encoded.len(), blocks: doc.blocks.len(), automatic, hash: sig.clone(),agent_start:start
+    })
+    meta.total_bytes += encoded.len()
+    meta.updated = at
+    while meta.entries.len() > 1 && (meta.entries.len() > REVISION_MAX_SNAPSHOTS || meta.total_bytes > REVISION_MAX_TOTAL_BYTES) {
+        let discard = for i in 0..meta.entries.len() {
+            if meta.entries[i].automatic { break i }
+        } else { 0u64 }
+        if meta.entries[discard].id == id {
+            revision_delete_snapshot_quiet(base,name,id)
+            return revision_fail("Manual snapshots fill the version budget.")
+        }
+        let .Some(old) = meta.entries.try_remove(discard) else { break }
+        if meta.total_bytes >= old.bytes { meta.total_bytes -= old.bytes } else { meta.total_bytes = 0 }
+        retired.push(old.id)
+    }
+    if meta.entries.len() > REVISION_MAX_SNAPSHOTS || meta.total_bytes > REVISION_MAX_TOTAL_BYTES {
+        revision_delete_snapshot_quiet(base, name, id)
+        return revision_fail("Buffer is too large for the version budget.")
+    }
+    if !revision_write_meta(base, name, meta) {
+        revision_delete_snapshot_quiet(base, name, id)
+        return revision_fail("Cannot save version metadata.")
+    }
+    for removed in retired { revision_delete_snapshot_quiet(base,name,removed) }
+    RevisionResult { ok: true, created: true, error: "", count: meta.entries.len(), id, bytes: encoded.len() }
+}
+
+priv fn revision_read_snapshot(base: str, name: str, entry: RevisionEntry) -> Option<Document> needs { std.sys.Fs } {
+    if !revision_context_ok(base, name) || entry.id == 0 { return .None }
+    if entry.bytes == 0 || entry.bytes > REVISION_MAX_DOC_BYTES { return .None }
+    if revision_kind(revision_root(base)) != 1 { return .None }
+    if revision_kind(revision_buffer_dir(base, name)) != 1 { return .None }
+    let path = revision_snapshot_path(base, name, entry.id)
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) || st.len > REVISION_MAX_DOC_BYTES { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if revision_signature(raw) != entry.hash { return .None }
+    let doc: Document = std.json.decode(raw) ?? return .None
+    if !valid(doc) { return .None }
+    .Some(doc)
+}
+
+priv fn revision_stat_time(path: str) -> i64 needs { std.sys.Fs } {
+    if path.is_empty() { return 0 }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.modified.ns
+}
+
+priv fn revision_save_change(change: Change) -> SavedChange {
+    let replacements: Vec<SavedReplacement> = []
+    for item in change.replacements {
+        replacements.push(SavedReplacement { index: item.index, old: item.old.clone(), new: item.new.clone() })
+    }
+    SavedChange {
+        project_move: change.project_move.clone(),
+        destination: change.destination,
+        replacements,
+        index: change.index,
+        kind: change.kind,
+        prefix: change.prefix,
+        suffix: change.suffix,
+        removed: change.removed.clone(),
+        inserted: change.inserted.clone(),
+        before: change.before.clone(),
+        after: change.after.clone(),
+        metadata_changed: change.metadata_changed,
+        before_metadata: change.before_metadata.clone(),
+        after_metadata: change.after_metadata.clone(),
+        source_changed: change.source_changed,
+        before_source: change.before_source.clone(),
+        after_source: change.after_source.clone(),
+        bytes: change.bytes,
+    }
+}
+
+priv fn revision_load_change(saved: SavedChange) -> Change {
+    let replacements: Vec<TextReplacement> = []
+    for item in saved.replacements {
+        replacements.push(TextReplacement { index: item.index, old: item.old.clone(), new: item.new.clone() })
+    }
+    Change {
+        project_move: saved.project_move.clone(),
+        destination: saved.destination,
+        replacements,
+        index: saved.index,
+        kind: saved.kind,
+        prefix: saved.prefix,
+        suffix: saved.suffix,
+        removed: saved.removed.clone(),
+        inserted: saved.inserted.clone(),
+        before: saved.before.clone(),
+        after: saved.after.clone(),
+        metadata_changed: saved.metadata_changed,
+        before_metadata: saved.before_metadata.clone(),
+        after_metadata: saved.after_metadata.clone(),
+        source_changed: saved.source_changed,
+        before_source: saved.before_source.clone(),
+        after_source: saved.after_source.clone(),
+        bytes: saved.bytes,
+    }
+}
+
+// ---- Strict validation of untrusted persisted undo history ---------------
+
+priv fn revision_saved_json_shape(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > REVISION_MAX_UNDO_FILE_BYTES { return false }
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if in_string {
+            if escaped { escaped = false; continue }
+            if b == 92 { escaped = true; continue }
+            if b == 34 { in_string = false; continue }
+            if b < 32 { return false }
+            continue
+        }
+        if b == 34 { in_string = true; continue }
+        if b == 123 || b == 91 {
+            depth += 1
+            if depth > 64 { return false }
+        } else if b == 125 || b == 93 {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+    }
+    !in_string && depth == 0
+}
+
+priv fn revision_saved_signature_ok(sig: str) -> bool {
+    if sig.is_empty() || sig.len() > 64 { return false }
+    for i in 0..sig.len() {
+        let b = sig.byte(i)
+        if b == 58 { continue }
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn revision_blocks_expected_size(blocks: Vec<Block>, start: u64) -> u64 {
+    let total = start
+    for block in blocks {
+        total += block_size(block)
+        if total > HISTORY_MAX_BYTES { return HISTORY_MAX_BYTES + 1 }
+    }
+    total
+}
+
+priv fn revision_saved_metadata_expected(change: SavedChange, expected: u64) -> u64 {
+    let total = expected
+    if change.metadata_changed {
+        if change.before_metadata is .Some(value) {
+            if value.len() > HISTORY_MAX_BYTES { return HISTORY_MAX_BYTES + 1 }
+            total += value.len()
+        }
+        if change.after_metadata is .Some(value) {
+            if value.len() > HISTORY_MAX_BYTES { return HISTORY_MAX_BYTES + 1 }
+            total += value.len()
+        }
+        if total > HISTORY_MAX_BYTES { return HISTORY_MAX_BYTES + 1 }
+    }
+    if change.source_changed {
+        if change.before_source is .Some(value) {
+            if value.len() > HISTORY_MAX_BYTES { return HISTORY_MAX_BYTES + 1 }
+            total += value.len()
+        }
+        if change.after_source is .Some(value) {
+            if value.len() > HISTORY_MAX_BYTES { return HISTORY_MAX_BYTES + 1 }
+            total += value.len()
+        }
+    }
+    total
+}
+
+priv fn revision_saved_change_ok(change: SavedChange) -> bool {
+    if change.kind > 3 { return false }
+    if change.project_move is .Some(id) && !id.is_empty() && (change.kind!=1 || change.index!=0 || !id.starts_with("d_") || id.len()>128) { return false }
+    if change.bytes < HISTORY_ENTRY_OVERHEAD || change.bytes > HISTORY_MAX_BYTES { return false }
+    if change.kind != 1 && (change.metadata_changed || change.source_changed) { return false }
+    let expected = HISTORY_ENTRY_OVERHEAD
+    if change.kind == 0 {
+        if !change.replacements.is_empty() || !change.before.is_empty() || !change.after.is_empty() { return false }
+        if change.removed.is_empty() && change.inserted.is_empty() { return false }
+        if change.removed.len() > REVISION_MAX_UNDO_BYTES || change.inserted.len() > REVISION_MAX_UNDO_BYTES { return false }
+        if change.prefix > 268435456 || change.suffix > 268435456 { return false }
+        if change.prefix + change.removed.len() > 268435456 || change.prefix + change.inserted.len() > 268435456 { return false }
+        let size = expected + change.removed.len() + change.inserted.len()
+        return size == change.bytes
+    }
+    if change.kind == 1 {
+        if change.prefix != 0 || change.suffix != 0 || !change.removed.is_empty() || !change.inserted.is_empty() || !change.replacements.is_empty() { return false }
+        let size = revision_blocks_expected_size(change.before, expected)
+        if size > HISTORY_MAX_BYTES { return false }
+        let size = revision_blocks_expected_size(change.after, size)
+        if size > HISTORY_MAX_BYTES { return false }
+        if change.metadata_changed {
+            if change.before_metadata == change.after_metadata { return false }
+            if change.before_metadata is .Some(value) && value.len() > HISTORY_MAX_BYTES { return false }
+            if change.after_metadata is .Some(value) && value.len() > HISTORY_MAX_BYTES { return false }
+        } else if change.before_metadata is .Some(_) || change.after_metadata is .Some(_) { return false }
+        if change.source_changed {
+            if change.before_source == change.after_source { return false }
+            if change.before_source is .Some(value) && value.len() > HISTORY_MAX_BYTES { return false }
+            if change.after_source is .Some(value) && value.len() > HISTORY_MAX_BYTES { return false }
+        } else if change.before_source is .Some(_) || change.after_source is .Some(_) { return false }
+        let expected_size = revision_saved_metadata_expected(change, size)
+        if expected_size != change.bytes { return false }
+        for block in change.before { if !revision_valid_block(block) { return false } }
+        for block in change.after { if !revision_valid_block(block) { return false } }
+        return true
+    }
+    if change.kind == 2 {
+        if change.prefix != 0 || change.suffix != 0 || !change.removed.is_empty() || !change.inserted.is_empty() || !change.before.is_empty() || !change.after.is_empty() { return false }
+        if change.replacements.is_empty() || change.replacements.len() > 100000 { return false }
+        let size = expected
+        let previous: u64 = 0
+        let first = true
+        for item in change.replacements {
+            if !first && item.index <= previous { return false }
+            first = false
+            previous = item.index
+            if item.old.lang == "Image" || item.new.lang == "Image" { return false }
+            if !revision_valid_block(item.old) || !revision_valid_block(item.new) { return false }
+            size += block_size(item.old) + block_size(item.new)
+            if size > HISTORY_MAX_BYTES { return false }
+        }
+        return size == change.bytes
+    }
+    if change.prefix != 0 || change.suffix != 0 || !change.removed.is_empty() || !change.inserted.is_empty() || !change.before.is_empty() || !change.after.is_empty() || !change.replacements.is_empty() { return false }
+    if change.index == change.destination { return false }
+    change.bytes == expected
+}
+
+priv fn revision_save_undo(base: str, name: str, doc: Document, history: History) -> bool needs { std.sys.Fs } {
+    if !revision_context_ok(base, name) { return false }
+    let path = revision_undo_path(base, name)
+    if history.bytes > REVISION_MAX_UNDO_BYTES {
+        revision_delete_file_quiet(path)
+        return false
+    }
+    let undo: Vec<SavedChange> = []
+    for change in history.undo { undo.push(revision_save_change(change)) }
+    let redo: Vec<SavedChange> = []
+    for change in history.redo { redo.push(revision_save_change(change)) }
+    let saved = SavedHistory {
+        version: 1,
+        doc_sig: revision_doc_signature(doc),
+        undo,
+        redo,
+        bytes: history.bytes,
+    }
+    if saved.doc_sig.is_empty() { return false }
+    let encoded = std.json.encode(saved)
+    if encoded.len() > REVISION_MAX_UNDO_FILE_BYTES {
+        revision_delete_file_quiet(path)
+        return false
+    }
+    if !revision_ensure_buffer_dir(base, name) { return false }
+    let state = revision_kind(path)
+    if state != 0 && state != 2 { return false }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    revision_kind(path) == 2
+}
+
+priv fn revision_restore_undo(mut s: Session, base: str, name: str) needs { std.sys.Fs } {
+    if !revision_context_ok(base, name) { return }
+    if !s.history.undo.is_empty() || !s.history.redo.is_empty() { return }
+    let path = revision_undo_path(base, name)
+    if revision_kind(path) != 2 { return }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return }
+    if st.len > REVISION_MAX_UNDO_FILE_BYTES { return }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    if !revision_saved_json_shape(raw) { return }
+    let saved: SavedHistory = std.json.decode(raw) catch { std.json.Bad { .. } => return }
+    if saved.version != 1 { return }
+    if !revision_saved_signature_ok(saved.doc_sig) { return }
+    if saved.doc_sig != revision_doc_signature(s.doc) { return }
+    if saved.undo.len() > HISTORY_MAX_CHANGES || saved.redo.len() > HISTORY_MAX_CHANGES { return }
+    if saved.undo.len() + saved.redo.len() > HISTORY_MAX_CHANGES { return }
+    let total: u64 = 0
+    let valid_saved = true
+    for change in saved.undo {
+        if !revision_saved_change_ok(change) { valid_saved = false; break }
+        total += change.bytes
+        if total > HISTORY_MAX_BYTES { valid_saved = false; break }
+    }
+    if valid_saved {
+        for change in saved.redo {
+            if !revision_saved_change_ok(change) { valid_saved = false; break }
+            total += change.bytes
+            if total > HISTORY_MAX_BYTES { valid_saved = false; break }
+        }
+    }
+    if !valid_saved || total != saved.bytes { return }
+    let undo: Vec<Change> = []
+    for change in saved.undo { undo.push(revision_load_change(change)) }
+    let redo: Vec<Change> = []
+    for change in saved.redo { redo.push(revision_load_change(change)) }
+    s.history = History { undo, redo, bytes: total }
+}
+
+/// Persist automatic version state across a successful atomic note save.
+/// Sidecar failures never turn a committed note save into a failed save.
+priv fn revision_after_save(mut s: Session) needs { std.sys.Fs } {
+    if !s.revision_enabled { return }
+    if !revision_context_ok(s.revision_base, s.revision_name) { return }
+    let loaded = revision_load_meta(s.revision_base, s.revision_name)
+    if !loaded.ok || !loaded.present {
+        if loaded.ok { s.revision_enabled = false }
+        return
+    }
+    if !loaded.meta.enabled {
+        s.revision_enabled = false
+        return
+    }
+    let at = revision_stat_time(s.path)
+    let _ = revision_capture_save(mut loaded.meta, s.revision_base, s.revision_name, s.doc, true, at,s.agent_generation==.Some(s.history.generation))
+    let _ = revision_save_undo(s.revision_base, s.revision_name, s.doc, s.history)
+}
+
+priv fn revision_bind_path(path: str) -> (str, str) needs { std.sys.Fs } {
+    if path.is_empty() || has_nul(path) { return ("", "") }
+    if !path.ends_with(".json") { return (path.clone(), "Scratchpad") }
+    let end = path.len() - 5
+    // Prefer a matching sidecar: it identifies the library base even when a
+    // folder name happens to contain ".buffers/".
+    let found_sidecar = false
+    let side_base = ""
+    let side_name = ""
+    let found_file = false
+    let file_base = ""
+    let file_name = ""
+    let first = true
+    let occ_base = ""
+    let occ_name = ""
+    let from: u64 = 0
+    while from < path.len() {
+        let hit = path.find_from(".buffers/", from) catch { std.NotFound { .. } => break }
+        from = hit + 1
+        if hit + 9 > end { continue }
+        let base = path[0..hit].clone()
+        let name = path[hit + 9..end].clone()
+        if !revision_context_ok(base, name) { continue }
+        if first {
+            first = false
+            occ_base = base.clone()
+            occ_name = name.clone()
+        }
+        if !found_sidecar && revision_sidecar_present(base, name) {
+            found_sidecar = true
+            side_base = base.clone()
+            side_name = name.clone()
+        }
+        if revision_kind(base) == 2 {
+            found_file = true
+            file_base = base.clone()
+            file_name = name.clone()
+        }
+    }
+    if found_sidecar { return (side_base, side_name) }
+    if found_file { return (file_base, file_name) }
+    if !first { return (occ_base, occ_name) }
+    (path.clone(), "Scratchpad")
+}
+
+/// Called once when a document is first loaded from its file. Reads only:
+/// never creates directories or writes settings during load.
+priv fn revision_on_load(mut s: Session) needs { std.sys.Fs } {
+    let (base, name) = revision_bind_path(s.path)
+    s.revision_base = base.clone()
+    s.revision_name = name.clone()
+    s.revision_enabled = false
+    if !revision_context_ok(base, name) { return }
+    let loaded = revision_load_meta(base, name)
+    if !loaded.ok || !loaded.present { return }
+    s.revision_enabled = loaded.meta.enabled
+    if loaded.meta.enabled {
+        revision_restore_undo(mut s, base, name)
+    }
+}
+
+priv fn revision_valid_block(block: Block) -> bool {
+    let doc = Document { blocks: [block.clone()] }
+    valid(doc)
+}
+
+/// Replace the active document blocks with a validated snapshot while
+/// recording the whole replacement as one undoable change. Returns false
+/// when the target is invalid or identical to the current document.
+priv fn revision_apply_document(mut s: Session, target: Document) -> bool {
+    if !valid(target) { return false }
+    if same_blocks(s.doc.blocks, target.blocks) && s.doc.source_name == target.source_name && s.doc.metadata == target.metadata {
+        return false
+    }
+    let before = s.doc.clone()
+    let _ = record_document(mut s.history, before, target)
+    s.doc.blocks = target.blocks.clone()
+    s.doc.metadata = target.metadata.clone()
+    s.doc.source_name = target.source_name.clone()
+    s.dirty = true
+    true
+}
+
+/// Fallback for a primary document that failed to load: return the newest
+/// readable, signature-valid snapshot for this library path without writing
+/// anything or touching the failed primary file.
+priv fn revision_recovery(path: str) -> Option<Document> needs { std.sys.Fs } {
+    if path.is_empty() || has_nul(path) { return .None }
+    let (base, name) = revision_bind_path(path)
+    if !revision_context_ok(base, name) { return .None }
+    let loaded = revision_load_meta(base, name)
+    if !loaded.ok || !loaded.present { return .None }
+    let i = loaded.meta.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry = loaded.meta.entries[i]
+        if revision_read_snapshot(base, name, entry) is .Some(doc) {
+            return .Some(doc)
+        }
+    }
+    .None
+}
+
+/// Insert a block at its original position (clamped). Existing blocks are
+/// never overwritten, so resurrecting a deleted block is safe and undoable.
+priv fn revision_insert_block(mut s: Session, block: Block, at: u64) -> bool {
+    if !revision_valid_block(block) { return false }
+    let index = std.num.min(at, s.doc.blocks.len())
+    s.doc.blocks.insert(index, block.clone()) ?? return false
+    let before: Vec<Block> = []
+    let after = s.doc.blocks.slice(index, index + 1)
+    record_owned_blocks(mut s.history, index, move before, move after)
+    s.dirty = true
+    true
+}
+
+/// Replace a block at an existing position, recording one structural change.
+priv fn revision_replace_block(mut s: Session, block: Block, at: u64) -> bool {
+    if !revision_valid_block(block) { return false }
+    if at >= s.doc.blocks.len() { return false }
+    if same_block(s.doc.blocks[at], block) { return false }
+    let before = s.doc.blocks.slice(at, at + 1)
+    let after: Vec<Block> = [block.clone()]
+    record_owned_blocks(mut s.history, at, move before, move after)
+    s.doc.blocks[at] = block.clone()
+    s.dirty = true
+    true
+}
+
+// ---- Private action entry points (wired by menu.blood) -------------------
+
+priv fn revision_toggle_auto(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    s.revision_base = d.base.clone()
+    s.revision_name = d.name.clone()
+    if !revision_context_ok(d.base, d.name) {
+        status(d, "Versions require a library buffer")
+        return
+    }
+    let loaded = revision_load_meta(d.base, d.name)
+    if !loaded.ok {
+        status(d, "Version metadata is unreadable")
+        return
+    }
+    let meta = if loaded.present { loaded.meta } else { RevisionMeta { name: d.name.clone() } }
+    let next_enabled = !meta.enabled
+    meta.enabled = next_enabled
+    if !revision_write_meta(d.base, d.name, meta) {
+        status(d, "Cannot save version settings")
+        return
+    }
+    s.revision_enabled = next_enabled
+    if !next_enabled {
+        status(d, "Automatic versions off")
+        return
+    }
+    let current = revision_load_meta(d.base, d.name)
+    if !current.ok || !current.present {
+        status(d, "Automatic versions on · snapshot unavailable")
+        return
+    }
+    let at = revision_now_ns()
+    let result = revision_capture(mut current.meta, d.base, d.name, s.doc, true, at)
+    if result.ok {
+        let _ = revision_save_undo(d.base, d.name, s.doc, s.history)
+        if result.created {
+            status(d, "Automatic versions on · ${result.count} saved")
+        } else {
+            status(d, "Automatic versions on")
+        }
+    } else {
+        status(d, "Automatic versions on · ${result.error}")
+    }
+}
+
+priv fn revision_manual_snapshot(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    s.revision_base = d.base.clone()
+    s.revision_name = d.name.clone()
+    if !revision_context_ok(d.base, d.name) {
+        status(d, "Versions require a library buffer")
+        return
+    }
+    let loaded = revision_load_meta(d.base, d.name)
+    if !loaded.ok {
+        status(d, "Version metadata is unreadable")
+        return
+    }
+    let meta = if loaded.present { loaded.meta } else { RevisionMeta { name: d.name.clone() } }
+    let was_enabled = meta.enabled
+    let at = revision_now_ns()
+    let result = revision_capture(mut meta, d.base, d.name, s.doc, false, at)
+    if !result.ok {
+        status(d, result.error)
+        return
+    }
+    if result.created {
+        if was_enabled { let _ = revision_save_undo(d.base, d.name, s.doc, s.history) }
+        status(d, "Snapshot saved · ${result.count} versions")
+    } else {
+        status(d, "No changes since last snapshot")
+    }
+}
+
+priv fn revision_now_ns() -> i64 needs { Mac } {
+    let now = get(Mac.cls(c"NSDate"), c"date")
+    if now == 0 { return 0 }
+    let seconds = Mac.float_value(now, Mac.sel(c"timeIntervalSince1970"))
+    if seconds <= 0.0 { return 0 }
+    (seconds * 1000000000.0).to_i64()
+}
+
+// ---- Browser-facing restore helpers --------------------------------------
+
+priv fn revision_restore_version(mut d: Desk, mut s: Session, doc: Document, id: u64) -> bool needs { Mac } {
+    if !revision_apply_document(mut s, doc) {
+        status(d, "Version already matches this buffer")
+        return false
+    }
+    reset_views(mut d, s.doc, 0, 0)
+    position(d)
+    status(d, "Restored version $id · Undo to revert")
+    true
+}
+
+priv fn revision_restore_block_action(mut d: Desk, mut s: Session, block: Block, at: u64, replace: bool) -> bool needs { Mac } {
+    let ok = if replace { revision_replace_block(mut s, block, at) } else { revision_insert_block(mut s, block, at) }
+    if !ok {
+        if replace { status(d, "No block to replace at that position") }
+        else { status(d, "Cannot restore that block") }
+        return false
+    }
+    let index = std.num.min(at, s.doc.blocks.len() - 1)
+    reset_views(mut d, s.doc, index, 0)
+    position(d)
+    if replace { status(d, "Replaced block · Undo to revert") }
+    else { status(d, "Restored block · Undo to revert") }
+    true
+}
+
+priv fn revision_action(mut d: Desk, mut s: Session, tag: u64) needs { Mac, std.sys.Fs } {
+    sync_edit(mut d, mut s)
+    if tag == 1020 {
+        revision_browse(mut d, mut s)
+    } else if tag == 1021 {
+        revision_toggle_auto(mut d, mut s)
+    } else if tag == 1022 {
+        revision_manual_snapshot(mut d, mut s)
+    }
+}
