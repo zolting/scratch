@@ -1,6 +1,6 @@
 # Scratch
 
-A local, keyboard-first scratchpad for Apple Silicon Macs, inspired by [Heynote](https://github.com/heyman/heynote). The application, tests and icon generator are written in [Blood](https://github.com/anomalyco/blood). The default window uses [Blood UI](https://github.com/anomalyco/blood/tree/HEAD/pkg/ui) with a Metal renderer. Blood bindings handle macOS services.
+A local, keyboard-first scratchpad for Apple Silicon Macs, with [experimental Linux support](#linux-preview), inspired by [Heynote](https://github.com/heyman/heynote). The application, tests and icon generator are written in [Blood](https://github.com/anomalyco/blood). The default window uses [Blood UI](https://github.com/anomalyco/blood/tree/HEAD/pkg/ui) with Metal on macOS and Vulkan on Linux. Blood bindings handle macOS services.
 
 **[Blood UI guide](docs/blood-ui.md)** · Start here for the current shortcuts, demo library, stress test and migration status.
 
@@ -24,6 +24,34 @@ blood build --release -o scratch
 ```
 
 To explore a project without touching your notes, follow the [Nightfall demo](docs/blood-ui.md#try-a-project). For a double-clickable macOS app, see [Build and verify](#build-and-verify).
+
+## Linux preview
+
+Tested on Ubuntu 26.04 ARM64 with Blood 0.0.21, Clang 21 and a Vulkan driver. Install the Linux ARM64 archive from [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and put `blood` on your PATH. Install the system dependencies and unpack the matching [wgpu-native 29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) with its `include/webgpu/*.h` under `/usr/local/include/webgpu/` and `lib/libwgpu_native.so` under `/usr/local/lib/`. Run `sudo ldconfig` after installing the library.
+
+```sh
+sudo apt install clang libc6-dev git pkg-config libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers
+```
+
+From the repository root, use the [Clang wrapper](tools/linux/scratch-clang) for the pinned Blood UI package’s ELF linker directives and GTK integration.
+
+```sh
+export BLOOD_CC="$PWD/tools/linux/scratch-clang"
+blood pkg fetch
+blood check
+blood build --release -o scratch
+./scratch
+```
+
+GTK 3 hosts the Linux window on Wayland or X11. Drag the empty tab strip to move the window, double-click it to maximize or restore, and drag the edges to resize. On Wayland, a Vulkan pass samples Blood UI’s texture directly into a transparent subsurface. GTK handles decorations and input. X11 and unsupported Wayland configurations fall back to Cairo with CPU readback. Set `SCRATCH_PRESENT=cairo` to force that path. The startup log identifies the active presenter.
+
+In **Settings → General** (Ctrl+,), set **Window buttons** and **Shadow and rounded corners** independently. Auto leaves both to the compositor on Hyprland, Sway and niri, and enables both elsewhere. On and Off take effect immediately and are saved with the library. With buttons hidden, use your desktop’s window shortcuts. Block language (Ctrl+L), Commands (Ctrl+Shift+P), Go to, Find, Projects, New note, Rename and Quick Capture open over the editor. Press Escape or click outside to dismiss it.
+
+From a Wayland desktop, run `python3 tools/linux/test-presentation.py ./scratch` to smoke-test both presenters with temporary libraries. Add `--x11` to check automatic fallback under XWayland.
+
+Press **Ctrl+Enter** to add a block, **Ctrl+N** to create a note and **Ctrl+F** to search the current note or block. Find supports literal text with ASCII case folding. Notes autosave to `~/.scratch-blood.json` and adjacent files. Set `SCRATCH_FILE` to a separate path for testing. Daily notes use UTC.
+
+This preview focuses on text editing. Classic mode, agent commands, native menus, global hotkeys, image and diagram rendering, regex, replace and library-wide search remain macOS features. Some labels still show Mac shortcuts. For a focused test run, use `blood test --release src/editor/model_tests.blood src/ui/editor/bui_editor_app_tests.blood src/ui/search/bui_literal_tests.blood`. The full suite includes macOS-specific tests.
 
 ## Start writing in Blood UI
 
@@ -312,6 +340,6 @@ The icon is reproducible with `(cd tools/icon && blood pkg fetch && blood run --
 
 ## Scope
 
-Scratch targets macOS on Apple Silicon. Multi-cursor editing works across editable blocks. Folding persists in the library. Each open tab holds up to 200 changes and 16 MiB of undo and redo data. A move saves the destination first. Undo in the source restores a copy and leaves the destination intact.
+Scratch primarily targets macOS on Apple Silicon. See the [Linux preview](#linux-preview) for platform limitations. Multi-cursor editing works across editable blocks. Folding persists in the library. Each open tab holds up to 200 changes and 16 MiB of undo and redo data. A move saves the destination first. Undo in the source restores a copy and leaves the destination intact.
 
 See [the feature review](docs/parity.md) for limits on highlighting, formatting, math, search and interchange. Blood is pre-alpha. Keep backups of important notes.

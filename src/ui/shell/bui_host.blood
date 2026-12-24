@@ -35,7 +35,10 @@ priv fn bui_present(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>) needs {
         kind=scene.step_host_with(b,mut sh,bui_draw)
     }
     if !(kind is .Idle) || sh.has_pending_submit() {
+        // The GTK host uses a headless window. Drain its normal submission
+        // slot here so an idle scene never triggers another presentation.
         let _=sh.present(mut scene,kind,scene.wants_frame())
+        b.frame_dirty=b.frame_window!=0
     }
 }
 
@@ -49,12 +52,26 @@ priv fn bui_drain(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>) needs {ui
         let work=move b.pending
         b.pending=[]
         for m in move work {
+            if m.op=="frame" && b.frame_window!=0 {
+                b.frame_action=m.i
+                continue
+            }
+            if linux_host() && (m.op=="media-copy" || m.op=="clipboard-write") {
+                if !sh.clipboard_write(m.text) { b.notice="Could not copy text" }
+                continue
+            }
+            if linux_host() && m.op=="search-draft" && m.value=="paste" {
+                let text=sh.clipboard_read() ?? ""
+                if !text.is_empty() { bsd_insert(mut b.search.draft,bed_clean(text),false) }
+                bsd_show(mut b.search.draft,std.num.max(m.i/4096,1),std.num.max(m.i%4096,1))
+                continue
+            }
             if m.op.starts_with("read-") { br_on(mut b,scene,sh.host_handle(),m); continue }
             let generation=b.generation
             let was=b.panel.clone()
             let editor=m.op.starts_with("editor-")
             let divider=m.op=="blocks-cut" || m.op=="blocks-place"
-            if m.op=="editor-paste" && bed_board_read(b).is_empty() {
+            if !linux_host() && m.op=="editor-paste" && bed_board_read(b).is_empty() {
                 let leaf=capture_pasteboard_image(b.base,bed_board(b))
                 if !leaf.is_empty() {
                     if m.i<b.s.doc.blocks.len() && b.s.doc.blocks[m.i].lang=="Markdown" && !(b.s.doc.blocks[m.i].preview ?? false) {
@@ -110,24 +127,31 @@ priv fn bui_flush_input(mut b:Bui,mut scene:ui.Scene<BMsg>,mut sh:ui.Window) nee
     scene.invalidate()
 }
 
-priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
-    let mode:ui.SurfaceMode=if snapshot.is_empty() {
+priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let gtk=linux_host() && snapshot.is_empty()
+    let scale=if gtk {Gtk.scale()} else {2u64}
+    if scale==0 { std.sys.Stdio.eprintln("GTK could not open a display"); return 2 }
+    let mode:ui.SurfaceMode=if !gtk && snapshot.is_empty() {
         .Standard {tabbed:true,min_w_pt:480.0,min_h_pt:320.0,start_hidden:true}
-    } else { .Headless {} }
+    } else { .Headless {scale:if scale==1 {.Scale1x} else {.Retina2x}} }
     let sh=ui.Window.open(b.width,b.height,"Scratch",.Dark,mode)
     if !sh.is_open() { std.sys.Stdio.eprintln("Blood UI could not open the window"); return 2 }
     defer sh.close()
-    b.system_dark=dark()
+    let decorated=frame_enabled(b.prefs.linux_decorations,b.frame_tiling)
+    if gtk { b.frame_window=Gtk.open(sh.host_handle(),b.width.to_u64(),b.height.to_u64(),if decorated {1} else {0}) }
+    defer { if gtk { Gtk.close(b.frame_window) } }
+    if linux_host() { b.editor.board=sh.host_handle() }
+    b.system_dark=linux_host() || dark()
     b.t=bui_theme(b.prefs,b.system_dark)
     b.syntax=bui_syntax(b.prefs,b.system_dark)
     let scene=ui.Scene.open<BMsg>(512,b.width,b.height)
-    if snapshot.is_empty() { b.menu_target=bui_install_menu(sh.host_handle()) }
+    if !linux_host() && snapshot.is_empty() { b.menu_target=bui_install_menu(sh.host_handle()) }
     bui_host_style(mut sh,mut b,mut scene,true,!snapshot.is_empty())
     let ev=std.buf.filled<ui.engine.HostEvent>(48,ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0})
-    if snapshot.is_empty() { b.agent.shows=true; bui_agent_start(mut b) }
-    defer { if snapshot.is_empty() { bui_agent_stop(mut b) } }
+    if !linux_host() && snapshot.is_empty() { b.agent.shows=true; bui_agent_start(mut b) }
+    defer { if !linux_host() && snapshot.is_empty() { bui_agent_stop(mut b) } }
     let _=bui_reference_tick(mut b)
-    let slot=std.hot.box_new<Vec<BLive>>(Vec.with_capacity<BLive>(1))
+    let slot=if linux_host() {0u64} else {std.hot.box_new<Vec<BLive>>(Vec.with_capacity<BLive>(1))}
     defer { if slot!=0 { std.hot.box_drop<Vec<BLive>>(slot) } }
     let next_check=std.sys.Clock.now()+1000000000
     let settle=0u64
@@ -136,8 +160,8 @@ priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,ui.Window
     let first=true
     let pointer=ui.PointerCursor.Default
     loop {
-        let pool=Mac.pool()
-        defer Mac.drain(pool)
+        let pool=host_pool()
+        defer host_drain(pool)
         if !snapshot.is_empty() {
             if rendered==0 { bui_prepare(mut b,mut sh,mut scene) }
             scene.invalidate()
@@ -153,13 +177,29 @@ priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,ui.Window
         if bui_folio_playing(b) && bui_folio_tick(mut b,std.sys.Clock.now()) { scene.invalidate() }
         let dragging=bui_blocks_track(mut b,mut scene,std.sys.Clock.now())
         if br_scroll(mut b,mut scene,sh.host_handle()) { dragging=true }
+        if gtk && decorated!=frame_enabled(b.prefs.linux_decorations,b.frame_tiling) {
+            decorated=!decorated
+            Gtk.decorate(b.frame_window,if decorated {1} else {0})
+            scene.invalidate()
+        }
         bui_present(mut b,mut sh,mut scene)
+        if gtk && b.frame_dirty {
+            let r=frame_drag_region(scene,!b.panel.is_empty())
+            Gtk.drag_region(b.frame_window,r.x,r.y,if bui_floating(b) {0.0} else {r.w},r.h)
+            let result=Gtk.present(b.frame_window,sh.last_gpu_us)
+            b.frame_dirty=false
+            if result==2 { scene.invalidate(); continue }
+            if result==0 { std.sys.Stdio.eprintln("Cannot present the rendered frame"); return 2 }
+        }
         b.field_changed=false
         let cursor=if b.panel.is_empty() { bui_library_cursor(b) } else { ui.PointerCursor.Default }
         if cursor is .Default { cursor=bui_blocks_cursor(b,scene) }
         if cursor is .Default && br_cursor(b,scene) { cursor=.Text }
         if cursor!=pointer {
-            let _=sh.set_cursor(cursor)
+            if gtk {
+                let code:u64=match cursor { .Default=>0, .Pointer=>1, .Text=>2, .ResizeEW=>3, .ResizeNS=>4 }
+                Gtk.cursor(b.frame_window,code)
+            } else { let _=sh.set_cursor(cursor) }
             pointer=cursor
         }
         if first {
@@ -177,6 +217,14 @@ priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,ui.Window
         let wait_ms:u64=if wake {0} else if dragging || scene.wants_frame_now() || bui_folio_playing(b) {16} else {(bui_agent_delay(b,0.1)*1000.0).to_u64()}
         wake=false
         let events=std.buf.slice_mut<ui.engine.HostEvent>(mut ev,0,48)
+        if gtk {
+            if b.frame_action!=0 {
+                Gtk.control(b.frame_window,b.frame_action)
+                b.frame_action=0
+            }
+            Gtk.pump(b.frame_window,wait_ms)
+            wait_ms=0
+        }
         let (n,resized)=bui_poll(mut b,mut sh,mut scene,slot,wait_ms,mut events)
         if resized {
             settle=std.sys.Clock.now()+100000000
@@ -273,7 +321,7 @@ priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,ui.Window
         let panel=b.panel.clone()
         let rev=b.agent.rev
         b.agent.busy=bui_editor_busy(b) || bui_sketch_unsaved(b.sketch) || b.blocks.lift.moving || b.blocks.cut.on || b.library.sizing.is_some() || b.data.edit.on
-        bui_agent_tick(mut b)
+        if !linux_host() { bui_agent_tick(mut b) }
         if b.agent.show { sh.set_visible(true); b.agent.show=false }
         if prev!=b.generation {
             b.reset=true
@@ -284,7 +332,7 @@ priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,ui.Window
     }
 }
 
-priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
     if path.is_empty() { return 1 }
     let snapshot=if std.sys.Env.arg(1)==.Some("--snapshot") { std.sys.Env.arg(2) ?? return 2 } else { "" }
     let lock=std.sys.Fs.open("$path.lock",.ReadWriteCreateNoFollow) ?? {
@@ -308,6 +356,10 @@ priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,ui.WindowHost,std.sy
     if !bui_store_start(mut b) {
         std.sys.Stdio.eprintln(b.error)
         if !snapshot.is_empty() || !bui_recover(mut b) { return 1 }
+    }
+    if linux_host() {
+        b.frame_tiling=frame_tiling(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "",
+            std.sys.Env.var("XDG_SESSION_DESKTOP") ?? "",std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "")
     }
     bui_run(mut b,snapshot)
 }
