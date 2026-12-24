@@ -37,7 +37,7 @@ Tested on Ubuntu 26.04 ARM64 with Blood 0.0.21, Clang 21 and a Vulkan driver. In
 sudo apt install clang libc6-dev git pkg-config libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers
 ```
 
-From the repository root, use the [Clang wrapper](tools/linux/scratch-clang) for the pinned Blood UI package’s ELF linker directives and GTK integration.
+Blood UI requires Clang 19 or newer for C23 `#embed`. On Ubuntu 24.04, install `clang-19` and run `export PATH="/usr/lib/llvm-19/bin:$PATH"` first. From the repository root, use the [Clang wrapper](tools/linux/scratch-clang) for the pinned Blood UI package’s ELF linker directives and GTK integration.
 
 ```sh
 export BLOOD_CC="$PWD/tools/linux/scratch-clang"
