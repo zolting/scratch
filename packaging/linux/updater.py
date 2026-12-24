@@ -136,7 +136,9 @@ def replace(image, stage, digest, args, ready):
         child = subprocess.Popen([image, *args], env=dict(env, SCRATCH_BOOT=str(ready)))
         while child.poll() is None:
             if ready.exists():
-                return 0
+                # Desktop launchers can scope the entire process tree to the
+                # original PID. Keep it alive until the new session exits.
+                return child.wait()
             time.sleep(.2)
         if ready.exists():
             return child.returncode

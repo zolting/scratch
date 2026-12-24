@@ -91,6 +91,17 @@ class UpdaterTests(unittest.TestCase):
                 self.assertEqual(self.image.read_bytes(), self.old)
                 self.assertTrue(Path(str(self.image) + ".ok").exists())
 
+    def test_launcher_stays_alive_after_first_frame(self):
+        ready = self.root / "started"
+        self.stage.write_bytes(self.data)
+        with patch.object(u.subprocess, "Popen") as launch:
+            launch.return_value.poll.return_value = None
+            launch.return_value.wait.return_value = 0
+            ready.touch()
+            self.assertEqual(u.replace(self.image, self.stage, self.digest, [], ready), 0)
+            launch.return_value.wait.assert_called_once()
+            launch.assert_called_once()
+
     def test_daily_and_manual_checks(self):
         with u.concurrent.futures.ThreadPoolExecutor() as pool, \
                 patch.object(u.time, "monotonic", return_value=1) as clock, \
