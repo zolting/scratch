@@ -1,0 +1,127 @@
+name: Scratch releases
+on:
+  push:
+    branches: [dev]
+    tags: ['v*']
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' && github.event_name == 'push' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      channel: ${{ steps.version.outputs.channel }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            git merge-base --is-ancestor HEAD origin/main
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "channel=Stable" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=nightly-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "channel=Nightly" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - run: bash packaging/linux/dependencies.sh
+      - run: python3 -B -m unittest discover -s packaging/linux
+      - name: Build and smoke test AppImage
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
+        run: |
+          export BLOOD_CC="$PWD/tools/linux/scratch-clang"
+          blood pkg fetch
+          blood check
+          git diff --exit-code -- package.lock
+          blood test --release src/linux/window_tests.blood src/linux/updates_tests.blood src/ui/editor/bui_editor_app_tests.blood src/ui/search/bui_literal_tests.blood src/editor/model_tests.blood
+          blood build --release -o scratch
+          bash packaging/linux/build.sh "$TAG" "$CHANNEL"
+          dist/*.AppImage --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          LD_LIBRARY_PATH="$PWD/squashfs-root" ldd squashfs-root/scratch | tee deps.txt
+          if grep -q 'not found' deps.txt; then exit 1; fi
+          export SCRATCH_FILE="$RUNNER_TEMP/smoke.json"
+          xvfb-run -a timeout 60 squashfs-root/AppRun --blood-ui --snapshot "$RUNNER_TEMP/smoke.png"
+          test -s "$RUNNER_TEMP/smoke.png"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-${{ matrix.runner }}
+          path: dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 2
+
+  mac:
+    needs: version
+    uses: ./.github/workflows/macos.yml
+    with:
+      version: ${{ needs.version.outputs.tag }}
+
+  publish:
+    if: github.event_name == 'push' && github.repository == 'zolting/scratch'
+    needs: [version, linux, mac]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      CHANNEL: ${{ needs.version.outputs.channel }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sign release manifest
+        working-directory: dist
+        env:
+          SIGNING_KEY: ${{ secrets.SCRATCH_UPDATE_KEY }}
+        run: |
+          set -eu
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib
+          names = ['Scratch-x86_64.AppImage', 'Scratch-arm64.AppImage', 'Scratch-macOS-arm64.zip']
+          hashes = {name: hashlib.file_digest(open(name, 'rb'), 'sha256').hexdigest() for name in names}
+          pathlib.Path('update.json').write_text(json.dumps(dict(tag=os.environ['TAG'], channel=os.environ['CHANNEL'], sha256=hashes)))
+          PY
+          openssl pkeyutl -sign -rawin -inkey <(printf '%s\n' "$SIGNING_KEY") -in update.json -out update.sig
+          openssl pkeyutl -verify -rawin -pubin -inkey ../packaging/linux/update.pub -in update.json -sigfile update.sig
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$CHANNEL" == Nightly ]]; then
+            flags+=(--prerelease --latest=false)
+          else
+            flags+=(--verify-tag)
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Scratch $TAG" --generate-notes "${flags[@]}" dist/Scratch-{arm64,x86_64}.AppImage dist/Scratch-macOS-arm64.zip dist/update.{json,sig}

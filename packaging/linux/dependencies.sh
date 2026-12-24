@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+sudo apt-get update -qq
+sudo apt-get install -y clang libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers squashfs-tools xvfb xauth
+arch=$(uname -m)
+case "$arch" in
+  aarch64)
+    tool=arm64
+    blood=6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870
+    gpu=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
+  x86_64)
+    tool=x86_64
+    blood=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
+    gpu=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+  *) exit 1 ;;
+esac
+cd "$RUNNER_TEMP"
+curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-$tool.tar.gz" -o blood.tar.gz
+curl -fsSL --retry 3 "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-$arch-release.zip" -o gpu.zip
+echo "$blood  blood.tar.gz" | sha256sum -c -
+echo "$gpu  gpu.zip" | sha256sum -c -
+mkdir blood-toolchain
+tar -xf blood.tar.gz -C blood-toolchain
+echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+unzip -q gpu.zip
+sudo cp -r include/webgpu /usr/local/include/
+sudo cp lib/libwgpu_native.so /usr/local/lib/
+sudo ldconfig
