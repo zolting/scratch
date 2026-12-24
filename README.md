@@ -13,6 +13,7 @@ On an Apple Silicon Mac with macOS 15 or later, install [Blood 0.0.19](https://g
 ```sh
 git clone https://github.com/zolting/scratch.git
 cd scratch
+blood pkg fetch
 blood check
 blood build --release -o scratch
 ./scratch
@@ -276,6 +277,7 @@ Use Blood 0.0.19 and the Xcode command line tools on an Apple Silicon Mac.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
 blood check
 blood lint
 blood test
@@ -302,7 +304,7 @@ codesign --verify --strict Scratch.app
 ditto -c -k --keepParent Scratch.app Scratch-macOS-arm64.zip
 ```
 
-The icon is reproducible with `(cd tools/icon && blood run --release)`. The app is ad hoc signed for local development. It has no Developer ID signature or notarization.
+The icon is reproducible with `(cd tools/icon && blood pkg fetch && blood run --release)`. The app is ad hoc signed for local development. It has no Developer ID signature or notarization.
 
 ## Scope
 
