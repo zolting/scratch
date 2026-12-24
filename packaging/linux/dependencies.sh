@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 sudo apt-get update -qq
-sudo apt-get install -y clang libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers squashfs-tools xvfb xauth
+sudo apt-get install -y clang libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers squashfs-tools xvfb xauth
 arch=$(uname -m)
 case "$arch" in
   aarch64)

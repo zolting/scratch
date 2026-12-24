@@ -27,10 +27,14 @@ To explore a project without touching your notes, follow the [Nightfall demo](do
 
 ## Linux preview
 
+Download an [AppImage for Intel/AMD or ARM64](https://github.com/zolting/scratch/releases) and follow the [installation and update guide](docs/releases.md). Open **Settings → General → Software updates** to switch between Stable and Nightly or check for updates.
+
+### Build Linux from source
+
 Tested on Ubuntu 26.04 ARM64 with Blood 0.0.21, Clang 21 and a Vulkan driver. Install the Linux ARM64 archive from [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and put `blood` on your PATH. Install the system dependencies and unpack the matching [wgpu-native 29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) with its `include/webgpu/*.h` under `/usr/local/include/webgpu/` and `lib/libwgpu_native.so` under `/usr/local/lib/`. Run `sudo ldconfig` after installing the library.
 
 ```sh
-sudo apt install clang libc6-dev git pkg-config libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers
+sudo apt install clang libc6-dev git pkg-config libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers
 ```
 
 From the repository root, use the [Clang wrapper](tools/linux/scratch-clang) for the pinned Blood UI package’s ELF linker directives and GTK integration.
