@@ -321,12 +321,22 @@ int32_t scratch_bridge_start(const uint8_t *exe, size_t exe_len, const uint8_t *
     return result;
 }
 
-static int gone(pid_t pid, int ms) {
-    for (int at = 0;; at += 10) {
+static int64_t bridge_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// Sleep can overshoot on a busy host. All stages share the same time origin.
+// A zero deadline is a single nonblocking poll on the editor's frame path.
+static int gone(pid_t pid, int64_t deadline) {
+    for (;;) {
         pid_t result = waitpid(pid, NULL, WNOHANG);
         if (result == pid || (result < 0 && errno != EINTR)) return 1;
-        if (at >= ms) return 0;
-        nanosleep(&(struct timespec){0, 10000000}, NULL);
+        if (!deadline) return 0;
+        int64_t left = deadline - bridge_now_ms();
+        if (left <= 0) return 0;
+        nanosleep(&(struct timespec){0, (left < 10 ? left : 10) * 1000000}, NULL);
     }
 }
 
@@ -341,11 +351,13 @@ int32_t scratch_bridge_reap(int32_t pid, uint8_t stage) {
 // Closed sockets are the normal stop request. The bridge gives its agents three
 // seconds, so escalate only after that. Never signal a PID already reaped.
 void scratch_bridge_stop(int32_t pid) {
-    if (pid <= 1 || gone(pid, 4000)) return;
+    if (pid <= 1) return;
+    int64_t start = bridge_now_ms();
+    if (gone(pid, start + 4000)) return;
     kill(-pid, SIGTERM);
-    if (gone(pid, 1000)) return;
+    if (gone(pid, start + 5000)) return;
     kill(-pid, SIGKILL);
-    gone(pid, 1000);
+    gone(pid, start + 6000);
 }
 
 // Zero is EOF or a permanent error. A negative result asks the UI to try
