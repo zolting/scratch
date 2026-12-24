@@ -10,7 +10,7 @@ case "$arch" in
 esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-wget -qO "$tmp/runtime" "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$arch"
+wget --timeout=20 --tries=3 -qO "$tmp/runtime" "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$arch"
 echo "$sha  $tmp/runtime" | sha256sum -c -
 app=$tmp/AppDir
 mkdir -p "$app" dist
