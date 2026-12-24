@@ -68,3 +68,5 @@ SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/preview.
 ```
 
 The snapshot command needs a fresh PNG filename. It renders offscreen without registering shortcuts or listening for agent connections. It cannot show the macOS title bar controls. Check those in a real window with the sidebar open and closed. The UI stress command posts resize events through the same live callback in a headless window with 5,003 note names. It measures initial layout and 30 warm resize samples for short notes, 200 blocks and an 8,000-line block. Times include event handling, scene work and submission, and exclude physical display latency.
+
+On macOS, drag a tab across two neighbors and release it slightly below the strip. The tabs should reorder while the window stays put. Drag the empty space after **+** to move the window, then double-click there to check the system title bar action. Events sent directly to the app can miss window movement handled by WindowServer.
