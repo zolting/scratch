@@ -1,0 +1,26 @@
+# Scratch documentation
+
+Start with [Scratch on Blood UI](blood-ui.md) for the current interface and shortcuts. [Try Nightfall](blood-ui.md#try-a-project) to explore a project in a temporary library.
+
+## Working in Scratch
+
+- Organize notes with [projects](projects.md), [workspaces](workspaces.md) and [tile navigation](tile-navigation.md).
+- Look up [find and replace](find.md) or [palette commands and table queries](palette.md).
+- Connect an agent using the [CLI and MCP guide](control.md).
+
+## Folio
+
+The [Folio guide](folio/guide.md) covers supported syntax and interactions. The [demo gallery](../Demos/Next/README.md) contains editable examples.
+
+| Task | Guides |
+| --- | --- |
+| Design a page | [Components](folio/components.md), [libraries](folio/libraries.md), [graphics](folio/graphics.md), [timelines](folio/time.md) |
+| Connect data | [Sources](folio/sources.md), [windows over large files](folio/window.md) |
+| Draw diagrams | [Mermaid](folio/mermaid.md), [diagrams from data](folio/mermaid-data.md), [fixture credits](folio/mermaid-notices.md) |
+| Coordinate work | [Evidence](folio/evidence.md), [plans](folio/plans.md), [work queues](folio/work.md) |
+
+## Development and design history
+
+Use the [source map](../src/README.md) and [build instructions](../README.md#build-and-verify) for development. See [feature coverage and benchmarks](parity.md), the [product review](review.md) and the [Folio review](folio/review.md) for test scenarios and known gaps.
+
+The [original app design](spec.md), [Folio design](folio/design.md), [adaptability studies](folio/adaptability.md) and [research scenarios](folio/research.md) include proposals that may differ from the current implementation.

@@ -1,8 +1,8 @@
 # Reading the Folio examples
 
-[Seven Paper concepts](Concepts.pdf) · [Language proposal](../../FOLIO.md) · [Adaptability experiments](../../FOLIO-ADAPTABILITY.md)
+[Seven Paper concepts](Concepts.pdf) · [Language proposal](../../docs/folio/design.md) · [Adaptability experiments](../../docs/folio/adaptability.md)
 
-Open the [gallery](Gallery/README.md) or follow the [Folio guide](../../FOLIO-GUIDE.md). [Studio](Studio.folio) opens first and demonstrates reusable responsive controls. Each document stands on its own with the named sibling blocks below. A name like `@plan` means an explicitly linked block in the same buffer. It never instructs the reader to open a file automatically.
+Open the [gallery](Gallery/README.md) or follow the [Folio guide](../../docs/folio/guide.md). [Studio](Studio.folio) opens first and demonstrates reusable responsive controls. Each document stands on its own with the named sibling blocks below. A name like `@plan` means an explicitly linked block in the same buffer. It never instructs the reader to open a file automatically.
 
 | Paper page | Document | Companion blocks and state |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ Open the [gallery](Gallery/README.md) or follow the [Folio guide](../../FOLIO-GU
 | 4 | [Friday](Friday.folio) | [@venue](venue.md), [@studio](studio.md) and [@travel](travel.md). Focus the tasks line in Page. |
 | 5 | [North Room](NorthRoom.folio) | [@plan](plan.svg), a drawing for the concept. Pin coordinates refer to the 600 × 500 drawing area. The document supplies the markers. |
 | 6 | [Second Tape](SecondTape.folio) | [@script](script.csv). Select Mara and focus the first practice cue. The seconds column holds durations. |
-| 7 | [Evidence review](Review.folio) | [@frames](frames.json), [@report](report.md), [@calibration](calibration.md) and [@objection](objection.md). A hypothetical edit changes frame 27 from 920 to 954 in the review only. See the [research and coordination design](../../FOLIO-RESEARCH.md). |
+| 7 | [Evidence review](Review.folio) | [@frames](frames.json), [@report](report.md), [@calibration](calibration.md) and [@objection](objection.md). A hypothetical edit changes frame 27 from 920 to 954 in the review only. See the [research and coordination design](../../docs/folio/research.md). |
 
 Screens 1–4 use the initial grammar. Screens 5–7 and the following studies explore extensions. Captions, selected rows, author names and window chrome in the mockups are illustrative presentation choices.
 

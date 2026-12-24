@@ -4,7 +4,7 @@ The library opens on **Signal Lab**. Adjust Gain inside the flowchart or toggle 
 
 Open **Flight Deck**. Click North or South, play the signal and drag Detail past 125%. ⌘-drag a node to move it or drop it on another node to connect them. Undo works for both gestures. Flight and Dispatch share a buffer, so open the library to try the link between them.
 
-Open **Diagrams**. Drag **Cloud cover** on the left. Both the routing diagram and the allocation chart update. The right pane shows the relay protocol and the receiver’s state transitions. Press **⇧⌘M** to see the [Mermaid source](../../FOLIO-MERMAID.md).
+Open **Diagrams**. Drag **Cloud cover** on the left. Both the routing diagram and the allocation chart update. The right pane shows the relay protocol and the receiver’s state transitions. Press **⇧⌘M** to see the [Mermaid source](../../docs/folio/mermaid.md).
 
 Open **Ringwatch II**. Click **Play orbit** in the left pane. As the moon moves, watch the light curve below it. Drag the plot to stop at a particular minute. In the right pane, try a new filter or choose **Apply** under *Longest usable exposure*. Undo restores both settings together.
 

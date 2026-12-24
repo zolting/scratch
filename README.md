@@ -2,9 +2,11 @@
 
 A local, keyboard-first scratchpad for Apple Silicon Macs, inspired by [Heynote](https://github.com/heyman/heynote). The application, tests and icon generator are written in [Blood](https://github.com/anomalyco/blood). The default window uses [Blood UI](https://github.com/anomalyco/blood/tree/HEAD/pkg/ui) with a Metal renderer. Blood bindings handle macOS services.
 
-**[Blood UI guide](BLOOD-UI.md)** · Start here for the current shortcuts, demo library, stress test and migration status.
+**[Blood UI guide](docs/blood-ui.md)** · Start here for the current shortcuts, demo library, stress test and migration status.
 
-![Nightfall in Blood UI with the project sidebar, interactive Folio print estimate and a printer quote beside it](docs/blood-ui.png)
+[Documentation](docs/README.md) · [Source map](src/README.md) · [Demo projects](Demos/README.md) · [Build and verify](#build-and-verify)
+
+![Nightfall in Blood UI with the project sidebar, interactive Folio print estimate and a printer quote beside it](docs/images/blood-ui.png)
 
 ## Run from source
 
@@ -19,7 +21,7 @@ blood build --release -o scratch
 ./scratch
 ```
 
-To explore a project without touching your notes, follow the [Nightfall demo](BLOOD-UI.md#try-a-project). For a double-clickable macOS app, see [Build and verify](#build-and-verify).
+To explore a project without touching your notes, follow the [Nightfall demo](docs/blood-ui.md#try-a-project). For a double-clickable macOS app, see [Build and verify](#build-and-verify).
 
 ## Start writing in Blood UI
 
@@ -29,7 +31,7 @@ Open **Scratch.app** on macOS 15 or later and start typing. Press **⌘ Return**
 
 The remaining screenshots and detailed menu reference describe the classic interface. Quit Scratch and run `./scratch --classic` to use it with the same library.
 
-![Scratch using Abyssal Trench with the outline, tabs and three blocks](docs/abyssal-trench.png)
+![Scratch using Abyssal Trench with the outline, tabs and three blocks](docs/images/abyssal-trench.png)
 
 Open **Scratch.app** on macOS 15 or later. Start typing in the first block. Press **⌘ Return** to add a block below or **⌥ ⌘ Return** to split at the cursor. Changes save automatically.
 
@@ -37,17 +39,17 @@ Choose a language in each block header. Drag its language icon to move the whole
 
 Press **⇧ ⌘ P** for suggested actions on your block or selection. Start typing to search commands, buffers, saved workspaces and blocks. Press **Tab** to change scope, or start with `>` for commands and `@` for blocks. Use the arrow keys and Return to choose a result. Escape closes the palette.
 
-Try **Query Beside Source** on a CSV block or a JSON array of objects. Edit the source or the SQL and the result updates after a short pause. Numeric columns show totals. **Insert as Block** makes an editable CSV snapshot that you can undo in one step. See the [palette and query guide](PALETTE.md) for examples and limits.
+Try **Query Beside Source** on a CSV block or a JSON array of objects. Edit the source or the SQL and the result updates after a short pause. Numeric columns show totals. **Insert as Block** makes an editable CSV snapshot that you can undo in one step. See the [palette and query guide](docs/palette.md) for examples and limits.
 
 **File → Toggle Favorite Buffer** stars the current buffer in the sidebar. The buffer switcher lists favorites first, then recent buffers, then the rest of the library.
 
-[Light appearance](docs/light.png) · [Command palette](docs/commands.png) · [Narrow window](docs/narrow.png)
+[Light appearance](docs/images/light.png) · [Command palette](docs/images/commands.png) · [Narrow window](docs/images/narrow.png)
 
 ## Keep work together
 
 Choose **Project → New Project** to start with an editable Folio Brief, or **Create Project From → Make Folder a Project** to keep existing notes where they are. Switch with **⌘P**. Press **Return** to resume the selected project or **⌥Return** to read its Brief beside the current note. **Project → Open Scratchpad** returns to loose blocks.
 
-Try the [Nightfall demo and Projects guide](PROJECTS.md). It includes three editable projects, a live printing estimate and a pinned quote. [Nine editable Paper screens](https://app.paper.design/file/01MAJ37THB0Z88TCPCGBSCCN0W/Pa3) show the design direction.
+Try the [Nightfall demo and Projects guide](docs/projects.md). It includes three editable projects, a live printing estimate and a pinned quote. [Nine editable Paper screens](https://app.paper.design/file/01MAJ37THB0Z88TCPCGBSCCN0W/Pa3) show the design direction.
 
 ## Arrange a workspace
 
@@ -55,15 +57,15 @@ The button beside Find opens the **Workspace** menu. Choose **New Tile Right** o
 
 To build a three-pane layout from one block, turn on **Workspace → Rex Layout Shortcuts**. Press **⌘D** to open a tile on the right, then **⇧⌘D** to split that tile below. Press **⌥⌘←** to return to the original block. **⌘Return** picks a direction based on the active tile’s size. Scratch remembers the switch for this library. Turn it off to restore Select Next Occurrence, Delete Block and Insert Below on those keys.
 
-With either setting, press **⌃⇧⌘** and an arrow to create a new tile in that direction. Hold **⌃⌘** and press an arrow to focus a neighboring tile. Press **⌃ ⌘ M** to zoom in on one tile, then **Esc** to return with your edits intact. **⌃ ⌘ Y** switches between the list and tiles. See [Tile navigation](TILE_NAVIGATION.md) for the full shortcut list.
+With either setting, press **⌃⇧⌘** and an arrow to create a new tile in that direction. Hold **⌃⌘** and press an arrow to focus a neighboring tile. Press **⌃ ⌘ M** to zoom in on one tile, then **Esc** to return with your edits intact. **⌃ ⌘ Y** switches between the list and tiles. See [Tile navigation](docs/tile-navigation.md) for the full shortcut list.
 
-Choose **Workspace → Save Workspace…** to remember open tabs, tile proportions, your reading position and a pinned reference. **Open Workspace…** restores the arrangement using the latest note contents. See [Workspaces](WORKSPACES.md) for how Scratch handles missing items.
+Choose **Workspace → Save Workspace…** to remember open tabs, tile proportions, your reading position and a pinned reference. **Open Workspace…** restores the arrangement using the latest note contents. See [Workspaces](docs/workspaces.md) for how Scratch handles missing items.
 
 **Rotate Split** changes the orientation of the closest group. **Rotate Parent Group** acts one level above it. **List** leaves the arrangement saved, and **Resume Tiling** restores it. Switching tabs or reopening a closed tab in the same session restores selections and scroll positions in tiles when the file is unchanged. The order of the text in the buffer stays independent of the arrangement. Narrow layouts stack tiles when there is too little room for columns. Tiling is available for buffers with up to 32 blocks. The ordinary virtualized list handles larger buffers.
 
-![Three editable tiles in Main and Stack with a Markdown checklist beside JavaScript and live calculations](docs/tiles.png)
+![Three editable tiles in Main and Stack with a Markdown checklist beside JavaScript and live calculations](docs/images/tiles.png)
 
-[Light appearance](docs/tiles-light.png) · [Narrow window](docs/tiles-narrow.png)
+[Light appearance](docs/images/tiles-light.png) · [Narrow window](docs/images/tiles-narrow.png)
 
 ## Work with agents
 
@@ -73,7 +75,7 @@ Open **Agent Activity…** to follow changes by agent and buffer, jump to a bloc
 
 Pending reviews normally disappear when you quit. **Agents → Keep Reviews After Relaunch…** saves them for this library, including text from the affected blocks. The activity timeline lasts only for the current session.
 
-Press **⇧ ⌘ P** and search by menu or task, such as `tile columns` or `agent review`. The [agent guide](CONTROL.md) covers the CLI, MCP stdio configuration, local skills, grants, transactions, events and Rex project commands.
+Press **⇧ ⌘ P** and search by menu or task, such as `tile columns` or `agent review`. The [agent guide](docs/control.md) covers the CLI, MCP stdio configuration, local skills, grants, transactions, events and Rex project commands.
 
 ## Capture and organize
 
@@ -91,7 +93,7 @@ Clipboard history is off by default. Enabling it keeps up to 32 recent text clip
 
 Choose **Workspace → Pin Reference Right** or **Pin Reference Below** to keep a read-only buffer in view. Switch tabs to work alongside it. **Focus Reference** moves keyboard focus between panes. **Edit Source** opens the block you were reading. Swapping in a reference from another project opens that project. Small references update automatically. Use **Refresh Reference** for large documents and detached snapshots.
 
-[Split view with linked blocks](docs/split.png) · [Quick Capture](docs/quick.png)
+[Split view with linked blocks](docs/images/split.png) · [Quick Capture](docs/images/quick.png)
 
 ## Work with data
 
@@ -100,9 +102,9 @@ Choose **Workspace → Pin Reference Right** or **Pin Reference Below** to keep 
 - Press **⌘ K** to transform a selection or block. Preview the operation, press Return to apply or ⌘ Return to copy. Tab stages an operation, Shift Tab backs up and ⌘ S saves a recipe of up to 12 steps. Recipes store operation names only.
 - The **Tools** menu includes read-only queries over JSON and CSV, Markdown and diagram previews, clipboard comparisons, a regex playground and inspectors for logs, URLs, colors, hex and timestamps.
 
-![CSV editor with padded cells and aligned amounts](docs/csv.png)
+![CSV editor with padded cells and aligned amounts](docs/images/csv.png)
 
-[CSV editing in Merino Dark](docs/csv-dark.png) · [JSON inspector](docs/json.png) · [Transform preview](docs/transform.png)
+[CSV editing in Merino Dark](docs/images/csv-dark.png) · [JSON inspector](docs/images/json.png) · [Transform preview](docs/images/transform.png)
 
 ### Optional connections
 
@@ -114,19 +116,19 @@ Choose **Workspace → Pin Reference Right** or **Pin Reference Below** to keep 
 
 **⌥ ⌘ T** opens **View → Color Theme**. Filter by name or type `light` or `dark`. Use arrows, Page Up, Page Down or the scroll wheel to preview a palette on the open document. Press Return or click a row to apply it. Escape restores the original appearance. The picker sits on the right to leave the start of each line visible.
 
-Scratch includes all 41 presets from the installed Rex 1.0.1 catalog, plus System, Light and Dark. The [compiled colors](schemes.blood) use Display P3. Syntax colors come from the theme’s ANSI palette, adjusted for at least 4.5:1 contrast against the editor background. Native search fields, standard buttons, menus and dialogs use the matching macOS appearance. The themes work without Rex.
+Scratch includes all 41 presets from the installed Rex 1.0.1 catalog, plus System, Light and Dark. The [compiled colors](src/appearance/schemes.blood) use Display P3. Syntax colors come from the theme’s ANSI palette, adjusted for at least 4.5:1 contrast against the editor background. Native search fields, standard buttons, menus and dialogs use the matching macOS appearance. The themes work without Rex.
 
 Use **View → Customize Theme** to change colors, import or export a palette, and **Font for This Language** for per-language typography.
 
 In **Settings → Themes**, choose a preset for light mode and another for dark mode. Choose **Automatic** to follow your Mac or pick **Light** or **Dark** to keep one scheme active. Use the arrows above each row to browse the full collection.
 
-[Theme gallery](docs/themes.png) · [Merino Dark](docs/merino-dark.png) · [Theme picker](docs/theme-picker.png) · [Alpine Milk](docs/alpine-milk.png) · [Oxblood Library at minimum width](docs/oxblood-library.png)
+[Theme gallery](docs/images/themes.png) · [Merino Dark](docs/images/merino-dark.png) · [Theme picker](docs/images/theme-picker.png) · [Alpine Milk](docs/images/alpine-milk.png) · [Oxblood Library at minimum width](docs/images/oxblood-library.png)
 
 ### Glass and transparency
 
-Open **Settings → Appearance** with **⌘ ,**. Liquid Glass is on by default where available on macOS 26 and later. The [Blood UI interface](BLOOD-UI.md#liquid-glass-on-mac) uses it for the sidebar and toolbar, with glass styling on the active tab, menus and floating palettes.
+Open **Settings → Appearance** with **⌘ ,**. Liquid Glass is on by default where available on macOS 26 and later. The [Blood UI interface](docs/blood-ui.md#liquid-glass-on-mac) uses it for the sidebar and toolbar, with glass styling on the active tab, menus and floating palettes.
 
-The editor starts opaque. In [Appearance](docs/appearance.png), adjust the **Editor**, **Toolbar** and **Sidebar** sliders independently from 0 to 85%. Text and images stay fully opaque. Try 15–25% with **Blur behind window** for a softer backdrop. **Opaque when Scratch is inactive** restores the solid background when you switch apps. Save remembers your choices for this library. Cancel discards the preview.
+The editor starts opaque. In [Appearance](docs/images/appearance.png), adjust the **Editor**, **Toolbar** and **Sidebar** sliders independently from 0 to 85%. Text and images stay fully opaque. Try 15–25% with **Blur behind window** for a softer backdrop. **Opaque when Scratch is inactive** restores the solid background when you switch apps. Save remembers your choices for this library. Cancel discards the preview.
 
 In **Settings → Layout**, choose Comfortable or Compact block spacing, set inactive contrast from 40% to 100% and choose Snappy, Natural or Off for animations. Use the Settings search field to find a control or a theme by name. The back and forward arrows revisit pages.
 
@@ -166,7 +168,7 @@ The macOS **Reduce Transparency** setting overrides glass, transparency and blur
 | ⌘ F | Focus search. The magnifier menu controls scope, case, word and regex options |
 | ⌘ G / ⇧ ⌘ G | Next / previous match in this buffer |
 | ⌥ ⌘ G | Find the query in another buffer |
-| ⌘ R | Open Replace in the same bar, with a preview. Return replaces one match and ⌘ Return replaces all. See [Find and Replace](FIND.md) |
+| ⌘ R | Open Replace in the same bar, with a preview. Return replaces one match and ⌘ Return replaces all. See [Find and Replace](docs/find.md) |
 | ⌘ N | Create a buffer, including nested names such as `Projects/Launch` |
 | ⌘ P or ⌘ T / ⇧ ⌘ P | Open the buffer list / search everything in the palette |
 | ⌘ S | Move the block to another buffer. Type a new name when there are no matches |
@@ -198,13 +200,13 @@ In Markdown, Return continues lists. Click a task marker to toggle it. Command-c
 
 ## Folio live documents
 
-Try the [nine live Folio documents](Demos/Next/README.md). In Signal Lab, adjust gain inside a node, scrub between two mixes and inspect the sample processing trace. In Flight Deck, choose a route, play the signal or ⌘-drag a node to connect it. In Diagrams, move the cloud cover slider to update two [Mermaid diagrams](FOLIO-MERMAID.md) in place. Replay a planet transit, optimize camera settings, explore a tidal causeway or audit a research claim. The examples open in their own library.
+Try the [nine live Folio documents](Demos/Next/README.md). In Signal Lab, adjust gain inside a node, scrub between two mixes and inspect the sample processing trace. In Flight Deck, choose a route, play the signal or ⌘-drag a node to connect it. In Diagrams, move the cloud cover slider to update two [Mermaid diagrams](docs/folio/mermaid.md) in place. Replay a planet transit, optimize camera settings, explore a tidal causeway or audit a research claim. The examples open in their own library.
 
-Choose **Tools → Folio → Insert Interactive Example** to try an editable print budget. Drag the quantity and change a finish to see what the run will cost. Press **⇧⌘M** to edit the source. The [Folio guide](FOLIO-GUIDE.md) covers [components](FOLIO-COMPONENTS.md), [work queues](FOLIO-WORK.md), [agent tools](CONTROL.md#read-and-try-a-folio-page) and [ten working examples](Demos/Folio/Gallery/README.md).
+Choose **Tools → Folio → Insert Interactive Example** to try an editable print budget. Drag the quantity and change a finish to see what the run will cost. Press **⇧⌘M** to edit the source. The [Folio guide](docs/folio/guide.md) covers [components](docs/folio/components.md), [work queues](docs/folio/work.md), [agent tools](docs/control.md#read-and-try-a-folio-page) and [ten working examples](Demos/Folio/Gallery/README.md).
 
 ## Code, math and images
 
-The picker offers 40 distinct modes, including Folio, Blood, Math, Text, JSON, Markdown, JSX, TSX, HTML, Python, Rust and SQL. The [language table](languages.blood) maps display names and Heynote aliases. Scratch reevaluates automatic language detection as you edit. Picking a language locks it until you choose **Auto Detect**. JavaScript templates, JSX, typed script tags, Vue interpolations and labeled Markdown fences support nested highlighting. Syntax highlighting uses lexical scanners with UTF-16 ranges and skips blocks over 256 KiB.
+The picker offers 40 distinct modes, including Folio, Blood, Math, Text, JSON, Markdown, JSX, TSX, HTML, Python, Rust and SQL. The [language table](src/editor/syntax/languages.blood) maps display names and Heynote aliases. Scratch reevaluates automatic language detection as you edit. Picking a language locks it until you choose **Auto Detect**. JavaScript templates, JSX, typed script tags, Vue interpolations and labeled Markdown fences support nested highlighting. Syntax highlighting uses lexical scanners with UTF-16 ranges and skips blocks over 256 KiB.
 
 Formatting supports JSON and conservative layouts for JavaScript, CSS, HTML and Markdown. The latter four have a 64 KiB input limit. Markdown adds spacing around top-level ATX headings and preserves fenced examples. Code formatters can leave ambiguous content alone or decline input. Use Undo to reverse a formatting pass.
 
@@ -242,7 +244,7 @@ ctrl+opt+h=focusTileLeft
 ctrl+opt+l=focusTileRight
 ```
 
-See [Tile navigation](TILE_NAVIGATION.md#custom-shortcuts) for all tile commands and [keymap.blood](keymap.blood) for other targets. Rules are validated and compiled when settings change. The Workspace menu shows the standard shortcuts. The command palette shows Rex shortcuts when enabled. Neither display includes personal overrides.
+See [Tile navigation](docs/tile-navigation.md#custom-shortcuts) for all tile commands and [keymap.blood](src/editor/keymap.blood) for other targets. Rules are validated and compiled when settings change. The Workspace menu shows the standard shortcuts. The command palette shows Rex shortcuts when enabled. Neither display includes personal overrides.
 
 ## Local files and interchange
 
@@ -289,14 +291,14 @@ blood run --release -- --stress
 
 The benchmark uses 10,000 synthetic blocks in a hidden native window. It measures JSON encoding and decoding, first layout, 100 single-row scrolls, 50 distant jumps, 200 insertions, undo/redo and full-buffer search misses. A separate 96 KB JavaScript block exercises mounting and an edit through highlighting. A 1 MB block exercises newline insertion near its start. Times exclude display presentation and disk writes. User notes stay untouched.
 
-The stress suite also measures selection and replacement over 10,000 emoji lines, viewport movement and resizing over 100,000 blocks, dense searches, large blocks, undo, staging a 128-step transaction on 10,000 blocks and every theme preview. Its native windows remain hidden. [Performance results and feature coverage](PARITY.md) distinguish text operations from native view work.
+The stress suite also measures selection and replacement over 10,000 emoji lines, viewport movement and resizing over 100,000 blocks, dense searches, large blocks, undo, staging a 128-step transaction on 10,000 blocks and every theme preview. Its native windows remain hidden. [Performance results and feature coverage](docs/parity.md) distinguish text operations from native view work.
 
 To rebuild the development bundle, quit Scratch first.
 
 ```sh
 mkdir -p Scratch.app/Contents/MacOS Scratch.app/Contents/Resources
-cp Info.plist Scratch.app/Contents/
-cp Scratch.icns Scratch.app/Contents/Resources/
+cp packaging/macos/Info.plist Scratch.app/Contents/
+cp packaging/macos/Scratch.icns Scratch.app/Contents/Resources/
 blood build --release -o scratch
 cp scratch Scratch.app/Contents/MacOS/Scratch
 codesign --force --sign - Scratch.app
@@ -310,4 +312,4 @@ The icon is reproducible with `(cd tools/icon && blood pkg fetch && blood run --
 
 Scratch targets macOS on Apple Silicon. Multi-cursor editing works across editable blocks. Folding persists in the library. Each open tab holds up to 200 changes and 16 MiB of undo and redo data. A move saves the destination first. Undo in the source restores a copy and leaves the destination intact.
 
-See [the feature review](PARITY.md) for limits on highlighting, formatting, math, search and interchange. Blood is pre-alpha. Keep backups of important notes.
+See [the feature review](docs/parity.md) for limits on highlighting, formatting, math, search and interchange. Blood is pre-alpha. Keep backups of important notes.

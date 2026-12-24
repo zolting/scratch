@@ -1,0 +1,29 @@
+# Scratch source map
+
+[main.blood](main.blood) selects the default Blood UI window, classic mode, CLI commands or performance workloads. All folders here share the root [package](../package.blood) and the `scratch` namespace. A folder groups related files and their tests. The prefixes keep filenames unique when searching by name.
+
+## Where to start
+
+| Change | Files |
+| --- | --- |
+| Window layout or input | [Host and event loop](ui/shell/bui_host.blood), [scene](ui/shell/bui_shell.blood), [live resize](ui/shell/bui_resize.blood) |
+| Block editing | [Document model](editor/model.blood), [undo](editor/history.blood), [Blood UI editor](ui/editor/), [block controls](ui/blocks/) |
+| Markdown preview | [Markdown reader](editor/markdown/markdown_reader.blood), [editor media](ui/editor/bui_editor_media.blood), [preview selection](ui/editor/bui_markdown_select.blood) |
+| Notes and projects | [Library and persistence](library/), [Blood UI store](ui/store/), [projects](projects/), [workspace and tiles](workspace/) |
+| Navigation and capture | [Search and palette](search/), [capture](capture/), [Blood UI navigation](ui/library/) |
+| Interactive documents | [Folio](folio/), [components](folio/components/), [Mermaid](folio/mermaid/), [Blood UI rendering](ui/folio/) |
+| Agent commands | [CLI](agents/transport/agent_cli.blood), [MCP](agents/transport/agent_mcp.blood), [dispatch](agents/agent_dispatch.blood), [Blood UI handlers](ui/agent/) |
+| Other block features | [Images and canvas](media/), [calculators, conversions and inspectors](tools/), [syntax highlighting](editor/syntax/) |
+| Platform and appearance | [macOS bindings](macos/), [themes](appearance/), [classic window](classic/), [bundle resources](../packaging/macos/) |
+| Cross-feature checks | [Integration tests](integration/), [benchmark workloads](benchmarks/), [Blood UI stress test](ui/bui_stress.blood) |
+
+## Development
+
+Run Blood from the repository root. For example, to inspect the editor and run its model tests, use
+
+```sh
+blood map src/editor/ --outline
+blood test src/editor/model_tests.blood
+```
+
+Keep feature tests beside the implementation. Some tests also read the [guides](../docs/) and [demo fixtures](../Demos/). See [Build and verify](../README.md#build-and-verify) for the full suite and app bundle.
