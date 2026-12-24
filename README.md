@@ -10,7 +10,9 @@ A local, keyboard-first scratchpad for Apple Silicon Macs, inspired by [Heynote]
 
 ## Run from source
 
-On an Apple Silicon Mac with macOS 15 or later, install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and the Xcode Command Line Tools. With `blood` on your PATH, run
+On an Apple Silicon Mac with macOS 15 or later, install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and the Xcode Command Line Tools. If you already use Blood, run `blood toolchain install 0.0.21`. Scratch and the icon generator select that version through their package manifests.
+
+With `blood` on your PATH, run
 
 ```sh
 git clone https://github.com/zolting/scratch.git
@@ -275,7 +277,7 @@ Import reads a copy. Export uses [Heynote's version 2 text format](https://githu
 
 ## Build and verify
 
-Use Blood 0.0.19 and the Xcode command line tools on an Apple Silicon Mac.
+Use Blood 0.0.21 and the Xcode command line tools on an Apple Silicon Mac.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

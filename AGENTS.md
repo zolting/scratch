@@ -1,7 +1,8 @@
 ## Blood
 
-Before working on Blood code, read the **blood** skill bundled with the active toolchain at `~/.blood/default/share/skill/SKILL.md`, even if it is missing from the session's skill list.
-If Blood is installed elsewhere, look for `share/skill/SKILL.md` beside the resolved `blood` executable.
+Before working on Blood code, read the **blood** skill bundled with the toolchain pinned in `package.blood`, even if it is missing from the session's skill list.
+Use `~/.blood/toolchains/v<version>/share/skill/SKILL.md` or `~/.blood/default/share/skill/SKILL.md` when the default matches the pin.
+For a standalone installation, look for `share/skill/SKILL.md` beside the resolved `blood` executable.
 Use `export PATH="$HOME/.blood/bin:$PATH"` if the default installation is missing from PATH.
 
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
