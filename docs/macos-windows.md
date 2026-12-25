@@ -67,7 +67,7 @@ A native tab migration also brings costs. Ghostty has [special restoration logic
 
 Ghostty [uses AppKit's cascade position and prefers the main or last main window](https://github.com/ghostty-org/ghostty/blob/44d45fd828674ec65077366c9aa725a7e4741c71/macos/Sources/Features/Terminal/TerminalController.swift#L212-L246). Scratch [offsets the source frame by 28 points and clamps it](../src/macos/windows.m#L345-L371). Repeatedly creating windows near a screen edge can stack them. Use the system cascade for a menu-created window and keep explicit placement for a pointer drop or restoration.
 
-Blood's [standard window setting](../src/ui/shell/bui_host.blood#L169) says `tabbed:true`. In [the pinned host](https://github.com/anomalyco/blood/blob/0d07ddcf89721ce27cff19f8a346029fc0f28937/pkg/ui/mac/shell_mac.m#L2132-L2169), this controls the Close shortcut. It does not mean Scratch has native window groups. Keep ⌘W for the tab and ⇧⌘W for the window. Test remapping with an About panel open.
+Blood's [standard window setting](../src/ui/shell/bui_host.blood#L177) says `tabbed:true`. In [the pinned host](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/mac/shell_mac.m#L2300-L2337), this controls the Close shortcut. It does not mean Scratch has native window groups. Keep ⌘W for the tab and ⇧⌘W for the window. Test remapping with an About panel open.
 
 ## Menus, keys and focus
 
@@ -96,10 +96,10 @@ Neon's review raised four cases that I reproduced in isolated tests of the build
 
 ### Cases that still need desktop checks
 
-- **Keyboard and panels.** [Blood changes the Close shortcut with the key window](https://github.com/anomalyco/blood/blob/0d07ddcf89721ce27cff19f8a346029fc0f28937/pkg/ui/mac/shell_mac.m#L2132-L2169). Check for two ⌘W items when About is key. Switch keyboard layouts and retest shifted punctuation. Ghostty [rebuilds equivalents and tab labels when the input source changes](https://github.com/ghostty-org/ghostty/blob/44d45fd828674ec65077366c9aa725a7e4741c71/macos/Sources/App/AppDelegate.swift#L731-L734).
+- **Keyboard and panels.** [Blood changes the Close shortcut with the key window](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/mac/shell_mac.m#L2300-L2337). Check for two ⌘W items when About is key. Switch keyboard layouts and retest shifted punctuation. Ghostty [rebuilds equivalents and tab labels when the input source changes](https://github.com/ghostty-org/ghostty/blob/44d45fd828674ec65077366c9aa725a7e4741c71/macos/Sources/App/AppDelegate.swift#L731-L734).
 - **Show and hide.** Parking the last window [clears menu capabilities](../src/ui/windows/bui_windows_app.blood#L205), disabling Settings and New Note. Decide which actions should reopen a workspace. Check the global shortcut with minimized, hidden and fullscreen windows. Ghostty [remembers the prior key window and visible non-fullscreen windows](https://github.com/ghostty-org/ghostty/blob/44d45fd828674ec65077366c9aa725a7e4741c71/macos/Sources/App/AppDelegate.swift#L1143-L1168). Avoid revealing windows the user deliberately hid.
 - **Displays and restoration.** Ghostty [rechecks visible window bounds when screens change](https://github.com/ghostty-org/ghostty/blob/44d45fd828674ec65077366c9aa725a7e4741c71/macos/Sources/Features/Terminal/BaseTerminalController.swift#L587-L608). Check Scratch's first rendered size against the restored frame and test monitor removal while running. Scratch records the front window first and the rest in array order. Exact stacking order cannot be recovered reliably by reversing the restore loop alone.
-- **Quit.** The [host asks live windows to quit and returns cancellation](https://github.com/anomalyco/blood/blob/0d07ddcf89721ce27cff19f8a346029fc0f28937/pkg/ui/mac/shell_mac.m#L1869-L1877). Distinguish ordinary Quit from a system logout request. Verify both in a disposable session and preserve unsaved-note protection.
+- **Quit.** The [host asks live windows to quit and returns cancellation](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/mac/shell_mac.m#L1945-L1952). Distinguish ordinary Quit from a system logout request. Verify both in a disposable session and preserve unsaved-note protection.
 
 ## Lifetime, storage and responsiveness
 
