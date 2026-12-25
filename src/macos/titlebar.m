@@ -4,28 +4,69 @@
 extern void *blood_mac_nswindow(uint64_t host);
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
-// The transparent Metal surface extends under the system title bar. Give
-// AppKit a non-draggable hit target there, then hand it only empty presses.
+// AppKit excludes interactive views in a transparent title bar from native
+// window drags. Let the bar receive the actual clicks so the editor keeps
+// first responder, including while composing text.
+@interface ScratchTitleControls : NSView
+@end
+@implementation ScratchTitleControls
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)mouseDown:(NSEvent *)event { [self.superview mouseDown:event]; }
+@end
+
 @interface ScratchTitleBar : NSView
 @property(nonatomic) uint64_t host;
 @property(nonatomic) NSRect dragArea;
-@property(nonatomic) BOOL movingWindow;
-@property(nonatomic) NSPoint grab;
+@property(nonatomic) ScratchTitleControls *leftControls, *rightControls;
 @end
 
 @implementation ScratchTitleBar
+- (BOOL)isFlipped { return YES; }
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _leftControls = [[ScratchTitleControls alloc] initWithFrame:self.bounds];
+        _rightControls = [[ScratchTitleControls alloc] initWithFrame:NSZeroRect];
+        [self addSubview:_leftControls];
+        [self addSubview:_rightControls];
+    }
+    return self;
+}
+
+- (void)resizeSubviewsWithOldSize:(NSSize)size {
+    // A resized tab strip is interactive until its new layout arrives.
+    _dragArea = NSZeroRect;
+    self.leftControls.frame = self.bounds;
+    self.rightControls.frame = NSZeroRect;
+}
+
+- (void)setDragArea:(NSRect)area {
+    area = NSIntersectionRect(area, self.bounds);
+    if (NSEqualRects(_dragArea, area)) return;
+    _dragArea = area;
+    CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
+    CGFloat left = width, right = width;
+    if (NSHeight(area) == height) {
+        left = ceil(NSMinX(area));
+        right = MAX(left, floor(NSMaxX(area)));
+    }
+    self.leftControls.frame = NSMakeRect(0, 0, left, height);
+    self.rightControls.frame = NSMakeRect(right, 0, width - right, height);
+}
+
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 
 - (void)mouseDown:(NSEvent *)event {
-    self.movingWindow = NO;
     NSPoint pt = [self.superview convertPoint:event.locationInWindow fromView:nil];
     NSEventModifierFlags flags = event.modifierFlags;
     if (NSPointInRect(pt, self.dragArea) && !(flags & NSEventModifierFlagControl)) {
         if (self.window.styleMask & NSWindowStyleMaskFullScreen) return;
         if (event.clickCount == 1) {
-            self.grab = event.locationInWindow;
-            self.movingWindow = YES;
+            // Also cover the part of the header below the system title bar.
             [self.window performWindowDragWithEvent:event];
         } else if (event.clickCount == 2) {
             NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -48,18 +89,6 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
     if (flags & NSEventModifierFlagControl) mods |= 8;
     blood_ui_post_event(self.host, 4 /* EV_DOWN */, mods, lround(pt.x * 16), lround(pt.y * 16));
 }
-
-// WindowServer normally takes over the gesture. If it leaves the drag
-// with the view, keep the original point under the pointer ourselves.
-- (void)mouseDragged:(NSEvent *)event {
-    if (!self.movingWindow) return;
-    NSPoint cursor = [self.window convertPointToScreen:event.locationInWindow];
-    [self.window setFrameOrigin:NSMakePoint(cursor.x - self.grab.x, cursor.y - self.grab.y)];
-}
-
-- (void)mouseUp:(NSEvent *)event {
-    self.movingWindow = NO;
-}
 @end
 
 // Install once before the first presentation. The surface owns the view for
@@ -68,10 +97,6 @@ void *scratch_titlebar(uint64_t host, float height) {
     NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
     NSView *surface = window.contentView.subviews.lastObject;
     if (!surface.isFlipped) return NULL;
-    // A transparent full-size title bar is draggable by WindowServer before
-    // mouseDown: runs. Opt out on the window itself.
-    // Only the empty region above calls performWindowDragWithEvent:.
-    window.movable = NO;
     ScratchTitleBar *bar = [[ScratchTitleBar alloc] initWithFrame:NSMakeRect(0, 0, surface.bounds.size.width, height)];
     bar.host = host;
     bar.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;

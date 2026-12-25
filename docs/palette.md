@@ -8,7 +8,7 @@
 | ⌘P, ⌘T or the logo | Go To in libraries with projects, otherwise Buffers |
 | ⌘S | Move the current block to a buffer |
 
-These are the same shortcuts as before. ⌥⌘T (themes) and ⌘K (transforms) still open their own lists.
+In the default interface on a Mac, ⌘T opens a new tab instead. ⌘P is Go To everywhere. ⌥⌘T (themes) and ⌘K (transforms) still open their own lists.
 
 ## Move around
 

@@ -1,0 +1,349 @@
+namespace scratch
+
+// The part of the loop that knows about more than one window: whose turn it
+// is, commands that open, close and arrange windows, closing and quitting.
+
+/// The front window goes first.
+priv fn bfl_order(front:u64,turn:u64)->u64 { if turn==0 { front } else if turn<=front { turn-1 } else { turn } }
+
+/// Put edits of every other window on disk before window `i` acts. A save that
+/// failed isn't tried again until something changes there.
+priv fn bfl_flush(mut app:BApp,i:u64) needs {std.sys.Fs} {
+    for k in 0..app.wins.len() {
+        if k==i || !app.wins[k].b.s.dirty || app.wins[k].b.s.save_blocked || !app.wins[k].b.s.loaded { continue }
+        bfl_hold(mut app,k)
+        app.wins[k].b.save_at=0
+        if !bui_store_save(mut app.wins[k].b) { app.wins[k].scene.invalidate() }
+    }
+}
+
+/// Window `i` has the keyboard now.
+priv fn bfl_fronted(mut app:BApp,i:u64) needs {Mac} {
+    if app.front!=i { app.wins[app.held].b.fleet.lists_dirty=true; app.menu=.None }
+    app.front=i
+    app.wins[i].parked=false
+    app.wins[app.held].b.fleet.front=app.wins[i].b.me
+    if app.wins[app.held].b.fleet.on && !app.offscreen { Mac.window_front(app.wins[i].sh.host_handle()) }
+}
+
+/// Bring window `i` forward.
+priv fn bfl_raise(mut app:BApp,i:u64) needs {Mac,ui.WindowHost} {
+    bfl_fronted(mut app,i)
+    app.wins[i].wake=true
+    if !app.offscreen && !app.wins[i].first {
+        Mac.window_restore(app.wins[i].sh.host_handle())
+        app.wins[i].sh.set_visible(true)
+    }
+}
+
+/// Global shortcuts, the menu bar item and the Dock icon exist once. They
+/// belong to the first window, and move on when it closes.
+priv fn bfl_anchor(mut app:BApp,startup:bool) needs {Mac,ui.WindowHost} {
+    if app.offscreen || !app.wins[app.held].b.fleet.on { return }
+    let key=(app.wins[0].sh.host_handle(),app.wins[app.held].b.fleet.styled)
+    if app.anchor==.Some(key) { return }
+    app.anchor=.Some(key)
+    bfl_hold(mut app,0)
+    let issue=bui_host_app(mut app.wins[0].sh,mut app.wins[0].b,startup)
+    if !issue.is_empty() { bfl_say(mut app,app.front,issue) }
+}
+
+/// Another window on the same project, with an empty note to write in.
+priv fn bfl_open(mut app:BApp,like:u64)->bool needs {Mac,ui.WindowHost,std.sys.Fs} {
+    bfl_hold(mut app,like)
+    let project=app.wins[like].b.book.active.clone()
+    let .Some(at)=bfl_window(mut app,like,project) else {
+        bfl_say(mut app,like,if app.wins.len()>=BFL_MAX { "Close a window to open another one." } else { "A new window could not open." })
+        return false
+    }
+    bfl_hold(mut app,at)
+    let why=""
+    let name=bfl_untitled(mut app.wins[at].b)
+    if name.is_empty() { why=app.wins[at].b.error.clone() }
+    else if bui_store_read(app.wins[at].b.base,name,mut why) is .Some(next) {
+        bui_store_show(mut app.wins[at].b,move next,name,"")
+        bfl_note(mut app.wins[at].b)
+        bui_store_remember(mut app.wins[at].b)
+        if !app.offscreen { Mac.window_cascade(app.wins[at].sh.host_handle(),app.wins[like].sh.host_handle()); bfl_size(mut app.wins[at]) }
+        app.wins[at].b.foreground=true
+        bfl_raise(mut app,at)
+        return true
+    }
+    bfl_remove(mut app,at)
+    bfl_say(mut app,like,why)
+    false
+}
+
+/// Close window `i`, whose edits are on disk. Its tabs can be reopened from a
+/// window that stays. The last window only leaves the screen.
+priv fn bfl_close(mut app:BApp,i:u64) needs {Mac,ui.WindowHost,std.sys.Fs} {
+    bfl_hold(mut app,i)
+    app.wins[i].b.closing=false
+    bui_store_remember(mut app.wins[i].b)
+    if app.wins.len()==1 {
+        app.wins[i].sh.set_visible(false)
+        app.wins[i].b.foreground=false
+        app.wins[i].parked=true
+        return
+    }
+    let active=app.front==i && app.wins[i].b.foreground
+    let closed=bfl_snapshot(app,i,true)
+    let names=closed.tabs.clone()
+    app.wins[i].b.fleet.last_closed=move closed
+    let id=app.wins[i].b.me
+    let keep=if app.front!=i { app.front } else if i==0 { 1 } else { i-1 }
+    if app.wins[i].b.fleet.chat==id { bfl_chat(mut app,keep) }
+    let to=app.wins[keep].b.me
+    bfl_remove(mut app,i)
+    let at=bfl_index(app,to) ?? 0
+    bfl_hold(mut app,at)
+    let n=names.len()
+    while n>0 {
+        n-=1
+        let name=names[n].clone()
+        app.wins[at].b.library.strip.closed.retain { c => c.name!=name }
+        app.wins[at].b.library.strip.closed.insert(0,BLibClosed {name:name.clone(),index:std.u64.MAX}) ?? ()
+        bfl_sweep(mut app.wins[at].b,name)
+    }
+    while app.wins[at].b.library.strip.closed.len()>BLIB_CLOSED { let _=app.wins[at].b.library.strip.closed.try_remove(BLIB_CLOSED) }
+    app.wins[at].b.reset=true
+    if active { bfl_raise(mut app,at) } else { bfl_fronted(mut app,at) }
+    bui_store_remember(mut app.wins[at].b)
+}
+
+/// Windows that want to close, or all of them when the app quits. One that
+/// can't close keeps the app running, and nothing else has closed by then.
+priv fn bfl_closing(mut app:BApp)->Option<u8> needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    let any=false
+    let quit=false
+    for w in app.wins {
+        if w.b.closing { any=true; if w.b.quitting || !w.b.fleet.on && app.wins.len()==1 { quit=true } }
+    }
+    if !any {
+        // A capture was kept for review, so a restart waits as well.
+        if !app.wins[0].b.confirm_capture { app.wins[0].b.updates.restart="" }
+        return .None
+    }
+    if !quit {
+        let ids:Vec<u64> = []
+        for w in app.wins { if w.b.closing { ids.push(w.b.me) } }
+        for id in ids {
+            let i=bfl_index(app,id) ?? continue
+            bfl_flush(mut app,i)
+            bfl_hold(mut app,i)
+            if bui_can_close(mut app.wins[i]) { bfl_close(mut app,i) } else { bfl_fronted(mut app,i) }
+        }
+        return .None
+    }
+    // The front window last, so that the next launch starts there.
+    let n=app.wins.len()
+    for turn in 0..n {
+        let i=bfl_order(app.front,n-1-turn)
+        bfl_hold(mut app,i)
+        app.wins[i].b.closing=true
+        app.wins[i].b.quitting=true
+        if bui_can_close(mut app.wins[i]) { continue }
+        for k in 0..n {
+            app.wins[k].b.closing=false
+            if k!=i { app.wins[k].b.quitting=false }
+        }
+        bfl_fronted(mut app,i)
+        return .None
+    }
+    bfl_list_save(mut app)
+    for turn in 0..n {
+        let i=bfl_order(app.front,n-1-turn)
+        bfl_hold(mut app,i)
+        if app.wins[i].b.updates.restart.is_empty() { bui_store_stop(mut app.wins[i].b); continue }
+        let target=app.wins[i].b.updates.restart.clone()
+        if !bui_store_checkpoint(mut app.wins[i].b) || !update_send(mut app.wins[i].b,"restart",target) {
+            if app.wins[i].b.error.is_empty() { app.wins[i].b.error="Couldn’t save the workspace. Update postponed." }
+            app.wins[i].b.closing=false
+            app.wins[i].b.updates.restart=""
+            app.wins[i].scene.invalidate()
+            return .None
+        }
+    }
+    .Some(0)
+}
+
+/// Between two rounds of turns, do what was asked for and tell each window
+/// what the others changed. True when something happened.
+priv fn bfl_settle(mut app:BApp)->bool needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if !app.wins[app.held].b.fleet.on { return false }
+    let did=false
+    for _ in 0..8 {
+        let moved=std.mem.replace(mut app.wins[app.held].b.fleet.moved,[])
+        let asks=std.mem.replace(mut app.wins[app.held].b.fleet.asks,[])
+        if moved.is_empty() && asks.is_empty() { break }
+        did=true
+        for m in moved {
+            for k in 0..app.wins.len() {
+                let b=app.wins[k].b
+                if b.me==m.by || (b.name!=m.from && !b.tabs.contains(m.from) && bui_store_place(b,m.from).is_none()) { continue }
+                bfl_hold(mut app,k)
+                bfl_follow(mut app.wins[k].b,m.from,m.to,m.kept)
+                app.wins[k].wake=true
+                app.wins[k].scene.invalidate()
+            }
+        }
+        for a in move asks {
+            let BAsk {by,m}=move a
+            bfl_do(mut app,by,move m)
+        }
+    }
+    for i in 0..app.wins.len() {
+        if !app.wins[i].b.stir { continue }
+        app.wins[i].b.stir=false
+        for k in 0..app.wins.len() {
+            if k==i { continue }
+            // Files, names or projects may have changed under it.
+            app.wins[k].b.library.stamp=0
+            app.wins[k].check=0
+            app.wins[k].due=0
+            app.wins[k].b.reset=true
+        }
+    }
+    bfl_anchor(mut app,false)
+    did
+}
+
+/// Hand the menu bar what the front window allows, and its lists.
+priv fn bfl_menu(mut app:BApp) needs {Mac} {
+    if app.offscreen { return }
+    bfl_hold(mut app,app.front)
+    let i=app.front
+    let flags=if app.wins[i].parked { BMN_PARKED|BMN_FREE } else { bui_menu_flags(app.wins[i].b,app.wins.len()) }
+    let key=(app.wins[i].b.me,flags)
+    if app.menu!=.Some(key) { Mac.menu_flags(flags); app.menu=.Some(key) }
+    if app.wins[i].parked { return }
+    // This runs every frame. Build strings only when a list changed.
+    let changed=app.wins[i].b.fleet.recent.is_empty() || app.wins[i].b.fleet.recent[0]!=app.wins[i].b.name
+    if !changed && !app.wins[i].b.fleet.lists_dirty { return }
+    app.wins[i].b.fleet.lists_dirty=false
+    if changed {
+        let name=app.wins[i].b.name.clone()
+        app.wins[i].b.fleet.recent.retain { other => other!=name }
+        app.wins[i].b.fleet.recent.insert(0,name.clone()) ?? ()
+        while app.wins[i].b.fleet.recent.len()>12 { let _=app.wins[i].b.fleet.recent.try_remove(12) }
+    }
+    let ids:Vec<u64> = []
+    let titles:Vec<str> = []
+    for w in app.wins {
+        if w.b.me==app.wins[i].b.me { continue }
+        ids.push(w.b.me)
+        titles.push(w.b.name.clone())
+    }
+    app.wins[i].b.fleet.targets=move ids
+    // Valid note names contain no control characters, including newlines.
+    let first=std.text.join(app.wins[i].b.fleet.recent,"\n")
+    let second=std.text.join(titles,"\n")
+    Mac.menu_list("Open Recent",first,TAG_RECENT,BMN_FREE)
+    Mac.menu_list("Move Tab to Window",second,TAG_TARGET,BMN_FREE)
+}
+
+/// Carry out one request of window `by`.
+priv fn bfl_do(mut app:BApp,by:u64,move m:BMsg) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    let from=bfl_index(app,by) ?? return
+    if m.op.starts_with("drafts-") {
+        bfl_chat(mut app,from)
+        app.wins[from].b.pending.push(move m)
+        app.wins[from].wake=true
+        return
+    }
+    match m.op {
+        "window-new" => {
+            if app.wins.len()==1 && app.wins[from].parked {
+                bfl_hold(mut app,from)
+                bui_store_close_panel(mut app.wins[from].b)
+                bui_handle(mut app.wins[from].b,BMsg {op:"new-tab"})
+                bfl_anew(mut app.wins[from].b)
+                app.wins[from].first=true
+                app.wins[from].b.foreground=true
+                bfl_raise(mut app,from)
+            } else { let _=bfl_open(mut app,from) }
+        }
+        "window-reopen-last" => bfl_reopen_window(mut app,from)
+        "window-close" => { app.wins[from].b.closing=true; app.wins[from].b.quitting=false }
+        "window-focus" => {
+            let i=bfl_index(app,m.i) ?? return
+            bfl_raise(mut app,i)
+            // Something is being worked on there. Showing the window is enough.
+            if app.wins[i].b.panel.is_empty() || bui_floating(app.wins[i].b) { app.wins[i].b.pending.push(BMsg {op:"open",text:m.text.clone(),value:m.value.clone()}) }
+        }
+        // A place in the note that "window-focus" opened.
+        "reveal" => for i in 0..app.wins.len() {
+            if i!=from && app.wins[i].b.tabs.contains(m.value) { app.wins[i].b.pending.push(m.clone()); app.wins[i].wake=true; break }
+        }
+        "window-panel" => {
+            let i=bfl_index(app,m.i) ?? return
+            // An open panel stopped the note from opening too.
+            if app.wins[i].b.panel.is_empty() || bui_floating(app.wins[i].b) { app.wins[i].b.pending.push(BMsg {op:"panel",text:m.text.clone()}) }
+            app.wins[i].wake=true
+        }
+        "window-cycle" => {
+            let n=app.wins.len()
+            for step in 1..n {
+                let i=if m.i==1 {(from+n-step)%n} else {(from+step)%n}
+                if app.wins[i].parked || (!app.offscreen && Mac.window_shown(app.wins[i].sh.host_handle())==3) { continue }
+                bfl_raise(mut app,i)
+                break
+            }
+        }
+        "window-all" => if !app.offscreen { Mac.windows_front() }
+        "window-detach" => {
+            let at=bfl_move(mut app,by,m.text,.None,0,true)
+            if at is .Some(id) && id!=by { bfl_settled(mut app,id,by) }
+        }
+        "window-move" => {
+            let at=bfl_move(mut app,by,m.text,.Some(m.i),m.j,true)
+            if at is .Some(id) && id!=by { bfl_settled(mut app,id,by) }
+        }
+        "window-tear" => bfl_drop(mut app,by,m)
+        "window-merge" => {
+            bfl_merge(mut app,by)
+            if bfl_index(app,by) is .Some(i) { bfl_raise(mut app,i) }
+        }
+        "window-hotkey" => {
+            if m.i==1 { bfl_toggle(mut app); return }
+            let i=app.front
+            bfl_flush(mut app,i)
+            bfl_hold(mut app,i)
+            bui_hotkey(mut app.wins[i].b,mut app.wins[i].sh,m.i.to_i32())
+            app.wins[i].wake=true
+        }
+        // The Dock icon was clicked. With a window on screen AppKit has
+        // already brought the app forward.
+        "window-reopen" => if m.i==0 { bfl_raise(mut app,app.front) }
+        "window-show" => bfl_show(mut app)
+        "window-hide" => bfl_hide(mut app)
+        _ => ()
+    }
+}
+
+/// A tab arrived in another window. Put that one in front.
+priv fn bfl_settled(mut app:BApp,id:u64,like:u64) needs {Mac,ui.WindowHost} {
+    let i=bfl_index(app,id) ?? return
+    if app.wins[i].first {
+        if bfl_index(app,like) is .Some(k) && !app.offscreen { Mac.window_cascade(app.wins[i].sh.host_handle(),app.wins[k].sh.host_handle()); bfl_size(mut app.wins[i]) }
+        app.wins[i].b.foreground=true
+    }
+    bfl_raise(mut app,i)
+}
+
+priv fn bfl_show(mut app:BApp) needs {Mac,ui.WindowHost} {
+    if app.offscreen { return }
+    Mac.app_hide(0)
+    for i in 0..app.wins.len() {
+        if i!=app.front && Mac.window_shown(app.wins[i].sh.host_handle())==0 { Mac.window_back(app.wins[i].sh.host_handle()) }
+    }
+    bfl_raise(mut app,app.front)
+}
+priv fn bfl_hide(mut app:BApp) needs {Mac,ui.WindowHost} {
+    if app.offscreen { return }
+    Mac.app_hide(1)
+}
+priv fn bfl_toggle(mut app:BApp) needs {Mac,ui.WindowHost} {
+    let active=for w in app.wins { if w.b.foreground { break true } } else { false }
+    if active { bfl_hide(mut app) } else { bfl_show(mut app) }
+}

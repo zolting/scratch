@@ -1,13 +1,67 @@
 namespace scratch
 
-/// macOS runs its own tracking loop inside poll. A retained declaration
-/// cannot recompute tile positions, wrapping or sidebar breakpoints there.
-/// Lend the callback the current scene, window and model for this poll only.
+@derive(Copy)
+priv struct BSpot { x:f64 = 0.0, y:f64 = 0.0 }
+
+/// One window, between two turns of the loop.
 priv struct BLive {
     b:Bui
     sh:ui.Window
     scene:ui.Scene<BMsg>
     resized:bool = false
+    titlebar:u64 = 0
+    /// The generation prepared last, and when a resize has settled.
+    rendered:u64 = 0
+    settle:u64 = 0
+    /// When to look at the disk again, and when an idle window has its turn.
+    check:u64 = 0
+    due:u64 = 0
+    first:bool = true
+    wake:bool = false
+    covered:bool = false
+    decorated:bool = false
+    pointer:ui.PointerCursor = .Default
+    title:str = ""
+    /// Closed as the last window. The app keeps running, and the Dock icon,
+    /// the menu bar item or a shortcut brings it back.
+    parked:bool = false
+    /// Opens behind the front window, as it was when the app quit.
+    back:bool = false
+    /// Where an offscreen window would be on the screens.
+    spot:BSpot = BSpot {}
+    /// Screen position and horizontal grab offset of a newly detached tab.
+    landing:Option<(f64,f64,f32)> = .None
+}
+
+/// Every window, and the state they share. `held` is the window that has it.
+priv struct BApp {
+    wins:Vec<BLive> = []
+    share:BShare = BShare {}
+    held:u64 = 0
+    /// The window that had the keyboard last.
+    front:u64 = 0
+    next:u64 = 1
+    /// Headless windows, for tests and measurements.
+    offscreen:bool = false
+    menu:Option<(u64,u64)> = .None
+    /// The window and settings that global shortcuts were registered for.
+    anchor:Option<(u64,u64)> = .None
+    tear:BTear = BTear {}
+    preview:bool = false
+    /// `<library>.windows` as it was written last.
+    saved:BPanes = BPanes {}
+    geometry:u64 = 0
+    next_pane:u64 = 2
+    listed:u64 = 0
+}
+
+/// Give window `i` its turn with the shared state. Memory only, so a live
+/// resize can do it too.
+priv fn bfl_hold(mut app:BApp,i:u64) {
+    if app.held==i || i>=app.wins.len() { return }
+    if app.held<app.wins.len() { bfl_leave(mut app.wins[app.held].b,mut app.share) }
+    bfl_arrive(mut app.wins[i].b,mut app.share)
+    app.held=i
 }
 
 priv fn bui_dimensions(mut b:Bui,e:ui.engine.HostEvent) {
@@ -17,42 +71,59 @@ priv fn bui_dimensions(mut b:Bui,e:ui.engine.HostEvent) {
     b.blocks.front=""
 }
 
+/// macOS runs its own tracking loop inside poll. A retained declaration
+/// cannot recompute tile positions, wrapping or sidebar breakpoints there.
+/// Lend the callback the windows and their models for this poll only.
 @c_fn("scratch_bui_resize")
-pub fn scratch_bui_resize(host:u64,e:ui.engine.HostEvent,slot:u64)->u64 needs {ui.WindowHost} {
+pub fn scratch_bui_resize(host:u64,e:ui.engine.HostEvent,slot:u64)->u64 needs {Mac,ui.WindowHost} {
     if slot==0 || host==0 || e.kind!=ui.engine.EV_RESIZE || e.a<=0 || e.b<=0 { return 0 }
-    let frames=std.hot.box_take<Vec<BLive>>(slot)
-    defer std.hot.box_put<Vec<BLive>>(slot,move frames)
-    if frames.len()!=1 || frames[0].sh.host_handle()!=host { return 0 }
-    bui_live_frame(mut frames[0],e)
+    let app=std.hot.box_take<BApp>(slot)
+    defer std.hot.box_put<BApp>(slot,move app)
+    let i=for k in 0..app.wins.len() { if app.wins[k].sh.host_handle()==host { break k } } else { return 0 }
+    bfl_hold(mut app,i)
+    bui_live_frame(mut app.wins[i],e)
     1
 }
 
 /// No disk IO, agent work or application actions from the modal callback.
 /// Media decoding stays in the outer loop, after the resize settles.
-priv fn bui_live_frame(mut live:BLive,e:ui.engine.HostEvent) needs {ui.WindowHost} {
+priv fn bui_live_frame(mut live:BLive,e:ui.engine.HostEvent) needs {Mac,ui.WindowHost} {
     bui_dimensions(mut live.b,e)
     drafts_track(mut live.b,mut live.scene,live.sh)
     live.scene.invalidate()
     let _=live.sh.route_event_with(e,mut live.scene,mut live.b,bui_draw,bui_receive)
     bui_present(mut live.b,mut live.sh,mut live.scene)
+    if live.titlebar!=0 {
+        let r=bui_window_drag_area(live.b,live.scene)
+        Mac.titlebar_region(live.titlebar,r.x,r.y,r.w,r.h)
+    }
     live.resized=true
 }
 
-priv fn bui_poll(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>,slot:u64,wait_ms:u64,mut events:[ui.engine.HostEvent])->(u64,bool) needs {Mac,ui.WindowHost} {
+/// Wait for events and take those of window `at`. Another window can be the
+/// one that is resized in the meantime, so all of them go along.
+priv fn bui_poll_app(mut app:BApp,at:u64,slot:u64,wait_ms:u64,mut events:[ui.engine.HostEvent])->u64 needs {Mac,ui.WindowHost} {
     // GTK needs resize events in the main loop so width-dependent views
     // rebuild. poll_window can consume them while relaying out the old scene.
-    if slot==0 { return (sh.poll(wait_ms,mut events),false) }
+    if slot==0 { return app.wins[at].sh.poll(wait_ms,mut events) }
     // Keep the exported C entry point in specialized test executables as well.
     if false { let _=scratch_bui_resize(0,ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0},0) }
-    let host=sh.host_handle()
-    let frames=std.hot.box_take<Vec<BLive>>(slot)
-    frames.push(BLive {b:move b,sh:move sh,scene:move scene})
-    std.hot.box_put<Vec<BLive>>(slot,move frames)
+    let host=app.wins[at].sh.host_handle()
+    let _=std.hot.box_take<BApp>(slot)
+    std.hot.box_put<BApp>(slot,std.mem.replace(mut app,BApp {}))
     let n=ui.poll_live(host,wait_ms,mut events,Mac.blood_resize_imp(),slot)
-    let frames=std.hot.box_take<Vec<BLive>>(slot)
-    let done=frames.pop() ?? { assert false; return (0,false) }
-    std.hot.box_put<Vec<BLive>>(slot,move frames)
-    let BLive {b:out_b,sh:out_sh,scene:out_scene,resized}=move done
+    app=std.hot.box_take<BApp>(slot)
+    std.hot.box_put<BApp>(slot,BApp {})
+    n
+}
+
+/// The same for a window on its own, as measurements and tests use it.
+priv fn bui_poll(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>,slot:u64,wait_ms:u64,mut events:[ui.engine.HostEvent])->(u64,bool) needs {Mac,ui.WindowHost} {
+    let app=BApp {}
+    app.wins.push(BLive {b:move b,sh:move sh,scene:move scene})
+    let n=bui_poll_app(mut app,0,slot,wait_ms,mut events)
+    let done=app.wins.pop() ?? { assert false; return (0,false) }
+    let BLive {b:out_b,sh:out_sh,scene:out_scene,resized,..}=move done
     b=move out_b
     sh=move out_sh
     scene=move out_scene

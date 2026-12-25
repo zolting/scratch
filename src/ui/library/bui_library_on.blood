@@ -61,7 +61,8 @@ priv fn bui_lib_edit_tree(mut b: Bui, edit: |mut TreeState|) needs { std.sys.Fs 
     }
     edit(mut tree)
     b.library.favorites = valid_bookmarks(tree.favorites, BLIB_STARS)
-    if real && !bui_store_put("${b.base}.tree", std.json.encode(tree)) { b.notice = "Sidebar changes couldn’t be saved." }
+    if real && !bui_store_put("${b.base}.tree", std.json.encode(tree)) { b.notice = "Sidebar changes couldn’t be saved."; return }
+    if real { b.stir=true }
 }
 
 priv fn bui_lib_favorite(mut b: Bui, name: str) needs { std.sys.Fs } {
@@ -108,11 +109,15 @@ priv fn bui_lib_close_tabs(mut b: Bui, m: BMsg) needs { std.sys.Fs } {
     b.tabs.retain(|name| !doomed.contains(name))
     bui_store_trim(mut b)
     bui_store_remember(mut b)
+    for name in doomed { bfl_sweep(mut b,name) }
 }
 
 priv fn bui_lib_reopen(mut b: Bui) {
     while b.library.strip.closed.try_remove(0) is .Some(c) {
-        if b.tabs.contains(c.name) || !b.names.contains(c.name) { continue }
+        if b.tabs.contains(c.name) || !b.names.contains(c.name) || bfl_else(b, c.name).is_some() { continue }
+        // It may have come from a window with another project. Only the tab
+        // comes back, and this window's project stays.
+        if b.fleet.on && bui_store_owner(b.book, c.name) != b.book.active && !bfl_guest(b, c.name) { b.store.guests.push(c.name.clone()) }
         b.pending.push(BMsg { op: "open", text: c.name.clone() })
         b.pending.push(BMsg { op: "library-tab-place", text: c.name.clone(), i: c.index })
         return
@@ -131,12 +136,19 @@ priv fn bui_lib_place_tab(mut b: Bui, name: str, index: u64) needs { std.sys.Fs 
 
 /// Close the menu. A layer over the window took the focus, so hand it back.
 priv fn bui_lib_menu_end(mut b: Bui, stay: bool) -> str {
+    b.library.strip.destination_page = 0
     let from = std.mem.replace(mut b.library.strip.from, ui.Id.none())
     if stay && !from.is_none() { b.focus = from } else { bui_editor_focus(mut b) }
     std.mem.replace(mut b.library.strip.menu, "")
 }
 
 priv fn bui_lib_menu_do(mut b: Bui, act: str) needs { std.sys.Fs } {
+    if act == "destinations" || act == "back" {
+        if act == "destinations" { b.library.strip.destination_page += 1 }
+        else if b.library.strip.destination_page > 0 { b.library.strip.destination_page -= 1 }
+        b.library.strip.row = bui_lib_menu_step(bui_lib_menu_items(b), std.u64.MAX, true)
+        return
+    }
     // The tab may close, but it is still there after a change of favorites.
     let name = bui_lib_menu_end(mut b, act == "favorite")
     match act {
@@ -145,8 +157,38 @@ priv fn bui_lib_menu_do(mut b: Bui, act: str) needs { std.sys.Fs } {
         "right" => bui_lib_close_tabs(mut b, BMsg { op: "library-tabs-close", text: move name, i: 1 })
         "favorite" => bui_lib_favorite(mut b, name)
         "reopen" => bui_lib_reopen(mut b)
-        _ => ()
+        "detach" => bfl_ask(mut b, BMsg { op: "window-detach", text: move name })
+        _ => if act.starts_with("to:") {
+            let id = std.num.parse_u64(act[3..act.len()]) ?? return
+            bfl_ask(mut b, BMsg { op: "window-move", text: move name, i: id, j: std.u64.MAX })
+        }
     }
+}
+
+/// The original grab point stays fixed while the tab animates under the mouse.
+priv fn bui_lib_grab(mut b:Bui,m:BMsg) {
+    if b.library.strip.drag!=m.text {
+        b.library.strip.grab=bui_lib_unpack(m.i,1)
+        b.library.strip.wide=bui_lib_unpack(m.i,2)
+    }
+    if m.j >> (2 * BLIB_PACK) != 0 { b.library.strip.center=bui_lib_unpack(m.j,2) }
+}
+
+/// The dragged tab is where the pointer is, in the header or out of it.
+priv fn bui_lib_drag(mut b: Bui, m: BMsg) {
+    if m.text.is_empty() {
+        b.library.strip.drag = ""
+        b.library.strip.out = false
+        return
+    }
+    bui_lib_grab(mut b,m)
+    b.library.strip.drag = m.text.clone()
+    b.library.strip.at = bui_lib_unpack(m.i)
+    b.library.strip.glide = bui_lib_room(b)
+    if m.j == 0 || !b.fleet.on { return }
+    b.library.strip.px = bui_lib_unpack(m.j)
+    b.library.strip.py = bui_lib_unpack(m.j, 1)
+    b.library.strip.out = bfl_outside(b, b.library.strip.out, b.library.strip.px, b.library.strip.py)
 }
 
 priv fn bui_library_on(mut b: Bui, move m: BMsg) needs { Mac, std.sys.Fs } {
@@ -170,14 +212,20 @@ priv fn bui_library_on(mut b: Bui, move m: BMsg) needs { Mac, std.sys.Fs } {
             return
         }
         "library-tab-drag" => {
-            b.library.strip.drag = m.text.clone()
-            b.library.strip.at = bui_lib_unpack(m.i)
-            b.library.strip.glide = bui_lib_room(b)
+            bui_lib_drag(mut b, m)
             return
         }
         "library-tab-drop" => {
+            if m.j != 0 { bui_lib_grab(mut b,m) }
+            let was = b.library.strip.out
             b.library.strip.drag = ""
-            bui_lib_move_tab(mut b, m.text, m.value, m.i == 1)
+            b.library.strip.out = false
+            // The release decides, even when no move came before it.
+            if b.fleet.on && m.j != 0 && bfl_outside(b, was, bui_lib_unpack(m.j), bui_lib_unpack(m.j, 1)) {
+                bfl_ask(mut b, BMsg { op: "window-tear", text: m.text.clone(), j: m.j })
+                return
+            }
+            bui_lib_move_tab(mut b, m.text, m.value, (m.i & 1) == 1)
             bui_editor_focus(mut b)
         }
         "library-tab-by" => {
@@ -192,6 +240,7 @@ priv fn bui_library_on(mut b: Bui, move m: BMsg) needs { Mac, std.sys.Fs } {
         "library-tab-reopen" => bui_lib_reopen(mut b)
         "library-tabs-close" => bui_lib_close_tabs(mut b, m)
         "library-menu" => {
+            b.library.strip.destination_page = 0
             b.library.strip.menu = m.text.clone()
             b.library.strip.row = std.u64.MAX
             b.library.strip.from = if m.i == 1 { ui.Id { bits: m.j } } else { ui.Id.none() }

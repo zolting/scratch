@@ -1,0 +1,251 @@
+namespace scratch
+
+// Pulling a tab out of its window. Within the header a drag reorders tabs, as
+// before. Past a small margin the tab comes loose: a native panel follows the
+// pointer, and the window under it opens a gap in its tabs. Letting go moves
+// the tab with `bfl_move`, like the menus do. Nothing is moved before that, so
+// cancelling only has to forget the drag.
+//
+// The panel follows with its origin alone. The window the tab came from isn't
+// drawn again while the tab is loose, and the one under the pointer only when
+// the gap moves. The preview uses only text already in memory.
+
+/// How far past the header a tab comes loose. It has to come all the way back
+/// to be held again, so it can't flicker at the edge.
+const BTR_SLACK:f32 = 12.0
+/// A button that has been up this long means the release got lost.
+const BTR_LOST:u64 = 300000000
+
+@derive(Copy)
+priv struct BTear {
+    on:bool = false
+    from:u64 = 0
+    /// The window that shows a gap for the tab.
+    over:Option<u64> = .None
+    released:u64 = 0
+}
+
+/// Whether the pointer pulls the tab away from its header.
+priv fn bfl_outside(b:Bui,was:bool,x:f32,y:f32)->bool {
+    let slack=if was {0.0f32} else {BTR_SLACK}
+    x < -slack || x>b.width+slack || (y-b.library.strip.center).abs()>BLIB_BAR*0.5+slack
+}
+
+priv fn bfl_strip_id()->ui.Id { ui.key("root").child("workspace").child("main").child("bui-header").child("bar").child("tabs").child("strip") }
+
+// ---- Where things are ------------------------------------------------------
+
+/// A point in window `i` on the screens. Offscreen windows sit at `spot`.
+priv fn bfl_point(app:BApp,i:u64,x:f32,y:f32)->(f64,f64) needs {Mac} {
+    if app.offscreen { let o=app.wins[i].spot; return (o.x+x.to_f64(),o.y+y.to_f64()) }
+    let out:[f64;2]=[0.0,0.0]
+    Mac.window_point(app.wins[i].sh.host_handle(),x.to_f64(),y.to_f64(),mut out)
+    (out[0],out[1])
+}
+priv fn bfl_local(app:BApp,i:u64,at:(f64,f64))->(f32,f32) needs {Mac} {
+    let (x,y)=at
+    if app.offscreen { let o=app.wins[i].spot; return ((x-o.x).to_f32(),(y-o.y).to_f32()) }
+    let out:[f64;2]=[0.0,0.0]
+    Mac.window_local(app.wins[i].sh.host_handle(),x,y,mut out)
+    (out[0].to_f32(),out[1].to_f32())
+}
+/// The window that a release at this point would hit.
+priv fn bfl_under(app:BApp,at:(f64,f64))->Option<u64> needs {Mac} {
+    if !app.offscreen {
+        let (x,y)=at
+        let host=Mac.window_hit(x,y)
+        for i in 0..app.wins.len() { if host!=0 && app.wins[i].sh.host_handle()==host { return .Some(i) } }
+        return .None
+    }
+    for turn in 0..app.wins.len() {
+        let i=bfl_order(app.front,turn)
+        let (x,y)=bfl_local(app,i,at)
+        if !app.wins[i].parked && x>=0.0 && y>=0.0 && x<app.wins[i].b.width && y<app.wins[i].b.height { return .Some(i) }
+    }
+    .None
+}
+
+/// Where a tab this wide would go among the tabs of a window. `left` is its
+/// left edge. The gap doesn't count, so it can't push the answer around.
+priv fn bfl_slot(w:BLive,left:f32,width:f32)->u64 {
+    let strip=bfl_strip_id()
+    let edge=(w.scene.rect_of(strip) ?? return 0).x+2.0
+    let middle=left+width*0.5
+    let at=0u64
+    for i in 0..w.b.tabs.len() {
+        let r=w.scene.rect_of(bui_lib_tab_id(strip,w.b.tabs[i])) ?? continue
+        if r.w<=0.0 { continue }
+        if middle<edge+r.w*0.5 { return at }
+        edge+=r.w
+        at=i+1
+    }
+    at
+}
+
+/// The window whose tabs are under the pointer, and the place for the tab.
+priv fn bfl_target(app:BApp,from:u64,at:(f64,f64),width:f32)->Option<(u64,u64)> needs {Mac} {
+    let to=bfl_under(app,at) ?? return .None
+    if to==from || !bfl_blocked(app.wins[to].b).is_empty() { return .None }
+    let (x,y)=bfl_local(app,to,at)
+    let place=app.wins[to].scene.rect_of(bfl_strip_id()) ?? return .None
+    // The buttons beside the tabs belong to the strip as well.
+    if x<place.x-40.0 || y<place.y-8.0 || y>place.y+place.h+8.0 { return .None }
+    .Some((to,bfl_slot(app.wins[to],x-app.wins[from].b.library.strip.grab,width)))
+}
+
+// ---- Preview ---------------------------------------------------------------
+
+/// Limit both the input inspected and the text sent to the native preview.
+/// Even a single line can be several megabytes.
+priv fn bfl_excerpt(doc:Document)->str {
+    let out=""
+    let lines=0u64
+    for i in 0..std.num.min(doc.blocks.len(),32) {
+        if doc.blocks[i].lang=="Image" { continue }
+        let text=doc.blocks[i].text
+        let end=text.floor_char_boundary(std.num.min(text.len(),2048))
+        let prefix=text[0..end].clone()
+        for line in prefix.split("\n") {
+            out.push(line[0..line.floor_char_boundary(std.num.min(line.len(),80))])
+            out.push("\n")
+            lines+=1
+            if lines>=14 || out.len()>=900 { break }
+        }
+        if lines>=14 || out.len()>=900 { break }
+        out.push("\n")
+        lines+=1
+    }
+    out.replace("\u{FFFC}","")
+}
+
+priv fn bfl_preview(mut app:BApp,i:u64) needs {Mac,ui.WindowHost} {
+    let b=app.wins[i].b
+    let name=b.library.strip.drag
+    let excerpt=if name==b.name { bfl_excerpt(b.s.doc) }
+        else if bui_store_place(b,name) is .Some(at) { b.store.places[at].excerpt.clone() }
+        else { "" }
+    let title=tree_leaf(name)
+    if !app.offscreen {
+        Mac.preview_show(title,excerpt,bm_rgb(b.t.surface),bm_rgb(b.t.text),bm_rgb(b.t.border),b.library.strip.wide.to_f64(),b.library.strip.grab.to_f64())
+    }
+    let _=app.wins[i].sh.a11y_announce("Moving $title. Release to open it in a window, or press Escape.",true)
+}
+
+priv fn bfl_gap(mut app:BApp,to:Option<u64>,index:u64,width:f32) {
+    for k in 0..app.wins.len() {
+        let next:Option<u64>=if to==.Some(k) {.Some(index)} else {.None}
+        if app.wins[k].b.library.strip.gap==next { continue }
+        app.wins[k].b.library.strip.gap=next
+        app.wins[k].b.library.strip.wide=width
+        app.wins[k].b.library.strip.glide=bui_lib_room(app.wins[k].b)
+        app.wins[k].scene.invalidate()
+        app.wins[k].wake=true
+    }
+    app.tear.over=if to is .Some(k) { .Some(app.wins[k].b.me) } else { .None }
+}
+
+/// Follow the pointer without the scene. A loose tab changes nothing in its own
+/// window, so there is nothing to draw. False once it is back at the header.
+priv fn bfl_loose(mut b:Bui,e:ui.engine.HostEvent)->bool {
+    if e.kind!=ui.engine.EV_MOVE || !b.library.strip.out || b.library.strip.drag.is_empty() { return false }
+    let x=e.a.to_f32()/16.0
+    let y=e.b.to_f32()/16.0
+    if !bfl_outside(b,true,x,y) { return false }
+    b.library.strip.px=x
+    b.library.strip.py=y
+    true
+}
+
+/// The drag is over, however it ended.
+priv fn bfl_tear_end(mut app:BApp) needs {Mac} {
+    if !app.tear.on { return }
+    bfl_gap(mut app,.None,0,0.0)
+    app.tear=BTear {}
+    // Leave the preview up until the next frame presents the destination.
+}
+
+/// Follow a tab that window `i` holds, after its events.
+priv fn bfl_drag(mut app:BApp,i:u64) needs {Mac,ui.WindowHost} {
+    if !app.wins[i].b.fleet.on { return }
+    let loose=!app.wins[i].b.library.strip.drag.is_empty() && app.wins[i].b.library.strip.out
+    if !loose {
+        if app.tear.on && app.tear.from==app.wins[i].b.me { bfl_tear_end(mut app) }
+        return
+    }
+    if !app.tear.on {
+        bfl_preview(mut app,i)
+        app.preview=!app.offscreen
+        app.tear=BTear {on:true,from:app.wins[i].b.me}
+    }
+    let at=bfl_point(app,i,app.wins[i].b.library.strip.px,app.wins[i].b.library.strip.py)
+    let width=app.wins[i].b.library.strip.wide
+    let hit=bfl_target(app,i,at,width)
+    if hit is .Some((to,index)) { bfl_gap(mut app,.Some(to),index,width) } else { bfl_gap(mut app,.None,0,0.0) }
+    if app.offscreen { return }
+    let small=hit.is_some() || app.wins[i].b.tabs.len()==1
+    let still=app.wins[i].b.prefs.motion=="Off" || app.wins[i].b.still
+    let (x,y)=at
+    Mac.preview_move(x,y,if small {1} else {0},if still {0} else {1})
+}
+
+/// End a drag whose release never came.
+priv fn bfl_tear_check(mut app:BApp) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if !app.tear.on { return }
+    let .Some(i)=bfl_index(app,app.tear.from) else { bfl_tear_end(mut app); return }
+    if app.wins[i].b.library.strip.drag.is_empty() { bfl_tear_end(mut app); return }
+    if app.offscreen || Mac.mouse_down()!=0 { app.tear.released=0; return }
+    let now=std.sys.Clock.now()
+    if app.tear.released==0 { app.tear.released=now; return }
+    if now-app.tear.released<BTR_LOST { return }
+    bfl_hold(mut app,i)
+    app.wins[i].scene.input_with(mut app.wins[i].b,.Cancel,bui_draw,bui_receive)
+    bui_drain(mut app.wins[i].b,mut app.wins[i].sh,mut app.wins[i].scene)
+    app.wins[i].b.library.strip.drag=""
+    app.wins[i].b.library.strip.out=false
+    bfl_tear_end(mut app)
+}
+
+/// Let go of a tab outside its header.
+priv fn bfl_drop(mut app:BApp,by:u64,m:BMsg) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    let i=bfl_index(app,by) ?? return
+    let name=m.text.clone()
+    let x=bui_lib_unpack(m.j)
+    let y=bui_lib_unpack(m.j,1)
+    let at=bfl_point(app,i,x,y)
+    let strip=app.wins[i].b.library.strip
+    let grab=strip.grab
+    let hit=bfl_target(app,i,at,strip.wide)
+    bfl_tear_end(mut app)
+    if hit is .Some((to,index)) {
+        let id=app.wins[to].b.me
+        let done=bfl_move(mut app,by,name,.Some(id),index,true)
+        if done is .Some(now) {
+            bfl_settled(mut app,now,by)
+            if bfl_index(app,now) is .Some(k) { let _=app.wins[k].sh.a11y_announce("Moved ${tree_leaf(name)} to this window.",true) }
+        }
+        return
+    }
+    let done=bfl_move(mut app,by,name,.None,0,true) ?? return
+    let k=bfl_index(app,done) ?? return
+    // The new tab ends up under the pointer.
+    let (sx,sy)=at
+    if app.offscreen { app.wins[k].spot=BSpot {x:sx-grab.to_f64(),y:sy-20.0} }
+    else {
+        app.wins[k].landing=.Some((sx,sy,grab))
+        if !app.wins[k].first { bfl_land(mut app.wins[k]) }
+    }
+    app.wins[k].b.foreground=true
+    bfl_raise(mut app,k)
+    if done!=by { let _=app.wins[k].sh.a11y_announce("Opened ${tree_leaf(name)} in a new window.",true) }
+}
+
+/// The destination's sidebar and tab width can differ from the source's.
+/// Use its first layout, while the window is still hidden, to align the grab.
+priv fn bfl_land(mut w:BLive) needs {Mac} {
+    let .Some((sx,sy,grab))=std.mem.replace(mut w.landing,.None) else { return }
+    let r=w.scene.rect_of(bui_lib_tab_id(bfl_strip_id(),w.b.name)) ?? ui.Rect.new(BUI_TRAFFIC,0.0,160.0,BLIB_BAR)
+    let x=r.x+std.num.clamp<f32>(grab,0.0,r.w)
+    let y=r.y+r.h*0.5
+    Mac.window_place(w.sh.host_handle(),sx-x.to_f64(),sy+y.to_f64()-w.b.height.to_f64(),w.b.width.to_f64(),w.b.height.to_f64())
+    bfl_size(mut w)
+}

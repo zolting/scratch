@@ -1,0 +1,237 @@
+namespace scratch
+
+// `<library>.windows` remembers which windows there were, for the next launch.
+// `.position` and the project list stay as they are, and describe the window
+// used last: a library opened by an older version only misses the others.
+//
+// The names are hints. A note opens in one window, so a tab that `.position`
+// or an earlier window has is skipped, as is one whose note is gone.
+
+const BRS_EVERY:u64 = 1000000000
+
+@derive(std.Json)
+priv struct BPane {
+    id:u64 = 0
+    /// Left, bottom, width and height on the screens.
+    frame:Vec<f64> = []
+    project:str = ""
+    tabs:Vec<str> = []
+    name:str = ""
+    index:u64 = 0
+    cursor:u64 = 0
+    sidebar:bool = true
+}
+
+@derive(std.Json)
+priv struct BPanes {
+    version:u64 = 1
+    windows:Vec<BPane> = []
+    /// See `BFleet.blank`.
+    blank:Vec<BBlank> = []
+}
+
+priv fn bfl_snapshot(app:BApp,i:u64,places:bool)->BPane needs {Mac} {
+    let b=app.wins[i].b
+    let size:[f64;4]=[0.0,0.0,0.0,0.0]
+    if app.offscreen { let at=app.wins[i].spot; size=[at.x,at.y,b.width.to_f64(),b.height.to_f64()] }
+    else { Mac.window_frame(app.wins[i].sh.host_handle(),mut size) }
+    let pane=BPane {id:b.pane,project:if i==app.held {b.book.active.clone()} else {b.home.clone()},tabs:b.tabs.clone(),name:b.name.clone(),sidebar:b.sidebar}
+    for n in size { pane.frame.push(n.round()) }
+    if places { pane.index=b.active; pane.cursor=b.store.cursor }
+    pane
+}
+
+/// The windows as they are. `places` adds the caret, which only a normal quit
+/// writes, as it would change with every key.
+priv fn bfl_list(app:BApp,places:bool)->BPanes needs {Mac} {
+    let out=BPanes {blank:app.wins[app.held].b.fleet.blank.clone()}
+    for turn in 0..app.wins.len() {
+        let i=bfl_order(app.front,turn)
+        let b=app.wins[i].b
+        if b.tabs.is_empty() || !b.store.ready { continue }
+        out.windows.push(bfl_snapshot(app,i,places))
+    }
+    out
+}
+
+/// Check the last successful snapshot without allocating tab lists, reading
+/// each native frame or encoding JSON on idle ticks.
+priv fn bfl_unchanged(app:BApp,geometry:u64)->bool {
+    if app.geometry!=geometry || app.saved.windows.len()!=app.wins.len() { return false }
+    let blank=app.wins[app.held].b.fleet.blank
+    if blank.len()!=app.saved.blank.len() { return false }
+    for i in 0..blank.len() {
+        if blank[i].name!=app.saved.blank[i].name || blank[i].stamp!=app.saved.blank[i].stamp { return false }
+    }
+    for turn in 0..app.wins.len() {
+        let i=bfl_order(app.front,turn)
+        let b=app.wins[i].b
+        let pane=app.saved.windows[turn]
+        if pane.id!=b.pane || pane.name!=b.name || pane.sidebar!=b.sidebar || pane.tabs!=b.tabs { return false }
+        if (if i==app.held { b.book.active } else { b.home })!=pane.project { return false }
+        if app.offscreen && (app.wins[i].spot.x.round()!=pane.frame[0] || app.wins[i].spot.y.round()!=pane.frame[1] ||
+            b.width.to_f64().round()!=pane.frame[2] || b.height.to_f64().round()!=pane.frame[3]) { return false }
+    }
+    true
+}
+
+priv fn bfl_list_write(mut app:BApp,places:bool) needs {Mac,std.sys.Fs} {
+    let geometry=if app.offscreen {0u64} else {Mac.window_revision()}
+    if !places && bfl_unchanged(app,geometry) { return }
+    let list=bfl_list(app,places)
+    if bui_store_put("${app.wins[0].b.base}.windows",std.json.encode(list)) {
+        app.saved=move list
+        app.geometry=geometry
+    }
+}
+/// On quit, once every note is saved.
+priv fn bfl_list_save(mut app:BApp) needs {Mac,std.sys.Fs} { if app.wins[app.held].b.fleet.on { bfl_list_write(mut app,true) } }
+/// While the app runs, so that a crash keeps the windows too.
+priv fn bfl_list_tick(mut app:BApp) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if !app.wins[app.held].b.fleet.on || app.tear.on { return }
+    let now=std.sys.Clock.now()
+    if now<app.listed { return }
+    app.listed=now+BRS_EVERY
+    bfl_list_write(mut app,false)
+}
+
+/// Read the list before the library opens, and leave the other windows' tabs
+/// to them. Without this the first window would take every tab of its project.
+priv fn bfl_list_read(mut b:Bui)->BPanes needs {std.sys.Fs} {
+    b.fleet=BFleet {on:true}
+    let path="${b.base}.windows"
+    if library_file_status(path)!=1 { return BPanes {} }
+    let raw=std.sys.Fs.read_text(path) ?? return BPanes {}
+    let list:BPanes=std.json.decode(raw) ?? return BPanes {}
+    if list.version!=1 { return BPanes {} }
+    b.fleet.restoring=!list.windows.is_empty()
+    let mark=bui_store_position(b.base)
+    let taken=mark.open.clone() ?? []
+    if !taken.contains(mark.name) { taken.push(mark.name.clone()) }
+    let out=BPanes {blank:list.blank.clone()}
+    // The first window comes from `.position`, which can be a little newer than
+    // this list. Find which one it was. Only its frame is used.
+    let mine=std.u64.MAX
+    let most=0u64
+    for i in 0..list.windows.len() {
+        if mark.pane!=0 && list.windows[i].id==mark.pane { mine=i; break }
+        let same=0u64
+        for name in list.windows[i].tabs { if taken.contains(name) { same+=1 } }
+        if same>most || (same!=0 && same==most && list.windows[i].name==mark.name) { most=same; mine=i }
+    }
+    if mine<list.windows.len() { out.windows.push(list.windows[mine].clone()) } else { out.windows.push(BPane {}) }
+    for i in 0..list.windows.len() {
+        let pane=list.windows[i]
+        if i==mine { continue }
+        if out.windows.len()>=BFL_MAX { break }
+        let kept=pane.clone()
+        kept.tabs=[]
+        for name in pane.tabs { if !taken.contains(name) { kept.tabs.push(name.clone()); taken.push(name.clone()) } }
+        if kept.tabs.is_empty() { continue }
+        out.windows.push(move kept)
+    }
+    for i in 1..out.windows.len() { b.fleet.windows.push(BOwn {id:i,name:out.windows[i].name.clone(),tabs:out.windows[i].tabs.clone()}) }
+    out
+}
+
+/// Open the other windows behind the first one. Whatever can't come back is in
+/// the first window's closed tabs.
+priv fn bfl_restore(mut app:BApp,list:BPanes) needs {Mac,ui.WindowHost,std.sys.Fs} {
+    bfl_hold(mut app,0)
+    app.wins[0].b.fleet.windows=[]
+    for entry in list.blank {
+        if app.wins[0].b.names.contains(entry.name) { app.wins[0].b.fleet.blank.push(entry.clone()) }
+    }
+    // Old layouts have no IDs. Treat invalid or repeated IDs as new windows.
+    for pane in list.windows {
+        if pane.id>=app.next_pane && pane.id<4294967296 { app.next_pane=pane.id+1 }
+    }
+    for n in 0..list.windows.len() {
+        let pane=list.windows[n]
+        if n==0 {
+            if pane.id>0 && pane.id<app.next_pane { app.wins[0].b.pane=pane.id }
+            else { app.wins[0].b.pane=app.next_pane; app.next_pane+=1 }
+            bfl_frame(mut app,0,pane.frame)
+            continue
+        }
+        let _=bfl_restore_one(mut app,pane,true)
+    }
+    bfl_hold(mut app,0)
+}
+
+/// Launch and Reopen Last Window both resolve names against live owners
+/// before allocating a host. A missing active tab falls back to a survivor.
+priv fn bfl_restore_one(mut app:BApp,pane:BPane,launch:bool)->Option<u64> needs {Mac,ui.WindowHost,std.sys.Fs} {
+    bfl_hold(mut app,0)
+    let tabs:Vec<str>=[]
+    for name in pane.tabs {
+        if !tabs.contains(name) && app.wins[0].b.names.contains(name) && !(for w in app.wins { if w.b.tabs.contains(name) { break true } } else { false }) { tabs.push(name.clone()) }
+    }
+    if tabs.is_empty() { return .None }
+    let order:Vec<str>=if tabs.contains(pane.name) {[pane.name.clone()]} else {[]}
+    for name in tabs { if name!=pane.name { order.push(name.clone()) } }
+    let shown=Session {path:"",doc:blank()}
+    let to=""
+    for name in order {
+        let why=""
+        if bui_store_read(app.wins[0].b.base,name,mut why) is .Some(next) { shown=move next; to=name.clone(); break }
+    }
+    let project=if bui_store_project(app.wins[0].b.book,pane.project) is .Some(p) { if app.wins[0].b.book.items[p].archived {""} else {pane.project.clone()} } else {""}
+    let at:Option<u64>=if to.is_empty() { .None } else { bfl_window(mut app,0,project) }
+    if at is .Some(i) {
+        bfl_hold(mut app,i)
+        if pane.id>0 && pane.id<app.next_pane && !(for w in app.wins { if w.b.pane==pane.id { break true } } else { false }) {
+            app.wins[i].b.pane=pane.id
+        }
+        app.wins[i].b.sidebar=pane.sidebar
+        app.wins[i].b.tabs=tabs.clone()
+        for name in tabs { if bui_store_owner(app.wins[i].b.book,name)!=project { app.wins[i].b.store.guests.push(name.clone()) } }
+        bui_store_show(mut app.wins[i].b,move shown,to,"")
+        if to==pane.name { bui_store_focus(mut app.wins[i].b,WorkspaceView {index:pane.index,start:pane.cursor}) }
+        bfl_anew(mut app.wins[i].b)
+        bfl_frame(mut app,i,pane.frame)
+        app.wins[i].back=launch && app.wins[0].b.foreground
+        app.wins[i].wake=true
+        bfl_note(mut app.wins[i].b)
+    } else if launch {
+        for name in tabs { app.wins[0].b.library.strip.closed.push(BLibClosed {name:name.clone(),index:std.u64.MAX}) }
+    }
+    at
+}
+
+priv fn bfl_reopen_window(mut app:BApp,from:u64) needs {Mac,ui.WindowHost,std.sys.Fs} {
+    if app.wins.len()>=BFL_MAX { bfl_say(mut app,from,"Close a window to open another one."); return }
+    let pane=std.mem.replace(mut app.wins[app.held].b.fleet.last_closed,BPane {})
+    if pane.tabs.is_empty() { return }
+    let .Some(i)=bfl_restore_one(mut app,pane,false) else {
+        app.wins[app.held].b.fleet.last_closed=move pane
+        bfl_say(mut app,from,"No notes from that window could be reopened.")
+        return
+    }
+    for w in mut app.wins { w.b.library.strip.closed.retain { c => !pane.tabs.contains(c.name) } }
+    app.wins[i].b.foreground=true
+    bfl_raise(mut app,i)
+    bui_store_remember(mut app.wins[i].b)
+}
+
+priv fn bfl_frame(mut app:BApp,i:u64,frame:Vec<f64>) needs {Mac} {
+    if frame.len()!=4 || frame[2]<1.0 || frame[3]<1.0 { return }
+    if app.offscreen {
+        app.wins[i].spot=BSpot {x:frame[0],y:frame[1]}
+        app.wins[i].b.width=std.num.max(frame[2],480.0).to_f32()
+        app.wins[i].b.height=std.num.max(frame[3],320.0).to_f32()
+        return
+    }
+    Mac.window_place(app.wins[i].sh.host_handle(),frame[0],frame[1],std.num.max(frame[2],480.0),std.num.max(frame[3],320.0))
+    bfl_size(mut app.wins[i])
+}
+
+/// The window manager may have constrained the requested size on another
+/// display. Lay out the first frame with the size it actually chose.
+priv fn bfl_size(mut w:BLive) needs {Mac} {
+    let size:[f64;4]=[0.0,0.0,0.0,0.0]
+    Mac.window_frame(w.sh.host_handle(),mut size)
+    if size[2]<=0.0 || size[3]<=0.0 { return }
+    w.b.width=size[2].to_f32()
+    w.b.height=size[3].to_f32()
+}

@@ -1,0 +1,272 @@
+namespace scratch
+
+// Several windows on one library. There is one process, one library lock and
+// one loop, and the windows take turns.
+//
+//   - A note has one owner: the window with its tab. Opening it anywhere else
+//     brings that tab forward. So no file has two sessions that could write it.
+//   - Settings, note names, the project list and agent connections exist once.
+//     They sit in the window whose turn it is (`BApp.held`) and are parked in
+//     `BApp.share` while another one takes its turn.
+//   - A window's edits are on disk before another window acts on files.
+//   - A tab moves with its live session. Nothing is reloaded, so undo, caret,
+//     unsaved edits and save problems move along.
+//
+// Actions that need more than one window can't run from inside a window's
+// turn. They wait in `fleet.asks` until the turn is over.
+//
+// `fleet.on` is only set by the macOS window loop. Linux, the classic window,
+// snapshots and most tests keep a single window and skip all of this.
+
+const BFL_MAX:u64 = 12
+
+/// What the other windows may know about one: its tabs, and if the note on
+/// screen has edits that could not be saved.
+priv struct BOwn {
+    id:u64
+    name:str = ""
+    tabs:Vec<str> = []
+    project:str = ""
+    stuck:bool = false
+}
+
+/// A note's new name, for windows that still use the old one. Empty when the
+/// note is gone. `by` already knows.
+priv struct BMoved { from:str, to:str, by:u64, kept:bool }
+
+priv struct BAsk { by:u64, m:BMsg }
+
+@derive(std.Json)
+priv struct BBlank { name:str, stamp:str }
+
+priv struct BFleet {
+    on:bool = false
+    restoring:bool = false
+    /// The window that last had the keyboard. Menus, agents and global
+    /// shortcuts act there.
+    front:u64 = 0
+    windows:Vec<BOwn> = []
+    asks:Vec<BAsk> = []
+    moved:Vec<BMoved> = []
+    /// Untitled notes made by New Window and New Tab. They go away with their
+    /// tab unless something was written in them.
+    blank:Vec<BBlank> = []
+    /// Counts changes of settings, so each window restyles once.
+    styled:u64 = 0
+    /// The window that shows chat.
+    chat:u64 = 0
+    /// What the lists in the menu bar hold, in order.
+    lists_dirty:bool = true
+    recent:Vec<str> = []
+    targets:Vec<u64> = []
+    /// Session-only history. The last window itself stays parked instead.
+    last_closed:BPane = BPane {}
+}
+
+/// The state that exists once. See `bfl_swap`.
+priv struct BShare {
+    prefs:Settings = Settings {}
+    names:Vec<str> = []
+    book:ProjectBook = ProjectBook {}
+    agent:BAgent = BAgent {}
+    fleet:BFleet = BFleet {}
+    menu_target:u64 = 0
+    book_broken:bool = false
+    book_conflict:bool = false
+    book_stamp:str = ""
+    book_saved:str = ""
+    unfinished:str = ""
+}
+
+priv fn bfl_swap(mut b:Bui,mut s:BShare) {
+    std.mem.swap(mut b.prefs,mut s.prefs)
+    std.mem.swap(mut b.names,mut s.names)
+    std.mem.swap(mut b.book,mut s.book)
+    std.mem.swap(mut b.agent,mut s.agent)
+    std.mem.swap(mut b.fleet,mut s.fleet)
+    std.mem.swap(mut b.menu_target,mut s.menu_target)
+    std.mem.swap(mut b.store.book_broken,mut s.book_broken)
+    std.mem.swap(mut b.store.book_conflict,mut s.book_conflict)
+    std.mem.swap(mut b.store.book_stamp,mut s.book_stamp)
+    std.mem.swap(mut b.store.book_saved,mut s.book_saved)
+    std.mem.swap(mut b.store.unfinished,mut s.unfinished)
+}
+
+/// Record what this window has open, before another takes its turn.
+priv fn bfl_note(mut b:Bui) {
+    let at=for i in 0..b.fleet.windows.len() { if b.fleet.windows[i].id==b.me { break i } } else {
+        b.fleet.windows.push(BOwn {id:b.me})
+        b.fleet.windows.len()-1
+    }
+    let stuck=b.s.dirty
+    if b.fleet.windows[at].tabs!=b.tabs { b.fleet.windows[at].tabs=b.tabs.clone() }
+    if b.fleet.windows[at].name!=b.name {
+        b.fleet.windows[at].name=b.name.clone()
+        b.fleet.lists_dirty=true
+    }
+    if b.fleet.windows[at].project!=b.book.active { b.fleet.windows[at].project=b.book.active.clone() }
+    b.fleet.windows[at].stuck=stuck
+}
+
+/// The shared state leaves this window.
+priv fn bfl_leave(mut b:Bui,mut s:BShare) {
+    bfl_note(mut b)
+    b.home=b.book.active.clone()
+    bfl_swap(mut b,mut s)
+}
+
+/// The shared state arrives. The project this window shows may have gone in the
+/// meantime. Its tabs stay, as tabs from elsewhere.
+priv fn bfl_arrive(mut b:Bui,mut s:BShare) {
+    bfl_swap(mut b,mut s)
+    let id=b.home.clone()
+    let gone=!id.is_empty() && if bui_store_project(b.book,id) is .Some(i) { b.book.items[i].archived } else { true }
+    b.book.active=if gone { "" } else { move id }
+    if gone {
+        b.home=""
+        for name in b.tabs { if !bui_store_owner(b.book,name).is_empty() && !b.store.guests.contains(name) { b.store.guests.push(name.clone()) } }
+        b.generation+=1
+    }
+}
+
+// ---- Ownership -------------------------------------------------------------
+
+/// The other window that has this note open.
+priv fn bfl_else(b:Bui,name:str)->Option<u64> {
+    if !b.fleet.on { return .None }
+    for w in b.fleet.windows { if w.id!=b.me && (w.name==name || w.tabs.contains(name)) { return .Some(w.id) } }
+    .None
+}
+/// The first open note of another window in this folder, or "".
+priv fn bfl_else_in(b:Bui,folder:str)->str {
+    if !b.fleet.on { return "" }
+    for w in b.fleet.windows {
+        if w.id==b.me { continue }
+        for name in w.tabs { if proj_contains(folder,name) { return name.clone() } }
+    }
+    ""
+}
+/// Another window has edits to this note that are not on disk, because saving
+/// them failed. Writing its file now would only add a second conflict.
+priv fn bfl_stuck(b:Bui,name:str)->bool {
+    if !b.fleet.on { return false }
+    for w in b.fleet.windows { if w.id!=b.me && w.stuck && w.name==name { return true } }
+    false
+}
+priv fn bfl_stuck_in(b:Bui,folder:str)->str {
+    if !b.fleet.on { return "" }
+    for w in b.fleet.windows { if w.id!=b.me && w.stuck && proj_contains(folder,w.name) { return w.name.clone() } }
+    ""
+}
+priv fn bfl_many(b:Bui)->bool { b.fleet.on && b.fleet.windows.len()>1 }
+priv fn bfl_front(b:Bui)->bool { !b.fleet.on || b.fleet.front==b.me }
+priv fn bfl_ask(mut b:Bui,move m:BMsg) { b.fleet.asks.push(BAsk {by:b.me,m:move m}) }
+
+/// A project change keeps tabs that came from another window's project.
+priv fn bfl_guest(b:Bui,name:str)->bool { b.store.guests.contains(name) }
+priv fn bfl_guests_trim(mut b:Bui) {
+    if b.store.guests.is_empty() { return }
+    let tabs=b.tabs.clone()
+    let book=b.book.active.clone()
+    let kept:Vec<str> = []
+    for name in b.store.guests { if tabs.contains(name) && bui_store_owner(b.book,name)!=book { kept.push(name.clone()) } }
+    b.store.guests=move kept
+}
+
+/// A note changed its name, or went away. The other windows hear of it after
+/// this turn.
+priv fn bfl_tell(mut b:Bui,from:str,to:str,kept:bool=true) {
+    if !b.fleet.on { return }
+    b.stir=true
+    b.fleet.blank.retain { entry => entry.name!=from }
+    replace_bookmark(mut b.fleet.recent,from,to)
+    replace_bookmark(mut b.fleet.last_closed.tabs,from,to)
+    if b.fleet.last_closed.name==from { b.fleet.last_closed.name=to.clone() }
+    b.fleet.lists_dirty=true
+    if b.fleet.windows.len()>1 { b.fleet.moved.push(BMoved {from:from.clone(),to:to.clone(),by:b.me,kept}) }
+}
+
+/// Follow a rename another window made. The caller made sure that edits here
+/// were on disk before the file moved.
+priv fn bfl_follow(mut b:Bui,from:str,to:str,kept:bool) needs {std.sys.Fs} {
+    if to.is_empty() {
+        if b.name==from {
+            // Edits that never reached the disk are all that is left of it.
+            if b.s.dirty { b.s.save_blocked=true; return }
+            if !bui_store_close(mut b,from) { return }
+            bfl_anew(mut b)
+        }
+        if bui_store_tab(b,from) is .Some(i) { let _=b.tabs.try_remove(i) }
+        if bui_store_place(b,from) is .Some(i) { let _=b.store.places.try_remove(i) }
+        b.generation+=1
+        return
+    }
+    for name in mut b.store.guests { if name==from { name=to.clone() } }
+    for tab in mut b.tabs { if tab==from { tab=to.clone() } }
+    // It may be in another project now. Its tab stays all the same.
+    if b.tabs.contains(to) && !b.store.guests.contains(to) && bui_store_owner(b.book,to)!=b.book.active { b.store.guests.push(to.clone()) }
+    for place in mut b.store.places { if place.name==from { place.name=to.clone() } }
+    for c in mut b.library.strip.closed { if c.name==from { c.name=to.clone() } }
+    for name in mut b.library.strip.names { if name==from { name=to.clone() } }
+    if b.name==from {
+        b.name=to.clone()
+        b.s.path=buffer_path(b.base,to)
+        b.s.revision_name=to.clone()
+        if !kept { b.s.revision_enabled=false }
+        bui_store_restamp(mut b)
+        b.reset=true
+    }
+    b.generation+=1
+}
+
+// ---- Untitled notes --------------------------------------------------------
+
+/// Make an empty note in the open project. Nothing opens yet. "" when it could
+/// not be made, with `b.error` set.
+priv fn bfl_untitled(mut b:Bui)->str needs {std.sys.Fs} {
+    let wanted="Untitled"
+    if bui_store_project(b.book,b.book.active) is .Some(i) { wanted="${b.book.items[i].folder}/Untitled" }
+    let name=pga_free(b.base,wanted)
+    if name.is_empty() { b.error="A new note could not be named."; return "" }
+    let why=create_buffer(b.base,name,blank())
+    if !why.is_empty() { b.error=bui_store_words(why); return "" }
+    bui_store_names(mut b,buffer_names(b.base))
+    let stat=std.sys.Fs.lstat(buffer_path(b.base,name)) ?? return name
+    b.fleet.blank.push(BBlank {name:name.clone(),stamp:capture_stamp(.Some(stat))})
+    name
+}
+
+/// Nothing was ever written in this document.
+priv fn bfl_untouched(doc:Document)->bool {
+    doc.blocks.len()==1 && doc.blocks[0].text.is_empty() && doc.blocks[0].images.is_none() && doc.blocks[0].lang=="Text" && doc.uid.is_none()
+}
+
+/// Take an Untitled note back once its tab is gone, if it is still empty.
+priv fn bfl_sweep(mut b:Bui,name:str) needs {std.sys.Fs} {
+    if !b.fleet.on || b.tabs.contains(name) || b.name==name || bfl_else(b,name).is_some() { return }
+    let at=for i in 0..b.fleet.blank.len() { if b.fleet.blank[i].name==name { break i } } else { return }
+    let entry=b.fleet.blank.try_remove(at) ?? return
+    // The name may have been reused while Scratch was closed.
+    let path=library_buffer_file_path(b.base,name) ?? return
+    let stat=std.sys.Fs.lstat(path) ?? return
+    if entry.stamp!=capture_stamp(.Some(stat)) || revision_kind(revision_buffer_dir(b.base,name))!=0 { return }
+    let old=Session {path:path.clone(),doc:blank()}
+    if !read_snapshot(mut old).ok || old.disk!=.Some(stat) || !bfl_untouched(old.doc) { return }
+    // The same file that was just read.
+    if disk_changed(old) { return }
+    std.sys.Fs.remove(path) ?? return
+    bui_store_names(mut b,buffer_names(b.base))
+    b.library.strip.closed.retain { c => c.name!=name }
+    b.fleet.last_closed.tabs.retain { tab => tab!=name }
+    bui_store_forget(mut b,name)
+}
+
+/// Open a new Untitled note in this window.
+priv fn bfl_new_tab(mut b:Bui)->bool needs {std.sys.Fs} {
+    if !bui_store_write(mut b,true) { return false }
+    let name=bfl_untitled(mut b)
+    if name.is_empty() { return false }
+    if bui_store_open(mut b,name,"") { return true }
+    bfl_sweep(mut b,name)
+    false
+}

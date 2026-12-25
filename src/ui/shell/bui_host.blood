@@ -96,7 +96,13 @@ priv fn bui_drain(mut b:Bui,mut sh:ui.Window,mut scene:ui.Scene<BMsg>) needs {ui
             if editor { bui_editor_on(mut b,mut scene,move m) }
             else { bui_handle(mut b,move m) }
             if sync { bui_library_sync(mut b) }
-            if prefs { bui_host_style(mut sh,mut b,mut scene,false,false) }
+            if prefs {
+                bui_host_style(mut sh,mut b,mut scene,false,false)
+                // The other windows follow at their next turn.
+                b.fleet.styled+=1
+                b.styled=b.fleet.styled
+                if b.menu_target!=0 { bui_menu_rekey(b) }
+            }
             if generation!=b.generation {
                 if !editor && !divider { b.reset=true }
                 if b.s.dirty { b.save_at=std.sys.Clock.now()+250000000 }
@@ -137,259 +143,450 @@ priv fn bui_flush_input(mut b:Bui,mut scene:ui.Scene<BMsg>,mut sh:ui.Window) nee
     scene.invalidate()
 }
 
-priv fn bui_run(mut b:Bui,snapshot:str)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
-    let gtk=linux_host() && snapshot.is_empty()
-    let scale=if gtk {Gtk.scale()} else {2u64}
-    if scale==0 { std.sys.Stdio.eprintln("GTK could not open a display"); return 2 }
-    let mode:ui.SurfaceMode=if !gtk && snapshot.is_empty() {
-        .Standard {tabbed:true,min_w_pt:480.0,min_h_pt:320.0,start_hidden:true}
-    } else { .Headless {scale:if scale==1 {.Scale1x} else {.Retina2x}} }
-    let sh=ui.Window.open(b.width,b.height,"Scratch",.Dark,mode)
-    if !sh.is_open() { std.sys.Stdio.eprintln("Blood UI could not open the window"); return 2 }
-    defer sh.close()
-    let titlebar=if !linux_host() && snapshot.is_empty() {Mac.titlebar(sh.host_handle(),BLIB_BAR)} else {0u64}
-    let decorated=frame_enabled(b.prefs.linux_decorations,b.frame_tiling)
-    if gtk { b.frame_window=Gtk.open(sh.host_handle(),b.width.to_u64(),b.height.to_u64(),if decorated {1} else {0}) }
-    defer { if gtk { Gtk.close(b.frame_window) } }
-    if linux_host() { b.editor.board=sh.host_handle() }
+/// Draw the note once, without a screen.
+priv fn bui_snapshot(mut b:Bui,path:str)->u8 needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
     b.system_dark=linux_host() || dark()
     b.t=bui_theme(b.prefs,b.system_dark)
     b.syntax=bui_syntax(b.prefs,b.system_dark)
+    let live=bui_open_window(std.mem.replace(mut b,Bui {}),true) ?? { std.sys.Stdio.eprintln("Blood UI could not open the window"); return 2 }
+    for turn in 0..4 {
+        let pool=host_pool()
+        defer host_drain(pool)
+        if turn==0 { let _=bui_reference_tick(mut live.b); bui_prepare(mut live.b,mut live.sh,mut live.scene) }
+        live.scene.invalidate()
+        let kind=live.scene.step_host_with(live.b,mut live.sh,bui_draw)
+        let _=live.sh.present_offscreen(mut live.scene,kind,false)
+        if !bui_editor_frame(mut live.b,mut live.scene,mut live.sh) { break }
+    }
+    let shown=live.sh.screenshot(path)
+    live.sh.close()
+    b=std.mem.replace(mut live.b,Bui {})
+    if shown {0} else {3}
+}
+
+/// A window for this model, not on screen yet. Offscreen ones draw at a fixed
+/// scale and never take part in menus or shortcuts.
+priv fn bui_open_window(move b:Bui,offscreen:bool)->Option<BLive> needs {Mac,ui.WindowHost} {
+    let mode:ui.SurfaceMode=if offscreen { .Headless {scale:.Retina2x} }
+        else { .Standard {tabbed:true,min_w_pt:480.0,min_h_pt:320.0,start_hidden:true} }
+    let sh=ui.Window.open(b.width,b.height,"Scratch",.Dark,mode)
+    if !sh.is_open() { return .None }
+    let titlebar=if offscreen {0u64} else {Mac.titlebar(sh.host_handle(),BLIB_BAR)}
+    if !offscreen { Mac.window_add(sh.host_handle()) }
+    if linux_host() { b.editor.board=sh.host_handle() }
+    b.styled=b.fleet.styled
     let scene=ui.Scene.open<BMsg>(512,b.width,b.height)
-    if !linux_host() && snapshot.is_empty() { b.menu_target=bui_install_menu(sh.host_handle()) }
-    bui_host_style(mut sh,mut b,mut scene,true,!snapshot.is_empty())
-    let ev=std.buf.filled<ui.engine.HostEvent>(48,ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0})
-    if !linux_host() && snapshot.is_empty() { b.agent.shows=true; bui_agent_start(mut b) }
-    defer { if !linux_host() && snapshot.is_empty() { bui_agent_stop(mut b) } }
-    let _=bui_reference_tick(mut b)
-    let slot=if linux_host() {0u64} else {std.hot.box_new<Vec<BLive>>(Vec.with_capacity<BLive>(1))}
-    defer { if slot!=0 { std.hot.box_drop<Vec<BLive>>(slot) } }
-    let next_check=std.sys.Clock.now()+1000000000
-    let settle=0u64
-    let rendered=0u64
-    let wake=false
-    let first=true
-    let pointer=ui.PointerCursor.Default
+    bui_host_style(mut sh,mut b,mut scene,true,offscreen)
+    .Some(BLive {b:move b,sh:move sh,scene:move scene,titlebar,rendered:std.u64.MAX})
+}
+
+/// What a window does before the loop waits again: take what background work
+/// finished, draw, and settle focus. Returns how long it can wait, or nothing
+/// when the frame can't be shown.
+priv fn bui_turn(mut w:BLive)->Option<u64> needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    w.wake=false
+    let gtk=w.b.frame_window!=0
+    if w.b.styled!=w.b.fleet.styled {
+        w.b.styled=w.b.fleet.styled
+        w.b.t=bui_theme(w.b.prefs,w.b.system_dark)
+        w.b.syntax=bui_syntax(w.b.prefs,w.b.system_dark)
+        bui_host_style(mut w.sh,mut w.b,mut w.scene,false,w.titlebar==0 && !gtk)
+        w.b.reset=true
+    }
+    if drafts_reconnect_tick(mut w.b) { w.scene.invalidate() }
+    if drafts_poll(mut w.b.drafts,w.b.panel.is_empty(),w.b.height) {
+        ask_reopened(mut w.b)
+        ask_ready(mut w.b)
+        if w.b.drafts.focus_when_ready && !w.b.drafts.clients[w.b.drafts.selected].loading && !w.b.drafts.clients[w.b.drafts.selected].starting_fresh {
+            w.b.drafts.focus_when_ready=false
+            if w.b.panel.is_empty() && w.b.drafts.open { w.b.focus=drafts_prompt(w.b.drafts.selected) }
+        }
+        w.scene.invalidate()
+    }
+    // Saves and agents run outside presentation. A hidden window can keep
+    // draining replies without keeping the display on an animation deadline.
+    if !gtk && w.titlebar!=0 && !w.first {
+        let covered=Mac.window_shown(w.sh.host_handle())!=1
+        if !covered && w.covered { w.scene.invalidate() }
+        w.covered=covered
+        if covered && w.b.pending.is_empty() && w.b.focus.is_none() && !bui_editor_busy(w.b) &&
+            w.b.library.strip.drag.is_empty() && w.b.library.strip.gap.is_none() && !w.sh.has_pending_submit() {
+            return .Some(bui_wait(w,false))
+        }
+    }
+    if w.rendered!=w.b.generation || w.b.reset {
+        bui_prepare(mut w.b,mut w.sh,mut w.scene)
+        w.rendered=w.b.generation
+    }
+    if bui_folio_playing(w.b) && bui_folio_tick(mut w.b,std.sys.Clock.now()) { w.scene.invalidate() }
+    for d in w.b.drafts.clients { if d.draining { w.wake=true } }
+    drafts_track(mut w.b,mut w.scene,w.sh)
+    let dragging=bui_blocks_track(mut w.b,mut w.scene,std.sys.Clock.now())
+    if br_scroll(mut w.b,mut w.scene,w.sh.host_handle()) { dragging=true }
+    if gtk && w.decorated!=frame_enabled(w.b.prefs.linux_decorations,w.b.frame_tiling) {
+        w.decorated=!w.decorated
+        Gtk.decorate(w.b.frame_window,if w.decorated {1} else {0})
+        w.scene.invalidate()
+    }
+    bui_present(mut w.b,mut w.sh,mut w.scene)
+    if w.b.frame_dirty {
+        w.b.frame_dirty=false
+        let r=bui_window_drag_area(w.b,w.scene)
+        if gtk {
+            Gtk.drag_region(w.b.frame_window,r.x,r.y,r.w,r.h)
+            let result=Gtk.present(w.b.frame_window,w.sh.last_gpu_us,if w.scene.wants_frame_now() {1} else {0})
+            if result==2 { w.scene.invalidate(); return .Some(0) }
+            if result==0 { std.sys.Stdio.eprintln("Cannot present the rendered frame"); return .None }
+        } else if w.titlebar!=0 {
+            Mac.titlebar_region(w.titlebar,r.x,r.y,r.w,r.h)
+        }
+    }
+    w.b.field_changed=false
+    let cursor=if !w.b.drafts.ask.active && w.b.panel.is_empty() { bui_library_cursor(w.b) } else { ui.PointerCursor.Default }
+    if !w.b.drafts.ask.active && cursor is .Default { cursor=bui_blocks_cursor(w.b,w.scene) }
+    if !w.b.drafts.ask.active && cursor is .Default && br_cursor(w.b,w.scene) { cursor=.Text }
+    if cursor!=w.pointer {
+        if gtk {
+            let code:u64=match cursor { .Default=>0, .Pointer=>1, .Text=>2, .ResizeEW=>3, .ResizeNS=>4 }
+            Gtk.cursor(w.b.frame_window,code)
+        } else { let _=w.sh.set_cursor(cursor) }
+        w.pointer=cursor
+    }
+    if w.titlebar!=0 {
+        let title=if w.b.name.is_empty() {"Scratch"} else {tree_leaf(w.b.name)}
+        if title!=w.title { let _=w.sh.set_title(title); w.title=move title }
+    }
+    if w.first {
+        w.first=false
+        if w.landing.is_some() { bfl_land(mut w) }
+        if !w.b.updates.dir.is_empty() { let _=update_send(mut w.b,"started","ok") }
+        if w.b.foreground { w.sh.set_visible(true) } else if w.back && w.titlebar!=0 { Mac.window_back(w.sh.host_handle()) }
+    }
+    if !w.b.focus.is_none() {
+        ui.dispatch_with(mut w.scene,mut w.b,BMsg {op:"request-focus"},bui_draw,bui_receive)
+        w.wake=true
+    }
+    let old=w.b.generation
+    if bui_editor_frame(mut w.b,mut w.scene,mut w.sh) { w.wake=true }
+    if old!=w.b.generation && w.b.s.dirty { w.b.save_at=std.sys.Clock.now()+250000000 }
+    if !w.b.pending.is_empty() { bui_drain(mut w.b,mut w.sh,mut w.scene); w.wake=true }
+    .Some(bui_wait(w,dragging || w.scene.wants_frame_now() || bui_folio_playing(w.b)))
+}
+
+priv fn bui_wait(w:BLive,animate:bool)->u64 {
+    let wait:u64=if w.wake {0} else if animate {16} else {(bui_agent_delay(w.b,0.1)*1000.0).to_u64()}
+    if w.b.bridge.reconnecting { wait=std.num.min(wait,16) }
+    for d in w.b.drafts.clients {
+        if d.draining { return 0 }
+        if d.loading || d.models.busy || d.options.busy || d.pending || d.starting_fresh || !d.wire.is_empty() { wait=std.num.min(wait,16) }
+    }
+    wait
+}
+
+/// Route what arrived for one window. Actions run between events.
+priv fn bui_turn_events(mut w:BLive,events:[ui.engine.HostEvent]) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    for i in 0..events.len() {
+        let e=events[i]
+        if bfl_loose(mut w.b,e) { continue }
+        w.wake=true
+        if e.kind==ui.engine.EV_DOWN && !w.b.drafts.ask.active && !w.b.drafts.picker.mode.is_empty() && e.a.to_f32()/16.0<w.b.width-drafts_width(w.b) {
+            w.b.drafts.picker=DraftPicker {}
+            w.scene.invalidate()
+        }
+        if e.kind==ui.engine.EV_DOWN || e.kind==ui.engine.EV_KEY || e.kind==ui.engine.EV_COMMIT || e.kind==ui.engine.EV_TEXT {
+            w.b.drafts.focus_when_ready=false
+        }
+        if e.kind==ui.engine.EV_KEY || e.kind==ui.engine.EV_TEXT || e.kind==ui.engine.EV_PREEDIT ||
+            e.kind==ui.engine.EV_COMMIT || e.kind==ui.engine.EV_MENU || e.kind==ui.engine.EV_QUIT {
+            bui_flush_input(mut w.b,mut w.scene,mut w.sh)
+        }
+        if e.kind==ui.engine.EV_QUIT {
+            w.b.closing=true
+            w.b.quitting=!w.b.fleet.on || (e.mods&ui.QUIT_APP)!=0
+            break
+        }
+        if e.kind==ui.engine.EV_KEY && (w.b.drafts.open || w.b.drafts.ask.active) {
+            let chat=w.b.panel.is_empty() && w.scene.focused()==draft_input_id(w.b,w.b.drafts.selected)
+            if chat!=w.b.drafts.composing {
+                w.b.drafts.composing=chat
+                w.scene.invalidate()
+                let _=w.scene.step_host_with(w.b,mut w.sh,bui_draw)
+            }
+        }
+        // Escape puts a tab back that is being dragged.
+        if e.kind==ui.engine.EV_KEY && !w.b.library.strip.drag.is_empty() {
+            if ui.engine.mac_key(e.a) is .Escape {
+                w.scene.input_with(mut w.b,.Cancel,bui_draw,bui_receive)
+                bui_drain(mut w.b,mut w.sh,mut w.scene)
+                w.b.library.strip.drag=""
+                w.b.library.strip.out=false
+            }
+            continue
+        }
+        if e.kind==ui.engine.EV_KEY && !w.b.drafts.ask.active && w.b.drafts.picker.mode.is_empty() && !(w.b.drafts.open && w.b.drafts.composing) && bui_key_down(mut w.b,ui.engine.mac_key(e.a),ui.engine.mac_mods(e.mods)) {
+            bui_drain(mut w.b,mut w.sh,mut w.scene)
+            continue
+        }
+        if e.kind==ui.engine.EV_MENU {
+            if e.b>0 && !w.parked {
+                let need=e.b.to_u64()
+                if !w.b.fleet.recent.is_empty() && w.b.fleet.recent[0]!=w.b.name { continue }
+                if bui_menu_flags(w.b,w.b.fleet.windows.len())&need!=need { continue }
+            }
+            // New Window reuses a parked workspace in bfl_do. Other opening
+            // commands need the normal draw loop again as soon as they run.
+            let tag=e.a.to_u64()
+            if w.parked && tag!=TAG_WINDOW && tag!=DESKTOP_TAG_HIDE && tag!=DESKTOP_TAG_TOP && tag!=TAG_ALL_FRONT {
+                w.parked=false
+                bui_store_close_panel(mut w.b)
+            }
+            bui_native_action(mut w.b,mut w.sh,e.a)
+            bui_drain(mut w.b,mut w.sh,mut w.scene)
+            continue
+        }
+        if e.kind==ui.engine.EV_HOTKEY {
+            // Shortcuts are registered once, but mean the window used last.
+            if w.b.fleet.on { bfl_ask(mut w.b,BMsg {op:"window-hotkey",i:e.a.to_u64()}) }
+            else { bui_hotkey(mut w.b,mut w.sh,e.a) }
+            bui_drain(mut w.b,mut w.sh,mut w.scene)
+            continue
+        }
+        if e.kind==ui.EV_REOPEN {
+            if w.b.fleet.on { bfl_ask(mut w.b,BMsg {op:"window-reopen",i:if e.a==1 {1} else {0}}) } else { w.sh.set_visible(true) }
+        }
+        if e.kind==ui.engine.EV_FOCUS || e.kind==ui.engine.EV_BLUR {
+            w.b.foreground=e.kind==ui.engine.EV_FOCUS
+            if w.b.foreground { w.parked=false; w.check=0 }
+            if !w.b.foreground { w.b.read.drag=0 }
+            if w.b.prefs.opaque_inactive { bui_material(mut w.b,mut w.sh); w.scene.invalidate() }
+        }
+        if e.kind==ui.engine.EV_RESIZE {
+            bui_dimensions(mut w.b,e)
+            w.settle=std.sys.Clock.now()+100000000
+            w.scene.invalidate()
+        }
+        if !w.sh.route_event_with(e,mut w.scene,mut w.b,bui_draw,bui_receive) { w.b.closing=true; w.b.quitting=true; break }
+        if !w.b.pending.is_empty() {
+            bui_drain(mut w.b,mut w.sh,mut w.scene)
+            if w.b.reset { bui_prepare(mut w.b,mut w.sh,mut w.scene); w.rendered=w.b.generation }
+        }
+        if w.b.closing { break }
+    }
+}
+
+/// Whether this window can close now. A no puts the reason on screen.
+priv fn bui_can_close(mut w:BLive)->bool needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if !w.b.closing { return false }
+    if w.b.panel=="data" && w.b.data.edit.on {
+        w.b.pending.push(BMsg {op:"data-commit"})
+        bui_drain(mut w.b,mut w.sh,mut w.scene)
+        if w.b.data.edit.on || !w.b.error.is_empty() { w.b.closing=false }
+    }
+    if w.b.closing && bui_sketch_hold(mut w.b) { w.b.closing=false; w.b.panel="sketch" }
+    if w.b.closing && bsr_draft_ready(w.b) { w.b.closing=false; w.b.confirm_capture=true }
+    if w.b.closing && !bui_store_save(mut w.b) {
+        if w.b.error.is_empty() { w.b.error=w.b.store.trouble.clone() }
+        w.b.closing=false
+    }
+    if !w.b.closing {
+        if !w.b.confirm_capture { w.b.quitting=false }
+        w.parked=false
+        w.sh.set_visible(true)
+        w.scene.invalidate()
+    }
+    w.b.closing
+}
+
+/// Autosave and slow checks, at the end of a window's turn.
+priv fn bui_turn_end(mut w:BLive,now:u64) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if w.b.confirm_capture && !bsr_draft_ready(w.b) { w.b.confirm_capture=false; w.b.quitting=false; w.scene.invalidate() }
+    if w.b.s.dirty && w.b.save_at!=0 && now>=w.b.save_at {
+        w.b.save_at=0
+        if !bui_store_save(mut w.b) { w.scene.invalidate() }
+    }
+    if w.settle!=0 && now>=w.settle {
+        w.settle=0
+        bui_media_sync(mut w.b,mut w.sh)
+        w.scene.invalidate()
+    }
+    if now<w.check { return }
+    w.check=now+1000000000
+    if update_poll(mut w.b.updates) { w.scene.invalidate() }
+    if w.sh.has_cap(ui.CAP_GLASS) && w.b.material.reduced!=reduced_transparency() {
+        bui_material(mut w.b,mut w.sh)
+        w.scene.invalidate()
+    }
+    if bui_reference_tick(mut w.b) { w.scene.invalidate() }
+    if !bui_editor_busy(w.b) && !bui_sketch_unsaved(w.b.sketch) && disk_changed(w.b.s) && !w.b.s.save_blocked {
+        w.b.pending.push(BMsg {op:"refresh"})
+    }
+}
+
+/// Agents act in the window used last.
+priv fn bui_turn_agents(mut w:BLive) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    let prev=w.b.generation
+    let panel=w.b.panel.clone()
+    let rev=w.b.agent.rev
+    w.b.agent.busy=bui_editor_busy(w.b) || bui_sketch_unsaved(w.b.sketch) || w.b.blocks.lift.moving || w.b.blocks.float.dragging || w.b.blocks.cut.on || w.b.library.sizing.is_some() || !w.b.library.strip.drag.is_empty() || w.b.data.edit.on
+    if !linux_host() { bui_agent_tick(mut w.b) }
+    if w.b.agent.show { w.sh.set_visible(true); w.parked=false; w.b.agent.show=false }
+    if prev!=w.b.generation {
+        w.b.reset=true
+        if w.b.s.dirty { w.b.save_at=std.sys.Clock.now()+250000000 }
+    }
+    if w.b.panel!=panel || w.b.agent.rev!=rev { w.scene.invalidate() }
+    // It may have made or moved notes that the other windows list.
+    if prev!=w.b.generation || w.b.agent.rev!=rev { w.b.stir=true }
+    if !w.b.pending.is_empty() { bui_drain(mut w.b,mut w.sh,mut w.scene) }
+}
+
+priv fn bui_run(mut b:Bui,list:BPanes)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let gtk=linux_host()
+    let app=BApp {}
+    let start=std.mem.replace(mut b,Bui {})
+    start.system_dark=gtk || dark()
+    start.t=bui_theme(start.prefs,start.system_dark)
+    start.syntax=bui_syntax(start.prefs,start.system_dark)
+    if gtk {
+        let live=bui_open_gtk(move start) ?? return 2
+        app.wins.push(move live)
+    } else {
+        let live=bui_open_window(move start,false) ?? { std.sys.Stdio.eprintln("Blood UI could not open the window"); return 2 }
+        app.wins.push(move live)
+        bfl_fronted(mut app,0)
+        app.wins[0].b.menu_target=bui_install_menu(app.wins[0].b)
+        bfl_anchor(mut app,true)
+        app.wins[0].b.agent.shows=true
+        bui_agent_start(mut app.wins[0].b)
+        bfl_restore(mut app,list)
+    }
+    let _=bui_reference_tick(mut app.wins[0].b)
+    let code=bui_loop(mut app)
+    if !gtk {
+        bfl_hold(mut app,0)
+        bui_agent_stop(mut app.wins[0].b)
+    }
+    for w in mut app.wins {
+        if gtk { Gtk.close(w.b.frame_window) }
+        if w.b.drafts.ask.active { ask_cancel(mut w.b) }
+        drafts_close(mut w.b.drafts)
+        drafts_disconnect(w.b.drafts)
+        drafts_shutdown(mut w.b)
+        w.sh.close()
+    }
+    code
+}
+
+priv fn bui_open_gtk(move b:Bui)->Option<BLive> needs {Mac,Gtk,ui.WindowHost,std.sys.Stdio} {
+    let scale=Gtk.scale()
+    if scale==0 { std.sys.Stdio.eprintln("GTK could not open a display"); return .None }
+    let sh=ui.Window.open(b.width,b.height,"Scratch",.Dark,.Headless {scale:if scale==1 {.Scale1x} else {.Retina2x}})
+    if !sh.is_open() { std.sys.Stdio.eprintln("Blood UI could not open the window"); return .None }
+    let decorated=frame_enabled(b.prefs.linux_decorations,b.frame_tiling)
+    b.frame_window=Gtk.open(sh.host_handle(),b.width.to_u64(),b.height.to_u64(),if decorated {1} else {0})
+    b.editor.board=sh.host_handle()
+    let scene=ui.Scene.open<BMsg>(512,b.width,b.height)
+    bui_host_style(mut sh,mut b,mut scene,true,false)
+    .Some(BLive {b:move b,sh:move sh,scene:move scene,decorated,rendered:std.u64.MAX})
+}
+
+/// Take turns until the app quits. The window used last goes first and is the
+/// only one the loop waits on. The others keep up when something moves in
+/// them, when they got an event, and otherwise ten times a second.
+priv fn bui_loop(mut app:BApp)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let buffer=std.buf.filled<ui.engine.HostEvent>(48,ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0})
+    let slot=if linux_host() {0u64} else {std.hot.box_new<BApp>(BApp {})}
+    defer { if slot!=0 { std.hot.box_drop<BApp>(slot) } }
     loop {
         let pool=host_pool()
         defer host_drain(pool)
-        if !snapshot.is_empty() {
-            if rendered==0 { bui_prepare(mut b,mut sh,mut scene) }
-            scene.invalidate()
-            let kind=scene.step_host_with(b,mut sh,bui_draw)
-            let _=sh.present_offscreen(mut scene,kind,false)
-            if bui_editor_frame(mut b,mut scene,mut sh) && rendered<3 { rendered+=1; continue }
-            return if sh.screenshot(snapshot) {0} else {3}
-        }
-        if drafts_reconnect_tick(mut b) { scene.invalidate() }
-        if drafts_poll(mut b.drafts,b.panel.is_empty(),b.height) {
-            ask_reopened(mut b)
-            ask_ready(mut b)
-            if b.drafts.focus_when_ready && !b.drafts.clients[b.drafts.selected].loading && !b.drafts.clients[b.drafts.selected].starting_fresh {
-                b.drafts.focus_when_ready=false
-                if b.panel.is_empty() && b.drafts.open { b.focus=drafts_prompt(b.drafts.selected) }
-            }
-            scene.invalidate()
-        }
-        if rendered!=b.generation || b.reset {
-            bui_prepare(mut b,mut sh,mut scene)
-            rendered=b.generation
-        }
-        if bui_folio_playing(b) && bui_folio_tick(mut b,std.sys.Clock.now()) { scene.invalidate() }
-        for d in b.drafts.clients { if d.draining { wake=true } }
-        drafts_track(mut b,mut scene,sh)
-        let dragging=bui_blocks_track(mut b,mut scene,std.sys.Clock.now())
-        if br_scroll(mut b,mut scene,sh.host_handle()) { dragging=true }
-        if gtk && decorated!=frame_enabled(b.prefs.linux_decorations,b.frame_tiling) {
-            decorated=!decorated
-            Gtk.decorate(b.frame_window,if decorated {1} else {0})
-            scene.invalidate()
-        }
-        bui_present(mut b,mut sh,mut scene)
-        if b.frame_dirty {
-            b.frame_dirty=false
-            let r=bui_window_drag_area(b,scene)
-            if gtk {
-                Gtk.drag_region(b.frame_window,r.x,r.y,r.w,r.h)
-                let result=Gtk.present(b.frame_window,sh.last_gpu_us,if scene.wants_frame_now() {1} else {0})
-                if result==2 { scene.invalidate(); continue }
-                if result==0 { std.sys.Stdio.eprintln("Cannot present the rendered frame"); return 2 }
-            } else if titlebar!=0 {
-                Mac.titlebar_region(titlebar,r.x,r.y,r.w,r.h)
-            }
-        }
-        b.field_changed=false
-        let cursor=if !b.drafts.ask.active && b.panel.is_empty() { bui_library_cursor(b) } else { ui.PointerCursor.Default }
-        if !b.drafts.ask.active && cursor is .Default { cursor=bui_blocks_cursor(b,scene) }
-        if !b.drafts.ask.active && cursor is .Default && br_cursor(b,scene) { cursor=.Text }
-        if cursor!=pointer {
-            if gtk {
-                let code:u64=match cursor { .Default=>0, .Pointer=>1, .Text=>2, .ResizeEW=>3, .ResizeNS=>4 }
-                Gtk.cursor(b.frame_window,code)
-            } else { let _=sh.set_cursor(cursor) }
-            pointer=cursor
-        }
-        if first {
-            first=false
-            if !b.updates.dir.is_empty() { let _=update_send(mut b,"started","ok") }
-            if b.foreground { sh.set_visible(true) }
-        }
-        if !b.focus.is_none() {
-            ui.dispatch_with(mut scene,mut b,BMsg {op:"request-focus"},bui_draw,bui_receive)
-            wake=true
-        }
-        let old=b.generation
-        if bui_editor_frame(mut b,mut scene,mut sh) { wake=true }
-        if old!=b.generation && b.s.dirty { b.save_at=std.sys.Clock.now()+250000000 }
-        if !b.pending.is_empty() { bui_drain(mut b,mut sh,mut scene); wake=true }
-        let wait_ms:u64=if wake {0} else if dragging || scene.wants_frame_now() || bui_folio_playing(b) {16} else {(bui_agent_delay(b,0.1)*1000.0).to_u64()}
-        if b.bridge.reconnecting { wait_ms=std.num.min(wait_ms,16) }
-        for d in b.drafts.clients {
-            if d.loading || d.models.busy || d.options.busy || d.pending || d.starting_fresh || !d.wire.is_empty() { wait_ms=std.num.min(wait_ms,16) }
-        }
-        wake=false
-        let events=std.buf.slice_mut<ui.engine.HostEvent>(mut ev,0,48)
-        if gtk {
-            if b.frame_action!=0 {
-                Gtk.control(b.frame_window,b.frame_action)
-                b.frame_action=0
-            }
-            Gtk.pump(b.frame_window,wait_ms,if scene.wants_frame_now() {1} else {0})
-            wait_ms=0
-        }
-        let (n,resized)=bui_poll(mut b,mut sh,mut scene,slot,wait_ms,mut events)
-        if resized {
-            settle=std.sys.Clock.now()+100000000
-            wake=true
-        }
-        for i in 0..n {
-            let e=events[i]
-            if e.kind==ui.engine.EV_DOWN && !b.drafts.ask.active && !b.drafts.picker.mode.is_empty() && e.a.to_f32()/16.0<b.width-drafts_width(b) {
-                b.drafts.picker=DraftPicker {}
-                scene.invalidate()
-            }
-            if e.kind==ui.engine.EV_DOWN || e.kind==ui.engine.EV_KEY || e.kind==ui.engine.EV_COMMIT || e.kind==ui.engine.EV_TEXT {
-                b.drafts.focus_when_ready=false
-            }
-            if e.kind==ui.engine.EV_KEY || e.kind==ui.engine.EV_TEXT || e.kind==ui.engine.EV_PREEDIT ||
-                e.kind==ui.engine.EV_COMMIT || e.kind==ui.engine.EV_QUIT {
-                bui_flush_input(mut b,mut scene,mut sh)
-            }
-            if e.kind==ui.engine.EV_QUIT { b.closing=true; break }
-            if e.kind==ui.engine.EV_KEY && (b.drafts.open || b.drafts.ask.active) {
-                let chat=b.panel.is_empty() && scene.focused()==draft_input_id(b,b.drafts.selected)
-                if chat!=b.drafts.composing {
-                    b.drafts.composing=chat
-                    scene.invalidate()
-                    let _=scene.step_host_with(b,mut sh,bui_draw)
-                }
-            }
-            if e.kind==ui.engine.EV_KEY && !b.drafts.ask.active && b.drafts.picker.mode.is_empty() && !(b.drafts.open && b.drafts.composing) && bui_key_down(mut b,ui.engine.mac_key(e.a),ui.engine.mac_mods(e.mods)) {
-                bui_drain(mut b,mut sh,mut scene)
+        let wait=100u64
+        let now=std.sys.Clock.now()
+        for turn in 0..app.wins.len() {
+            let i=bfl_order(app.front,turn)
+            if app.wins[i].parked { continue }
+            if i!=app.front && !app.wins[i].wake && (app.wins[i].covered || !app.wins[i].scene.wants_frame_now()) && now<app.wins[i].due {
+                wait=std.num.min(wait,(app.wins[i].due-now)/1000000+1)
                 continue
             }
-            if e.kind==ui.engine.EV_MENU {
-                bui_native_action(mut b,mut sh,e.a)
-                bui_drain(mut b,mut sh,mut scene)
-                continue
-            }
-            if e.kind==ui.engine.EV_HOTKEY {
-                bui_hotkey(mut b,mut sh,e.a)
-                bui_drain(mut b,mut sh,mut scene)
-                continue
-            }
-            if e.kind==ui.EV_REOPEN { sh.set_visible(true) }
-            if e.kind==ui.engine.EV_FOCUS || e.kind==ui.engine.EV_BLUR {
-                b.foreground=e.kind==ui.engine.EV_FOCUS
-                if !b.foreground { b.read.drag=0 }
-                if b.prefs.opaque_inactive { bui_material(mut b,mut sh); scene.invalidate() }
-            }
-            if e.kind==ui.engine.EV_RESIZE {
-                bui_dimensions(mut b,e)
-                settle=std.sys.Clock.now()+100000000
-                scene.invalidate()
-            }
-            if !sh.route_event_with(e,mut scene,mut b,bui_draw,bui_receive) { b.closing=true; break }
-            if !b.pending.is_empty() {
-                bui_drain(mut b,mut sh,mut scene)
-                if b.reset { bui_prepare(mut b,mut sh,mut scene); rendered=b.generation }
-            }
-            if b.closing { break }
+            bfl_hold(mut app,i)
+            let ms=bui_turn(mut app.wins[i]) ?? return 2
+            app.wins[i].due=now+std.num.min(ms,100)*1000000
+            wait=std.num.min(wait,ms)
         }
-        if b.closing && b.panel=="data" && b.data.edit.on {
-            b.pending.push(BMsg {op:"data-commit"})
-            bui_drain(mut b,mut sh,mut scene)
-            if b.data.edit.on || !b.error.is_empty() { b.closing=false; sh.set_visible(true) }
-        }
-        if b.closing && bui_sketch_hold(mut b) {
-            b.closing=false
-            b.panel="sketch"
-            sh.set_visible(true)
-            scene.invalidate()
-        }
-        if b.confirm_capture && !bsr_draft_ready(b) { b.confirm_capture=false; scene.invalidate() }
-        if b.closing && bsr_draft_ready(b) {
-            b.closing=false
-            b.confirm_capture=true
-            sh.set_visible(true)
-            scene.invalidate()
-        }
-        if b.closing {
-            if bui_store_save(mut b) {
-                if b.updates.restart.is_empty() { bui_store_stop(mut b) }
-                else {
-                    let target=b.updates.restart.clone()
-                    if !bui_store_checkpoint(mut b) || !update_send(mut b,"restart",target) {
-                        if b.error.is_empty() { b.error="Couldn’t save the workspace. Update postponed." }
-                        b.closing=false
-                        b.updates.restart=""
-                        scene.invalidate()
-                        continue
-                    }
-                }
-                return 0
+        if app.preview && !app.tear.on { Mac.preview_hide(); app.preview=false }
+        if bfl_settle(mut app) { wait=0 }
+        if app.wins[app.held].b.fleet.on { bfl_menu(mut app) }
+        if gtk_window(app)!=0 {
+            if app.wins[0].b.frame_action!=0 {
+                Gtk.control(app.wins[0].b.frame_window,app.wins[0].b.frame_action)
+                app.wins[0].b.frame_action=0
             }
-            if b.error.is_empty() { b.error=b.store.trouble.clone() }
-            b.closing=false
-            sh.set_visible(true)
-            scene.invalidate()
+            Gtk.pump(app.wins[0].b.frame_window,wait,if app.wins[0].scene.wants_frame_now() {1} else {0})
+            wait=0
         }
-        if !b.closing { b.updates.restart="" }
-        if b.s.dirty && b.save_at!=0 && std.sys.Clock.now()>=b.save_at {
-            b.save_at=0
-            if !bui_store_save(mut b) { scene.invalidate() }
-        }
-        if settle!=0 && std.sys.Clock.now()>=settle {
-            settle=0
-            bui_media_sync(mut b,mut sh)
-            scene.invalidate()
-        }
-        if std.sys.Clock.now()>=next_check {
-            if update_poll(mut b.updates) { scene.invalidate() }
-            if sh.has_cap(ui.CAP_GLASS) && b.material.reduced!=reduced_transparency() {
-                bui_material(mut b,mut sh)
-                scene.invalidate()
+        let first=app.front
+        let refocus=false
+        for turn in 0..app.wins.len() {
+            let i=bfl_order(first,turn)
+            let events=std.buf.slice_mut<ui.engine.HostEvent>(mut buffer,0,48)
+            let n=bui_poll_app(mut app,i,slot,if turn==0 {wait} else {0},mut events)
+            if app.wins[i].resized {
+                app.wins[i].resized=false
+                app.wins[i].settle=std.sys.Clock.now()+100000000
+                app.wins[i].wake=true
             }
-            if bui_reference_tick(mut b) { scene.invalidate() }
-            next_check=std.sys.Clock.now()+1000000000
-            if !bui_editor_busy(b) && !bui_sketch_unsaved(b.sketch) && disk_changed(b.s) && !b.s.save_blocked {
-                b.pending.push(BMsg {op:"refresh"})
+            if n>0 && bui_loop_events(mut app,i,events[0..n]) { refocus=true }
+        }
+        // Per-host queues have no global ordering. Read the actual key window
+        // once after draining them, before dispatching cross-window work.
+        if refocus && app.wins[app.held].b.fleet.on {
+            let key=Mac.window_key()
+            for k in 0..app.wins.len() {
+                if key!=0 && app.wins[k].sh.host_handle()==key { bfl_fronted(mut app,k); break }
             }
         }
-        let prev=b.generation
-        let panel=b.panel.clone()
-        let rev=b.agent.rev
-        b.agent.busy=bui_editor_busy(b) || bui_sketch_unsaved(b.sketch) || b.blocks.lift.moving || b.blocks.float.dragging || b.blocks.cut.on || b.library.sizing.is_some() || b.data.edit.on
-        if !linux_host() { bui_agent_tick(mut b) }
-        if b.agent.show { sh.set_visible(true); b.agent.show=false }
-        if prev!=b.generation {
-            b.reset=true
-            if b.s.dirty { b.save_at=std.sys.Clock.now()+250000000 }
-        }
-        if b.panel!=panel || b.agent.rev!=rev { scene.invalidate() }
-        if !b.pending.is_empty() { bui_drain(mut b,mut sh,mut scene) }
+        bfl_tear_check(mut app)
+        // Closing comes before anything else can change a note again.
+        if bfl_closing(mut app) is .Some(code) { return code }
+        bui_loop_save(mut app,std.sys.Clock.now())
+        bfl_flush(mut app,app.front)
+        bfl_hold(mut app,app.front)
+        bui_turn_agents(mut app.wins[app.front])
+        if bfl_settle(mut app) { app.wins[app.front].wake=true }
+        bfl_list_tick(mut app)
     }
 }
+
+priv fn bui_loop_save(mut app:BApp,now:u64) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    for i in 0..app.wins.len() {
+        // Agents can still edit a hidden note. Keep autosave running.
+        if i!=app.front && now<app.wins[i].check && !app.wins[i].b.s.dirty && app.wins[i].settle==0 { continue }
+        bfl_hold(mut app,i)
+        bui_turn_end(mut app.wins[i],now)
+        if !app.wins[i].b.pending.is_empty() { app.wins[i].wake=true }
+    }
+}
+
+/// Route events to their originating host. True if focus needs reconciliation.
+priv fn bui_loop_events(mut app:BApp,i:u64,events:[ui.engine.HostEvent])->bool needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    // Pointer motion cannot open another note. Never make a tab drag wait
+    // on an unrelated window's disk write.
+    let focus:Option<bool>=.None
+    let flush=false
+    for e in events {
+        if e.kind==ui.engine.EV_FOCUS || e.kind==ui.engine.EV_BLUR { focus=.Some(e.kind==ui.engine.EV_FOCUS) }
+        if e.kind!=ui.engine.EV_MOVE { flush=true }
+    }
+    if flush { bfl_flush(mut app,i) }
+    bfl_hold(mut app,i)
+    if app.offscreen && focus==.Some(true) { bfl_fronted(mut app,i) }
+    bui_turn_events(mut app.wins[i],events)
+    bfl_drag(mut app,i)
+    focus.is_some()
+}
+
+priv fn gtk_window(app:BApp)->u64 { app.wins[0].b.frame_window }
 
 priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
     if path.is_empty() { return 1 }
@@ -412,6 +609,7 @@ priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,st
         std.sys.Stdio.eprintln("Choose an unused PNG filename outside the library.")
         return 2
     }
+    let list=if linux_host() || !snapshot.is_empty() || std.sys.Env.arg(1)==.Some("--drafts") { BPanes {} } else { bfl_list_read(mut b) }
     if !bui_store_start(mut b) {
         std.sys.Stdio.eprintln(b.error)
         if !snapshot.is_empty() || !bui_recover(mut b) { return 1 }
@@ -424,7 +622,9 @@ priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,st
         b.frame_tiling=frame_tiling(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "",
             std.sys.Env.var("XDG_SESSION_DESKTOP") ?? "",std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "")
     }
+    // The windows take the model with them and leave an empty one here.
     defer { if b.drafts.ask.active { ask_cancel(mut b) }; drafts_close(mut b.drafts); drafts_disconnect(b.drafts); drafts_shutdown(mut b) }
+    if !snapshot.is_empty() { return bui_snapshot(mut b,snapshot) }
     if std.sys.Env.arg(1)==.Some("--drafts") {
         let index=std.num.parse_u64(std.sys.Env.arg(3) ?? "") ?? return 2
         if !drafts_connect(mut b.drafts,std.sys.Env.arg(2) ?? "",index) { return 2 }
@@ -432,5 +632,5 @@ priv fn bui_launch(path:str)->u8 needs {ui.desktop.Host,Mac,Gtk,ui.WindowHost,st
             return drafts_proof(mut b,std.sys.Env.arg(5) ?? return 2,std.sys.Env.arg(6)==.Some("--edit"))
         }
     }
-    bui_run(mut b,snapshot)
+    bui_run(mut b,list)
 }

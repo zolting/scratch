@@ -295,6 +295,7 @@ The main file defaults to `~/.scratch-blood.json`. Set `SCRATCH_FILE` to a diffe
 | `.buffers/` | Named JSON buffers and nested folders |
 | `.images/` | Local PNG attachments, retained when a block is deleted |
 | `.position` | Open tabs, active buffer and cursor, zoom and sidebar preferences |
+| `.windows` | Open windows on a Mac, with their tabs and positions |
 | `.settings` | Appearance, shortcuts, spelling and rate settings |
 | `.tree` / `.search` | Sidebar width, expanded folders, favorites, recent buffers and library search options |
 | `.revisions/` | Local snapshots and optional persistent undo data |
