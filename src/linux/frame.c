@@ -1,6 +1,7 @@
 #include <stdint.h>
 #ifdef __linux__
 #include "presenter.h"
+#include <math.h>
 #include <string.h>
 #include <gdk/gdkwayland.h>
 
@@ -20,7 +21,12 @@ typedef struct {
     Presenter *presenter;
     cairo_surface_t *surface;
     int width, height;
-    float x, y, w, h;
+    float bar_top, bar_bottom;
+    GArray *header_hits;
+    GtkEventController *scroll;
+    int scroll_mods;
+    double unit_x, unit_y;
+    double scroll_x, scroll_y;
     int normal_w, normal_h;
     GdkEvent *motion, *trigger;
     GtkWidget *menu;
@@ -31,7 +37,7 @@ typedef struct {
 // GTK has one main context. A callback can wake any host, including
 // one other than the window currently being drawn.
 static GSList *frames;
-static gboolean posted;
+static gboolean posted, continuous_pending;
 static uint64_t revision;
 
 static Frame *lookup(uint64_t host) {
@@ -90,7 +96,9 @@ void scratch_gtk_title(uint64_t handle, const char *title, uint64_t n) {
 }
 
 static void post(Frame *f, int kind, int mods, int a, int b) {
-    if (blood_linux_post_event(f->host, kind, mods, a, b)) posted = TRUE;
+    if (!blood_linux_post_event(f->host, kind, mods, a, b)) return;
+    if (kind == SCROLL || kind == TICK || kind == MOTION) continuous_pending = TRUE;
+    else posted = TRUE;
 }
 
 // One drag per application. GTK negotiates a private target, but we never
@@ -273,12 +281,66 @@ static void toggle(Frame *f) {
     else gtk_window_maximize(w);
 }
 
+static gboolean draggable(Frame *f, double x, double y) {
+    if (y < f->bar_top || y >= f->bar_bottom) return FALSE;
+    const float *hits = (const float *)f->header_hits->data;
+    for (guint i = 0; i + 3 < f->header_hits->len; i += 4) {
+        if (x >= hits[i] && y >= hits[i+1] && x < hits[i+2] && y < hits[i+3]) return FALSE;
+    }
+    return TRUE;
+}
+
+// Blood UI wheel flags from ui_host_abi.h. Only a real touchpad release
+// starts a coast. A high-resolution mouse can also send smooth deltas.
+enum { PRECISE = 1 << 22, TOUCH_CHANGED = 3 << 16, MOMENTUM_BEGAN = 2 << 19 };
+
+// Same gain as Firefox on Ubuntu. A touchpad gesture should travel the
+// same distance regardless of the window size.
+static const double pan_unit = 40.0;
+
+static void scroll_delta(Frame *f, int mods, double dx, double dy) {
+    // Carry fractional sixteenths across samples, even near zero.
+    f->scroll_x -= dx * 16;
+    f->scroll_y -= dy * 16;
+    int a = (int)f->scroll_x, b = (int)f->scroll_y;
+    f->scroll_x -= a;
+    f->scroll_y -= b;
+    if (a || b) post(f, SCROLL, mods, a, b);
+}
+
+static void pan(GtkEventController *controller, double dx, double dy, Frame *f) {
+    scroll_delta(f, f->scroll_mods | PRECISE | TOUCH_CHANGED, dx*pan_unit, dy*pan_unit);
+}
+
+static gboolean animations(Frame *f) {
+    gboolean enabled = TRUE;
+    g_object_get(gtk_widget_get_settings(f->area), "gtk-enable-animations", &enabled, NULL);
+    return enabled;
+}
+
+static void coast(GtkEventController *controller, double vx, double vy, Frame *f) {
+    if (!animations(f) || !isfinite(vx) || !isfinite(vy)) return;
+    // GTK 3 reports GDK units per second. At GTK's friction of 4/s, the
+    // integral of the release velocity is v/4. Bound timestamp outliers.
+    double x = CLAMP(-vx * pan_unit / 4, -2*f->width, 2*f->width);
+    double y = CLAMP(-vy * pan_unit / 4, -2*f->height, 2*f->height);
+    if (fabs(x) >= 4 || fabs(y) >= 4)
+        post(f, SCROLL, f->scroll_mods | PRECISE | MOMENTUM_BEGAN, x*16, y*16);
+}
+
 static gboolean pointer_event(GtkWidget *widget, GdkEvent *event, Frame *f) {
     double x, y;
     guint state;
     if (!gdk_event_get_coords(event, &x, &y) || !gdk_event_get_state(event, &state)) return FALSE;
     int mods = modifiers(state);
     switch (event->type) {
+        case GDK_ENTER_NOTIFY: case GDK_LEAVE_NOTIFY:
+            // Crossings during a grab must not move a selection or a dragged tab.
+            if (tab.source || (state & GDK_BUTTON1_MASK) || event->crossing.mode != GDK_CROSSING_NORMAL)
+                return FALSE;
+            if (event->type == GDK_LEAVE_NOTIFY) x = y = -1;
+            post(f, MOTION, mods, x*16, y*16);
+            break;
         case GDK_MOTION_NOTIFY:
             if (tab.source) return TRUE;
             if ((state & GDK_BUTTON1_MASK) && !f->motion) {
@@ -287,13 +349,14 @@ static gboolean pointer_event(GtkWidget *widget, GdkEvent *event, Frame *f) {
             post(f, MOTION, mods, x*16, y*16);
             break;
         case GDK_BUTTON_PRESS: case GDK_2BUTTON_PRESS: case GDK_BUTTON_RELEASE: {
+            gtk_event_controller_reset(f->scroll);
             GdkEventButton *e = &event->button;
             if (e->button == 1) {
                 g_clear_pointer(&f->motion, gdk_event_free);
                 g_clear_pointer(&f->trigger, gdk_event_free);
                 if (e->type == GDK_BUTTON_RELEASE) f->trigger = gdk_event_copy(event);
             }
-            if (e->button == 1 && x >= f->x && x < f->x+f->w && y >= f->y && y < f->y+f->h) {
+            if (e->button == 1 && draggable(f, x, y)) {
                 if (e->type == GDK_2BUTTON_PRESS) toggle(f);
                 else if (e->type == GDK_BUTTON_PRESS)
                     gtk_window_begin_move_drag(GTK_WINDOW(f->window), 1, e->x_root, e->y_root, e->time);
@@ -307,9 +370,24 @@ static gboolean pointer_event(GtkWidget *widget, GdkEvent *event, Frame *f) {
         }
         case GDK_SCROLL: {
             GdkEventScroll *e = &event->scroll;
-            double dy = e->direction == GDK_SCROLL_SMOOTH ? -e->delta_y :
-                        e->direction == GDK_SCROLL_UP ? 1 : e->direction == GDK_SCROLL_DOWN ? -1 : 0;
-            if (dy) post(f, SCROLL, mods, 0, dy*24*16);
+            double dx = 0, dy = 0;
+            if (gdk_event_get_scroll_deltas(event, &dx, &dy)) {
+                GdkDevice *source = gdk_event_get_source_device(event);
+                if (source && gdk_device_get_source(source) == GDK_SOURCE_TOUCHPAD) {
+                    f->scroll_mods = mods;
+                    gtk_event_controller_handle_event(f->scroll, event);
+                    break;
+                }
+                // Wayland also reports wheel notches as smooth events.
+                if (!source || gdk_device_get_source(source) != GDK_SOURCE_MOUSE ||
+                    (fabs(dy) < 1 && fabs(dx) < 1)) mods |= PRECISE;
+            } else {
+                dx = (e->direction == GDK_SCROLL_RIGHT) - (e->direction == GDK_SCROLL_LEFT);
+                dy = (e->direction == GDK_SCROLL_DOWN) - (e->direction == GDK_SCROLL_UP);
+            }
+            if (!animations(f)) mods |= PRECISE;
+            gtk_event_controller_reset(f->scroll);
+            scroll_delta(f, mods, dx*f->unit_x, dy*f->unit_y);
             break;
         }
         default: return FALSE;
@@ -329,7 +407,7 @@ static gboolean window_event(GtkWidget *widget, GdkEvent *e, Frame *f) {
     if (e->type == GDK_DELETE) { post(f, QUIT, 0, 0, 0); return TRUE; }
     if (e->type == GDK_FOCUS_CHANGE) {
         if (e->focus_change.in) gtk_im_context_focus_in(f->im);
-        else gtk_im_context_focus_out(f->im);
+        else { gtk_event_controller_reset(f->scroll); gtk_im_context_focus_out(f->im); }
         post(f, e->focus_change.in ? FOCUS : BLUR, 0, 0, 0);
     }
     return FALSE;
@@ -339,6 +417,9 @@ static void allocate(GtkWidget *widget, GtkAllocation *a, Frame *f) {
     if (a->width == f->width && a->height == f->height) return;
     f->width = a->width;
     f->height = a->height;
+    // GtkScrolledWindow's logical page step, independent of output scale.
+    f->unit_x = pow(a->width, 2.0/3.0);
+    f->unit_y = pow(a->height, 2.0/3.0);
     GdkWindow *win = gtk_widget_get_window(f->window);
     if (!win || !(gdk_window_get_state(win) & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_TILED))) {
         f->normal_w = f->width;
@@ -407,6 +488,7 @@ void scratch_decorate(uint64_t handle, uint64_t decorated) {
 
 uint64_t scratch_open(uint64_t host, uint64_t width, uint64_t height, uint64_t decorated) {
     Frame *f = g_new0(Frame, 1);
+    f->header_hits = g_array_new(FALSE, FALSE, sizeof(float));
     f->host = host;
     f->normal_w = width; f->normal_h = height;
     f->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -444,7 +526,14 @@ uint64_t scratch_open(uint64_t host, uint64_t width, uint64_t height, uint64_t d
     g_signal_connect(f->area, "drag-end", G_CALLBACK(drag_end), f);
     gtk_container_add(GTK_CONTAINER(win), f->area);
     gtk_widget_add_events(f->area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
-        GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
+        GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
+        GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
+    f->scroll = gtk_event_controller_scroll_new(f->area,
+        GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES | GTK_EVENT_CONTROLLER_SCROLL_KINETIC);
+    // Feed only touchpad samples to GTK's velocity tracker, once per event.
+    gtk_event_controller_set_propagation_phase(f->scroll, GTK_PHASE_NONE);
+    g_signal_connect(f->scroll, "scroll", G_CALLBACK(pan), f);
+    g_signal_connect(f->scroll, "decelerate", G_CALLBACK(coast), f);
     f->im = gtk_im_multicontext_new();
     gtk_im_context_set_use_preedit(f->im, FALSE);
     g_signal_connect(f->im, "commit", G_CALLBACK(commit), f);
@@ -492,19 +581,24 @@ void scratch_animate(uint64_t handle, uint64_t animate) {
 }
 
 void scratch_pump(uint64_t wait_ms) {
-    if (wait_ms && !posted && !g_main_context_pending(NULL)) {
+    if (wait_ms && !posted && !continuous_pending && !g_main_context_pending(NULL)) {
         gboolean done = FALSE;
         guint id = g_timeout_add(wait_ms, timeout, &done);
         g_main_context_iteration(NULL, TRUE);
         if (!done) g_source_remove(id);
     }
+    // Drain continuous input together, even when a frame callback arrives
+    // between samples. Stop at discrete input so actions still run in order.
     for (int i=0; i<32 && !posted && g_main_context_iteration(NULL, FALSE); i++) {}
-    posted = FALSE;
+    posted = continuous_pending = FALSE;
 }
 
-void scratch_drag_region(uint64_t handle, float x, float y, float w, float h) {
+void scratch_drag_region(uint64_t handle, float y, float h, const float *hits, uint64_t count) {
     Frame *f = (Frame *)handle;
-    f->x = x; f->y = y; f->w = w; f->h = h;
+    f->bar_top = y;
+    f->bar_bottom = y + h;
+    g_array_set_size(f->header_hits, 0);
+    if (count) g_array_append_vals(f->header_hits, hits, count);
 }
 
 uint64_t scratch_scale(void) {
@@ -556,9 +650,11 @@ void scratch_close(uint64_t handle) {
     if (f->tick) gtk_widget_remove_tick_callback(f->area, f->tick);
     if (f->presenter) presenter_close(f->presenter);
     gtk_im_context_set_client_window(f->im, NULL);
+    g_object_unref(f->scroll);
     gtk_widget_destroy(f->window);
     g_object_unref(f->im);
     if (f->surface) cairo_surface_destroy(f->surface);
+    g_array_unref(f->header_hits);
     g_free(f);
 }
 
@@ -597,7 +693,7 @@ void scratch_popup_row(uint64_t handle, const char *title, uint64_t tn, const ch
 void scratch_popup(uint64_t handle, float x, float y) {}
 uint64_t scratch_tab_drag(uint64_t host, const char *title, uint64_t len, double grab) { return 0; }
 uint64_t scratch_tab_drop(uint64_t host, uint64_t *out) { return 0; }
-void scratch_drag_region(uint64_t handle, float x, float y, float w, float h) {}
+void scratch_drag_region(uint64_t handle, float y, float h, const float *hits, uint64_t count) {}
 void scratch_animate(uint64_t handle, uint64_t animate) {}
 void scratch_pump(uint64_t wait_ms) {}
 void scratch_gtk_title(uint64_t handle, const char *title, uint64_t n) {}
