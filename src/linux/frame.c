@@ -2,6 +2,7 @@
 #ifdef __linux__
 #include "presenter.h"
 #include <string.h>
+#include <gdk/gdkwayland.h>
 
 // Blood UI 0.0.22's Linux offscreen host. Keep the renderer and event
 // queue in Blood UI, and give GTK sole ownership of the desktop surface.
@@ -11,7 +12,7 @@ extern void blood_ui_set_logical_size(uint64_t, uint32_t, uint32_t);
 extern uint64_t scratch_default_read(uint64_t, uint8_t *, uint64_t);
 extern uint64_t scratch_default_write(uint64_t, const uint8_t *, uint64_t);
 
-enum { TICK=1, RESIZE=2, MOTION, DOWN, UP, SCROLL, KEY, TEXT, QUIT=10, BLUR=12, FOCUS };
+enum { TICK=1, RESIZE=2, MOTION, DOWN, UP, SCROLL, KEY, TEXT, MENU, QUIT=10, BLUR=12, FOCUS };
 typedef struct {
     uint64_t host;
     GtkWidget *window, *area;
@@ -20,15 +21,210 @@ typedef struct {
     cairo_surface_t *surface;
     int width, height;
     float x, y, w, h;
-    gboolean posted;
+    int normal_w, normal_h;
+    GdkEvent *motion, *trigger;
+    GtkWidget *menu;
     guint tick;
     gint64 last_tick;
 } Frame;
 
-static Frame *active;
+// GTK has one main context. A callback can wake any host, including
+// one other than the window currently being drawn.
+static GSList *frames;
+static gboolean posted;
+static uint64_t revision;
+
+static Frame *lookup(uint64_t host) {
+    for (GSList *it = frames; it; it = it->next) {
+        Frame *f = it->data;
+        if (f->host == host) return f;
+    }
+    return NULL;
+}
+
+uint64_t scratch_window_key(void) {
+    for (GSList *it = frames; it; it = it->next) {
+        Frame *f = it->data;
+        if (gtk_window_is_active(GTK_WINDOW(f->window))) return f->host;
+    }
+    return 0;
+}
+
+uint64_t scratch_window_revision(void) { return revision; }
+
+uint64_t scratch_window_shown(uint64_t host) {
+    Frame *f = lookup(host);
+    if (!f || !gtk_widget_get_visible(f->window)) return 0;
+    return gdk_window_get_state(gtk_widget_get_window(f->window)) & GDK_WINDOW_STATE_ICONIFIED ? 3 : 1;
+}
+
+void scratch_window_restore(uint64_t host) {
+    Frame *f = lookup(host);
+    if (f) gtk_window_present(GTK_WINDOW(f->window));
+}
+
+// Persist logical sizes. Only X11 has a global coordinate space. On
+// Wayland the compositor decides where each top-level belongs.
+void scratch_window_frame(uint64_t host, double *out) {
+    Frame *f = lookup(host);
+    if (!f) return;
+    int x = 0, y = 0;
+    if (!GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(f->window)))
+        gtk_window_get_position(GTK_WINDOW(f->window), &x, &y);
+    out[0] = x; out[1] = y; out[2] = f->normal_w; out[3] = f->normal_h;
+}
+
+void scratch_window_place(uint64_t host, double x, double y, double w, double h) {
+    Frame *f = lookup(host);
+    if (!f) return;
+    gtk_window_resize(GTK_WINDOW(f->window), CLAMP(w,480,16384), CLAMP(h,320,16384));
+    if (!GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(f->window)))
+        gtk_window_move(GTK_WINDOW(f->window), CLAMP(x,-65536,65536), CLAMP(y,-65536,65536));
+}
+
+void scratch_gtk_title(uint64_t handle, const char *title, uint64_t n) {
+    Frame *f = (Frame *)handle;
+    char *str = g_strndup(title, n);
+    gtk_window_set_title(GTK_WINDOW(f->window), str);
+    g_free(str);
+}
 
 static void post(Frame *f, int kind, int mods, int a, int b) {
-    if (blood_linux_post_event(f->host, kind, mods, a, b)) f->posted = TRUE;
+    if (blood_linux_post_event(f->host, kind, mods, a, b)) posted = TRUE;
+}
+
+// One drag per application. GTK negotiates a private target, but we never
+// supply selection data. Blood owns the tab until it consumes the release.
+enum { OUTSIDE, HOVER, DROP, DETACH, CANCEL };
+static struct {
+    uint64_t source, target;
+    int state, x, y;
+    GdkDragContext *context;
+} tab;
+static GtkTargetEntry tab_target = {"application/x-scratch-tab", GTK_TARGET_SAME_APP, 0};
+
+static gboolean drag_motion(GtkWidget *area, GdkDragContext *ctx, int x, int y, guint time, Frame *f) {
+    Frame *source = lookup(tab.source);
+    if (!source || tab.state > HOVER || gtk_drag_get_source_widget(ctx) != source->area ||
+        gtk_drag_dest_find_target(area, ctx, NULL) == GDK_NONE) return FALSE;
+    tab.target = f->host;
+    tab.x = x;
+    tab.y = y;
+    tab.state = HOVER;
+    gdk_drag_status(ctx, GDK_ACTION_MOVE, time);
+    posted = TRUE;
+    return TRUE;
+}
+
+static void drag_leave(GtkWidget *area, GdkDragContext *ctx, guint time, Frame *f) {
+    if (tab.state == HOVER && tab.target == f->host) {
+        tab.state = OUTSIDE;
+        posted = TRUE;
+    }
+}
+
+static gboolean drag_drop(GtkWidget *area, GdkDragContext *ctx, int x, int y, guint time, Frame *f) {
+    if (!drag_motion(area, ctx, x, y, time, f)) return FALSE;
+    tab.state = DROP;
+    gtk_drag_finish(ctx, TRUE, FALSE, time);
+    return TRUE;
+}
+
+static gboolean drag_failed(GtkWidget *area, GdkDragContext *ctx, GtkDragResult result, Frame *f) {
+    if (tab.source != f->host) return FALSE;
+    if (tab.state <= HOVER) tab.state = result == GTK_DRAG_RESULT_NO_TARGET ? DETACH : CANCEL;
+    posted = TRUE;
+    return TRUE;
+}
+
+static void drag_end(GtkWidget *area, GdkDragContext *ctx, Frame *f) {
+    if (tab.source != f->host) return;
+    if (tab.state <= HOVER) tab.state = CANCEL;
+    tab.context = NULL;
+    posted = TRUE;
+}
+
+uint64_t scratch_tab_drag(uint64_t host, const char *title, uint64_t len, double grab) {
+    Frame *f = lookup(host);
+    if (!f || !f->motion || tab.source) return 0;
+    GtkTargetList *targets = gtk_target_list_new(&tab_target, 1);
+    tab.source = host;
+    tab.context = gtk_drag_begin_with_coordinates(f->area, targets, GDK_ACTION_MOVE, 1, f->motion, -1, -1);
+    gtk_target_list_unref(targets);
+    g_clear_pointer(&f->motion, gdk_event_free);
+    if (!tab.context) { tab.source = 0; return 0; }
+    char *text = g_strndup(title, len);
+    GtkWidget *icon = gtk_label_new(text);
+    g_free(text);
+    gtk_label_set_ellipsize(GTK_LABEL(icon), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(icon), 24);
+    gtk_label_set_width_chars(GTK_LABEL(icon), 12);
+    gtk_widget_set_size_request(icon, -1, 32);
+    gtk_style_context_add_class(gtk_widget_get_style_context(icon), "scratch-tab");
+    gtk_widget_show(icon);
+    gtk_drag_set_icon_widget(tab.context, icon, CLAMP((int)grab, 0, 128), 16);
+    return 1;
+}
+
+uint64_t scratch_tab_drop(uint64_t host, uint64_t *out) {
+    if (tab.source != host) return CANCEL;
+    int state = tab.state;
+    out[0] = tab.target;
+    out[1] = MAX(0, tab.x);
+    out[2] = MAX(0, tab.y);
+    if (state > HOVER) memset(&tab, 0, sizeof(tab));
+    return state;
+}
+
+static void menu_action(GtkMenuItem *item, Frame *f) {
+    int tag = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "command"));
+    int flags = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "need"));
+    post(f, MENU, 0, tag, flags);
+}
+
+void scratch_popup_row(uint64_t handle, const char *title, uint64_t tn, const char *key, uint64_t kn,
+                       uint64_t tag, uint64_t need, uint64_t enabled) {
+    Frame *f = (Frame *)handle;
+    if (!f->menu) {
+        f->menu = gtk_menu_new();
+        gtk_menu_attach_to_widget(GTK_MENU(f->menu), f->area, NULL);
+        g_signal_connect(f->menu, "destroy", G_CALLBACK(gtk_widget_destroyed), &f->menu);
+        g_signal_connect(f->menu, "selection-done", G_CALLBACK(gtk_widget_destroy), NULL);
+    }
+    GtkWidget *row = tag ? gtk_menu_item_new() : gtk_separator_menu_item_new();
+    if (tag) {
+        GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 36);
+        GtkWidget *label = gtk_label_new(NULL);
+        char *name = g_strndup(title, tn);
+        gtk_label_set_text(GTK_LABEL(label), name);
+        g_free(name);
+        gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+        if (kn) {
+            char *keys = g_strndup(key, kn);
+            GtkWidget *hint = gtk_label_new(keys);
+            g_free(keys);
+            gtk_style_context_add_class(gtk_widget_get_style_context(hint), "dim-label");
+            gtk_box_pack_end(GTK_BOX(box), hint, FALSE, FALSE, 0);
+        }
+        gtk_container_add(GTK_CONTAINER(row), box);
+        gtk_widget_set_sensitive(row, enabled);
+        g_object_set_data(G_OBJECT(row), "command", GINT_TO_POINTER((int)tag));
+        g_object_set_data(G_OBJECT(row), "need", GINT_TO_POINTER((int)need));
+        g_signal_connect(row, "activate", G_CALLBACK(menu_action), f);
+    }
+    gtk_menu_shell_append(GTK_MENU_SHELL(f->menu), row);
+}
+
+void scratch_popup(uint64_t handle, float x, float y) {
+    Frame *f = (Frame *)handle;
+    if (!f->menu) return;
+    GdkRectangle rect = {x, y, 1, 1};
+    gtk_widget_show_all(f->menu);
+    gtk_menu_popup_at_rect(GTK_MENU(f->menu), gtk_widget_get_window(f->area), &rect,
+                           GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_EAST, f->trigger);
+    if (f->trigger && f->trigger->type == GDK_KEY_PRESS && f->menu)
+        gtk_menu_shell_select_first(GTK_MENU_SHELL(f->menu), TRUE);
+    g_clear_pointer(&f->trigger, gdk_event_free);
 }
 
 static int modifiers(guint state) {
@@ -83,9 +279,20 @@ static gboolean pointer_event(GtkWidget *widget, GdkEvent *event, Frame *f) {
     if (!gdk_event_get_coords(event, &x, &y) || !gdk_event_get_state(event, &state)) return FALSE;
     int mods = modifiers(state);
     switch (event->type) {
-        case GDK_MOTION_NOTIFY: post(f, MOTION, mods, x*16, y*16); break;
+        case GDK_MOTION_NOTIFY:
+            if (tab.source) return TRUE;
+            if ((state & GDK_BUTTON1_MASK) && !f->motion) {
+                f->motion = gdk_event_copy(event);
+            }
+            post(f, MOTION, mods, x*16, y*16);
+            break;
         case GDK_BUTTON_PRESS: case GDK_2BUTTON_PRESS: case GDK_BUTTON_RELEASE: {
             GdkEventButton *e = &event->button;
+            if (e->button == 1) {
+                g_clear_pointer(&f->motion, gdk_event_free);
+                g_clear_pointer(&f->trigger, gdk_event_free);
+                if (e->type == GDK_BUTTON_RELEASE) f->trigger = gdk_event_copy(event);
+            }
             if (e->button == 1 && x >= f->x && x < f->x+f->w && y >= f->y && y < f->y+f->h) {
                 if (e->type == GDK_2BUTTON_PRESS) toggle(f);
                 else if (e->type == GDK_BUTTON_PRESS)
@@ -111,6 +318,14 @@ static gboolean pointer_event(GtkWidget *widget, GdkEvent *event, Frame *f) {
 }
 
 static gboolean window_event(GtkWidget *widget, GdkEvent *e, Frame *f) {
+    if (e->type == GDK_CONFIGURE) revision++;
+    // GtkWindow can consume F10 before key-press-event to focus a menubar.
+    if (e->type == GDK_KEY_PRESS && e->key.keyval == GDK_KEY_F10 && !modifiers(e->key.state)) {
+        g_clear_pointer(&f->trigger, gdk_event_free);
+        f->trigger = gdk_event_copy(e);
+        post(f, KEY, 0, named(e->key.keyval), 0);
+        return TRUE;
+    }
     if (e->type == GDK_DELETE) { post(f, QUIT, 0, 0, 0); return TRUE; }
     if (e->type == GDK_FOCUS_CHANGE) {
         if (e->focus_change.in) gtk_im_context_focus_in(f->im);
@@ -124,6 +339,12 @@ static void allocate(GtkWidget *widget, GtkAllocation *a, Frame *f) {
     if (a->width == f->width && a->height == f->height) return;
     f->width = a->width;
     f->height = a->height;
+    GdkWindow *win = gtk_widget_get_window(f->window);
+    if (!win || !(gdk_window_get_state(win) & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_TILED))) {
+        f->normal_w = f->width;
+        f->normal_h = f->height;
+        revision++;
+    }
     blood_ui_set_logical_size(f->host, f->width, f->height);
     post(f, RESIZE, 0, f->width*16, f->height*16);
 }
@@ -187,6 +408,7 @@ void scratch_decorate(uint64_t handle, uint64_t decorated) {
 uint64_t scratch_open(uint64_t host, uint64_t width, uint64_t height, uint64_t decorated) {
     Frame *f = g_new0(Frame, 1);
     f->host = host;
+    f->normal_w = width; f->normal_h = height;
     f->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWindow *win = GTK_WINDOW(f->window);
     gtk_window_set_title(win, "Scratch");
@@ -199,17 +421,27 @@ uint64_t scratch_open(uint64_t host, uint64_t width, uint64_t height, uint64_t d
     GdkScreen *screen = gtk_widget_get_screen(f->window);
     GdkVisual *visual = gdk_screen_get_rgba_visual(screen);
     if (visual) gtk_widget_set_visual(f->window, visual);
-    GtkCssProvider *css = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css,
-        "window.scratch { background: transparent; }"
-        "window.scratch decoration { border-radius: 10px; box-shadow: 0 5px 18px rgba(0,0,0,0.38), 0 0 0 1px rgba(0,0,0,0.6); }"
-        "window.scratch.flat-frame decoration { padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; }"
-        "window.scratch.maximized decoration, window.scratch.tiled decoration { border-radius: 0; box-shadow: none; }", -1, NULL);
     gtk_style_context_add_class(gtk_widget_get_style_context(f->window), "scratch");
-    gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(css);
+    if (!g_object_get_data(G_OBJECT(screen), "scratch-css")) {
+        GtkCssProvider *css = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(css,
+            ".scratch-tab { background: @theme_bg_color; color: @theme_fg_color; padding: 0 12px; border-radius: 9px; }"
+            "window.scratch { background: transparent; }"
+            "window.scratch decoration { border-radius: 10px; box-shadow: 0 5px 18px rgba(0,0,0,0.38), 0 0 0 1px rgba(0,0,0,0.6); }"
+            "window.scratch.flat-frame decoration { padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; }"
+            "window.scratch.maximized decoration, window.scratch.tiled decoration { border-radius: 0; box-shadow: none; }", -1, NULL);
+        gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_object_set_data(G_OBJECT(screen), "scratch-css", css);
+        g_object_unref(css);
+    }
     f->area = gtk_drawing_area_new();
     gtk_widget_set_size_request(f->area, 480, 320);
+    gtk_drag_dest_set(f->area, 0, &tab_target, 1, GDK_ACTION_MOVE);
+    g_signal_connect(f->area, "drag-motion", G_CALLBACK(drag_motion), f);
+    g_signal_connect(f->area, "drag-leave", G_CALLBACK(drag_leave), f);
+    g_signal_connect(f->area, "drag-drop", G_CALLBACK(drag_drop), f);
+    g_signal_connect(f->area, "drag-failed", G_CALLBACK(drag_failed), f);
+    g_signal_connect(f->area, "drag-end", G_CALLBACK(drag_end), f);
     gtk_container_add(GTK_CONTAINER(win), f->area);
     gtk_widget_add_events(f->area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
         GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
@@ -227,8 +459,7 @@ uint64_t scratch_open(uint64_t host, uint64_t width, uint64_t height, uint64_t d
     gtk_im_context_set_client_window(f->im, gtk_widget_get_window(f->window));
     gtk_widget_show_all(f->window);
     f->presenter = presenter_open(host, f->window, f->area);
-    post(f, FOCUS, 0, 0, 0);
-    active = f;
+    frames = g_slist_prepend(frames, f);
     return (uint64_t)f;
 }
 
@@ -242,7 +473,7 @@ static gboolean frame_tick(GtkWidget *area, GdkFrameClock *clock, gpointer data)
     return post_tick(data);
 }
 
-void scratch_pump(uint64_t handle, uint64_t wait_ms, uint64_t animate) {
+void scratch_animate(uint64_t handle, uint64_t animate) {
     Frame *f = (Frame *)handle;
     if (!f) return;
     if (!animate) {
@@ -256,18 +487,19 @@ void scratch_pump(uint64_t handle, uint64_t wait_ms, uint64_t animate) {
         gtk_widget_remove_tick_callback(f->area, f->tick);
         f->tick = 0;
     }
-    if (wait_ms && !f->posted && !g_main_context_pending(NULL)) {
+    // An occluded Wayland surface can stop getting frame callbacks.
+    if (animate && g_get_monotonic_time() - f->last_tick >= 50000) post_tick(f);
+}
+
+void scratch_pump(uint64_t wait_ms) {
+    if (wait_ms && !posted && !g_main_context_pending(NULL)) {
         gboolean done = FALSE;
         guint id = g_timeout_add(wait_ms, timeout, &done);
         g_main_context_iteration(NULL, TRUE);
         if (!done) g_source_remove(id);
     }
-    for (int i=0; i<32 && !f->posted && g_main_context_iteration(NULL, FALSE); i++) {}
-    // Wayland can suspend callbacks for an occluded surface. Let pending
-    // springs finish instead of leaving the app in its fast poll forever.
-    if (animate && g_get_monotonic_time() - f->last_tick >= 50000)
-        post_tick(f);
-    f->posted = FALSE;
+    for (int i=0; i<32 && !posted && g_main_context_iteration(NULL, FALSE); i++) {}
+    posted = FALSE;
 }
 
 void scratch_drag_region(uint64_t handle, float x, float y, float w, float h) {
@@ -313,13 +545,26 @@ uint64_t scratch_present(uint64_t handle, uint64_t elapsed_us, uint64_t animate)
 
 void scratch_close(uint64_t handle) {
     Frame *f = (Frame *)handle;
+    if (tab.source == f->host) {
+        if (tab.context) gtk_drag_cancel(tab.context);
+        memset(&tab, 0, sizeof(tab));
+    } else if (tab.target == f->host) tab.state = CANCEL;
+    frames = g_slist_remove(frames, f);
+    if (f->menu) gtk_widget_destroy(f->menu);
+    g_clear_pointer(&f->trigger, gdk_event_free);
+    g_clear_pointer(&f->motion, gdk_event_free);
+    if (f->tick) gtk_widget_remove_tick_callback(f->area, f->tick);
     if (f->presenter) presenter_close(f->presenter);
     gtk_im_context_set_client_window(f->im, NULL);
     gtk_widget_destroy(f->window);
     g_object_unref(f->im);
     if (f->surface) cairo_surface_destroy(f->surface);
     g_free(f);
-    active = NULL;
+}
+
+void scratch_window_gone(uint64_t host) {
+    Frame *f = lookup(host);
+    if (f) scratch_close((uint64_t)f);
 }
 
 void scratch_cursor(uint64_t handle, uint64_t kind) {
@@ -332,7 +577,7 @@ void scratch_cursor(uint64_t handle, uint64_t kind) {
 }
 
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
-    if (!active || active->host != host) return scratch_default_read(host, out, cap);
+    if (!lookup(host)) return scratch_default_read(host, out, cap);
     char *text = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
     if (!text) return 0;
     size_t len = strlen(text);
@@ -342,14 +587,20 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 }
 
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
-    if (!active || active->host != host) return scratch_default_write(host, text, len);
+    if (!lookup(host)) return scratch_default_write(host, text, len);
     if (len > 4*1024*1024 || !text || !g_utf8_validate((const char *)text, len, NULL)) return 0;
     gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), (const char *)text, len);
     return 1;
 }
 #else
+void scratch_popup_row(uint64_t handle, const char *title, uint64_t tn, const char *key, uint64_t kn, uint64_t tag, uint64_t need, uint64_t enabled) {}
+void scratch_popup(uint64_t handle, float x, float y) {}
+uint64_t scratch_tab_drag(uint64_t host, const char *title, uint64_t len, double grab) { return 0; }
+uint64_t scratch_tab_drop(uint64_t host, uint64_t *out) { return 0; }
 void scratch_drag_region(uint64_t handle, float x, float y, float w, float h) {}
-void scratch_pump(uint64_t handle, uint64_t wait_ms, uint64_t animate) {}
+void scratch_animate(uint64_t handle, uint64_t animate) {}
+void scratch_pump(uint64_t wait_ms) {}
+void scratch_gtk_title(uint64_t handle, const char *title, uint64_t n) {}
 uint64_t scratch_scale(void) { return 0; }
 uint64_t scratch_open(uint64_t host, uint64_t width, uint64_t height, uint64_t decorated) { return 0; }
 void scratch_decorate(uint64_t handle, uint64_t decorated) {}

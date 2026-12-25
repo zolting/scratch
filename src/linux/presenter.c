@@ -41,6 +41,7 @@ struct Presenter {
     WGPUBindGroupLayout layout;
     WGPUTexture acquired;
     WGPUTextureFormat format;
+    WGPUPresentMode mode;
     uint32_t width, height, scale;
     int x, y;
     gboolean encoded, logged;
@@ -105,6 +106,12 @@ static gboolean setup(Presenter *p) {
     if (!p->surface) return FALSE;
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(p->surface, adapter, &caps) != WGPUStatus_Success) return FALSE;
+    // A FIFO present can wait for the previous frame's Wayland callback
+    // before GTK has mapped its parent. That blocks every window on the
+    // same thread. Prefer mailbox and pace animation with wl_surface_frame.
+    p->mode = WGPUPresentMode_Fifo;
+    for (size_t i=0; i<caps.presentModeCount; i++)
+        if (caps.presentModes[i] == WGPUPresentMode_Mailbox) p->mode = WGPUPresentMode_Mailbox;
     gboolean alpha = FALSE;
     for (size_t i=0; i<caps.alphaModeCount; i++)
         if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) alpha = TRUE;
@@ -188,7 +195,7 @@ static void encode(void *ctx, void *device, void *encoder, void *target, uint32_
         config.height = h;
         config.usage = WGPUTextureUsage_RenderAttachment;
         config.alphaMode = WGPUCompositeAlphaMode_Premultiplied;
-        config.presentMode = WGPUPresentMode_Fifo;
+        config.presentMode = p->mode;
         wgpuSurfaceConfigure(p->surface, &config);
         p->width = w;
         p->height = h;
@@ -276,7 +283,8 @@ gboolean presenter_submit(Presenter *p, GSourceFunc tick, gpointer data) {
     p->encoded = FALSE;
     if (status != WGPUStatus_Success) return FALSE;
     if (!p->logged) {
-        g_message("Scratch presentation: Wayland Vulkan, %ux%u", p->width, p->height);
+        g_message("Scratch presentation: Wayland Vulkan, %ux%u, %s", p->width, p->height,
+                  p->mode == WGPUPresentMode_Mailbox ? "mailbox" : "FIFO");
         p->logged = TRUE;
     }
     return blood_linux_post_next(p->host, encode, p);

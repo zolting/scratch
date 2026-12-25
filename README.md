@@ -29,6 +29,8 @@ To explore a project without touching your notes, follow the [Nightfall demo](do
 
 Download an [AppImage for Intel/AMD or ARM64](https://github.com/zolting/scratch/releases) and follow the [installation and update guide](docs/releases.md). Open **Settings → General → Software updates** to switch between Stable and Nightly or check for updates.
 
+Use the main menu in the header or press **F10**. **Ctrl+T** opens a tab and **Ctrl+Shift+N** opens a window. Drag a tab along the strip to reorder it, onto another window’s strip to transfer it, or down into the editor to open it in a new window. Right-click a tab for the same move commands. **Ctrl+Page Up/Down** cycles through tabs. **Ctrl+W** closes a tab, **Ctrl+Shift+W** closes a window, and **Ctrl+Q** saves the workspace and quits. Scratch restores open windows on launch. On Wayland, the compositor places them.
+
 ### Build Linux from source
 
 For Ubuntu 26.04 ARM64, use Blood 0.0.22, Clang 21 and a Vulkan driver. Install the Linux ARM64 archive from [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and put `blood` on your PATH. Install the system dependencies and unpack the matching [wgpu-native 29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) with its `include/webgpu/*.h` under `/usr/local/include/webgpu/` and `lib/libwgpu_native.so` under `/usr/local/lib/`. Run `sudo ldconfig` after installing the library.
@@ -53,9 +55,11 @@ In **Settings → General** (Ctrl+,), set **Window buttons** and **Shadow and ro
 
 From a Wayland desktop, run `python3 tools/linux/test-presentation.py ./scratch` to smoke-test both presenters with temporary libraries. Add `--x11` to check automatic fallback under XWayland.
 
+With `xvfb`, `xauth` and `xdotool` installed, run `python3 tools/linux/test-windows.py ./scratch` to drag a tab between windows and verify the workspace after relaunch on a private X server. Run `./scratch --ui-stress --tabs` for offscreen timings. The input timing covers event handling. Total time includes rendering and excludes compositor scanout.
+
 Press **Ctrl+Enter** to add a block, **Ctrl+N** to create a note and **Ctrl+F** to search the current note or block. Find supports literal text with ASCII case folding. Notes autosave to `~/.scratch-blood.json` and adjacent files. Set `SCRATCH_FILE` to a separate path for testing. Daily notes use UTC.
 
-This preview focuses on text editing. Classic mode, agent commands, native menus, global hotkeys, image and diagram rendering, regex, replace and library-wide search remain macOS features. Some labels still show Mac shortcuts. For a focused test run, use `blood test --release src/editor/model_tests.blood src/ui/editor/bui_editor_app_tests.blood src/ui/search/bui_literal_tests.blood`. The full suite includes macOS-specific tests.
+This preview focuses on text editing. Classic mode, agent commands, the macOS menu bar, global hotkeys, image and diagram rendering, regex, replace and library-wide search remain macOS features. Some labels still show Mac shortcuts. For a focused test run, use `blood test --release src/editor/model_tests.blood src/ui/editor/bui_editor_app_tests.blood src/ui/search/bui_literal_tests.blood`. The full suite includes macOS-specific tests.
 
 ## Start writing in Blood UI
 
