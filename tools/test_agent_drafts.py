@@ -72,7 +72,7 @@ class Turn:
             self.say("Still going")
             time.sleep(60)
         if word == "wait":
-            self.say("So far")
+            self.say(setup.get("partial", "So far"))
             for message in source:
                 if self.is_stop(message):
                     log("stop", 1)
@@ -352,9 +352,12 @@ class BridgeTests(unittest.TestCase):
             path.write_text(f"#!{sys.executable}\n{FAKE}")
             path.chmod(0o755)
 
-    def start(self, names=NAMES, **constants):
+    def start(self, names=NAMES, send_buffer=None, **constants):
         """Run a bridge. Returns the process and one client per provider."""
         pairs = {name: socket.socketpair() for name in names}
+        if send_buffer:
+            for _, writer in pairs.values():
+                writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_buffer)
         fds = [str(pairs[name][1].fileno()) if name in pairs else "-1" for name in NAMES]
         code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import agent_drafts as a\n"
         code += "".join(f"a.{key} = {value}\n" for key, value in constants.items()) + "a.main()"
@@ -699,6 +702,42 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(self.saved(name)["turns"][0]["error"], "Stopped.")
         self.leave(process, *clients.values())
 
+    def test_stop_after_drafts_does_not_wait_for_partial_to_drain(self):
+        # Escaping doubles the reply on the wire. Even after filling the
+        # socket, more than asyncio's 64 KiB high watermark stays queued.
+        answer = '"' * agent_drafts.ANSWER
+        self.setup_fake("claude", partial=answer)
+        process, client = self.one("claude", send_buffer=8192)
+        self.assertEqual(client.event(), READY)
+        client.prompt(1, "wait")
+        self.assertEqual(client.event()["kind"], "started")
+        if not client.data:
+            self.assertTrue(client.sock.recv(1, socket.MSG_PEEK))
+        expected = self.saved("claude")
+        self.assertEqual(expected["turns"][0]["status"], "sending")
+        for i in range(20):
+            draft = dict(prompt=f"Next {i}", attachment="夜", context="local")
+            client.send(op="draft", **draft)
+        client.send(op="stop", number=1)
+
+        # Keep the reader stalled until the provider has confirmed Stop
+        # and the bridge has committed the final turn.
+        for _ in range(300):
+            if self.saved("claude")["turns"][0]["status"] == "stopped":
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("Stop waited for the client to resume reading")
+        self.assertEqual(self.log("claude", "stop"), [1])
+        expected["seen"] = 1
+        expected["turns"][0].update(status="stopped", answer=answer, error="Stopped.")
+        self.assertEqual(self.saved("claude"), expected)
+        path = self.folder("claude") / "draft.json"
+        self.assertEqual(json.loads(path.read_bytes()), dict(draft, after=1))
+        self.assertEqual(client.event(), dict(kind="partial", number=1, answer=answer, error=""))
+        self.assertEqual(client.event(), dict(kind="stopped", number=1, answer=answer, error="", resumable=True))
+        self.leave(process, client)
+
     def test_unconfirmed_stop_closes_the_process_and_the_session(self):
         process, client = self.one("claude", STOP_SECONDS=0.3, QUIT_SECONDS=0.2, KILL_SECONDS=0.2)
         client.event()
@@ -918,6 +957,16 @@ class BridgeTests(unittest.TestCase):
         self.leave(process, client)
         self.assertFalse((self.folder("codex") / "draft.json").exists())
         self.assertNotIn("Half", json.dumps(self.log("codex", "prompt")))
+
+    def test_failed_draft_warns_before_the_next_response(self):
+        process, client = self.one("claude")
+        self.assertEqual(client.event(), READY)
+        (self.folder("claude") / "draft.json").mkdir()  # cannot replace a directory
+        client.send(op="draft", prompt="unsaved")
+        client.send(op="recover")
+        self.assertEqual(client.event(), dict(kind="warning", error="Couldn’t save this draft. Copy it before quitting."))
+        self.assertEqual(client.event()["kind"], "recovery-failed")
+        self.leave(process, client)
 
     def test_stop_before_delivery_sends_nothing(self):
         slow = "#!%s\nimport os, sys, time\nopen(os.environ['HOME'] + '/slow', 'w').close()\ntime.sleep(60)\n"
@@ -1358,6 +1407,27 @@ class TextTests(unittest.TestCase):
 
     def test_clean_joins_split_surrogates_and_replaces_strays(self):
         self.assertEqual(agent_drafts.clean("\ud83c\udf19 \ud83c"), "🌙 \ufffd")
+
+    def test_brief_normalizes_before_clipping_utf8(self):
+        brief = agent_drafts.brief
+        self.assertEqual(brief(None), "")
+        self.assertEqual(brief("\tA\x00\ufffc\udf19\u200b\n  B\ud83c"), "A\ufffd\ufffd\ufffd B\ufffd")
+        tail = "x" * 8192
+        with patch.object(agent_drafts, "clean", wraps=agent_drafts.clean) as clean:
+            self.assertEqual(brief("é" * 200 + tail), "é" * 200)
+            self.assertLess(len(clean.call_args.args[0]), len(tail))
+        self.assertEqual(brief("a" * 399 + "\n夜" + tail), "a" * 399 + " ")
+        # The high surrogate ends the first 512 characters. Its replacement
+        # would fit the remaining three bytes, but the complete moon does not.
+        self.assertEqual(brief(" " * 114 + "a" * 397 + "\ud83c\udf19" + tail), "a" * 397)
+
+    def test_refuse_classifies_only_the_visible_line(self):
+        engine = agent_drafts.Claude(TOOLS, True)
+        padding = "\t\u200b" * 4096
+        self.assertIn(engine.login, str(engine.refuse({"message": padding + "Sign\nin"})))
+        self.assertIn("usage limit", str(engine.refuse("Rate" + padding + "limit")))
+        self.assertEqual(str(engine.refuse("x" * 400 + padding + "quota /login")),
+                         str(engine.refuse("x" * 400)))
 
     def test_clip_never_splits_a_character(self):
         self.assertEqual(agent_drafts.clip("aé", 2), "a")

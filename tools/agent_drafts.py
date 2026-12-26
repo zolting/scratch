@@ -99,10 +99,22 @@ def clip(text, limit):
     return text.encode()[:limit].decode("utf-8", "ignore")
 
 
+def printable_line(text):
+    return " ".join("".join(c if c.isprintable() else " " for c in clean(text)).split())
+
+
 def brief(value):
     """One printable line from a provider, short enough for the pane."""
     text = value if isinstance(value, str) else ""
-    return clip(" ".join("".join(c if c.isprintable() else " " for c in clean(text)).split()), 400)
+    limit, window = 400, 512
+    # Probe at most an eighth of the input in case whitespace forces a retry.
+    # More input can only append to the normalized line, unless clean() would
+    # join a high surrogate at the cut with a low surrogate in the suffix.
+    if len(text) > 8 * window and not "\ud800" <= text[window - 1] <= "\udbff":
+        line = printable_line(text[:window])
+        if size(line) >= limit:
+            return clip(line, limit)
+    return clip(printable_line(text), limit)
 
 
 def frame(value):
@@ -1431,7 +1443,18 @@ class Conversation:
                 line = await reader.readline()
                 if not line.endswith(b"\n"):
                     break  # closed, possibly part way through a message
-                await self.receive(json.loads(line))
+                message = json.loads(line)
+                if message.get("op") == "draft":
+                    draft = {k: message.get(k, "") for k in ("prompt", "attachment", "context")}
+                    try:
+                        self.store.save_draft(trim(draft))
+                        # A saved draft adds no output. Let a following Stop
+                        # through even if an earlier partial filled the socket.
+                        continue
+                    except OSError:
+                        self.emit({"kind": "warning", "error": "Couldn’t save this draft. Copy it before quitting."})
+                else:
+                    await self.receive(message)
                 await self.writer.drain()
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             # Never print content. A malformed socket cannot be resynchronized.
@@ -1499,12 +1522,6 @@ class Conversation:
                     return
                 self.store.uncertain = self.store.lost = True
             self.emit({"kind": "recovery-failed", "error": "Couldn’t restore the session."})
-        elif op == "draft":
-            try:
-                self.store.save_draft(trim({k: message.get(k, "") for k in
-                                            ("prompt", "attachment", "context")}))
-            except OSError:
-                self.emit({"kind": "warning", "error": "Couldn’t save this draft. Copy it before quitting."})
         elif op == "fresh":
             await self.finish()
             if self.engine:
