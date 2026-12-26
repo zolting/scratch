@@ -11,7 +11,7 @@ priv fn proj_pick(titles:Vec<str>,current:u64,title:str,detail:str,button:str)->
     if i<titles.len() { .Some(i) } else { .None }
 }
 
-priv fn proj_retire(mut d:Desk,mut s:Session,detach:bool) needs { Mac,std.sys.Fs } {
+priv fn proj_retire(mut d:Desk,mut s:Session,detach:bool) needs { Mac,std.sys.Fs,std.sys.Clock } {
     // A project that can't open must still be possible to archive or remove.
     let id=if d.projects.book.active.is_empty() { d.projects.lost.clone() } else { d.projects.book.active.clone() }
     let .Some(i)=proj_index(d,id) else { status(d,"Open a project first"); return }
@@ -39,8 +39,8 @@ priv fn proj_retire(mut d:Desk,mut s:Session,detach:bool) needs { Mac,std.sys.Fs
     status(d,if detach { "$folder is now a regular folder" } else { "Archived $folder" })
 }
 
-priv fn proj_repath(name:str,old:str,next:str,folder:bool)->str {
-    if !folder && name==old { return next.clone() }
+priv fn proj_repath(name:str,old:view str,next:view str,folder:bool)->str {
+    if !folder && name==old { return next.to_owned() }
     if folder && proj_contains(old,name) { return "$next${name[old.len()..name.len()]}" }
     name.clone()
 }
@@ -115,7 +115,7 @@ priv fn proj_follow(mut d:Desk,mut s:Session,from:str,to:str) needs { Mac,std.sy
     }
 }
 
-priv fn proj_rename(mut d:Desk,mut s:Session,leaf:str)->bool needs { Mac,std.sys.Fs } {
+priv fn proj_rename(mut d:Desk,mut s:Session,leaf:str)->bool needs { Mac,std.sys.Fs,std.sys.Clock } {
     let old=proj_folder(d)
     if !safe_component(leaf) || old.is_empty() || !proj_directory(d.base,old) { return false }
     let parent=tree_parent(old)
@@ -229,8 +229,9 @@ priv fn proj_candidates(d:Desk,i:u64,known:Vec<ProjKnown>,places:Map<str,Vec<str
     let matches:Vec<ProjMatch> = []
     for f in d.outline.tree_folders {
         if f==p.folder || !proj_path_ok(f) { continue }
-        let taken=false
-        for q in d.projects.book.items { if q.id!=p.id && (q.folder==f || proj_contains(q.folder,f) || proj_contains(f,q.folder)) { taken=true; break } }
+        let taken = for q in d.projects.book.items {
+            if q.id!=p.id && (q.folder==f || proj_contains(q.folder,f) || proj_contains(f,q.folder)) { break true }
+        } else { false }
         let m=count.lookup(f) ?? ProjMatch {}
         if taken || (!known.is_empty() && m.total==0) { continue }
         if m.exact>0 { exact=true }
@@ -244,38 +245,47 @@ priv fn proj_candidates(d:Desk,i:u64,known:Vec<ProjKnown>,places:Map<str,Vec<str
     (move kept,move best)
 }
 
+/// Both interfaces resolve a moved folder against the same snapshot of the library.
+@derive(Copy)
+priv struct ProjRelocation {
+    old:view str
+    next:view str
+    places:view Map<str,Vec<str>>
+    names:view Set<str>
+}
+
 /// Current name of a note last seen as `name`. Empty when its ID is gone or
 /// more than one other note has it.
-priv fn proj_place(name:str,id:str,old:str,next:str,places:Map<str,Vec<str>>,names:Set<str>)->str {
-    let moved=proj_repath(name,old,next,true)
-    if id.is_empty() { return if names.contains(moved) && !names.contains(name) { moved } else { "" } }
-    let found=places.lookup(id) ?? []
+priv fn proj_place(name:str,id:str,change:ProjRelocation)->str {
+    let moved=proj_repath(name,change.old,change.next,true)
+    if id.is_empty() { return if change.names.contains(moved) && !change.names.contains(name) { moved } else { "" } }
+    let found=change.places.lookup(id) ?? []
     if found.contains(moved) { return moved }
     if found.contains(name) { return name.clone() }
     if found.len()==1 { found[0].clone() } else { "" }
 }
 
-priv fn proj_relocate_layout(mut layout:NamedLayout,old:str,next:str,places:Map<str,Vec<str>>,names:Set<str>) {
+priv fn proj_relocate_layout(mut layout:NamedLayout,change:ProjRelocation) {
     let was=layout.active.clone()
     let active=""
     for b in mut layout.buffers {
-        if !proj_contains(old,b.name) { continue }
-        let to=proj_place(b.name,b.id,old,next,places,names)
+        if !proj_contains(change.old,b.name) { continue }
+        let to=proj_place(b.name,b.id,change)
         if b.name==was && active.is_empty() { active=to.clone() }
         b.absent=to.is_empty()
-        b.name=if to.is_empty() { proj_repath(b.name,old,next,true) } else { to }
+        b.name=if to.is_empty() { proj_repath(b.name,change.old,change.next,true) } else { to }
     }
-    if proj_contains(old,was) { layout.active=if active.is_empty() { proj_repath(was,old,next,true) } else { active } }
-    if proj_contains(old,layout.secondary) {
-        let to=proj_place(layout.secondary,layout.secondary_id,old,next,places,names)
-        layout.secondary=if to.is_empty() { proj_repath(layout.secondary,old,next,true) } else { to }
+    if proj_contains(change.old,was) { layout.active=if active.is_empty() { proj_repath(was,change.old,change.next,true) } else { active } }
+    if proj_contains(change.old,layout.secondary) {
+        let to=proj_place(layout.secondary,layout.secondary_id,change)
+        layout.secondary=if to.is_empty() { proj_repath(layout.secondary,change.old,change.next,true) } else { to }
     }
 }
 
 /// Point a project at the folder its notes are in now. No file moves. Notes
 /// follow their IDs, and one that can't be found stays listed as missing.
 /// Returns why nothing changed, or an empty string.
-priv fn proj_relocate(mut d:Desk,mut s:Session,id:str,next:str)->str needs { Mac,std.sys.Fs } {
+priv fn proj_relocate(mut d:Desk,mut s:Session,id:str,next:str)->str needs { Mac,std.sys.Fs,std.sys.Clock } {
     sync_edit(mut d,mut s)
     reload_buffers(mut d)
     let .Some(i)=proj_index(d,id) else { return "This project is no longer in the library." }
@@ -289,11 +299,12 @@ priv fn proj_relocate(mut d:Desk,mut s:Session,id:str,next:str)->str needs { Mac
     if !folders.contains(next) { return "That folder doesn’t hold this project’s notes, or it belongs to another project." }
     let names:Set<str> = Set.new()
     for name in d.names { let _=names.insert(name.clone()) }
+    let change=ProjRelocation {old,next,places,names}
     // Unsaved text may only follow the exact file it was typed into.
     if s.dirty {
         if !proj_contains(old,d.name) || names.contains(d.name) { if !flush(mut d,mut s) { return "Save the current note first." } }
         else {
-            let to=proj_place(d.name,s.doc.uid.clone() ?? "",old,next,places,names)
+            let to=proj_place(d.name,s.doc.uid.clone() ?? "",change)
             if to.is_empty() || s.disk.is_none() || workspace_stamp(d,to)!=s.disk { return "“${d.name}” has unsaved changes and its file is different now. Save a copy of it first." }
         }
     }
@@ -306,7 +317,7 @@ priv fn proj_relocate(mut d:Desk,mut s:Session,id:str,next:str)->str needs { Mac
     let owned:Set<str> = Set.new()
     for k in known {
         let _=owned.insert(k.name.clone())
-        let now=proj_place(k.name,k.id,old,next,places,names)
+        let now=proj_place(k.name,k.id,change)
         if now.is_empty() || now==k.name || names.contains(k.name) || from.contains(k.name) || !taken.insert(now.clone()) { continue }
         from.push(k.name.clone()); to.push(now)
     }
@@ -318,12 +329,12 @@ priv fn proj_relocate(mut d:Desk,mut s:Session,id:str,next:str)->str needs { Mac
     }
 
     let before=d.projects.book.clone()
-    proj_relocate_layout(mut d.projects.book.home,old,next,places,names)
+    proj_relocate_layout(mut d.projects.book.home,change)
     for p in mut d.projects.book.items {
-        proj_relocate_layout(mut p.layout,old,next,places,names)
+        proj_relocate_layout(mut p.layout,change)
         for r in mut p.refs {
             if !proj_contains(old,r.note) { continue }
-            let now=proj_place(r.note,r.uid,old,next,places,names)
+            let now=proj_place(r.note,r.uid,change)
             r.note=if now.is_empty() { proj_repath(r.note,old,next,true) } else { now }
         }
         if p.id!=id { continue }
@@ -371,7 +382,7 @@ priv fn proj_relocate(mut d:Desk,mut s:Session,id:str,next:str)->str needs { Mac
 
 /// The folder is there, but every note the project remembers is gone. Starting
 /// again takes an explicit choice, because it replaces the project's Brief.
-priv fn proj_restart(mut d:Desk,mut s:Session,id:str)->bool needs { Mac,std.sys.Fs } {
+priv fn proj_restart(mut d:Desk,mut s:Session,id:str)->bool needs { Mac,std.sys.Fs,std.sys.Clock } {
     let .Some(i)=proj_index(d,id) else { return false }
     let brief=d.projects.book.items[i].brief.clone()
     d.projects.book.items[i].brief=""
@@ -384,7 +395,7 @@ priv fn proj_restart(mut d:Desk,mut s:Session,id:str)->bool needs { Mac,std.sys.
 
 /// Locate Folder…, for `want`, the open project, the one that just failed to
 /// open, or any other whose folder is missing.
-priv fn proj_locate(mut d:Desk,mut s:Session,want:str) needs { Mac,std.sys.Fs } {
+priv fn proj_locate(mut d:Desk,mut s:Session,want:str) needs { Mac,std.sys.Fs,std.sys.Clock } {
     if d.projects.broken || d.projects.busy { return }
     reload_buffers(mut d)
     let id=want.clone()
@@ -440,7 +451,7 @@ priv fn proj_locate(mut d:Desk,mut s:Session,want:str) needs { Mac,std.sys.Fs } 
     status(d,"$title now uses ${folders[j]}")
 }
 
-priv fn proj_action(mut d:Desk,mut s:Session,tag:u64) needs { Mac,std.sys.Fs } {
+priv fn proj_action(mut d:Desk,mut s:Session,tag:u64) needs { Mac,std.sys.Fs,std.sys.Clock } {
     if d.projects.broken { alert("Projects unavailable","Check the .projects file beside your Scratchpad. No project settings have been overwritten."); return }
     // Going somewhere else never has to wait for an answer.
     if !proj_resolve(mut d,mut s) && tag!=6103 && tag!=6111 && tag!=6112 && tag!=6116 { return }

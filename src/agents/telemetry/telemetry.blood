@@ -91,7 +91,7 @@ priv fn tm_store(mut s:Session,index:u64,text:str) {
     if authored { s.agent_generation=.Some(s.history.generation) }
 }
 /// Patch the one editor that changed. Selection, scroll and focus stay put.
-priv fn tm_show(mut d:Desk,s:Session,index:u64,old:str,sel:Range,reading:AgReading) needs { Mac } {
+priv fn tm_show(mut d:Desk,s:Session,index:u64,old:str,sel:Range,reading:AgReading) needs { Mac, std.sys.Clock } {
     let new=s.doc.blocks[index].text
     let (p,q)=common_affixes(old,new)
     let change=Change {index,kind:0,prefix:p,suffix:q,removed:old[p..old.len()-q].clone(),inserted:new[p..new.len()-q].clone(),before:[],after:[],bytes:0}
@@ -102,7 +102,7 @@ priv fn tm_show(mut d:Desk,s:Session,index:u64,old:str,sel:Range,reading:AgReadi
         let start=safe_cursor(new,sel.start)
         let end=if sel.length==0 { start } else { safe_cursor(new,sel.start+sel.length) }
         let now=selected(d.panes[active].editor)
-        if now.start!=start || now.length!=end-start { Mac.two(d.panes[active].editor,Mac.sel(c"setSelectedRange:"),start,end-start) }
+        if now.start!=start || now.length!=end-start { Mac.set_range(d.panes[active].editor,Mac.sel(c"setSelectedRange:"),ns_range(start,end-start)) }
     }
     if d.tiling.tokens.is_empty() {
         let y=if !reading.id.is_empty() && ag_index(s.doc,reading.id) is .Some(row) { d.tops[row]+reading.within } else { offset }
@@ -113,28 +113,28 @@ priv fn tm_show(mut d:Desk,s:Session,index:u64,old:str,sel:Range,reading:AgReadi
 }
 
 /// Keep one log line per burst, so a busy run cannot push out other events.
-priv fn tm_emit(mut a:Agents,label:str,buffer:str,uid:str,id:str) {
+priv fn tm_emit(mut a:Agents,target:AgTarget,id:str) {
     let n=a.log.len()
     if n>1 {
         let last=a.log[n-1]
-        if last.method=="telemetry.report" && last.agent==label && last.uid==uid && last.id==id { let _=a.log.try_remove(n-1) }
+        if last.method=="telemetry.report" && last.agent==target.agent && last.uid==target.uid && last.id==id { let _=a.log.try_remove(n-1) }
     }
-    ag_emit_for(mut a,"telemetry.report",label,buffer,uid,id)
+    ag_emit_for(mut a,"telemetry.report",target,id)
 }
 /// Keep one activity line per table. It holds a count and a block, no text.
-priv fn tm_note(mut a:Agents,label:str,buffer:str,uid:str,id:str,index:u64,n:u64,at:f64) {
+priv fn tm_note(mut a:Agents,target:AgTarget,id:str,index:u64,n:u64,at:f64) {
     let count=n
     let i=a.acts.len()
     while i>0 {
         i-=1
         let e=a.acts[i]
-        if e.kind=="telemetry.report" && e.agent==label && e.uid==uid && !e.touches.is_empty() && e.touches[0].id==id {
+        if e.kind=="telemetry.report" && e.agent==target.agent && e.uid==target.uid && !e.touches.is_empty() && e.touches[0].id==id {
             count+=e.repeats
             let _=a.acts.try_remove(i)
             break
         }
     }
-    ag_note(mut a,AgAct {at,agent:label.clone(),buffer:buffer.clone(),uid:uid.clone(),kind:"telemetry.report",
+    ag_note(mut a,AgAct {at,agent:target.agent.to_owned(),buffer:target.buffer.to_owned(),uid:target.uid.to_owned(),kind:"telemetry.report",
         touches:[AgTouch {id:id.clone(),verb:1,index,lang:"JSON"}],repeats:count})
 }
 
@@ -149,7 +149,8 @@ priv fn tm_events(list:std.json.Value,what:str)->(Vec<TmEvent>,str) {
     }
     (move out,"")
 }
-priv fn tm_reply(t:TmTable,name:str,table:str,id:str,revision:str,rows:bool)->str {
+priv fn tm_reply(t:TmTable,doc:Document,name:str,table:str,id:str,rows:bool)->str {
+    let revision=ag_revision(doc)
     let counts:Vec<str> = []
     let ended=!t.rows.is_empty()
     let list:Vec<str> = []
@@ -165,7 +166,7 @@ priv fn tm_reply(t:TmTable,name:str,table:str,id:str,revision:str,rows:bool)->st
 }
 
 /// Reached through ag_doc_call, after the grant, target and disk checks.
-priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs,std.sys.Clock } {
     let table=linked_sanitize_alias(ag_str(a,"table"))
     if table.is_empty() || !linked_valid_alias(table) { return ag_err("Name the table with letters, digits and _, such as trace") }
     let run=ag_str(a,"run")
@@ -183,7 +184,7 @@ priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:s
     let .Some(index)=found else { return ag_err("Unknown table") }
     let id=s.doc.blocks[index].uid.clone() ?? ""
     if !run.is_empty() && !t.run.is_empty() && run!=t.run { return ag_err("@$table is following run ${std.json.encode(t.run)}. Begin this one with telemetry.start, or use another table.") }
-    if method=="telemetry.read" { return ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),true)}}") }
+    if method=="telemetry.read" { return ag_ok("{${tm_reply(t,s.doc,name,table,id,true)}}") }
 
     let events:Vec<TmEvent> = []
     if agb_has(a,"events") {
@@ -217,16 +218,17 @@ priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:s
                 if !saved.ok { return ag_err(saved.error) }
             }
             let uid=s.doc.uid.clone() ?? ""
-            tm_note(mut d.agents,g.label,name,uid,id,index,tally.applied,ag_wall())
-            tm_emit(mut d.agents,g.label,name,uid,id)
+            let target=AgTarget {agent:g.label,buffer:name,uid}
+            tm_note(mut d.agents,target,id,index,tally.applied,wall_seconds())
+            tm_emit(mut d.agents,target,id)
         }
     }
-    ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),false)},\"applied\":${tally.applied},\"stale\":${tally.stale},\"unchanged\":${tally.unchanged}}")
+    ag_ok("{${tm_reply(t,s.doc,name,table,id,false)},\"applied\":${tally.applied},\"stale\":${tally.stale},\"unchanged\":${tally.unchanged}}")
 }
 
 /// Starting is an ordinary block edit with its own undo step, so the rows of
 /// the previous run can be brought back.
-priv fn tm_start(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,table:str,run:str,found:Option<u64>,old:TmTable,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+priv fn tm_start(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,table:str,run:str,found:Option<u64>,old:TmTable,a:std.json.Value)->str needs { Mac,std.sys.Fs,std.sys.Clock } {
     let plan:Vec<TmEvent> = []
     if agb_has(a,"steps") {
         let (list,issue)=tm_events(ag_get(a,"steps"),"step")
@@ -251,5 +253,5 @@ priv fn tm_start(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,table:s
     let reply=ag_doc_call(mut d,mut s,g,name,active,if found.is_some() { "block.replace" } else { "block.new" },edit.finish())
     if !ag_good(reply) { return move reply }
     let .Some(i)=linked_block_by_alias(s.doc,table) else { return ag_err("The table is no longer available") }
-    ag_ok("{${tm_reply(t,name,table,s.doc.blocks[i].uid.clone() ?? "",ag_revision(s.doc),false)}}")
+    ag_ok("{${tm_reply(t,s.doc,name,table,s.doc.blocks[i].uid.clone() ?? "",false)}}")
 }

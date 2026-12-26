@@ -5,7 +5,7 @@
 #include <string.h>
 #include <gdk/gdkwayland.h>
 
-// Blood UI 0.0.23's Linux offscreen host. Keep the renderer and event
+// Blood UI 0.0.24's Linux offscreen host. Keep the renderer and event
 // queue in Blood UI, and give GTK sole ownership of the desktop surface.
 extern uint64_t blood_linux_post_event(uint64_t, uint64_t, uint64_t, int64_t, int64_t);
 extern uint64_t blood_linux_read_pixels(uint64_t, uint8_t *, uint64_t);
