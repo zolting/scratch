@@ -158,6 +158,10 @@ Choose **Workspace → Pin Reference Right** or **Pin Reference Below** to keep 
 
 ## Color themes
 
+Open **Settings → [Appearance](docs/blood-ui.md#theme-studio)** in the Blood UI. **Classic** combines the built-in color themes with ten quieter studio designs. **Funky** has 50 designs with patterns, ornaments and distinctive finishes. Search by name, filter by light or dark, or try **Mix…** to combine one theme’s colors with another’s styling. [Browse the Web 2.0 collection](docs/images/theme-studio.png) or [see Glitter ’08](docs/images/glitter-08.png).
+
+### Classic color themes
+
 **⌥ ⌘ T** opens **View → Color Theme**. Filter by name or type `light` or `dark`. Use arrows, Page Up, Page Down or the scroll wheel to preview a palette on the open document. Press Return or click a row to apply it. Escape restores the original appearance. The picker sits on the right to leave the start of each line visible.
 
 Scratch includes all 41 presets from the installed Rex 1.0.1 catalog, plus System, Light and Dark. The [compiled colors](src/appearance/schemes.blood) use Display P3. Syntax colors come from the theme’s ANSI palette, adjusted for at least 4.5:1 contrast against the editor background. Native search fields, standard buttons, menus and dialogs use the matching macOS appearance. The themes work without Rex.

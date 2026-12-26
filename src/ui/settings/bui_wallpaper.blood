@@ -1,0 +1,289 @@
+namespace scratch
+
+/// Window-owned, independent of the note image sweep. The shader produces two
+/// weights, so changing a palette only recolors the small cached map.
+priv struct BWallpaper {
+    image:ui.ImageId = ui.ImageId.none()
+    key:str = ""
+    mask:Vec<u8> = []
+    accent:u64 = 0
+    result:u64 = 0
+    w:u64 = 0
+    h:u64 = 0
+    phase:u64 = 0
+    idle_after:u64 = 0
+    failed:bool = false
+}
+
+const WALL_W:u64 = 72
+const WALL_H:u64 = 48
+const WALL_BYTES:u64 = 8388608
+
+priv fn wallpaper_shader(kind:str)->bool {
+    kind=="Tide" || kind=="Bloom" || kind=="Silk" || kind=="Prism"
+}
+
+/// These are the only shader sources we run. No executable source in a theme.
+priv fn wallpaper_mask(kind:str,seed:u64)->Vec<u8> {
+    let source=if kind=="Tide" {
+        """
+        fn shade(uv: vec2f, px: vec2f) -> vec4f {
+            let y = uv.y + 0.18 * sin(uv.x * 5.0 + frame.time);
+            let a = smoothstep(0.1, 1.0, y);
+            return vec4f(a, 0.18 + 0.72 * a, 0.0, 1.0);
+        }
+        """
+    } else if kind=="Silk" {
+        """
+        fn shade(uv: vec2f, px: vec2f) -> vec4f {
+            let fold = 12.0*uv.x + 4.0*sin(3.0*uv.y + frame.time) + 1.6*cos(7.0*uv.x + uv.y);
+            let a = 0.5 + 0.5*sin(fold);
+            let b = 0.5 + 0.5*cos(fold*0.53 + 3.0*uv.y);
+            return vec4f(b, 0.04 + 0.46*a*a + 0.13*b, 0.0, 1.0);
+        }
+        """
+    } else if kind=="Prism" {
+        """
+        fn shade(uv: vec2f, px: vec2f) -> vec4f {
+            let a = abs(2.0*fract(1.4*uv.x + 0.8*uv.y + 0.19*frame.time)-1.0);
+            let b = abs(2.0*fract(1.1*uv.x - 1.2*uv.y - 0.13*frame.time)-1.0);
+            return vec4f(a, 0.04 + 0.65*abs(a-b), 0.0, 1.0);
+        }
+        """
+    } else {
+        """
+        fn shade(uv: vec2f, px: vec2f) -> vec4f {
+            let x = uv.x - 0.5;
+            let y = uv.y - 0.5;
+            let r = length(vec2f(x,y));
+            let a = 0.5 + 0.5 * sin(7.0*x - 4.0*y + frame.time);
+            let b = 0.5 + 0.5 * cos(15.0*r + 4.0*a);
+            return vec4f(a, 0.025 + 0.63*b*b, 0.0, 1.0);
+        }
+        """
+    }
+    let sh=shader.load_source("scratch",source) ?? return []
+    let pixels:Vec<u8>=[]
+    sh.render_cpu(shader.default_values(sh.schema()),WALL_W,WALL_H,(seed%10000).to_f32(),mut pixels) ?? return []
+    pixels
+}
+
+priv fn wallpaper_pixels(mask:[u8],accent:u64,result:u64)->Vec<u8> {
+    if mask.len()!=WALL_W*WALL_H*4 { return [] }
+    let pixels=Vec.with_capacity<u8>(mask.len())
+    for i in 0..WALL_W*WALL_H {
+        let mix=mask[4*i].to_u64()
+        for shift in [16u64,8,0] {
+            let a=(accent>>shift)&255
+            let b=(result>>shift)&255
+            pixels.push(((a*(255-mix)+b*mix)/255).to_u8())
+        }
+        pixels.push(mask[4*i+1])
+    }
+    pixels
+}
+
+priv fn wallpaper_file(path:str)->Option<Vec<u8>> needs {std.sys.Fs} {
+    let st=std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) || st.len>WALL_BYTES { return .None }
+    let bytes=std.sys.Fs.read(path) ?? return .None
+    if bytes.len()>WALL_BYTES { return .None }
+    .Some(move bytes)
+}
+
+priv fn wallpaper_decode(bytes:[u8])->Option<image.Image> {
+    let caps=image.Caps {max_pixels:4194304}
+    let info=image.inspect(bytes,caps) ?? return .None
+    if info.w==0 || info.h==0 || info.w>4096 || info.h>4096 { return .None }
+    let decoded=image.decode(bytes,caps) ?? return .None
+    .Some(move decoded)
+}
+
+/// Keep the longest edge of new private copies within a 1920 px texture.
+priv fn wallpaper_scale(move photo:image.Image)->Option<image.Image> {
+    let edge=std.num.max(photo.w,photo.h)
+    if edge<=1920 { return .Some(move photo) }
+    let w=std.num.max(1u32,(photo.w*1920+edge/2)/edge)
+    let h=std.num.max(1u32,(photo.h*1920+edge/2)/edge)
+    .Some(image.resize(photo,w,h) ?? return .None)
+}
+
+priv fn wallpaper_choose(mut b:Bui) needs {Mac,ui.desktop.Host,std.sys.Fs} {
+    let choice=ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title:.Some("Choose wallpaper"),prompt:.Some("Use picture"),allowed_extensions:["png","jpg","jpeg"]
+    }) ?? { bui_settings_issue(mut b,"studio","The picture picker is unavailable."); return }
+    let .Some(paths)=choice else { return }
+    if paths.len()!=1 { return }
+    let error="Choose a PNG or JPEG up to 8 MB, 4 megapixels and 4096 px per side."
+    let bytes=wallpaper_file(paths[0]) ?? { bui_settings_issue(mut b,"studio",error); return }
+    let photo=wallpaper_decode(bytes) ?? { bui_settings_issue(mut b,"studio",error); return }
+    let scaled=wallpaper_scale(move photo) ?? { bui_settings_issue(mut b,"studio",error); return }
+    let png=image.png_encode(scaled) ?? { bui_settings_issue(mut b,"studio",error); return }
+    if png.len()>WALL_BYTES { bui_settings_issue(mut b,"studio","Try a smaller picture. The PNG copy exceeds 8 MB."); return }
+    let id=ag_uuid()
+    std.sys.Fs.write_atomic("${b.base}.wall-$id.png",png) ?? { bui_settings_issue(mut b,"studio","Could not save this wallpaper."); return }
+    b.prefs.finish.photo=id.clone()
+    b.prefs.finish.canvas="Photo"
+    bui_settings_keep(mut b)
+}
+
+priv fn wallpaper_sample_visible(b:Bui)->bool {
+    if b.settings.section!=0 || !b.query.trim().is_empty() { return false }
+    let page=studio_page(b)
+    page=="Customize" || page=="Saved"
+}
+
+priv fn wallpaper_sync(mut b:Bui,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+    // Keep the previous texture while browsing. Resolve only the final choice
+    // when the editor or the live sample becomes visible again.
+    if b.panel=="settings" && !wallpaper_sample_visible(b) { return }
+    let f=b.prefs.finish
+    let photo=f.canvas=="Photo"
+    if !photo && !wallpaper_shader(f.canvas) {
+        if !b.wall.image.is_none() { sh.release_image(b.wall.image) }
+        if !b.wall.key.is_empty() { b.wall=BWallpaper {} }
+        return
+    }
+    let key=if photo {f.photo.clone()} else {"${f.canvas}-${f.seed}"}
+    let accent=if photo {0u64} else {bui_fo_rgb(b.t.accent)}
+    let result=if photo {0u64} else {bui_fo_rgb(b.inks.result)}
+    let same=key==b.wall.key
+    if same && b.wall.accent==accent && b.wall.result==result { return }
+    if !b.wall.image.is_none() { sh.release_image(b.wall.image) }
+    let mask=if same {std.mem.take(mut b.wall.mask)} else {[]}
+    b.wall=BWallpaper {key,accent,result,failed:true,mask}
+    if photo {
+        let bytes=wallpaper_file("${b.base}.wall-${f.photo}.png") ?? return
+        let pixels=wallpaper_decode(bytes) ?? return
+        b.wall.w=pixels.w.to_u64()
+        b.wall.h=pixels.h.to_u64()
+        b.wall.image=sh.upload_image(pixels.pixels,b.wall.w,b.wall.h)
+    } else {
+        if !same { b.wall.mask=wallpaper_mask(f.canvas,f.seed) }
+        let pixels=wallpaper_pixels(b.wall.mask,accent,result)
+        if pixels.is_empty() { return }
+        b.wall.image=sh.upload_image(pixels,WALL_W,WALL_H)
+    }
+    b.wall.failed=b.wall.image.is_none()
+}
+
+/// Only opt-in glitter updates. Reuse the normal host wake, freeze while
+/// typing or covered and never ask the compositor for continuous frames.
+priv fn wallpaper_tick(mut b:Bui,now:u64)->bool {
+    let f=b.prefs.finish
+    if !f.twinkle || f.ornaments=="Off" || f.amount==0 || !b.foreground || b.still ||
+        b.prefs.motion=="Off" || b.prefs.minimal || b.material.reduced || now<b.wall.idle_after ||
+        (!b.panel.is_empty() && (b.panel!="settings" || !wallpaper_sample_visible(b))) { return false }
+    let phase=(now/500000000)%4
+    if phase==b.wall.phase { return false }
+    b.wall.phase=phase
+    true
+}
+
+priv fn wallpaper_marks(b:Bui,mut v:ui.View<BMsg>,size:ui.Size,sample:bool) {
+    let f=b.prefs.finish
+    let grid=(f.canvas=="Grid" || f.canvas=="Lines" || f.canvas=="Weave") && f.strength>0
+    let count=if f.ornaments=="Off" {0u64} else {std.num.min(f.amount,100)*(if sample {32u64} else {60})/100}
+    let dots=f.canvas=="Dots" && f.strength>0
+    if !grid && !dots && count==0 { return }
+    let w=size.w
+    let h=size.h
+    if grid || dots {
+        v.canvas_static("pattern",size,|mut c| {
+            if grid {
+                let pitch=std.num.max(if sample {14.0f32} else {24.0},std.num.max(w,h)/64.0)
+                let weave=f.canvas=="Weave"
+                let weight=if weave {pitch*0.45} else {1.0}
+                let alpha=f.strength.to_f32()*(if weave {0.0018f32} else {0.003})
+                let line=ui.canvas.StrokeStyle {width:weight,ink:b.t.accent.scale_alpha(alpha)}
+                let cross=ui.canvas.StrokeStyle {width:weight,ink:(if weave {b.inks.result} else {b.t.accent}).scale_alpha(alpha)}
+                for i in 1..=64 {
+                    let p=i.to_f32()*pitch
+                    if p<w && f.canvas!="Lines" { c.line(ui.canvas.Pt.new(p,0.0),ui.canvas.Pt.new(p,h),line) }
+                    if p<h { c.line(ui.canvas.Pt.new(0.0,p),ui.canvas.Pt.new(w,p),cross) }
+                }
+            }
+            if dots {
+                let pitch=std.num.max(if sample {13.0f32} else {22.0},std.num.max(w/16.0,h/12.0))
+                let pen=ui.canvas.StrokeStyle {width:1.0+f.strength.to_f32()*0.056,caps:ui.CAP_ROUND,
+                    ink:b.t.accent.scale_alpha(f.strength.to_f32()*0.006)}
+                for j in 0..12 {
+                    let y=(j.to_f32()+0.5)*pitch
+                    if y>=h { break }
+                    for i in 0..16 {
+                        let x=(i.to_f32()+(if j%2==0 {0.25f32} else {0.75}))*pitch
+                        if x>=w { break }
+                        c.line(ui.canvas.Pt.new(x,y),ui.canvas.Pt.new(x+0.1,y),pen)
+                    }
+                }
+            }
+        })
+        v.decorative()
+    }
+    if count==0 { return }
+    let margin=bui_blocks_gap(b)*0.5
+    v.canvas_static("marks",size,|mut c| {
+        for i in 0..count {
+            let n=std.hash.mix64(i+f.seed*64)
+            let edge=i%5<2 && margin>=3.0
+            let x=if edge {if i%5==0 {w-margin} else {margin}} else {9.0+(n%1000).to_f32()*std.num.max(0.0f32,w-18.0)/1000.0}
+            let y=12.0+((n>>12)%1000).to_f32()*(h-24.0)/1000.0
+            let on=(i+b.wall.phase)%4==0
+            let r=if on {7.5f32} else {2.0+((n>>32)%4).to_f32()}
+            if edge { r=std.num.min(r,(margin-1.0)*0.8) }
+            let color=if on {b.t.text} else if i%2==0 {b.t.accent} else {b.inks.result}
+            let ink=color.scale_alpha(if on {0.96} else {0.72})
+            let pen=ui.canvas.StrokeStyle {width:if on {1.8} else {1.2},ink,caps:ui.CAP_ROUND}
+            if f.ornaments=="Confetti" {
+                if i%2==0 {
+                    c.line(ui.canvas.Pt.new(x-r,y-r),ui.canvas.Pt.new(x+r,y+r),pen)
+                    c.line(ui.canvas.Pt.new(x-r,y+r),ui.canvas.Pt.new(x+r,y-r),pen)
+                } else {
+                    for sign in [-1.0f32,1.0] {
+                        c.tri_solid(ui.canvas.Pt.new(x-r,y),ui.canvas.Pt.new(x+r,y),ui.canvas.Pt.new(x,y+sign*r*1.45),ink,0)
+                    }
+                }
+            } else if f.ornaments=="Hearts" || (f.ornaments=="Glitter" && i%3==1) {
+                let tip=ui.canvas.Pt.new(x,y+r)
+                let mid=ui.canvas.Pt.new(x,y-r*0.4)
+                for sign in [-1.0f32,1.0] {
+                    c.cubic_bezier(mid,ui.canvas.Pt.new(x+sign*r*0.7,y-1.6*r),ui.canvas.Pt.new(x+sign*1.8*r,y-r*0.2),tip,pen)
+                }
+            } else {
+                // Four tapered rays for the bright stars, small pinpoints between.
+                if on {
+                    let d=r*0.25
+                    for sign in [-1.0f32,1.0] {
+                        c.tri_solid(ui.canvas.Pt.new(x-d,y),ui.canvas.Pt.new(x+d,y),ui.canvas.Pt.new(x,y+sign*r*1.45),ink,0)
+                        c.tri_solid(ui.canvas.Pt.new(x,y-d),ui.canvas.Pt.new(x,y+d),ui.canvas.Pt.new(x+sign*r,y),ink,0)
+                    }
+                } else {
+                    c.line(ui.canvas.Pt.new(x-r*0.65,y),ui.canvas.Pt.new(x+r*0.65,y),pen)
+                    c.line(ui.canvas.Pt.new(x,y-r),ui.canvas.Pt.new(x,y+r),pen)
+                }
+            }
+        }
+    })
+    v.decorative()
+}
+
+/// One clipped layer under the scroll view. Photo uses aspect fill.
+priv fn wallpaper_draw(b:Bui,mut v:ui.View<BMsg>,w:f32,h:f32,sample:bool) {
+    if b.prefs.minimal || b.material.reduced || w<=0.0 || h<=0.0 { return }
+    let f=b.prefs.finish
+    if f.canvas=="Plain" && f.ornaments=="Off" { return }
+    v.stack("wallpaper",ui.Box {w:.Fill,h:.Fill,style:v.style(ui.Style {clip_children:true,blocks_input:false})}) { mut v =>
+        v.decorative()
+        if !b.wall.image.is_none() && f.strength>0 {
+            let style=v.style(ui.Style {opacity:f.strength.to_f32()/100.0})
+            let size=ui.Size {w,h}
+            if b.wall.w>0 && b.wall.h>0 {
+                let scale=std.num.max(w/b.wall.w.to_f32(),h/b.wall.h.to_f32())
+                size=ui.Size {w:b.wall.w.to_f32()*scale,h:b.wall.h.to_f32()*scale}
+            }
+            v.image_styled("texture",size,b.wall.image,style)
+            v.decorative()
+        }
+        wallpaper_marks(b,mut v,ui.Size {w,h},sample)
+    }
+}
