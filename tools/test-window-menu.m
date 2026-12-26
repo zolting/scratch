@@ -23,6 +23,39 @@ static NSWindow *fixture(void) {
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
 }
 
+// Simulate the style change without taking over a display or switching Spaces.
+@interface FrameWindow : NSWindow
+@property BOOL testingFullScreen;
+@end
+@implementation FrameWindow
+- (NSWindowStyleMask)styleMask {
+    return super.styleMask | (self.testingFullScreen ? NSWindowStyleMaskFullScreen : 0);
+}
+@end
+
+static void checkFullScreenFrame(void) {
+    FrameWindow *window = [[FrameWindow alloc] initWithContentRect:NSMakeRect(50, 50, 500, 350)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    windows[@14] = window;
+    observeFrames();
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSRect normal = window.frame;
+    [center postNotificationName:NSWindowWillEnterFullScreenNotification object:window];
+    [window setFrame:NSMakeRect(0, 0, 800, 600) display:NO];
+    window.testingFullScreen = YES;
+    [center postNotificationName:NSWindowDidEnterFullScreenNotification object:window];
+    [center postNotificationName:NSWindowDidResizeNotification object:window];
+    double frame[4];
+    scratch_window_frame(14, frame);
+    assert(NSEqualRects(normal, NSMakeRect(frame[0], frame[1], frame[2], frame[3])));
+    window.testingFullScreen = NO;
+    [center postNotificationName:NSWindowDidExitFullScreenNotification object:window];
+    assert(!objc_getAssociatedObject(window, &normalFrameKey));
+    scratch_window_frame(14, frame);
+    assert(NSEqualRects(window.frame, NSMakeRect(frame[0], frame[1], frame[2], frame[3])));
+    scratch_window_gone(14);
+}
+
 // Exercise dispatch even when validation is bypassed or went stale.
 static void check(NSInteger tag, NSNumber *rule, uint64_t expected) {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Test" action:@selector(scratchBloodMenu:) keyEquivalent:@""];
@@ -40,6 +73,7 @@ int main(void) {
         [TestApplication sharedApplication];
         scratch_menu_target();
         windows = [@{@12: fixture(), @13: fixture()} mutableCopy];
+        checkFullScreenFrame();
         scratch_window_front(12);
         scratch_menu_flags(3);
         key = windowFor(12);

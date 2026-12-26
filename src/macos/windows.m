@@ -331,6 +331,7 @@ static void observeFrames(void) {
             if (!hostFor(window)) return;
             if ([note.name isEqual:NSWindowWillEnterFullScreenNotification]) {
                 objc_setAssociatedObject(window, &normalFrameKey, [NSValue valueWithRect:window.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            } else if ([note.name isEqual:NSWindowDidExitFullScreenNotification]) {
                 objc_setAssociatedObject(window, &normalFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             geometryRevision++;
