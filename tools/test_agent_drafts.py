@@ -320,6 +320,21 @@ class Client:
         return self.finish()
 
 
+class SaveTests(unittest.TestCase):
+    def test_streaming_save_preserves_bytes_and_rolls_back_partial_writes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "conversation.json"
+            value = {"turns": [{"answer": "夜🌙\n\x01" * 4096}] * 4}
+            expected = json.dumps(value, ensure_ascii=False).encode()
+            agent_drafts.save(path, value)
+            self.assertEqual(path.read_bytes(), expected)
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            with self.assertRaises(TypeError):
+                agent_drafts.save(path, [value, object()])
+            self.assertEqual(path.read_bytes(), expected)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

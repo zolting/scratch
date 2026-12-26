@@ -943,8 +943,10 @@ def save(path, value):
     """Replace a private file completely, or leave the old one as it was."""
     fd, temp = tempfile.mkstemp(prefix=".saving-", dir=path.parent)  # mode 0600
     try:
-        with os.fdopen(fd, "wb") as out:
-            out.write(json.dumps(value, ensure_ascii=False).encode())
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
+            # Stream fields to the private temp file. A single emoji can widen
+            # an entire in-memory JSON string to four bytes per character.
+            json.dump(value, out, ensure_ascii=False)
             out.flush()
             os.fsync(out.fileno())
         os.replace(temp, path)
