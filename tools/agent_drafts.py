@@ -99,10 +99,22 @@ def clip(text, limit):
     return text.encode()[:limit].decode("utf-8", "ignore")
 
 
+def printable_line(text):
+    return " ".join("".join(c if c.isprintable() else " " for c in clean(text)).split())
+
+
 def brief(value):
     """One printable line from a provider, short enough for the pane."""
     text = value if isinstance(value, str) else ""
-    return clip(" ".join("".join(c if c.isprintable() else " " for c in clean(text)).split()), 400)
+    limit, window = 400, 512
+    # Probe at most an eighth of the input in case whitespace forces a retry.
+    # More input can only append to the normalized line, unless clean() would
+    # join a high surrogate at the cut with a low surrogate in the suffix.
+    if len(text) > 8 * window and not "\ud800" <= text[window - 1] <= "\udbff":
+        line = printable_line(text[:window])
+        if size(line) >= limit:
+            return clip(line, limit)
+    return clip(printable_line(text), limit)
 
 
 def frame(value):
