@@ -1,0 +1,324 @@
+namespace scratch
+
+// Actions for bui_page.blood. No note or folder changes before
+// "organize-page-yes".
+//
+// The note moves first, by the same rename that File > Rename uses: the new
+// name is claimed exclusively, and versions, tabs, places, the project list
+// and agent records follow. If page creation fails, try to move the note back.
+// If the page exists but cannot be opened, keep both files in place.
+
+// ---- Links -----------------------------------------------------------------
+
+/// Read every note once. Typing only checks names against what this found.
+priv fn bpg_scan(mut b:Bui) needs {Mac,std.sys.Fs} {
+    bui_store_names(mut b,buffer_names(b.base))
+    let from=b.organize.page.from.clone()
+    let links:Vec<BPageLink> = []
+    let seen:Set<str> = Set.new()
+    let blind=0u64
+    let gone=if b.names.contains(from) { "" } else { "“$from” is no longer in the library." }
+    for name in b.names {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let found=bref_read(b,BRefMark {name:name.clone()})
+        if !found.problem.is_empty() {
+            if name==from { gone=found.problem.clone() } else { blind+=1 }
+            continue
+        }
+        if name==from {
+            let uid=found.doc.uid.clone() ?? ""
+            if b.organize.page.uid.is_empty() { b.organize.page.uid=move uid }
+            else if uid!=b.organize.page.uid { gone="“$from” is now a different note." }
+        }
+        for i in 0..found.doc.blocks.len() {
+            let block=found.doc.blocks[i]
+            if block.lang!="Text" && !reader_language(block.lang) { continue }
+            let at=0u64
+            while at<block.text.len() {
+                let next=block.text.find_from("[[",at) ?? break
+                if md_wiki_span(block.text,next) is .Some(span) {
+                    if seen.insert("$name\n${span.1}") {
+                        let whole=proj_wiki_fold(span.1.trim())
+                        let end=whole.len()
+                        while end>0 && whole.byte(end-1)!=35 { end-=1 }
+                        let head=if end>0 {whole[0..end-1].trim().clone()} else {""}
+                        links.push(BPageLink {note:name.clone(),block:i,target:span.1.clone(),whole:move whole,head:move head})
+                    }
+                    at=span.0
+                } else { at=next+1 }
+            }
+        }
+    }
+    b.organize.page.links=move links
+    b.organize.page.blind=blind
+    b.organize.page.gone=move gone
+}
+
+/// A link can only change its meaning through a name that it could end in.
+priv fn bpg_near(link:BPageLink,names:Vec<str>)->bool {
+    for name in names {
+        if name==link.whole || name.ends_with("/${link.whole}") { return true }
+        if !link.head.is_empty() && (name==link.head || name.ends_with("/${link.head}")) { return true }
+    }
+    false
+}
+
+/// Compare what links open now with what they would open. `kept` counts links
+/// to the note that still find it. The result names a link that would change.
+priv fn bpg_links(mut b:Bui,to:str,page:str,mut kept:u64)->str needs {Mac} {
+    if b.organize.page.links.is_empty() { return "" }
+    // Lend the list to the resolver instead of copying every link when the
+    // user types one character in the page name.
+    let links=std.mem.replace(mut b.organize.page.links,[])
+    let why=bpg_resolve(mut b,links,to,page,mut kept)
+    b.organize.page.links=move links
+    why
+}
+
+priv fn bpg_resolve(mut b:Bui,links:Vec<BPageLink>,to:str,page:str,mut kept:u64)->str needs {Mac} {
+    let from=b.organize.page.from.clone()
+    let next:Vec<str> = []
+    let changed:Vec<str> = []
+    for name in b.names { next.push(if name==from && !to.is_empty() { to.clone() } else { name.clone() }) }
+    if !to.is_empty() { changed.push(proj_wiki_fold(from)); changed.push(proj_wiki_fold(to)) }
+    if !page.is_empty() { next.push(page.clone()); changed.push(proj_wiki_fold(page)) }
+    // The note's own links look in its new folder first.
+    let own=changed.clone()
+    if !to.is_empty() { for name in b.names { if proj_contains(tree_parent(to),name) { own.push(proj_wiki_fold(name)) } } }
+    let first=""
+    let count=0u64
+    for link in links {
+        let mine=link.note==from
+        if !bpg_near(link,if mine { own } else { changed }) { continue }
+        let (was,part)=bref_target(b,link.note,link.target)
+        // A link that opens nothing yet may well be meant for the new page.
+        if was.is_empty() { continue }
+        // The resolver reads the library's names, so lend it the new ones.
+        std.mem.swap(mut b.names,mut next)
+        let (will,rest)=bref_target(b,if mine && !to.is_empty() { to } else { link.note },link.target)
+        std.mem.swap(mut b.names,mut next)
+        let same=if was==from && !to.is_empty() { will==to } else { will==was }
+        if same && rest==part { if was==from { kept+=1 }; continue }
+        count+=1
+        if first.is_empty() {
+            first="[[${link.target}]] in “${link.note}”, block ${link.block+1}, would no longer open “$was”."
+            first.push(if was==from && !to.is_empty() { " Give this note a unique name first." } else { " Choose another name." })
+        }
+    }
+    if count>1 { first="$first ${count-1} more ${if count==2 { "link" } else { "links" }} would change too." }
+    first
+}
+
+// ---- Preview ---------------------------------------------------------------
+
+/// Every part of this path that exists has exactly this spelling. macOS finds
+/// a folder under other spellings too, and its notes would then not match.
+priv fn bpg_spelled(base:str,folder:str)->bool needs {std.sys.Fs} {
+    let path=""
+    for part in folder.split("/") {
+        path=if path.is_empty() { part.clone() } else { "$path/$part" }
+        if !proj_directory(base,path) { return true }
+        if !proj_exact_folder(base,path) { return false }
+    }
+    true
+}
+
+/// Why the note can't move to this folder, or "".
+priv fn bpg_folder_problem(b:Bui,folder:str,to:str)->str needs {std.sys.Fs} {
+    if folder.is_empty() { return "Enter a folder name." }
+    if !proj_path_ok(folder) || !safe_name(to) { return "That folder name can’t be used." }
+    // Joining a project is a decision about who may read the note.
+    if !bui_org_free(b.book,folder) { return "“$folder” is part of a project, or has one inside. Choose another folder." }
+    if !bpg_spelled(b.base,folder) { return "A folder with that name exists in a different spelling." }
+    let problem=library_destination_problem(b.base,to)
+    if problem=="Buffer already exists." { "“$to” already exists. Choose another folder." } else { bui_store_words(problem) }
+}
+
+priv fn bpg_name_problem(b:Bui,name:str,page:str,to:str)->str needs {Mac,std.sys.Fs} {
+    if !safe_component(name) || name.starts_with(".") || !safe_name(page) { return "That name can’t be used for a page." }
+    if !to.is_empty() && proj_wiki_fold(page)==proj_wiki_fold(to) { return "This note already has that name." }
+    let problem=library_destination_problem(b.base,page)
+    if problem=="Buffer already exists." { "“$page” already exists." } else { bui_store_words(problem) }
+}
+
+/// Agents with access to this note, or to its project. The new page is not
+/// part of what any of them was given.
+priv fn bpg_agents(b:Bui,from:str,owner:str)->Vec<str> {
+    let out:Vec<str> = []
+    for g in b.agent.a.grants {
+        let here=if g.scope=="library" { false } else if g.scope=="project" { !owner.is_empty() && g.project==owner } else { g.buffer==from }
+        if here && !out.contains(g.label) { out.push(g.label.clone()) }
+    }
+    out
+}
+
+/// Work out the preview. Nothing is written.
+priv fn bpg_plan(mut b:Bui)->BPagePlan needs {Mac,std.sys.Fs} {
+    let from=b.organize.page.from.clone()
+    let name=b.organize.page.name.trim().clone()
+    let home=tree_parent(from)
+    let moves=home.is_empty()
+    let folder=if moves { b.organize.page.folder.trim().clone() } else { home.clone() }
+    let owner=bui_store_owner(b.book,from)
+    let out=BPagePlan {}
+    let shut=if bui_store_project(b.book,owner) is .Some(i) && b.book.items[i].archived { leaf_name(b.book.items[i].folder) } else { "" }
+    out.why=if b.store.book_broken || b.store.book_conflict { "The project list has to be reloaded first. Use Organize Library." }
+        else if !b.organize.page.gone.is_empty() { b.organize.page.gone.clone() }
+        else if !shut.is_empty() { "“$shut” is archived. Restore it to add notes." }
+        else if moves && bfl_else(b,from).is_some() { "“$from” is open in another window. Add the page there." }
+        else { "" }
+    let to=if moves { "$folder/$from" } else { "" }
+    if out.why.is_empty() && moves { out.why=bpg_folder_problem(b,folder,to) }
+    let page=if name.is_empty() { "" } else { "$folder/$name" }
+    if out.why.is_empty() && !page.is_empty() { out.why=bpg_name_problem(b,name,page,to) }
+    let kept=0u64
+    if out.why.is_empty() { out.why=bpg_links(mut b,to,page,mut kept) }
+    if out.why.is_empty() {
+        out.to=to.clone()
+        out.page=page.clone()
+        out.ready=!page.is_empty()
+        if moves {
+            let n=0u64
+            for other in b.names { if proj_contains(folder,other) { n+=1 } }
+            let what=if !proj_directory(b.base,folder) { "a new folder" } else if n==0 { "a folder without notes" } else { "a folder that already has ${bui_org_count(n)}" }
+            out.says.push("“$from” moves to “$to”, in $what.")
+        }
+        if !page.is_empty() { out.says.push("The new page is “$page”.") } else if !moves { out.says.push("The new page goes in “$folder”.") }
+        if moves && kept>0 { out.says.push(if kept==1 { "1 link to this note still opens it." } else { "$kept links to this note still open it." }) }
+        let agents=bpg_agents(b,from,owner)
+        if !agents.is_empty() {
+            let one=agents.len()==1
+            let who=if one { agents[0].clone() } else { "${agents.len()} agents" }
+            // Access to a single note is tied to its name, so a move ends it.
+            out.says.push(if moves { "$who ${if one { "loses" } else { "lose" }} access to this note. To give it back, connect again after the move." } else { "$who won’t have access to the new page." })
+        }
+        let blind=b.organize.page.blind
+        if blind>0 { out.says.push(if blind==1 { "1 note couldn’t be read, so its links weren’t checked." } else { "$blind notes couldn’t be read, so their links weren’t checked." }) }
+    }
+    out.key=std.json.encode<Vec<str>>([from.clone(),out.to.clone(),out.page.clone(),out.why.clone(),std.text.join(out.says,"\n")])
+    out
+}
+
+/// A folder to propose: the note's own name, or the first free one after it.
+priv fn bpg_propose(b:Bui,from:str)->str needs {std.sys.Fs} {
+    for n in 1..100 {
+        let folder=if n==1 { from.clone() } else { "$from $n" }
+        if bpg_folder_problem(b,folder,"$folder/$from").is_empty() { return folder }
+    }
+    from.clone()
+}
+
+// ---- Doing it --------------------------------------------------------------
+
+priv fn bpg_begin(mut b:Bui,name:str,listed:bool) needs {Mac,std.sys.Fs} {
+    if name.is_empty() || name=="Scratchpad" { b.error="Pages can’t be added to the Scratchpad."; return }
+    if !b.store.ready { b.error="The library isn’t open."; return }
+    let _=bui_store_refresh(mut b)
+    if !listed { b.organize=BOrganize {} }
+    b.panel="organize"
+    b.organize.ask=BOrgAsk {}
+    b.organize.page=BPage {from:name.clone(),listed}
+    if tree_parent(name).is_empty() { b.organize.page.folder=bpg_propose(b,name) }
+    bpg_scan(mut b)
+    b.organize.page.plan=bpg_plan(mut b)
+    b.focus=bpg_field("page-name")
+}
+
+priv fn bpg_leave(mut b:Bui) needs {std.sys.Fs} {
+    let from=b.organize.page.from.clone()
+    let listed=b.organize.page.listed
+    b.organize.page=BPage {}
+    if !listed { bui_store_close_panel(mut b); return }
+    bui_org_scan(mut b)
+    bui_org_select(mut b,from)
+    b.focus=bui_org_query()
+}
+
+/// The folders on this path that don't exist yet, outermost first.
+priv fn bpg_missing(base:str,folder:str)->Vec<str> needs {std.sys.Fs} {
+    let out:Vec<str> = []
+    let path=buffers_dir(base)
+    for part in folder.split("/") {
+        path.push("/")
+        path.push(part)
+        if library_dir_status(path)==0 { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Move the note if it has to, then create and open the page. On false the
+/// note is where it was, or `b.error` says where it is.
+priv fn bpg_add(mut b:Bui,plan:BPagePlan)->bool needs {Mac,std.sys.Fs} {
+    let from=b.organize.page.from.clone()
+    // The list has to be writable before a file it names moves.
+    if !bui_store_commit(mut b) { return false }
+    if plan.to.is_empty() { return bui_store_new(mut b,plan.page) }
+    if b.name!=from && !bui_store_open(mut b,from,"") { return bui_org_fail(mut b,"“$from” could not be opened, so nothing moved.") }
+    let made=bpg_missing(b.base,tree_parent(plan.to))
+    let _=bui_store_rename(mut b,plan.to)
+    if b.name!=plan.to { return bui_org_fail(mut b,"“$from” could not be moved.") }
+    if bui_store_new(mut b,plan.page) { return true }
+    let why=b.error.clone()
+    // A page that was made but could not be opened stays, and so does the move.
+    if library_buffer_file_path(b.base,plan.page).is_some() { return false }
+    b.error=""
+    if b.name==plan.to { let _=bui_store_rename(mut b,from) }
+    b.notice=""
+    if b.name==from {
+        library_remove_empty_dirs(made)
+        b.error="$why “$from” is back where it was."
+    } else { b.error="$why The page was not added. “$from” is now “${plan.to}”, with nothing lost." }
+    false
+}
+
+priv fn bpg_yes(mut b:Bui,key:str) needs {Mac,std.sys.Fs} {
+    // An answer to a preview that is no longer on screen.
+    if !b.organize.page.plan.ready || key!=b.organize.page.plan.key { return }
+    // What was typed has to be in its file before links are read again.
+    if !bui_store_write(mut b,true) { return }
+    let _=bui_store_refresh(mut b)
+    bpg_scan(mut b)
+    let plan=bpg_plan(mut b)
+    if !plan.ready || plan.key!=key {
+        b.organize.page.plan=move plan
+        b.notice="The library changed. Check this again."
+        return
+    }
+    let from=b.organize.page.from.clone()
+    let was=b.name.clone()
+    let uid=b.s.doc.uid.clone() ?? ""
+    let block=b.s.doc.blocks[b.active].uid.clone() ?? ""
+    let ok=bpg_add(mut b,plan)
+    if was!=b.name {
+        b.blocks=BBlocks {}
+        bui_reference_record(mut b,if was==from && !b.names.contains(was) { plan.to } else { was },uid,block)
+    }
+    if ok {
+        b.organize.page=BPage {}
+        bui_store_close_panel(mut b)
+        let more=b.notice.clone()
+        b.notice=if plan.to.is_empty() { "Added “${plan.page}”." } else { "Moved “$from” to “${plan.to}” and added “${leaf_name(plan.page)}”." }
+        if !more.is_empty() { b.notice.push(" $more") }
+        return
+    }
+    if !b.names.contains(from) { bpg_leave(mut b); return }
+    bpg_scan(mut b)
+    b.organize.page.plan=bpg_plan(mut b)
+}
+
+/// "organize-page" with a note's name starts from anywhere. Value "list" means
+/// it came from the Organize panel.
+priv fn bui_page_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs} {
+    if m.op!="organize-page" && b.organize.page.from.is_empty() { return }
+    b.error=""
+    b.notice=""
+    match m.op {
+        "organize-page" => bpg_begin(mut b,m.text,m.value=="list")
+        "organize-page-name" => { b.organize.page.name=m.text.clone(); b.organize.page.plan=bpg_plan(mut b) }
+        "organize-page-folder" => { b.organize.page.folder=m.text.clone(); b.organize.page.plan=bpg_plan(mut b) }
+        "organize-page-yes" => bpg_yes(mut b,m.value)
+        "organize-page-no" => bpg_leave(mut b)
+        _ => ()
+    }
+}

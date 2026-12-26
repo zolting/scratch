@@ -1,0 +1,195 @@
+namespace scratch
+
+// Writing the archive, and finishing what a crash interrupted.
+//
+// Clear and Restore move blocks between two files. The order is: record, the
+// side that gains blocks, the side that loses them, record removed. Each is on
+// disk before the next, so at every moment at least one side has the blocks. The
+// record knows both sides before and after. Recovery only acts on a side that is
+// exactly as recorded, so repeating it does nothing.
+
+const BPA_FULL:str = "Check file permissions and free space."
+
+priv fn bpa_op_path(base:str)->str { "$base.pad-archive-op" }
+
+/// Replace a file only its owner may read, unless it changed since `was`. False
+/// means it is as before. `solid` turns false if the folder couldn't be flushed.
+priv fn bpa_store(path:str,raw:str,was:Option<std.sys.Stat>,mut solid:bool)->bool needs {std.sys.Fs} {
+    let file=std.sys.AtomicFile.create(path,0o600) ?? return false
+    let wrote=try { std.sys.AtomicFile.write_all(file,raw)?; true } catch { std.sys.IoError {..} => false }
+    let (temp,fd)=std.sys.AtomicFile.into_parts(move file)
+    if wrote { wrote=try { std.sys.Fs.sync(fd,.Stable)?; true } catch { std.sys.IoError {..} => false } }
+    let closed=try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError {..} => false }
+    let landed=wrote && closed && try { bpr_stamp(path)?==was } catch { std.sys.IoError {..} => false } &&
+        try { std.sys.Fs.rename_os(temp,std.path.OsPath.from_str(path))?; true } catch { std.sys.IoError {..} => false }
+    if !landed { std.sys.Fs.remove_os(temp) ?? (); return false }
+    if !bpa_flush(path) { solid=false }
+    true
+}
+
+priv fn bpa_flush(path:str)->bool needs {std.sys.Fs} {
+    let dir=std.path.parent(path) ?? "."
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?; true } catch { std.sys.IoError {..} => false }
+}
+
+priv fn bpa_write(base:str,mut a:BPadArchive,mut solid:bool)->bool needs {std.sys.Fs} {
+    if !bpa_ok(a) || !bpa_store(bpa_path(base),bpa_encode(a),a.stamp,mut solid) { return false }
+    a.stamp=bpr_stamp(bpa_path(base)) ?? .None
+    true
+}
+
+/// There is no record, or it was removed.
+priv fn bpa_drop(base:str)->bool needs {std.sys.Fs} {
+    let path=bpa_op_path(base)
+    let gone=try { if bpr_stamp(path)?.is_some() { std.sys.Fs.remove(path)? }; true } catch { std.sys.IoError {..} => false }
+    if gone { let _=bpa_flush(path) }
+    gone
+}
+
+priv fn bpa_begin(base:str,j:BPadJournal)->bool needs {std.sys.Fs} {
+    let solid=true
+    bpa_store(bpa_op_path(base),std.json.encode(j),.None,mut solid)
+}
+
+priv fn bpa_journal_ok(j:BPadJournal)->bool {
+    if j.version!=1 || j.id.is_empty() || j.ids.is_empty() { return false }
+    for leaf in j.leaves { if !attach_safe_leaf(leaf) { return false } }
+    if j.op=="erase" { return true }
+    if j.op=="clear" { if j.batch is .Some(b) { if !bpa_batch_ok(b) { return false } } else { return false } }
+    else if j.op!="restore" || j.add.is_empty() { return false }
+    !j.doc_from.is_empty() && !j.doc_to.is_empty() && !j.archive_from.is_empty() && !j.archive_to.is_empty()
+}
+
+/// Save a changed document. If that fails the session is as it was. No undo step
+/// may bring back or take away what an action moved.
+priv fn bpa_commit(mut file:Session,move doc:Document,mut solid:bool)->str needs {std.sys.Fs} {
+    let before=std.mem.replace(mut file.doc,move doc)
+    let history=file.history.clone()
+    clear_history(mut file.history)
+    let why=bps_commit(mut file,mut solid)
+    if !why.is_empty() { file.doc=move before; file.history=move history }
+    why
+}
+
+/// Carry out a planned Clear or Restore. `disk` is the document as the file has it.
+priv fn bpa_transfer(base:str,mut file:Session,disk:Document,mut archive:BPadArchive,mut j:BPadJournal)->str needs {Mac,std.sys.Fs} {
+    let nothing=if j.op=="clear" {"Nothing was cleared."} else {"Nothing was restored."}
+    let next=archive.clone()
+    bpa_shift(mut next,j)
+    let doc=file.doc.clone()
+    bpa_edit(mut doc,j)
+    if !valid(doc) || !bpa_ok(next) { return "These blocks can’t be moved safely. $nothing" }
+    j.doc_from=bpa_sig(disk)
+    j.doc_to=bpa_sig(doc)
+    j.archive_from=revision_signature(bpa_encode(archive))
+    j.archive_to=revision_signature(bpa_encode(next))
+    if !bpa_begin(base,j) { return "The recovery record couldn’t be written. $BPA_FULL $nothing" }
+    let solid=true
+    if j.op=="clear" {
+        if !bpa_write(base,mut next,mut solid) { let _=bpa_drop(base); return "The cleared blocks couldn’t be stored. $BPA_FULL $nothing" }
+        let why=bpa_commit(mut file,move doc,mut solid)
+        if !why.is_empty() {
+            let back=archive.clone()
+            back.stamp=next.stamp
+            if !bpa_write(base,mut back,mut solid) {
+                archive=move next
+                return "$why The blocks are still in the Scratchpad. Clearing them will finish the next time Scratch opens."
+            }
+            archive=move back
+            let _=bpa_drop(base)
+            return "$why $nothing"
+        }
+    } else {
+        let before=file.doc.clone()
+        let why=bpa_commit(mut file,move doc,mut solid)
+        if !why.is_empty() { let _=bpa_drop(base); return "$why $nothing" }
+        if !bpa_write(base,mut next,mut solid) {
+            if !bpa_commit(mut file,move before,mut solid).is_empty() {
+                return "The blocks are back in the Scratchpad, but couldn’t be taken off the cleared list. $BPA_FULL"
+            }
+            let _=bpa_drop(base)
+            return "The cleared blocks couldn’t be updated. $BPA_FULL $nothing"
+        }
+    }
+    archive=move next
+    // Without the flush a power cut could still undo one side. The next action,
+    // or the next start, checks both and then removes the record.
+    if solid { let _=bpa_drop(base) }
+    ""
+}
+
+// ---- Recovery -------------------------------------------------------------
+
+/// The document isn't as recorded, but the blocks say that the change got there
+/// and that it was edited since. `whole` wants every restored block unchanged.
+priv fn bpa_landed(doc:Document,j:BPadJournal,whole:bool)->bool {
+    let rows=bpa_rows(doc)
+    if j.op=="clear" { for id in j.ids { if rows.contains(id) { return false } }; return true }
+    let found=0u64
+    for a in j.add {
+        let .Some(i)=rows.lookup(a.block.uid ?? "") else { continue }
+        if !whole || same_block(doc.blocks[i],a.block) { found+=1 }
+    }
+    if whole { found==j.add.len() } else { found>0 }
+}
+
+/// Finish or drop an action that was interrupted. Call before the Scratchpad is
+/// loaded. Safe to repeat. Returns the reason if it stopped, and then nothing
+/// was changed and every copy is still there.
+priv fn bpa_recover(base:str)->str needs {Mac,std.sys.Fs} {
+    if !library_base_ok(base) { return "" }
+    let path=bpa_op_path(base)
+    let bad="The record of an unfinished Scratchpad action can’t be read, so nothing was changed. It is still at\n$path"
+    let .Some(stamp)=(bpr_stamp(path) ?? return bad) else { return "" }
+    if !(stamp.kind is .File) { return bad }
+    let j:BPadJournal=std.json.decode(std.sys.Fs.read_text(path) ?? return bad) ?? return bad
+    if !bpa_journal_ok(j) { return bad }
+    let why=""
+    let .Some(a)=bpa_read(base,mut why) else { return why }
+    if j.op=="erase" {
+        // Without the last step the pictures stay. Before it nothing was erased.
+        let places=bpa_places(a)
+        let there=for id in j.ids { if places.contains(id) { break true } } else { false }
+        if !there { let _=bpa_sweep(base,j.leaves) }
+        return if bpa_drop(base) {""} else {"An unfinished erase couldn’t be cleaned up. $BPA_FULL"}
+    }
+    let file=Session {path:buffer_path(base,"Scratchpad"),doc:blank()}
+    let read=read_snapshot(mut file)
+    if !read.ok { return "The Scratchpad could not be opened to finish an earlier action. ${read.error}" }
+    let list=revision_signature(bpa_encode(a))
+    let note=bpa_sig(file.doc)
+    let stored=list==j.archive_to
+    let known=stored || list==j.archive_from
+    let moved=note==j.doc_to || (note!=j.doc_from && bpa_landed(file.doc,j,!stored))
+    if !known || (!moved && note!=j.doc_from) {
+        return "The Scratchpad or its cleared blocks changed while an earlier ${if j.op=="clear" {"Clear"} else {"Restore"}} was unfinished. Every copy was kept. The record is at\n$path"
+    }
+    let solid=true
+    if stored && !moved {
+        let doc=file.doc.clone()
+        bpa_edit(mut doc,j)
+        if bpa_sig(doc)!=j.doc_to || !valid(doc) { return bad }
+        revision_on_load(mut file)
+        why=bpa_commit(mut file,move doc,mut solid)
+        if !why.is_empty() { return "An earlier Scratchpad action is unfinished. $why" }
+    } else if moved && !stored {
+        bpa_shift(mut a,j)
+        if revision_signature(bpa_encode(a))!=j.archive_to { return bad }
+        if !bpa_write(base,mut a,mut solid) { return "An earlier Scratchpad action is unfinished. $BPA_FULL" }
+    }
+    // Both sides agree now. A record that can't be removed is checked again.
+    let _=bpa_drop(base)
+    ""
+}
+
+/// Stop trying to finish an action that `bpa_recover` refuses. The record is only
+/// renamed, as it may hold the last copy of something. A block may then be both
+/// in the Scratchpad and cleared, which Erase resolves.
+priv fn bpa_set_aside(base:str)->str needs {Mac,std.sys.Fs} {
+    if !library_base_ok(base) { return "The library isn’t open." }
+    let path=bpa_op_path(base)
+    try {
+        if bpr_stamp(path)?.is_some() { std.sys.Fs.rename(path,"$path.aside-${ag_uuid()}")? }
+        ""
+    } catch { std.sys.IoError {..} => "The record couldn’t be moved. $BPA_FULL" }
+}

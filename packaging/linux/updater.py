@@ -224,8 +224,6 @@ class Updates:
                 action = "check"
             if action == "fetch" and self.phase == "available":
                 self.start_download(pool)
-            if action == "check" and not self.job:
-                self.due = 0
         else:
             action = ""
         if self.job and self.job.done():

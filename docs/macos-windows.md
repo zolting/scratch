@@ -67,7 +67,7 @@ A native tab migration also brings costs. Ghostty has [special restoration logic
 
 Ghostty [uses AppKit's cascade position and prefers the main or last main window](https://github.com/ghostty-org/ghostty/blob/44d45fd828674ec65077366c9aa725a7e4741c71/macos/Sources/Features/Terminal/TerminalController.swift#L212-L246). Scratch [offsets the source frame by 28 points and clamps it](../src/macos/windows.m#L345-L371). Repeatedly creating windows near a screen edge can stack them. Use the system cascade for a menu-created window and keep explicit placement for a pointer drop or restoration.
 
-Blood's [standard window setting](../src/ui/shell/bui_host.blood#L179) says `tabbed:true`. In [the pinned host](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/pkg/ui/mac/shell_mac.m#L2345-L2382), this controls the Close shortcut. It does not mean Scratch has native window groups. Keep ⌘W for the tab and ⇧⌘W for the window. Test remapping with an About panel open.
+Blood's [standard window setting](../src/ui/shell/bui_host.blood#L205) says `tabbed:true`. In [the pinned host](https://github.com/anomalyco/blood/blob/41b020de0f8213cccfbd1d538d937ca0eb4b9c1a/pkg/ui/mac/shell_mac.m#L2345-L2382), this controls the Close shortcut. It does not mean Scratch has native window groups. Keep ⌘W for the tab and ⇧⌘W for the window. Test remapping with an About panel open.
 
 ## Menus, keys and focus
 

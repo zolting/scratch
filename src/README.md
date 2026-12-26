@@ -11,7 +11,7 @@
 | Block editing | [Document model](editor/model.blood), [undo](editor/history.blood), [Blood UI editor](ui/editor/), [block controls](ui/blocks/) |
 | Markdown preview | [Markdown reader](editor/markdown/markdown_reader.blood), [editor media](ui/editor/bui_editor_media.blood), [preview selection](ui/editor/bui_markdown_select.blood) |
 | Notes and projects | [Library and persistence](library/), [Blood UI store](ui/store/), [projects](projects/), [workspace and tiles](workspace/) |
-| Navigation and capture | [Search and palette](search/), [capture](capture/), [Blood UI navigation](ui/library/) |
+| Navigation and capture | [Search and palette](search/), [capture](capture/), [Scratchpad capture, stack and recovery](ui/pad/), [Blood UI navigation](ui/library/) |
 | Interactive documents | [Folio](folio/), [components](folio/components/), [Mermaid](folio/mermaid/), [Blood UI rendering](ui/folio/) |
 | Block questions | [Scope and dispatch](ui/agent/bui_ask.blood), [palette and activity](ui/agent/bui_ask_draw.blood) |
 | Chat | [Conversation state](ui/agent/bui_drafts.blood), [model picker and favorites](ui/agent/bui_models.blood), [composer](ui/agent/bui_composer.blood), [draft review](ui/agent/bui_drafts_review.blood), [external proposals](ui/agent/bui_agent_beside.blood), [launcher](agents/bridge.c), [providers and history](../tools/agent_drafts.py) |

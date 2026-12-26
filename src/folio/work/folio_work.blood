@@ -10,14 +10,6 @@ const FW_LEDGER_RULE:str = "| --- | --- | --- | --- | --- | --- | --- | --- |"
 
 // ---- Source text ---------------------------------------------------------
 
-/// Physical lines without their endings, so line N matches other Folio origins.
-priv fn fw_lines(text:str)->Vec<str> {
-    let out:Vec<str> = []
-    for line in text.split("\n") {
-        if line.ends_with("\r") { out.push(line[0..line.len()-1].clone()) } else { out.push(line.clone()) }
-    }
-    out
-}
 priv fn fw_fenced(lines:Vec<str>)->Vec<bool> {
     let out:Vec<bool> = []
     let fence=MdFence {}
@@ -228,7 +220,7 @@ priv fn fw_input(doc:Document,index:u64,ref:str)->FwInput {
     let out=FwInput {}
     let shown=fw_plain(ref)
     let end=1u64
-    while end<ref.len() && linked_is_ident_part(ref.byte(end)) { end+=1 }
+    while end<ref.len() && ascii_ident_part(ref.byte(end)) { end+=1 }
     let name=if ref.starts_with("@") {ref[1..end].clone()} else {""}
     let tail=if name.is_empty() {""} else {ref[end..].clone()}
     let slug=if tail.starts_with("#") {tail[1..].clone()} else {""}
@@ -240,12 +232,12 @@ priv fn fw_input(doc:Document,index:u64,ref:str)->FwInput {
     out.key=if slug.is_empty() {"@$name"} else {"@$name#$slug"}
     let owner=linked_block_by_alias(doc,name)
     let .Some(at)=owner else { out.wait="No block is named @${fw_plain(name)}"; return out }
-    if linked_alias_owner(doc,name,at).is_some() && fw_alias_count(doc,name)>1 { out.wait="More than one block is named @${fw_plain(name)}"; return out }
+    if linked_alias_owner(doc,name,at).is_some() { out.wait="More than one block is named @${fw_plain(name)}"; return out }
     if at==index { out.wrong="An assignment cannot use the page that holds its ledger"; return out }
     out.block=at
     if slug.is_empty() { out.print=fw_block_print(doc.blocks[at]) }
     else {
-        let lines=fw_lines(doc.blocks[at].text)
+        let lines=fv_lines(doc.blocks[at].text)
         let span=fw_section(lines,fw_fenced(lines),slug)
         if span.matches!=1 {
             out.wait=if span.matches==0 {"$shown has no matching heading"} else {"$shown matches more than one heading"}
@@ -258,11 +250,6 @@ priv fn fw_input(doc:Document,index:u64,ref:str)->FwInput {
     }
     out.found=true
     out
-}
-priv fn fw_alias_count(doc:Document,name:str)->u64 {
-    let n=0u64
-    for b in doc.blocks { if b.alias is .Some(alias) && alias==name { n+=1 } }
-    n
 }
 
 // ---- Tasks ---------------------------------------------------------------
@@ -288,8 +275,8 @@ priv struct FwTask {
     state:str = ""
 }
 priv fn fw_id(id:str)->bool {
-    if id.is_empty() || id.len()>64 || !linked_is_ident_start(id.byte(0)) { return false }
-    for i in 0..id.len() { if !linked_is_ident_part(id.byte(i)) && id.byte(i)!=45 { return false } }
+    if id.is_empty() || id.len()>64 || !ascii_ident_start(id.byte(0)) { return false }
+    for i in 0..id.len() { if !ascii_ident_part(id.byte(i)) && id.byte(i)!=45 { return false } }
     true
 }
 priv fn fw_find(tasks:Vec<FwTask>,id:str)->Option<u64> {
@@ -302,7 +289,6 @@ priv fn fw_tasks(doc:Document,index:u64,table:FwTable)->Vec<FwTask> {
     let tasks:Vec<FwTask> = []
     let known:Map<str,FwInput> = Map.new()
     for row in table.rows {
-        if tasks.len()>=FW_MAX_TASKS { break }
         let t=FwTask {id:fw_get(table,row,"id"),role:fw_get(table,row,"role"),deliverable:fw_get(table,row,"deliverable"),line:row.line}
         let reads=fw_get(table,row,"reads")
         let output=fw_get(table,row,"output")
@@ -490,17 +476,16 @@ priv fn fw_result(t:FwTask)->str {
 
 // ---- Page ----------------------------------------------------------------
 
-priv fn fw_row(mut page:FolioPage,mut rows:u64,text:str)->u64 {
+priv fn fw_row(mut page:FolioPage,rows:u64,text:str)->u64 {
     if rows>0 { page.text.push("\n") }
     page.text.push(text)
-    rows+=1
-    rows
+    rows+1
 }
 /// Offer a jump only where the label is the first match in its row.
 priv fn fw_jump(mut page:FolioPage,row:u64,rendered:str,label:str,block:u64,line:u64) {
     let at=rendered.find(label) ?? return
     let end=at+label.len()
-    if end<rendered.len() && (linked_is_ident_part(rendered.byte(end)) || rendered.byte(end)==35 || rendered.byte(end)==45) { return }
+    if end<rendered.len() && (ascii_ident_part(rendered.byte(end)) || rendered.byte(end)==35 || rendered.byte(end)==45) { return }
     page.actions.push(FolioAction {row,label:label.clone(),kind:"jump",block,line})
 }
 priv struct FwEdit { label:str, changes:Vec<(str,str)>, detail:str = "" }
@@ -570,12 +555,24 @@ priv fn fw_summary(tasks:Vec<FwTask>)->str {
 }
 priv fn fw_fail(move text:str)->FolioPage { FolioPage {text:text.clone(),diagnostics:[move text]} }
 
+/// Evaluate the ledger in dependency order and return prerequisite reachability.
+priv fn fw_resolve_tasks(mut tasks:Vec<FwTask>,ledger:FwTable,mut diagnostics:Vec<str>)->Vec<Vec<bool>> {
+    fw_attach(mut tasks,ledger)
+    let seen:Vec<u8> = Vec.filled(tasks.len(),0)
+    let order:Vec<u64> = []
+    let path:Vec<u64> = []
+    for i in 0..tasks.len() { fw_visit(mut tasks,i,mut seen,mut path,mut order,mut diagnostics) }
+    let reach=fw_reach(tasks,order)
+    fw_evaluate(mut tasks,order,reach,ledger)
+    reach
+}
+
 /// Pure projection of one Folio block's work queue. Empty when it has none.
 priv fn folio_work(doc:Document,index:u64)->FolioPage {
     let page=FolioPage {}
     if index>=doc.blocks.len() { return page }
     let source=doc.blocks[index].text.clone()
-    let lines=fw_lines(source)
+    let lines=fv_lines(source)
     let fenced=fw_fenced(lines)
     let slug=""
     let show=0u64
@@ -603,14 +600,7 @@ priv fn folio_work(doc:Document,index:u64)->FolioPage {
         ledger=move found
         started=true
     }
-    fw_attach(mut tasks,ledger)
-    let seen:Vec<u8> = []
-    for _ in 0..tasks.len() { seen.push(0) }
-    let order:Vec<u64> = []
-    let path:Vec<u64> = []
-    for i in 0..tasks.len() { fw_visit(mut tasks,i,mut seen,mut path,mut order,mut page.diagnostics) }
-    let reach=fw_reach(tasks,order)
-    fw_evaluate(mut tasks,order,reach,ledger)
+    let reach=fw_resolve_tasks(mut tasks,ledger,mut page.diagnostics)
     for i in 0..tasks.len() {
         for text in tasks[i].wrong { if !text.starts_with("Prerequisites") { fw_add(mut page.diagnostics,"Line ${tasks[i].line}: $text") } }
         for j in 0..tasks.len() {
@@ -623,8 +613,8 @@ priv fn folio_work(doc:Document,index:u64)->FolioPage {
 
     let nl=if source.contains("\r\n") {"\r\n"} else {"\n"}
     let rows=0u64
-    rows=fw_row(mut page,mut rows,fw_summary(tasks))
-    rows=fw_row(mut page,mut rows,"")
+    rows=fw_row(mut page,rows,fw_summary(tasks))
+    rows=fw_row(mut page,rows,"")
     if !started {
         let sound=true
         let body="## ${lines[span.start][fw_heading(lines[span.start])..].trim()} ledger$nl$nl$FW_LEDGER_HEAD$nl$FW_LEDGER_RULE"
@@ -635,18 +625,17 @@ priv fn folio_work(doc:Document,index:u64)->FolioPage {
         if sound {
             // The ledger closes the line it extends, so one edit and one undo cover it.
             let before=lines[show-1].clone()
-            rows=fw_row(mut page,mut rows,"- Start ledger")
+            rows=fw_row(mut page,rows,"- Start ledger")
             page.actions.push(FolioAction {row:rows,label:"Start ledger",kind:"replace",block:index,line:show,after:"$before$nl$nl$body",before:move before,detail:"Add a ledger table below this queue"})
-        } else { rows=fw_row(mut page,mut rows,"Correct the assignment IDs to start a ledger.") }
-        rows=fw_row(mut page,mut rows,"")
+        } else { rows=fw_row(mut page,rows,"Correct the assignment IDs to start a ledger.") }
+        rows=fw_row(mut page,rows,"")
     }
     for t in tasks {
         let head="- **${fw_plain(if t.id.is_empty() {"Untitled"} else {t.id})}** · ${fw_state_name(ledger,t)}"
         if !t.role.is_empty() { head.push(" · ${fw_plain(t.role)}") }
-        rows=fw_row(mut page,mut rows,head)
+        rows=fw_row(mut page,rows,head)
         page.actions.push(FolioAction {row:rows,label:if t.id.is_empty() {"Untitled"} else {t.id.clone()},kind:"jump",block:index,line:t.line})
-        if !t.deliverable.is_empty() { rows=fw_row(mut page,mut rows,"  - ${fw_plain(t.deliverable)}") }
-        let flow=""
+        if !t.deliverable.is_empty() { rows=fw_row(mut page,rows,"  - ${fw_plain(t.deliverable)}") }
         let plain=""
         for input in t.inputs {
             plain.push(if plain.is_empty() {"Reads "} else {", "})
@@ -657,8 +646,7 @@ priv fn folio_work(doc:Document,index:u64)->FolioPage {
             plain.push(t.out_name)
         }
         if !plain.is_empty() {
-            flow.push(fw_plain(plain))
-            rows=fw_row(mut page,mut rows,"  - $flow")
+            rows=fw_row(mut page,rows,"  - ${fw_plain(plain)}")
             let linked:Vec<str> = []
             for input in t.inputs { if input.found { fw_jump(mut page,rows,plain,input.key,input.block,input.line); linked.push(input.key.clone()) } }
             if t.output.found && !linked.contains(t.out_name) { fw_jump(mut page,rows,plain,t.out_name,t.output.block,1) }
@@ -670,17 +658,17 @@ priv fn folio_work(doc:Document,index:u64)->FolioPage {
         for text in t.conflicts { if t.stored!="settled" { why.push(text.clone()) } }
         let filled=t.out_name.is_empty() || (t.output.found && !doc.blocks[t.output.block].text.trim().is_empty())
         if t.state=="reserved" && !filled { why.push("${fw_plain(t.out_name)} is empty") }
-        if !why.is_empty() { rows=fw_row(mut page,mut rows,"  - ${std.text.join(why,". ")}.") }
+        if !why.is_empty() { rows=fw_row(mut page,rows,"  - ${std.text.join(why,". ")}.") }
         let holder=fw_entry_value(ledger,t,"holder")
         let until=fw_entry_value(ledger,t,"until")
         if !fw_open(t) && !holder.is_empty() {
-            rows=fw_row(mut page,mut rows,"  - Held as ${fw_plain(holder)}${if until.is_empty() {""} else {" until ${fw_plain(until)}, not enforced"}}")
+            rows=fw_row(mut page,rows,"  - Held as ${fw_plain(holder)}${if until.is_empty() {""} else {" until ${fw_plain(until)}, not enforced"}}")
         }
         let past=fw_entry_value(ledger,t,"history")
-        if !past.is_empty() { rows=fw_row(mut page,mut rows,"  - Earlier: ${fw_plain(past)}") }
+        if !past.is_empty() { rows=fw_row(mut page,rows,"  - Earlier: ${fw_plain(past)}") }
         if started && t.entry.is_none() && fw_id(t.id) && t.wrong.is_empty() {
             let before=lines[ledger.last-1].clone()
-            rows=fw_row(mut page,mut rows,"  - Add to ledger")
+            rows=fw_row(mut page,rows,"  - Add to ledger")
             let fresh="|"
             for name in ledger.header { fresh.push(if name=="task" {" ${t.id} |"} else if name=="state" {" open |"} else {" |"}) }
             page.actions.push(FolioAction {row:rows,label:"Add to ledger",kind:"replace",block:index,line:ledger.last,after:"$before$nl$fresh",before:move before,detail:"Add an open row for this assignment"})
@@ -689,7 +677,7 @@ priv fn folio_work(doc:Document,index:u64)->FolioPage {
             let edits=fw_edits(ledger,t,filled)
             let labels:Vec<str> = []
             for edit in edits { labels.push(edit.label.clone()) }
-            if !labels.is_empty() { rows=fw_row(mut page,mut rows,"  - ${std.text.join(labels," · ")}") }
+            if !labels.is_empty() { rows=fw_row(mut page,rows,"  - ${std.text.join(labels," · ")}") }
             let origin=ledger.rows[entry]
             for edit in edits {
                 page.actions.push(FolioAction {row:rows,label:edit.label.clone(),kind:"replace",block:index,line:origin.line,before:origin.raw.clone(),after:fw_set(ledger,origin,edit.changes),detail:edit.detail.clone()})
@@ -701,12 +689,12 @@ priv fn folio_work(doc:Document,index:u64)->FolioPage {
         if fw_find(tasks,id).is_some() { continue }
         fw_add(mut page.diagnostics,"Line ${row.line}: the ledger keeps “${fw_plain(id)}”, which has no assignment")
         let label=if id.is_empty() {"Untitled"} else {id.clone()}
-        rows=fw_row(mut page,mut rows,"- **${fw_plain(label)}** · Orphaned · ${fw_plain(fw_get(ledger,row,"state"))}")
+        rows=fw_row(mut page,rows,"- **${fw_plain(label)}** · Orphaned · ${fw_plain(fw_get(ledger,row,"state"))}")
         page.actions.push(FolioAction {row:rows,label:move label,kind:"jump",block:index,line:row.line})
     }
     if started {
-        rows=fw_row(mut page,mut rows,"")
-        rows=fw_row(mut page,mut rows,"Names and decisions here are editable notes. They do not identify anyone or grant access.")
+        rows=fw_row(mut page,rows,"")
+        rows=fw_row(mut page,rows,"Names and decisions here are editable notes. They do not identify anyone or grant access.")
     }
     page
 }

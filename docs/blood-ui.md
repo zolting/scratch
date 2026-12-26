@@ -2,6 +2,23 @@
 
 Open Scratch.app or run `./scratch`. Both start the same Blood UI window. Press **⌘ Return** for a new block, **⌘ L** to choose its language and **⌘ E** to switch between source and preview. **⇧ ⌘ P** lists commands.
 
+## Start with a thought
+
+Press **⌥ ⌘ P** on Mac or **Ctrl+Alt+P** on Linux. Type a thought and press **Esc**. Open the pad again. The writing line is empty and the thought is at the top of the stack. Press **↑** to resume it. Pick **Math** from the language menu and try `6 * 24` to see a result as you type.
+
+- **Keep** protects a block when clearing the whole stack. To clear a kept block, explicitly select it first. Find it again under **More → Cleared blocks**.
+- **Dock** appears when the pad fits beside an ordinary note. While docked, **Esc** saves and returns focus to the note. **Hide** gives the note the full width again.
+- Drag a timestamp to the line between two blocks, or use **More → Select blocks → Move to note → Position**. On an existing note the right arrow opens the position picker. The original block order carries over to the destination.
+- Use **More → Undo last move** to review the last destination after closing and reopening the pad. Scratch checks the moved blocks again before restoring them.
+
+The full Scratchpad note is still available in the library for editing attachments, folding blocks and working with previews. Links and calculations use the order of that note. The most recent block appears first in the pad.
+
+### Work beside a note
+
+Click between the note and the dock to switch where you type. Your unfinished draft stays in place. On Mac, calling Scratchpad from another app brings that same draft into a floating panel. Close the panel to return it to the dock.
+
+If the window gets too narrow, the pad floats on Mac. On Linux it opens over the note if you were typing in the pad. Otherwise it stays hidden so you can keep working in the note. Widen the window to dock it again on Linux, or choose **Dock** again on Mac. Scratch starts undocked after a relaunch.
+
 ## Try a project
 
 Open a disposable copy of the Nightfall print studio. Your normal notes, settings and agent permissions stay separate.
@@ -101,6 +118,7 @@ blood test
 blood lint
 blood build --release -o scratch
 ./scratch --ui-stress
+./scratch --ui-stress --scratchpad
 ./scratch --ui-stress --themes
 ./scratch --ui-stress --gallery
 SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/theme.png" --look "Blingee Gold"
