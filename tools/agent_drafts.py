@@ -15,6 +15,7 @@ Rules the code below keeps:
 import argparse
 import asyncio
 import fcntl
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -525,7 +526,7 @@ class Codex(Engine):
                 params["effort"] = level
                 turn["level"] = level
         number = await self.request("turn/start", params)
-        early, answer, current, text, hidden = [], "", None, "", set()
+        early, answer, current, stream, hidden = [], "", None, Reply(), set()
         while True:
             event = await self.read()
             if self.turn is None:
@@ -559,9 +560,8 @@ class Codex(Engine):
                     continue
                 if method == "item/agentMessage/delta" and params["itemId"] not in hidden:
                     if params["itemId"] != current:
-                        current, text = params["itemId"], ""
-                    text += params["delta"]
-                    live.text(text)
+                        current, stream = params["itemId"], Reply()
+                    live.text(params["delta"], stream)
                 elif method in ("item/started", "item/completed"):
                     item = params["item"]
                     if item["type"] not in self.quiet:
@@ -649,7 +649,7 @@ class Claude(Engine):
     async def send(self, turn, live):
         self.has_turn = True
         await self.write({"type": "user", "message": {"role": "user", "content": content(turn)}})
-        text = problem = ""
+        stream, problem = Reply(), ""
         while True:
             event = await self.read()
             kind = event.get("type")
@@ -667,7 +667,7 @@ class Claude(Engine):
                 live.start()
                 part = event.get("event") or {}
                 if part.get("type") == "message_start":
-                    text = ""
+                    stream = Reply()
                     actual = brief((part.get("message") or {}).get("model"))
                     if actual:
                         turn["used"] = actual
@@ -677,8 +677,7 @@ class Claude(Engine):
                 elif part.get("type") == "content_block_delta":
                     delta = part.get("delta") or {}
                     if delta.get("type") == "text_delta":
-                        text += delta["text"]
-                        live.text(text)
+                        live.text(delta["text"], stream)
             elif kind == "assistant" and not event.get("error"):
                 actual = brief((event.get("message") or {}).get("model"))
                 if actual:
@@ -807,7 +806,7 @@ class Acp(Engine):
         number = await self.request("session/prompt", {
             "sessionId": self.session,
             "prompt": [{"type": "text", "text": ROLE + "\n"}] + content(turn)})
-        text = ""
+        stream, text = Reply(), StringIO()
         while True:
             event = await self.read()
             if event.get("id") == number and "method" not in event:
@@ -820,7 +819,7 @@ class Acp(Engine):
                     raise Failure(f"{self.label} declined this message.")
                 if reason != "end_turn":
                     raise Failure(f"{self.label}’s reply was cut short. Ask it to continue.")
-                return text
+                return text.getvalue()
             params = event.get("params") or {}
             if event.get("method") != "session/update" or params.get("sessionId") != self.session:
                 continue
@@ -830,8 +829,11 @@ class Acp(Engine):
             if kind == "agent_message_chunk":
                 live.start()
                 if (update.get("content") or {}).get("type") == "text":
-                    text += update["content"]["text"]
-                    live.text(text)
+                    # A successful end_turn can race a stop. Keep the provider's
+                    # final result separate from the frozen partial reply.
+                    delta = update["content"]["text"]
+                    text.write(delta)
+                    live.text(delta, stream)
             elif kind in ("agent_thought_chunk", "plan"):
                 live.start()
             elif kind in ("tool_call", "tool_call_update"):
@@ -1177,6 +1179,24 @@ class Store:
 
 # Conversation --------------------------------------------------------------
 
+class Reply:
+    """Accumulate one message as clean UTF-8 so its byte count is always known."""
+
+    def __init__(self):
+        self.data = bytearray()
+        self.high = ""
+
+    def append(self, text):
+        # clean() renders a trailing high surrogate as U+FFFD. Revisit it
+        # with the next delta in case the provider split a pair.
+        if self.high:
+            text = self.high + text
+            del self.data[-size("\ufffd"):]
+        last = text[-1:]
+        self.high = last if "\ud800" <= last <= "\udbff" else ""
+        self.data.extend(clean(text).encode())
+
+
 class Live:
     """The running turn as an engine sees it."""
 
@@ -1184,7 +1204,7 @@ class Live:
         self.conversation = conversation
         self.turn = turn
         self.ask = is_ask(turn)
-        self.answer = ""
+        self.reply = Reply()
         self.fresh_text = False
         self.started = False
         self.reason = ""        # why the turn was halted
@@ -1201,21 +1221,27 @@ class Live:
             self.started = True
             self.conversation.report("started", self.turn["number"])
 
-    def text(self, text):
-        """The whole answer so far."""
+    @property
+    def answer(self):
+        return self.reply.data.decode("utf-8", "ignore")
+
+    def text(self, text, stream=None):
+        """A complete replacement, or a delta for the given message."""
         if self.reason:
             return
         self.start()
+        if stream is None:
+            stream = Reply()
+        stream.append(text)
         if self.ask:
             # Half a JSON object is never shown, saved or offered.
-            if len(text) * 4 > ASK_REPLY and size(clean(text)) > ASK_REPLY:
+            if len(stream.data) > ASK_REPLY:
                 self.halt("long")
             return
-        text = clean(text)
-        if size(text) > ANSWER:
-            text = clip(text, ANSWER)
+        if len(stream.data) > ANSWER:
+            del stream.data[ANSWER:]
             self.halt("long")
-        self.answer = text
+        self.reply = stream
         self.fresh_text = True
 
     def tool(self):

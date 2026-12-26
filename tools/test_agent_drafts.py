@@ -1,6 +1,6 @@
 """Offline tests for the agent bridge. No provider, account or network is used.
 
-Each test runs the real --bridge process against fake CLIs that speak the same
+BridgeTests runs the real --bridge process against fake CLIs that speak the same
 protocols. Run with python3 -B tools/test_agent_drafts.py.
 """
 import json
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -1176,6 +1177,110 @@ class BridgeTests(unittest.TestCase):
                                          str(self.library), *fds], capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn(b"Traceback", result.stderr)
+
+
+class StreamTests(unittest.IsolatedAsyncioTestCase):
+    def live(self, ask=False):
+        turn = dict(number=1, prompt="Test", attachment="", context=json.dumps(dict(ask=ask)), status="sending")
+        live = agent_drafts.Live(Mock(engine=None), turn)
+        live.work = Mock()
+        return live
+
+    async def test_split_pairs_and_limits_match_cleaning_each_prefix(self):
+        for ask in (False, True):
+            live, stream = self.live(ask), agent_drafts.Reply()
+            limit = agent_drafts.ASK_REPLY if ask else agent_drafts.ANSWER
+            # Leave exactly four bytes for the last pair, then overflow.
+            prefix = ["\x00\ufffc", "\ud83c", "x\ud83c", "", "\udf19"]
+            padding = limit - agent_drafts.size(agent_drafts.clean("".join(prefix))) - 4
+            raw = ""
+            for chunk in prefix + ["a" * padding, "\ud83c", "\udf19", "!"]:
+                raw += chunk
+                live.text(chunk, stream)
+                cleaned = agent_drafts.clean(raw)
+                self.assertEqual(live.answer, "" if ask else agent_drafts.clip(cleaned, limit))
+                self.assertEqual(live.fresh_text, not ask)
+                self.assertEqual(live.reason, "long" if agent_drafts.size(cleaned) > limit else "")
+            await live.halting
+            before = live.answer
+            live.text("late", stream)
+            live.text("replacement")
+            self.assertEqual(live.answer, before)
+
+    async def test_partial_drops_a_character_cut_by_the_byte_limit(self):
+        live, stream = self.live(), agent_drafts.Reply()
+        prefix = "a" * (agent_drafts.ANSWER - 3)
+        live.text(prefix + "\ud83c", stream)
+        self.assertEqual(live.answer, prefix + "\ufffd")
+        live.text("\udf19", stream)
+        self.assertEqual(live.reason, "long")
+        self.assertEqual(live.answer, prefix)
+        await live.halting
+
+    async def test_codex_item_changes_and_completions_replace_the_partial(self):
+        live = self.live()
+        engine = agent_drafts.Codex(TOOLS, False)
+        engine.session = "s"
+        engine.request = AsyncMock(return_value=1)
+        def event(method, **params):
+            return dict(method=method, params=dict(threadId="s", turnId="t", **params))
+        def delta(item, text):
+            return event("item/agentMessage/delta", itemId=item, delta=text)
+        events = iter([
+            dict(id=1, result=dict(turn=dict(id="t"))),
+            delta("a", "old"), delta("b", "new"),
+            event("item/completed", item=dict(type="agentMessage", id="b", text="final")),
+            delta("b", "!"),
+            event("turn/completed", turn=dict(id="t", status="completed")),
+        ])
+        partials = []
+        async def read():
+            partials.append(live.answer)
+            return next(events)
+        engine.read = read
+        self.assertEqual(await engine.send(live.turn, live), "final")
+        self.assertEqual(partials, ["", "", "old", "new", "final", "new!"])
+
+    async def test_claude_new_message_resets_stream_and_result_wins(self):
+        live = self.live()
+        engine = agent_drafts.Claude(TOOLS, False)
+        engine.write = AsyncMock()
+        def delta(text):
+            return dict(type="stream_event", event=dict(type="content_block_delta",
+                        delta=dict(type="text_delta", text=text)))
+        engine.read = AsyncMock(side_effect=[
+            delta("discard"), dict(type="stream_event", event=dict(type="message_start")),
+            delta("partial"), dict(type="result", subtype="success", result="final"),
+        ])
+        self.assertEqual(await engine.send(live.turn, live), "final")
+        self.assertEqual(live.answer, "partial")
+
+    async def test_acp_success_racing_stop_keeps_final_and_partial_separate(self):
+        for name in ("opencode", "gemini"):
+            live = self.live()
+            engine = agent_drafts.PROVIDERS[name](TOOLS, False)
+            engine.session = "s"
+            engine.request = AsyncMock(return_value=1)
+            def chunk(text):
+                update = dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))
+                return dict(method="session/update", params=dict(sessionId="s", update=update))
+            events = iter([chunk("first"), chunk(" last"), dict(id=1, result=dict(stopReason="end_turn"))])
+            async def read():
+                if live.answer and not live.stopping:
+                    live.halt("stop")
+                return next(events)
+            engine.read = read
+            self.assertEqual(await engine.send(live.turn, live), "first last")
+            self.assertEqual(live.answer, "first")
+            await live.halting
+
+    async def test_small_deltas_do_not_reclean_the_prefix(self):
+        live, stream = self.live(), agent_drafts.Reply()
+        with patch.object(agent_drafts, "clean", wraps=agent_drafts.clean) as clean:
+            for _ in range(256):
+                live.text("🍎", stream)
+            self.assertEqual(live.answer, "🍎" * 256)
+            self.assertLessEqual(sum(len(call.args[0]) for call in clean.call_args_list), 256)
 
 
 class TextTests(unittest.TestCase):
