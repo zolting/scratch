@@ -1178,6 +1178,43 @@ class BridgeTests(unittest.TestCase):
                 self.assertNotIn(b"Traceback", result.stderr)
 
 
+class StreamTests(unittest.TestCase):
+    def report(self, *args):
+        self.assertEqual(args, ("started", 1))
+
+    def test_each_snapshot_matches_cleaning_the_entire_reply(self):
+        live = agent_drafts.Live(self, {"number": 1})
+        text = ""
+        for part in ["夜\x00", "\ud83c", "", "\udf19", "a\ufffc", "\ud83c", "\ud83c", "b", "\udfff"]:
+            text += part
+            live.delta(part)
+            self.assertEqual(live.answer, agent_drafts.clean(text))
+        live.delta("\ud83c")
+        live.delta("\udf19 new item", reset=True)
+        self.assertEqual(live.answer, "� new item")
+
+    def test_stream_is_bounded_and_does_not_split_utf8(self):
+        live = agent_drafts.Live(self, {"number": 1})
+        stops = []
+        live.halt = stops.append
+        live.delta("a" * (agent_drafts.ANSWER - 4))
+        live.delta("夜🌙")
+        self.assertEqual(stops, ["long"])
+        self.assertEqual(live.answer, "a" * (agent_drafts.ANSWER - 4) + "夜")
+
+    def test_ask_limit_is_separate_and_never_wakes_partial_sender(self):
+        live = agent_drafts.Live(self, {"number": 1, "context": '{"ask":true}'})
+        stops = []
+        live.halt = stops.append
+        live.delta("🌙" * (agent_drafts.ASK_REPLY // 4))
+        self.assertEqual(stops, [])
+        live.delta("x")
+        self.assertEqual(stops, ["long"])
+        self.assertEqual(len(live.buffer), agent_drafts.ASK_REPLY)
+        self.assertFalse(live.fresh_text.is_set())
+        self.assertEqual(live.answer, "")
+
+
 class TextTests(unittest.TestCase):
     def test_structured_replies_normalize_or_become_plain_answers(self):
         def read(raw):
