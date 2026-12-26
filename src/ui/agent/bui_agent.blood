@@ -22,9 +22,13 @@ namespace scratch
 // it during text composition, drags and resizes.
 
 const BAG_WAIT:f64 = 110.0     // The connect client gives up after 120 seconds.
+const BAG_RETRY_MAX:f64 = 0.024
+const BAG_RETRY_GUARD:f64 = 0.300
 const BAG_ARM:f64 = 0.6        // A click already on its way can't approve.
 const BAG_HELD:u64 = 8
 const BAG_UNSUPPORTED:str = "Not available in this version of Scratch yet. Nothing was changed."
+/// Another window has edits to the note that could not be saved.
+const BAG_STUCK:str = "The buffer has unsaved edits in another window. Resolve them there first."
 const BAG_BUSY:str = "Editor busy. Retry after the current interaction."
 
 priv struct BAgEdit { name:str, on:bool = false }
@@ -56,6 +60,8 @@ priv struct BAgHeld { name:str, disk:Option<std.sys.Stat>, history:History }
 priv struct BAgCard { title:str, tone:u8 = 0, details:Vec<str> = [], lines:Vec<AgrLine> = [], after:str = "" }
 priv struct BAgReview {
     beside:bool=false
+    /// The window showing it beside its note.
+    window:u64=0
     generation:u64=0
     history:u64=0
     id:str
@@ -336,8 +342,6 @@ priv fn bui_agent_tick(mut b:Bui) needs { Mac,std.sys.Fs } {
     while i<server.clients.len() {
         let client=server.clients.try_remove(i) ?? break
         let keep=true
-        let received=client.incoming.len()
-        let sent=client.sent
         let waiting=if b.agent.ask is .Some(k) { k.peer==client.fd } else { false }
         if waiting && client.outgoing.is_empty() {
             if bag_gone(client.fd,mut server.scratch) { keep=false; bag_left(mut b,client.fd) }
@@ -356,8 +360,14 @@ priv fn bui_agent_tick(mut b:Bui) needs { Mac,std.sys.Fs } {
                 } else if bag_gone(client.fd,mut server.scratch) { keep=false }
             } else { keep=false }
         } else if now>client.until { keep=false }
-        else if client.outgoing.is_empty() && !used && b.pending.is_empty() {
+        else if client.outgoing.is_empty() && used {
+            // We dispatched one request. Give skipped readers the next turn
+            // immediately, even when the other peers have backed off.
+            server.progressing=true
+        } else if client.outgoing.is_empty() && b.pending.is_empty() {
+            let received=client.incoming.len()
             if ag_read_peer(mut client,mut server.scratch) is .Some(raw) {
+                client.misses=0
                 if raw.is_empty() { keep=false }
                 else {
                     // Nothing yet means the user has to answer first.
@@ -367,11 +377,21 @@ priv fn bui_agent_tick(mut b:Bui) needs { Mac,std.sys.Fs } {
                     } else { client.until=now+BAG_WAIT+8.0 }
                     used=true
                 }
+            } else if client.incoming.len()>received {
+                client.misses=0
+                server.progressing=true
+            } else { client.misses+=1 }
+        }
+        if keep && !client.outgoing.is_empty() {
+            let sent=client.sent
+            keep=ag_flush_peer(mut client,now)
+            if keep {
+                if client.outgoing.is_empty() { client.misses=0 }
+                else if client.sent>sent { client.misses=0; server.progressing=true }
+                else { client.misses+=1 }
             }
         }
-        if keep && !client.outgoing.is_empty() { keep=ag_flush_peer(mut client,now) }
         if keep {
-            if client.incoming.len()>received || client.sent>sent { server.progressing=true }
             server.clients.insert(i,move client) ?? break
             i+=1
         } else { let _=Mac.ag_close(client.fd) }
@@ -392,8 +412,18 @@ priv fn bui_agent_delay(b:Bui,delay:f64)->f64 {
     for c in b.agent.a.server.clients {
         // Waiting for the user, not for the client.
         if c.fd==peer && c.outgoing.is_empty() { out=std.num.min(out,0.25); continue }
-        if !c.outgoing.is_empty() || c.incoming.len()>0 { return std.num.min(delay,0.001) }
-        if c.stream.is_empty() { out=std.num.min(out,0.004) }
+        if !c.stream.is_empty() && c.outgoing.is_empty() { continue }
+        // Expiry is checked before I/O. Timers in a hidden window can run
+        // hundreds of milliseconds late, so resume short polls early.
+        let remaining=c.until-b.agent.now
+        let fast=if c.outgoing.is_empty() && c.incoming.len()==0 { 0.004 } else { 0.001 }
+        let retry=if remaining<=BAG_RETRY_GUARD { fast }
+            else if c.misses>=12 { BAG_RETRY_MAX }
+            else if c.misses>=10 { 0.008 }
+            else if c.misses>=8 { 0.004 }
+            else { fast }
+        let limit=if remaining>BAG_RETRY_GUARD { remaining-BAG_RETRY_GUARD } else { remaining }
+        out=std.num.min(out,std.num.min(retry,std.num.max(0.001,limit)))
     }
     out
 }

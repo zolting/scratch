@@ -23,12 +23,13 @@ priv fn bui_editor_frame(mut b:Bui,mut w:ui.Scene<BMsg>,mut sh:ui.Window)->bool 
     let f=bed_font(b)
     if f!=b.editor.font { b.editor.font=f; b.editor.measured=false }
     if !b.editor.measured && host!=0 { bed_measure_font(mut b,host) }
-    bed_find_fields(mut b,w)
+    let nodes=bed_find_fields(mut b,w)
     let moved=false
     for i in 0..b.editor.rows.len() {
         if b.editor.rows[i].field.is_none() { continue }
         if b.editor.rows[i].behind { let _=bed_settle(mut b,mut w,i); again=true; moved=true; continue }
-        if bed_fit(mut b,w,i,host,mut moved) { again=true }
+        let at=bed_field_rect(w,b.editor.rows[i].field,nodes[i]) ?? continue
+        if bed_fit(mut b,i,at,w.vp().h,host,mut moved) { again=true }
     }
     // A change of size needs a new frame before anything can be aimed at.
     if !moved && b.panel.is_empty() {
@@ -78,38 +79,72 @@ priv fn bed_run_width(host:u64,text:str,f:BEdFont)->Option<f32> needs {ui.Window
     .Some(std.f32.abs(out[1]-out[0]))
 }
 
-/// Pair displayed fields with rows. Both are in note order.
-priv fn bed_find_fields(mut b:Bui,w:ui.Scene<BMsg>) {
+/// Match editors in note order, wrapping only for a raised or floating
+/// tile painted last. Clear hidden fields before matching in either order.
+/// Node indices are local to this declaration. Keep them only for this pass.
+priv fn bed_find_fields(mut b:Bui,w:ui.Scene<BMsg>)->Vec<u32> {
     let i:u64=0
     let n=b.editor.rows.len()
+    let nodes=Vec.filled(n,ui.NO_NODE)
+    for row in mut b.editor.rows { row.field=ui.Id.none() }
     for field in w.slab.v.fields {
         let .Some(link)=field.editor else { continue }
         let j=i
         while j<n && b.editor.rows[j].book.owner!=link.document { j+=1 }
-        if j==n { continue }
-        for k in i..j { b.editor.rows[k].field=ui.Id.none() }
+        if j==n {
+            if n>TILE_MAX { continue }
+            j=for k in 0..i { if b.editor.rows[k].book.owner==link.document { break k } } else { continue }
+        }
         b.editor.rows[j].field=link.field
+        nodes[j]=field.node
         i=j+1
     }
-    for k in i..n { b.editor.rows[k].field=ui.Id.none() }
+    move nodes
+}
+
+/// Use the binding instead of searching the whole declaration per editor.
+/// Match Scene.rect_of's checks against the presented frame.
+priv fn bed_field_rect(w:ui.Scene<BMsg>,id:ui.Id,node:u32)->Option<ui.Rect> {
+    if id.is_none() { return .None }
+    let i=node.to_u64()
+    if i>=w.slab.v.decl.len() || w.slab.v.decl.id[i]!=id { return w.rect_of(id) }
+    if i>=w.slab.shown.id.len() || w.slab.shown.id[i]!=id || i>=w.slab.shown.presented.len() { return .None }
+    .Some(w.slab.shown.presented[i])
+}
+
+/// Measure the edited paragraph once per input batch, before positioning
+/// images and drawing the caret. Leave other paragraphs to the frame budget.
+priv fn bed_prepare_caret(mut row:BEdRow,host:u64) needs {ui.WindowHost} {
+    if host==0 || row.field.is_none() || row.lines.is_empty() { return }
+    let l=bed_line_at(row.lines,bed_sel(row).caret,row.trail)
+    if !row.lines[l].rough { return }
+    let font=bed_md_font(row.font,row.lines[l].md)
+    let width=bed_inner(row,row.width)
+    let _=bed_refine(host,mut row.lines,row.text,l,width,font)
 }
 
 /// Lay out one row for its real width, then measure and color what shows.
-priv fn bed_fit(mut b:Bui,w:ui.Scene<BMsg>,i:u64,host:u64,mut moved:bool)->bool needs {ui.WindowHost} {
-    let .Some(at)=w.rect_of(b.editor.rows[i].field) else { return false }
+priv fn bed_fit(mut b:Bui,i:u64,at:ui.Rect,seen:f32,host:u64,mut moved:bool)->bool needs {ui.WindowHost} {
     let again=false
     let gutter=bed_gutter(b,b.editor.rows[i])
     let row_font=b.editor.rows[i].font
     if at.w>1.0 && (b.editor.rows[i].pic_pending || std.f32.abs(at.w-b.editor.rows[i].width)>0.25 || gutter!=b.editor.rows[i].gutter || row_font!=b.editor.font) {
+        let reuse=row_font==b.editor.font && gutter==b.editor.rows[i].gutter &&
+            !b.editor.rows[i].pic_pending && b.editor.rows[i].pics.is_empty() && !b.editor.rows[i].fenced
+        let caret=if reuse && b.active==i {bed_caret(b.editor.rows[i],bed_sel(b.editor.rows[i]).caret).x} else {0.0}
         b.editor.rows[i].width=at.w
         b.editor.rows[i].font=b.editor.font
-        b.editor.rows[i].gutter=bed_gutter(b,b.editor.rows[i])
+        b.editor.rows[i].gutter=gutter
         b.editor.width=at.w
         b.editor.rows[i].pic_pending=false
-        bed_reflow(mut b.editor.rows[i])
-        bed_position_pics(mut b.editor.rows[i],b.media,b.active==i)
-        moved=true
-        again=true
+        let changed=if reuse { bed_rewrap(mut b.editor.rows[i]) } else { bed_reflow(mut b.editor.rows[i]); true }
+        if changed {
+            bed_position_pics(mut b.editor.rows[i],b.media,b.active==i)
+            moved=true
+            again=true
+        } else if b.active==i && caret!=bed_caret(b.editor.rows[i],bed_sel(b.editor.rows[i]).caret).x {
+            again=true
+        }
     }
     if b.editor.rows[i].lang=="Markdown" && (b.editor.rows[i].tops.is_empty() || b.editor.rows[i].expanded!=bed_open_pic(b.editor.rows[i],b.active==i)) {
         bed_position_pics(mut b.editor.rows[i],b.media,b.active==i)
@@ -118,7 +153,6 @@ priv fn bed_fit(mut b:Bui,w:ui.Scene<BMsg>,i:u64,host:u64,mut moved:bool)->bool 
     }
     let high=b.editor.rows[i].font.line
     let count=b.editor.rows[i].lines.len()
-    let seen=w.vp().h
     if at.y>=seen || at.y+bed_y(b.editor.rows[i],count)<=0.0 { return again }
     let first=bed_line_y(b.editor.rows[i],0.0-at.y)
     let last=bed_line_y(b.editor.rows[i],seen-at.y)+1
@@ -149,20 +183,29 @@ priv fn bed_fit(mut b:Bui,w:ui.Scene<BMsg>,i:u64,host:u64,mut moved:bool)->bool 
         }
     }
     if b.editor.rows[i].stale {
-        // Large text waits for a frame without an edit, so typing stays quick.
         let n=b.editor.rows[i].text.len()
+        if n>BED_COLOR_MAX || bed_uncolored(b.editor.rows[i].lang) {
+            // No colors to compute. Crossing the cap can leave old tokens on screen.
+            b.editor.rows[i].stale=false
+            if b.editor.rows[i].toks.is_empty() { return again }
+            b.editor.rows[i].toks=[]
+            return true
+        }
+        // Large text waits for a frame without an edit, so typing stays quick.
         if n>32768 && b.editor.rows[i].seen==0 { b.editor.rows[i].seen=1; return true }
         b.editor.rows[i].stale=false
-        b.editor.rows[i].toks=if n>BED_COLOR_MAX { [] } else { bed_colors(b.editor.rows[i].lang,b.editor.rows[i].text) }
+        b.editor.rows[i].toks=bed_colors(b.editor.rows[i].lang,b.editor.rows[i].text)
         again=true
     }
     again
 }
 
+priv fn bed_uncolored(lang:str)->bool { lang=="Text" || lang=="Math" }
+
 /// Highlights count UTF-16 units; the editor counts bytes.
 priv fn bed_colors(lang:str,text:str)->Vec<BEdTok> {
     let out:Vec<BEdTok> = []
-    if lang=="Text" || lang=="Math" { return out }
+    if bed_uncolored(lang) { return out }
     let units:u64=0
     let at:u64=0
     let n=text.len()

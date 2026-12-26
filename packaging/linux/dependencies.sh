@@ -11,17 +11,17 @@ arch=$(uname -m)
 case "$arch" in
   aarch64)
     tool=arm64
-    blood=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+    blood=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
     gpu=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
   x86_64)
     tool=x86_64
-    blood=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+    blood=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
     gpu=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
   *) exit 1 ;;
 esac
 echo "Installing Blood and wgpu-native for $arch"
 cd "$RUNNER_TEMP"
-curl -fsSL --connect-timeout 15 --max-time 90 --retry 3 --retry-max-time 180 "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-$tool.tar.gz" -o blood.tar.gz
+curl -fsSL --connect-timeout 15 --max-time 90 --retry 3 --retry-max-time 180 "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-$tool.tar.gz" -o blood.tar.gz
 curl -fsSL --connect-timeout 15 --max-time 90 --retry 3 --retry-max-time 180 "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-$arch-release.zip" -o gpu.zip
 echo "$blood  blood.tar.gz" | sha256sum -c -
 echo "$gpu  gpu.zip" | sha256sum -c -

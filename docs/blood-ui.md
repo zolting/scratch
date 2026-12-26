@@ -13,7 +13,7 @@ SCRATCH_FILE="$demo/Studio.json" ./scratch
 ```
 
 - Press **⌘ P** to switch projects or notes. Open the project selector beside the window buttons to manage projects.
-- Press **⌘ B** to hide the sidebar. Drag its edge to resize it, or double-click to reset the width. Drag a tab to move it. Control-click it for the tab menu. **⇧ ⌘ T** reopens the last closed tab.
+- Press **⌘ B** to hide the sidebar. Drag its edge to resize it, or double-click to reset the width. Drag a tab to move it, or [out of its window](#windows-and-tabs-on-mac) on a Mac. Control-click it for the tab menu. **⇧ ⌘ T** reopens the last closed tab.
 - Use the block menu to split the workspace. Drag the space between tiles to resize them. Turn on Rex layout shortcuts under **⌘ , → Shortcuts** for **⌘ D** to split right, **⇧ ⌘ D** to split below and **⇧ ⌘ Return** to zoom the active tile.
 - Press **⌃ Return** to split the text at the selection. Press Backspace at the start of a text block to join it to the previous text block. **⌥ ↑ / ↓** moves lines, and adding Shift copies them.
 - With Rex shortcuts off, **⌘ D** selects a word and then its next occurrence. **⇧ ⌘ L** selects matching text in the block. Type to replace the selections together. Escape leaves one caret.
@@ -23,11 +23,55 @@ SCRATCH_FILE="$demo/Studio.json" ./scratch
 - **⌥ ⌘ A** on Mac or **Ctrl+Alt+A** on Linux toggles [Chat](agent-turns.md#chat-alongside-a-note). Choose **Suggest edit in Chat** from a text block’s menu to request a rewrite. Click the mark on that block to compare versions.
 - **⌘ O** imports text or a Heynote document. **⇧ ⌘ I** inserts an image. **⇧ ⌥ ⌘ E** exports Heynote text.
 
+## Windows and tabs on Mac
+
+Every window has its own tabs, cursor and layout. All of them share one library, its settings and one Chat.
+
+- **⇧ ⌘ N** opens a window on a new untitled note. **⌘ T** opens an untitled note in a tab. Notes you leave empty are removed again.
+- Drag a tab out of the strip to give it a window. A small preview follows the pointer. Drag it over the strip of another window to place it there. This also works for the only tab of a window, which then closes. Press Escape before you let go to cancel.
+- **Move Tab to New Window**, **Move Tab to Window** and **Merge All Windows** do the same from the **Window** menu. Control-click a tab for the first two.
+- Unsaved text, undo and the cursor move along with a tab. A tab stays where it is if its note can't be moved safely.
+- A note is open in one window at a time. Opening it again brings that window and tab to the front.
+- **⌘ `** goes to the next window, and **⇧ ⌘ [** and **⇧ ⌘ ]** to the tab beside this one.
+- **⇧ ⌘ W** or the red button closes a window. **⇧ ⌘ T** reopens a tab. **Window → Reopen Last Window** restores the group, skipping notes already open elsewhere. The last window only hides, and a click on the Dock icon shows it again. **⌘ Q** quits after every window has saved its notes.
+
+Windows return where they were the next time you open Scratch. There can be up to 12.
+
+The menu bar follows the window with keyboard focus. When an About panel or a system dialog has the keyboard, note commands are unavailable. Commands that don't apply there are dimmed, and shortcuts you changed under **⌘ , → Shortcuts** appear beside their commands.
+
+## Arrange blocks
+
+Hover a block header to bring its controls into focus. Pause over an icon to see its name. In narrow blocks, open **…** for the actions that don’t fit.
+
+- **Split right** or **Split below** adds an empty block and puts the cursor there. Drag a divider to resize the two sides. Double-click it to balance them.
+- **View block in full** fills the workspace with one block. Click the inward arrows or press **Escape** to return to the same layout. This works in stacked notes too.
+- **Float block** lifts a tile above its neighbors. Drag its header to move it, or its right or bottom edge to resize it. Press **Escape** during a drag to cancel. Click the overlapping rectangles again to dock it. If you expand a floating block, the first **Escape** returns it to its floating position and the second docks it.
+
+You can float one tile at a time. Floating and full view are temporary. Both use the original block, so your edits stay in the note. Choose **Stack blocks** from **…** to return to a single column.
+
+## Theme studio
+
+Open **Settings → Appearance**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search and light or dark filters. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch** in Classic restores the default appearance.
+
+[Browse the Web 2.0 collection](images/theme-studio.png) · [See Glitter ’08 in the editor](images/glitter-08.png)
+
+Try **Piczo Sticker** for pink polka dots or **Skyblog ’06** for square posts and cyan confetti. **Blingee Gold** adds sparkling hearts over champagne facets. For something quieter, try **Wet Slate**, **Herbarium** or **E-paper**.
+
+- **Mix…** opens three options. **All** applies the entire design. Choose **Colors** to keep your current effects and layout, or **Style** to keep your current colors. For example, apply **Tidal**, open **Mix…**, switch to **Style**, then choose **Guestbook** to keep Tidal’s sea greens and add glossy tabs, a grid and hearts.
+- In **Customize**, click the sample’s sidebar, canvas, header, writing surface or math result to edit that color. **Reset color** restores the underlying color scheme’s value. **Colors → Custom colors → Edit** exposes the full set of 16 color controls, including syntax, caret and selection.
+- **Customize** changes the canvas, intensity, ornaments, twinkle, edges, headers, tabs, corner radius and spacing. **Shuffle** changes the pattern or ornament positions. **Clear effects** keeps the colors. Minimal layout and reduced transparency hide the wallpaper.
+- On Mac, **Picture…** accepts PNG or JPEG up to 8 MiB, 4,194,304 pixels and 4,096 pixels per side. Scratch keeps a static PNG copy beside the library, scaled to at most 1,920 pixels on the longest edge. The copy must fit in 8 MiB. Scratch keeps it while it belongs to the current look, Previous or any saved look. The original picture stays untouched.
+- **Controls → Auto** follows the corner radius and uses sharp corners for square tabs. Choose **Square**, **Soft** or **Round** to override it. **Sidebar → Auto** follows the theme. Choose **Plain**, **Tint**, **Ink** or **Gloss** for an independent finish.
+- Open **Display** to choose a color mode, set light and dark palettes for automatic switching, or adjust window transparency.
+- Open **Saved** or click **Save as…**. Give your combination a name and click **Save look**. Each library holds up to 24 named looks. **Export…** in the color editor shares a JSON file with the palette and styling. Pictures stay local. Importing an older palette preserves the current styling.
+
+Scratch renders Tide, Bloom, Silk and Prism with Blood’s shader package. It caches a 72 × 48 map and recolors it when the palette changes. The editor and sample share a texture per window. Grids, dots and ornaments use bounded drawing commands. Twinkle updates at most twice per second, pauses while typing and respects Reduce Motion and the Off animation setting.
+
 ## Liquid Glass on Mac
 
 Offscreen previews of the Nightfall demo show the [light workspace](images/blood-ui-light.png), [dark workspace](images/blood-ui-dark.png) and [command palette](images/blood-ui-palette.png). The native desktop backdrop and window buttons appear only in a live Mac window.
 
-Open **Settings → Appearance → Liquid Glass**. On supported Macs it starts on. Try **⇧ ⌘ P** over a colorful document, then press Escape or click outside the palette to dismiss it. **⌘ P**, **⌘ L**, Find, the project switcher, Quick Capture and the new and rename dialogs also float over the workspace.
+Open **Settings → Appearance → Display → Liquid Glass**. On supported Macs it starts on. Try **⇧ ⌘ P** over a colorful document, then press Escape or click outside the palette to dismiss it. **⌘ P**, **⌘ L**, Find, the project switcher, Quick Capture and the new and rename dialogs also float over the workspace.
 
 Blood UI hosts one native macOS glass backdrop behind the toolbar and sidebar. The active tab, menus and floating palettes use Blood UI's Metal glass rendering. Palettes and menus blur the content behind them. Blood UI still handles text, focus, keyboard input and hit testing.
 
@@ -45,6 +89,8 @@ The reference column shows a read-only excerpt and has a Copy action. Its render
 
 The package pins `ui` and `ui.desktop` in package.lock. The app is written in Blood. Blood UI supplies the macOS window, Metal renderer, input routing, accessibility tree and shared document fields. Blood calls system frameworks for desktop integration, pasteboards, image decoding, drawing and other OS services.
 
+On macOS, [`bui_windows.blood`](../src/ui/windows/bui_windows.blood) keeps one `Bui` for each window. What belongs to the whole app, such as settings, the note list, projects and agents, is in a `BShare` that moves to the window about to act. Other windows save their notes first. Every note has one owner, and opening, agents and captures check for it. One event loop serves all windows. It waits on one of them and polls the rest. Tabs move in memory as a `BTabLoad`, whether the move comes from a menu or [a drag](../src/ui/windows/bui_windows_drag.blood). Open windows are listed in `.windows` beside the library. The menu bar and the drag preview are in [`windows.m`](../src/macos/windows.m).
+
 The root scene in [`bui_shell.blood`](../src/ui/shell/bui_shell.blood) declares views. [`bui_host.blood`](../src/ui/shell/bui_host.blood) drains actions between events, synchronizes document changes, then presents a frame. A pending focus change settles before the next key in the same event batch. Failed writes and disk conflicts stay visible. Ordinary saves stay silent.
 
 During a macOS resize drag, [`bui_resize.blood`](../src/ui/shell/bui_resize.blood) uses Blood UI’s `poll_live` callback to rebuild and present the scene at each new size. This lets tiles, Folio and panel layouts respond inside the macOS tracking loop. The outer loop handles file operations and refreshes image assets once the drag settles. A wide sidebar temporarily narrows to leave room for the editor and returns to its preferred width when space permits.
@@ -52,9 +98,17 @@ During a macOS resize drag, [`bui_resize.blood`](../src/ui/shell/bui_resize.bloo
 ```sh
 blood check
 blood test
+blood lint
 blood build --release -o scratch
 ./scratch --ui-stress
+./scratch --ui-stress --themes
+./scratch --ui-stress --gallery
+SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/theme.png" --look "Blingee Gold"
 SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/preview.png"
 ```
 
-The snapshot command needs a fresh PNG filename. It renders offscreen without registering shortcuts or listening for agent connections. It cannot show the macOS title bar controls. Check those in a real window with the sidebar open and closed. The UI stress command posts resize events through the same live callback in a headless window with 5,003 note names. It measures initial layout and 30 warm resize samples for short notes, 200 blocks and an 8,000-line block. Times include event handling, scene work and submission, and exclude physical display latency.
+Use `--ui-stress --themes` for 30 warm resize samples per gallery look with 200 blocks and 5,003 notes. Use `--ui-stress --gallery` to measure the five Appearance pages and a generated 1,920 × 1,080 photo under the same load. For snapshots, `--look` applies a gallery design to the offscreen window only. Append `--studio` to capture its settings page.
+
+The snapshot command needs a fresh PNG filename. It renders offscreen without registering shortcuts or listening for agent connections. It cannot show the macOS title bar controls. Check those in a real window with the sidebar open and closed. The UI stress command posts resize events through the same live callback in a headless window with 5,003 note names. It measures initial layout and 30 warm resize samples for short notes, 200 blocks and an 8,000-line block. Times include event handling, scene work and submission, and exclude physical display latency. The tab drag samples cover moves within a strip, over the desktop and over another window. They leave out the native preview window.
+
+On macOS, drag the empty space after **+** quickly up and down, then stop with the mouse button held. The same point on the header should stay under the pointer without bouncing. Release and immediately drag a tab across two neighbors, dropping it slightly below the strip. The tabs should reorder while the window stays put. Double-click the empty space to check the system title bar action. Drag a tab onto the desktop, back into the first window, and into a window partly covered by another. Try **Window → Fill** as well. Use a physical pointer for the movement check, since events sent directly to the app can miss WindowServer dragging.

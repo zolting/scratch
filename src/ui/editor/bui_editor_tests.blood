@@ -209,6 +209,77 @@ test "editor pointer places, extends and selects by word and line" {
     }
 }
 
+/// Check the routing surface and the text exposed to assistive technology.
+priv fn bedt_field(r:BEdRig)->ui.Rect {
+    let row=r.b.editor.rows[0]
+    let field=r.w.slab.v.fields[0]
+    let .Some(link)=field.editor else { assert false; return ui.Rect.zero() }
+    assert link.field==row.field && link.document==row.book.owner && link.target.owner==row.pane
+    let node=field.node.to_u64()
+    let stack=r.w.slab.v.decl.parent[node].to_u64()
+    let rect=r.w.slab.shown.presented[node]
+    assert rect==r.w.slab.shown.presented[stack] && rect.h==bed_y(row,row.lines.len())
+    // The framework may measure a line, but must not also wrap the field.
+    assert r.w.slab.laid.probes[node]<=1
+    let .Some(sem)=r.w.a11y.node(row.field) else { assert false; return rect }
+    assert sem.role is .TextField
+    let at=sem.value_at.to_u64()
+    let value=r.w.a11y.curr.name_bytes()[at..at+sem.value_len.to_u64()]
+    assert (std.text.from_utf8_slice(value) ?? "")==row.text
+    rect
+}
+
+test "editor field tracks wrapped rows through resize and routes input at the scrolled end" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let text="A long paragraph with enough words to wrap at the narrower width.\n".repeat(512)
+        let r=bedt_rig([("Text",text.clone())],800.0,200.0)
+        let before=bedt_field(r)
+        bedt_event(mut r,.Resize {width:240.0,height:200.0})
+        bui_editor_select(mut r.b,0,text.len(),text.len())
+        bedt_frames(mut r)
+        let rect=bedt_field(r)
+        assert rect.h>before.h && rect.y<0.0 && r.b.editor.rows[0].from>0
+        let y=rect.y+rect.h-2.0
+        assert y>0.0 && y<200.0
+        bedt_event(mut r,.Down {x:2.0,y:y-r.b.editor.font.line})
+        assert r.b.editor.drag==1 && bed_sel(r.b.editor.rows[0]).caret<text.len()
+        bedt_event(mut r,.Move {x:2.0,y})
+        assert bed_sel(r.b.editor.rows[0]).caret==text.len()
+        bedt_event(mut r,.Up {x:2.0,y})
+        bedt_key(mut r,.Right,ui.Mods {})
+        bedt_event(mut r,.Preedit {text:"に",cursor_start:3,cursor_end:3})
+        bedt_frames(mut r)
+        assert r.b.editor.mark=="に" && bedt_field(r)==rect
+        bedt_event(mut r,.Commit {text:"日",composed:true})
+        bedt_frames(mut r)
+        assert r.w.focused()==r.b.editor.rows[0].field && bedt_text(r,0)=="${text}日"
+        let _=bedt_field(r)
+    }
+}
+
+test "editor field fits short text and resized Markdown images" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let short=bedt_rig([("Text","one")],500.0,400.0)
+        assert bedt_field(short).h==short.b.editor.font.line
+        let r=bedt_rig([("Markdown","# Title\n![photo](.images/a.png)\nafter")],500.0,400.0)
+        r.b.media.shots=[bmt_shot("file:a.png",800.0,400.0)]
+        bed_sync_pics(mut r.b.editor.rows[0],r.b.s.doc.blocks[0])
+        bedt_frames(mut r)
+        let before=bedt_field(r)
+        assert r.b.editor.rows[0].pics.len()==1
+        let high=r.b.editor.rows[0].pics[0].size.h
+        assert high>0.0 && before.h>r.b.editor.rows[0].pics[0].y+high
+        bedt_event(mut r,.Resize {width:260.0,height:400.0})
+        bedt_frames(mut r)
+        let after=bedt_field(r)
+        assert after.h<before.h && r.b.editor.rows[0].pics[0].size.h<high
+    }
+}
+
 test "editor wraps, keeps its column and crosses blocks" {
     provide {Mac,ui.WindowHost} {
         let pool=Mac.pool()
@@ -331,16 +402,63 @@ test "editor follows changes made elsewhere and keeps focus" {
     }
 }
 
+test "editor stores UTF-16 caret positions across mixed text and block switches" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let text="abcé漢\ne\u{301}👩‍💻🍎z"
+        let r=bedt_rig([("Text",text.clone()),("Text","123456")],600.0,400.0)
+        for right in [true,false] {
+            let at=bed_sel(r.b.editor.rows[0]).caret
+            while (if right { at<text.len() } else { at>0 }) {
+                at=if right { std.text.next_grapheme(text,at) } else { std.text.prev_grapheme(text,at) }
+                bedt_key(mut r,if right { .Right } else { .Left },ui.Mods {shift:true})
+                assert bed_sel(r.b.editor.rows[0])==ui.doc.Selection {anchor:0,caret:at}
+                assert r.b.store.cursor==utf16_width(text[0..at])
+            }
+        }
+        bui_editor_select(mut r.b,0,0,text.len())
+        bui_editor_select(mut r.b,1,6,6)
+        assert r.b.store.cursor==6
+        bui_editor_select(mut r.b,0,text.len(),text.len()-1)
+        assert r.b.store.cursor==utf16_width(text)-1
+        assert bed_place(mut r.b,0,0,1,false) && r.b.store.cursor==1
+    }
+}
+
+test "editor forgets old cursor widths on replacement, undo, redo and rebuild" {
+    provide {Mac,ui.WindowHost} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let r=bedt_rig([("Text","abcd")],600.0,400.0)
+        // Same byte offset, different UTF-16 width on every change.
+        assert bed_place(mut r.b,0,0,4,false) && r.b.store.cursor==4
+        bedt_event(mut r,.Commit {text:"🍎"})
+        assert r.b.store.cursor==2
+        for redo in [false,true] {
+            bedt_key(mut r,.Char {ch:'z'},ui.Mods {cmd:true,shift:redo})
+            bedt_frames(mut r)
+            assert bed_sel(r.b.editor.rows[0]).caret==4
+            assert r.b.store.cursor==(if redo { 2 } else { 4 })
+        }
+        r.b.s.doc.blocks[0].text="éab"
+        assert bed_rebuild(mut r.b,0)
+        assert bed_place(mut r.b,0,4,4,false) && r.b.store.cursor==3
+    }
+}
+
 test "editor restores the saved caret when the note changes" {
     provide {Mac,ui.WindowHost} {
         let pool=Mac.pool()
         defer Mac.drain(pool)
         let r=bedt_rig([("Text","one")],600.0,400.0)
+        assert bed_place(mut r.b,0,3,3,false)
         r.b.name="Other"
         r.b.s=Session {path:"pad2",doc:Document {blocks:[Block {uid:.Some("b_0"),lang:"Text",text:"a👋b"}]}}
         r.b.store.cursor=3
         r.b.reset=true
         bedt_frames(mut r)
+        assert r.b.store.cursor==3 && bed_sel(r.b.editor.rows[0]).caret==5
         bedt_type(mut r,"-")
         assert bedt_text(r,0)=="a👋-b"
     }

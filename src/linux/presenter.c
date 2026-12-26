@@ -32,12 +32,16 @@ struct Presenter {
     uint64_t host;
     GtkWidget *window, *area;
     struct wl_surface *child;
+    struct wl_callback *frame;
+    GSourceFunc tick;
+    gpointer tick_data;
     struct wl_subsurface *sub;
     WGPUSurface surface;
     WGPURenderPipeline pipeline;
     WGPUBindGroupLayout layout;
     WGPUTexture acquired;
     WGPUTextureFormat format;
+    WGPUPresentMode mode;
     uint32_t width, height, scale;
     int x, y;
     gboolean encoded, logged;
@@ -102,6 +106,12 @@ static gboolean setup(Presenter *p) {
     if (!p->surface) return FALSE;
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(p->surface, adapter, &caps) != WGPUStatus_Success) return FALSE;
+    // A FIFO present can wait for the previous frame's Wayland callback
+    // before GTK has mapped its parent. That blocks every window on the
+    // same thread. Prefer mailbox and pace animation with wl_surface_frame.
+    p->mode = WGPUPresentMode_Fifo;
+    for (size_t i=0; i<caps.presentModeCount; i++)
+        if (caps.presentModes[i] == WGPUPresentMode_Mailbox) p->mode = WGPUPresentMode_Mailbox;
     gboolean alpha = FALSE;
     for (size_t i=0; i<caps.alphaModeCount; i++)
         if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) alpha = TRUE;
@@ -185,7 +195,7 @@ static void encode(void *ctx, void *device, void *encoder, void *target, uint32_
         config.height = h;
         config.usage = WGPUTextureUsage_RenderAttachment;
         config.alphaMode = WGPUCompositeAlphaMode_Premultiplied;
-        config.presentMode = WGPUPresentMode_Fifo;
+        config.presentMode = p->mode;
         wgpuSurfaceConfigure(p->surface, &config);
         p->width = w;
         p->height = h;
@@ -243,21 +253,45 @@ Presenter *presenter_open(uint64_t host, GtkWidget *window, GtkWidget *area) {
     return p;
 }
 
-gboolean presenter_submit(Presenter *p) {
+void presenter_stop(Presenter *p) {
+    if (p->frame) wl_callback_destroy(p->frame);
+    p->frame = NULL;
+}
+
+static void frame_done(void *data, struct wl_callback *callback, uint32_t time) {
+    Presenter *p = data;
+    presenter_stop(p);
+    p->tick(p->tick_data);
+}
+
+gboolean presenter_submit(Presenter *p, GSourceFunc tick, gpointer data) {
     if (!p->encoded) return FALSE;
+    // Vulkan commits the desynchronized child, so ask that surface for
+    // the next refresh before presenting. Keep at most one callback alive.
+    if (!tick) presenter_stop(p);
+    else if (!p->frame) {
+        static const struct wl_callback_listener listener = {frame_done};
+        p->tick = tick;
+        p->tick_data = data;
+        p->frame = wl_surface_frame(p->child);
+        if (p->frame && wl_callback_add_listener(p->frame, &listener, p) < 0)
+            presenter_stop(p);
+    }
     WGPUStatus status = wgpuSurfacePresent(p->surface);
     wgpuTextureRelease(p->acquired);
     p->acquired = NULL;
     p->encoded = FALSE;
     if (status != WGPUStatus_Success) return FALSE;
     if (!p->logged) {
-        g_message("Scratch presentation: Wayland Vulkan, %ux%u", p->width, p->height);
+        g_message("Scratch presentation: Wayland Vulkan, %ux%u, %s", p->width, p->height,
+                  p->mode == WGPUPresentMode_Mailbox ? "mailbox" : "FIFO");
         p->logged = TRUE;
     }
     return blood_linux_post_next(p->host, encode, p);
 }
 
 void presenter_close(Presenter *p) {
+    presenter_stop(p);
     blood_linux_post_next(p->host, NULL, NULL);
     if (p->acquired) wgpuTextureRelease(p->acquired);
     if (p->layout) wgpuBindGroupLayoutRelease(p->layout);

@@ -1,0 +1,105 @@
+namespace scratch
+
+/// Remaining travel in sixteenths of a point. Sample the original impulse
+/// against the presentation clock so slow frames never prolong a gesture.
+priv struct FrameWheel {
+    start:u64=0
+    duration:u64=0
+    travel:i32=0
+    left:i32=0
+    travel_x:i32=0
+    left_x:i32=0
+    mods:u32=0
+    touching:bool=false
+}
+
+priv fn frame_wheel_active(w:FrameWheel)->bool { w.left!=0 || w.left_x!=0 }
+
+priv fn frame_wheel_step(mut w:FrameWheel,now:u64)->(i32,i32) {
+    if !frame_wheel_active(w) || now<=w.start { return (0,0) }
+    let elapsed=now-w.start
+    let fraction=0.0f64
+    if w.duration==0 {
+        // GTK kinetic travel decays at 4/s. Stop within half a point.
+        fraction=std.f64.exp(-4.0*elapsed.to_f64()/1000000000.0)
+        if fraction*std.num.max(std.f64.abs(w.travel.to_f64()),std.f64.abs(w.travel_x.to_f64()))<8.0 { fraction=0.0 }
+    } else if elapsed<w.duration {
+        let t=1.0-elapsed.to_f64()/w.duration.to_f64()
+        fraction=t*t
+    }
+    let x=std.f64.round(w.travel_x.to_f64()*fraction).to_i32()
+    let y=std.f64.round(w.travel.to_f64()*fraction).to_i32()
+    let delta=(w.left_x-x,w.left-y)
+    w.left_x=x
+    w.left=y
+    delta
+}
+
+/// Combine adjacent samples before routing. Preserve reversals at a scroll
+/// boundary and keep the release separate from the final finger movement.
+priv fn frame_next_event(events:[ui.engine.HostEvent],mut i:u64)->ui.engine.HostEvent {
+    let e=events[i]
+    i+=1
+    if e.kind!=ui.engine.EV_SCROLL || ui.engine.wheel_momentum_phase(e.mods) is .Began { return e }
+    while i<events.len() {
+        let n=events[i]
+        if n.kind!=e.kind || n.mods!=e.mods || (e.b<0)!=(n.b<0) || (e.a<0)!=(n.a<0) { break }
+        e.a+=n.a
+        e.b+=n.b
+        e.t_ns=n.t_ns
+        i+=1
+    }
+    e
+}
+
+/// Small pointer movements during a wheel turn should not discard the rest
+/// of the notch. Stop when the pointer crosses into a different scroll view.
+priv fn frame_same_scroll(scene:ui.Scene<BMsg>,e:ui.engine.HostEvent)->bool {
+    let previous=scene.scroll_range(scene.eph.pointer_x,scene.eph.pointer_y) ?? return false
+    let next=scene.scroll_range(e.a.to_f32()/16.0,e.b.to_f32()/16.0) ?? return false
+    previous.key==next.key
+}
+
+/// Direct touch stays under the finger. GTK sends the remaining travel on
+/// release. Only wheel notches are eased while input is still arriving.
+priv fn frame_wheel_event(mut wheel:FrameWheel,e:ui.engine.HostEvent,motion:str)->ui.engine.HostEvent {
+    if e.kind==ui.engine.EV_TICK && motion!="Off" {
+        let (dx,dy)=frame_wheel_step(mut wheel,e.t_ns)
+        if dx==0 && dy==0 { return e }
+        return ui.engine.HostEvent {kind:ui.engine.EV_SCROLL,mods:wheel.mods,a:dx,b:dy,t_ns:e.t_ns}
+    }
+    if e.kind==ui.engine.EV_SCROLL && ui.engine.wheel_momentum_phase(e.mods) is .Began {
+        // A click, focus change or pointer crossing may have cancelled the
+        // gesture before GTK delivered the final stop event.
+        let glide=wheel.touching && motion!="Off"
+        let last=wheel.start
+        wheel=FrameWheel {}
+        if !glide { return ui.engine.HostEvent {kind:ui.engine.EV_TICK,mods:0,a:0,b:0,t_ns:e.t_ns} }
+        let mods=ui.engine.pack_wheel_mods(ui.engine.mac_mods(e.mods),.None,.Changed,true)
+        // Start on release, even if GTK batched the last sample with stop.
+        // A zero delta leaves the Wayland surface without a frame callback.
+        let lead=std.num.clamp(e.t_ns-std.num.min(last,e.t_ns),8000000,32000000)
+        wheel=FrameWheel {start:e.t_ns-std.num.min(lead,e.t_ns),travel:e.b,left:e.b,travel_x:e.a,left_x:e.a,mods}
+        let (dx,dy)=frame_wheel_step(mut wheel,e.t_ns)
+        return ui.engine.HostEvent {a:dx,b:dy,..e}
+    }
+    if e.kind!=ui.engine.EV_SCROLL || motion=="Off" {
+        wheel=FrameWheel {}
+        return e
+    }
+    if ui.engine.wheel_precise(e.mods) || e.a!=0 || e.b==0 {
+        let touch=ui.engine.wheel_phase(e.mods) is .Changed
+        // High-resolution wheels can alternate between coarse and fine
+        // samples. Finish any same-direction notch before going direct.
+        let carry=if !touch && wheel.duration!=0 && (wheel.left<0)==(e.b<0) && e.b!=0 &&
+            (e.mods ^ ui.engine.WHEEL_PRECISE)==wheel.mods { wheel.left } else { 0 }
+        wheel=FrameWheel {touching:touch,start:e.t_ns}
+        return ui.engine.HostEvent {b:e.b+carry,..e}
+    }
+    if wheel.mods!=e.mods || (wheel.left<0)!=(e.b<0) { wheel=FrameWheel {} }
+    let (_,due)=frame_wheel_step(mut wheel,e.t_ns)
+    let first=e.b/4
+    let travel=wheel.left+e.b-first
+    wheel=FrameWheel {start:e.t_ns,duration:if motion=="Natural" {150000000} else {110000000},travel,left:travel,mods:e.mods}
+    ui.engine.HostEvent {b:due+first,..e}
+}

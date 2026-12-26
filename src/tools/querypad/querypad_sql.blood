@@ -1056,8 +1056,42 @@ priv fn querypad_out_cmp(a: QOutRow, b: QOutRow, desc: Vec<bool>) -> std.Orderin
     .Equal
 }
 
+priv fn querypad_row_range(q: QQuery, count: u64) -> (u64, u64) {
+    let start = std.num.min(q.offset, count)
+    (start, start + std.num.min(q.limit ?? count, count - start))
+}
+
+priv fn querypad_count_result_bytes(cell: QCell, mut bytes: u64) fails { QuerypadError } {
+    if cell is .Str { value: text } {
+        bytes += text.len()
+        if bytes > QUERYPAD_MAX_RESULT_BYTES {
+            fail querypad_err("result is larger than 4 MiB; add LIMIT or select fewer columns")
+        }
+    }
+}
+
+priv fn querypad_where_matches(
+    q: QQuery, text_in: Option<QTextIn>, table: QTable, row: u64, params: Vec<QParam>,
+) -> bool fails { QuerypadError } {
+    if text_in is .Some(filter) { return querypad_text_in_matches(filter, table.rows[row]) }
+    let .Some(condition) = q.where else { return true }
+    let value = querypad_eval(condition, table, row, params)?
+    querypad_truth(value) ?? false
+}
+
 priv fn querypad_execute(table: QTable, query: str, params: Vec<QParam>) -> QTable fails { QuerypadError } {
     let q = querypad_parse_query(query)?
+    let result_bytes: u64 = 0
+    if q.items.len() == 1 && q.items[0].projection is .Star && !q.distinct
+        && q.where.is_none() && q.order.is_empty() && table.columns.len() <= QUERYPAD_MAX_COLUMNS {
+        // JSON and CSV loaders already align every row with the unique column names.
+        // Count strings before LIMIT just as in the general projection below.
+        for row in table.rows {
+            for cell in row { querypad_count_result_bytes(cell, mut result_bytes)? }
+        }
+        let (start, end) = querypad_row_range(q, table.rows.len())
+        return QTable { columns: table.columns.clone(), rows: table.rows.slice(start, end) }
+    }
     let out_cols: Vec<QOutCol> = Vec.new()
     for item in q.items {
         match item.projection {
@@ -1088,23 +1122,19 @@ priv fn querypad_execute(table: QTable, query: str, params: Vec<QParam>) -> QTab
     for item in q.order {
         terms.push(querypad_order_term(item, out_cols, table, params)?)
     }
+    let text_in = querypad_prepare_text_in(q, table)
+    if q.items.len() == 1 && q.items[0].projection is .Star && !q.distinct
+        && querypad_can_page_star(table, terms) {
+        return querypad_star_page(table, q, params, terms, text_in)?
+    }
     let out_rows: Vec<QOutRow> = Vec.new()
     let seen: Set<str> = Set.new()
-    let result_bytes: u64 = 0
     for r in 0..table.rows.len() {
-        if q.where is .Some(condition) {
-            let value = querypad_eval(condition, table, r, params)?
-            if !(querypad_truth(value) ?? false) { continue }
-        }
+        if !querypad_where_matches(q, text_in, table, r, params)? { continue }
         let cells: Vec<QCell> = Vec.new()
         for col in out_cols {
             let cell = querypad_eval(col.expr, table, r, params)?
-            if cell is .Str { value: text } {
-                result_bytes += text.len()
-                if result_bytes > QUERYPAD_MAX_RESULT_BYTES {
-                    fail querypad_err("result is larger than 4 MiB; add LIMIT or select fewer columns")
-                }
-            }
+            querypad_count_result_bytes(cell, mut result_bytes)?
             cells.push(cell)
         }
         if q.distinct {
@@ -1128,11 +1158,7 @@ priv fn querypad_execute(table: QTable, query: str, params: Vec<QParam>) -> QTab
         for term in terms { desc.push(term.desc) }
         out_rows.sort_by(|a, b| querypad_out_cmp(a, b, desc))
     }
-    let start = std.num.min(q.offset, out_rows.len())
-    let end = match q.limit {
-        .None => out_rows.len(),
-        .Some(limit) => if limit > out_rows.len() - start { out_rows.len() } else { start + limit },
-    }
+    let (start, end) = querypad_row_range(q, out_rows.len())
     let labels: Vec<str> = Vec.new()
     for col in out_cols { labels.push(col.label.clone()) }
     let rows: Vec<Vec<QCell>> = Vec.new()

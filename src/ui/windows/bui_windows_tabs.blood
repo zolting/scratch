@@ -1,0 +1,314 @@
+namespace scratch
+
+// Moving a tab between windows. The menus, the tab menu and a drag all end up
+// here. Everything that can fail happens before the tab leaves its window: the
+// other window has to be able to save what it shows, and the note next to the
+// tab has to be readable. From then on it is only memory.
+
+/// A tab between two windows.
+priv struct BTabLoad {
+    name:str = ""
+    /// The open note, with its undo history and unsaved edits.
+    live:Option<Session> = .None
+    active:u64 = 0
+    cursor:u64 = 0
+    trouble:str = ""
+    conflict:bool = false
+    /// Any other tab: where the user was in it.
+    place:Option<BPlace> = .None
+    /// That tab's note, when the other window is going to show it.
+    next:Option<Session> = .None
+}
+
+/// Why this window can't give or take a tab right now, or "".
+priv fn bfl_blocked(b:Bui)->str {
+    if !b.store.ready { return "The library isn’t open." }
+    if !b.panel.is_empty() || b.confirm_capture { return "Finish what is open in the window first." }
+    if !b.editor.mark.is_empty() { return "Finish typing first." }
+    ""
+}
+
+/// The tabs that could take over from `name`, nearest first. Those of the
+/// open project come before pinned ones from elsewhere.
+priv fn bfl_near(b:Bui,at:u64)->Vec<str> {
+    let near:Vec<str> = b.tabs.slice(at+1,b.tabs.len())
+    let i=at
+    while i>0 { i-=1; near.push(b.tabs[i].clone()) }
+    let out:Vec<str> = []
+    let away:Vec<str> = []
+    for name in near { if bui_store_owner(b.book,name)==b.book.active || bfl_guest(b,name) { out.push(name.clone()) } else { away.push(name.clone()) } }
+    for name in away { out.push(name.clone()) }
+    out
+}
+
+/// Take a tab out of this window. With `show` the note on screen leaves as it
+/// is, edits and all. Without, it is saved and leaves as a place. On false the
+/// window is unchanged and `b.error` says why. A window that gave its only tab
+/// has nothing left and has to close.
+priv fn bfl_give(mut b:Bui,name:str,show:bool,mut load:BTabLoad)->bool needs {std.sys.Fs} {
+    let .Some(at)=bui_store_tab(b,name) else { return bui_store_fail(mut b,"“$name” is no longer open here.") }
+    load=BTabLoad {name:name.clone()}
+    if name==b.name {
+        if !b.s.loaded { return bui_store_fail(mut b,"“$name” didn’t load, so it can’t move.") }
+        if !show && !bui_store_write(mut b,true) { return false }
+        let next=Session {path:"",doc:blank()}
+        let to=""
+        let why=""
+        for other in bfl_near(b,at) {
+            if bui_store_read(b.base,other,mut why) is .Some(read) { next=move read; to=other.clone(); break }
+        }
+        if to.is_empty() && b.tabs.len()>1 { return bui_store_fail(mut b,why) }
+        // Everything that can fail has happened.
+        if show {
+            load.active=b.active
+            load.cursor=b.store.cursor
+            load.trouble=b.store.trouble.clone()
+            load.conflict=b.store.conflict
+            load.live=.Some(std.mem.replace(mut b.s,Session {path:"",doc:blank()}))
+        } else { bui_store_stash(mut b) }
+        bui_store_calm(mut b)
+        let _=b.tabs.try_remove(at)
+        if to.is_empty() {
+            b.s=Session {path:"",doc:blank()}
+            b.name=""
+        } else {
+            if bui_store_owner(b.book,to)!=b.book.active && !bfl_guest(b,to) { b.store.guests.push(to.clone()) }
+            bui_store_show(mut b,move next,to,"")
+        }
+        bfl_anew(mut b)
+    } else {
+        if show {
+            let why=""
+            let .Some(read)=bui_store_read(b.base,name,mut why) else { return bui_store_fail(mut b,why) }
+            load.next=.Some(move read)
+        }
+        let _=b.tabs.try_remove(at)
+    }
+    if load.live.is_none() {
+        load.place=if bui_store_place(b,name) is .Some(i) { b.store.places.try_remove(i) } else { .None }
+    }
+    b.store.guests.retain { other => other!=name }
+    // It moved. It didn't close.
+    b.library.strip.names=b.tabs.clone()
+    b.library.strip.drag=""
+    b.generation+=1
+    if show && !b.tabs.is_empty() { bui_store_remember(mut b) }
+    true
+}
+
+/// Add a tab at `index`. It is the one on screen afterwards if its note came
+/// along. The caller made sure that the note there now is saved.
+priv fn bfl_take(mut b:Bui,move load:BTabLoad,index:u64) needs {std.sys.Fs} {
+    let show=load.next.is_some() || load.live.is_some()
+    let name=load.name.clone()
+    if bui_store_tab(b,name) is .Some(i) { let _=b.tabs.try_remove(i) }
+    if bui_store_place(b,name) is .Some(i) { let _=b.store.places.try_remove(i) }
+    b.tabs.insert(std.num.min(index,b.tabs.len()),name.clone()) ?? ()
+    if bui_store_owner(b.book,name)!=b.book.active && !bfl_guest(b,name) { b.store.guests.push(name.clone()) }
+    b.library.strip.closed.retain { c => c.name!=name }
+    if std.mem.replace(mut load.live,.None) is .Some(session) {
+        bui_store_stash(mut b)
+        bui_store_calm(mut b)
+        b.s=move session
+        b.name=name.clone()
+        b.active=std.num.min(load.active,b.s.doc.blocks.len()-1)
+        b.store.cursor=load.cursor
+        b.store.trouble=load.trouble.clone()
+        b.store.conflict=load.conflict
+        b.error=load.trouble.clone()
+        bfl_anew(mut b)
+        if b.s.dirty { b.save_at=1 }
+    } else {
+        if std.mem.replace(mut load.place,.None) is .Some(place) { b.store.places.push(move place) }
+        if std.mem.replace(mut load.next,.None) is .Some(session) {
+            bui_store_stash(mut b)
+            bui_store_show(mut b,move session,name,"")
+            bfl_anew(mut b)
+        }
+    }
+    b.generation+=1
+    bui_store_trim(mut b)
+    if show { bui_store_remember(mut b) }
+}
+
+/// Field IDs, tile motion and pictures belong to a window. Build them again.
+priv fn bfl_anew(mut b:Bui) {
+    b.blocks=BBlocks {}
+    b.editor.note=""
+    b.reset=true
+}
+
+// ---- Windows ---------------------------------------------------------------
+
+priv fn bfl_index(app:BApp,id:u64)->Option<u64> {
+    for i in 0..app.wins.len() { if app.wins[i].b.me==id { return .Some(i) } }
+    .None
+}
+
+/// Add a window that shows nothing yet, on the project of `like`. It stays
+/// hidden until its first frame.
+priv fn bfl_window(mut app:BApp,like:u64,project:str)->Option<u64> needs {Mac,ui.WindowHost} {
+    if app.wins.len()>=BFL_MAX { return .None }
+    bfl_hold(mut app,like)
+    let from=app.wins[like].b
+    let b=Bui {base:from.base.clone(),prefs:from.prefs.clone(),width:from.width,height:from.height,sidebar:from.sidebar,system_dark:from.system_dark,me:app.next,pane:app.next_pane,home:project.clone(),name:""}
+    bui_apply_colors(mut b)
+    b.frame_tiling=from.frame_tiling
+    b.fleet.styled=from.fleet.styled
+    b.store.ready=true
+    b.library.side=from.library.side
+    b.foreground=false
+    let live=bui_open_window(move b,app.offscreen) ?? return .None
+    app.next+=1
+    app.next_pane+=1
+    app.wins.push(move live)
+    .Some(app.wins.len()-1)
+}
+
+/// Remove a window from the loop and the screen. Its notes are saved, moved or
+/// were never written.
+priv fn bfl_remove(mut app:BApp,i:u64) needs {Mac,ui.WindowHost} {
+    let keep=if i==0 { 1u64 } else { 0u64 }
+    if app.held==i { bfl_hold(mut app,keep) }
+    let id=app.wins[i].b.me
+    let .Some(gone)=app.wins.try_remove(i) else { return }
+    if app.held>i { app.held-=1 }
+    if app.front>=i && app.front>0 { app.front-=1 }
+    app.wins[app.held].b.fleet.lists_dirty=true
+    app.wins[app.held].b.fleet.windows.retain { w => w.id!=id }
+    app.wins[app.held].b.fleet.front=app.wins[app.front].b.me
+    if app.anchor is .Some((host,_)) && host==gone.sh.host_handle() {
+        for k in 1..4 { let _=gone.sh.unregister_hotkey(k.to_u32()) }
+        app.anchor=.None
+    }
+    if !app.offscreen {
+        Mac.window_gone(gone.sh.host_handle())
+        if !linux_host() { Mac.window_front(app.wins[app.front].sh.host_handle()) }
+    }
+    gone.sh.close()
+}
+
+/// Chat runs once and shows in one window. Bring it to window `to`.
+priv fn bfl_chat(mut app:BApp,to:u64) needs {Mac} {
+    let id=app.wins[to].b.me
+    let was=app.wins[app.held].b.fleet.chat
+    if was==id { return }
+    if bfl_index(app,was) is .Some(from) {
+        bfl_hold(mut app,from)
+        if app.wins[from].b.drafts.ask.active { ask_cancel(mut app.wins[from].b) }
+        drafts_hide(mut app.wins[from].b.drafts)
+        let drafts=std.mem.replace(mut app.wins[from].b.drafts,DraftPane {})
+        let bridge=std.mem.replace(mut app.wins[from].b.bridge,DraftBridge {})
+        app.wins[from].scene.invalidate()
+        app.wins[to].b.drafts=move drafts
+        app.wins[to].b.bridge=move bridge
+        app.wins[to].scene.invalidate()
+    }
+    app.wins[app.held].b.fleet.chat=id
+}
+
+/// Say something in window `i`.
+priv fn bfl_say(mut app:BApp,i:u64,why:str) {
+    app.wins[i].b.error=why.clone()
+    app.wins[i].scene.invalidate()
+}
+
+/// Move a tab to window `to`, or to a new window for None. Returns the window
+/// that has it now, or nothing with the reason on screen.
+priv fn bfl_move(mut app:BApp,from_id:u64,name:str,to_id:Option<u64>,index:u64,show:bool)->Option<u64> needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    let from=bfl_index(app,from_id) ?? return .None
+    bfl_hold(mut app,from)
+    if app.wins[from].b.name==name {
+        // What was typed last may still be on its way into the document.
+        bui_flush_input(mut app.wins[from].b,mut app.wins[from].scene,mut app.wins[from].sh)
+    }
+    let why=bfl_blocked(app.wins[from].b)
+    if !why.is_empty() { bfl_say(mut app,from,why); return .None }
+    let alone=app.wins[from].b.tabs.len()==1
+    let to=0u64
+    let made=false
+    if to_id is .Some(id) {
+        to=bfl_index(app,id) ?? return .None
+        if to==from { return .Some(from_id) }
+        bfl_hold(mut app,to)
+        why=bfl_blocked(app.wins[to].b)
+        if why.is_empty() && !bui_store_write(mut app.wins[to].b,true) { why="The other window has edits that can’t be saved. Resolve them there first." }
+        if why.is_empty() && alone && bsr_draft_ready(app.wins[from].b) && bsr_draft_ready(app.wins[to].b) { why="Both windows have an unfinished capture. Save one of them first." }
+        if !why.is_empty() { bfl_say(mut app,from,why); return .None }
+    } else {
+        // The only tab already has a window of its own.
+        if alone { return .Some(from_id) }
+        let project=bui_store_owner(app.wins[from].b.book,name)
+        let .Some(at)=bfl_window(mut app,from,project) else {
+            bfl_say(mut app,from,if app.wins.len()>=BFL_MAX { "Close a window to open another one." } else { "A new window could not open." })
+            return .None
+        }
+        to=at
+        made=true
+    }
+    bfl_hold(mut app,from)
+    let load=BTabLoad {}
+    if !bfl_give(mut app.wins[from].b,name,show,mut load) {
+        app.wins[from].scene.invalidate()
+        if made { bfl_remove(mut app,to) }
+        return .None
+    }
+    // A refused transfer must leave any in-progress conversation alone.
+    if app.wins[from].b.drafts.ask.active { ask_cancel(mut app.wins[from].b) }
+    let draft:Option<BSearchDraft>=.None
+    if alone && bsr_draft_ready(app.wins[from].b) { draft=.Some(std.mem.replace(mut app.wins[from].b.search.draft,BSearchDraft {})) }
+    let now=app.wins[to].b.me
+    bfl_hold(mut app,to)
+    if app.wins[to].b.drafts.ask.active { ask_cancel(mut app.wins[to].b) }
+    bfl_take(mut app.wins[to].b,move load,index)
+    if made { bfl_note(mut app.wins[to].b) }
+    if draft is .Some(kept) { app.wins[to].b.search.draft=move kept }
+    app.wins[to].wake=true
+    app.wins[from].wake=true
+    app.wins[to].scene.invalidate()
+    app.wins[from].scene.invalidate()
+    if alone {
+        if app.wins[app.held].b.fleet.chat==from_id { bfl_chat(mut app,to) }
+        bfl_remove(mut app,from)
+    }
+    .Some(now)
+}
+
+/// Bring every tab into window `id`. One that can't move stays where it is.
+priv fn bfl_merge(mut app:BApp,id:u64) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    // Checkpoint once, including a partial merge if a window refuses to close.
+    defer {
+        if bfl_index(app,id) is .Some(k) {
+            bfl_hold(mut app,k)
+            bui_store_remember(mut app.wins[k].b)
+        }
+    }
+    let others:Vec<u64> = []
+    for w in app.wins { if w.b.me!=id { others.push(w.b.me) } }
+    // Reject predictable failures before transferring even the first tab.
+    // A file write can still fail later, so each transfer keeps its own checks.
+    let target=bfl_index(app,id) ?? return
+    let capture=false
+    for k in 0..app.wins.len() {
+        let why=bfl_blocked(app.wins[k].b)
+        if !why.is_empty() { bfl_say(mut app,target,why); return }
+        if !bsr_draft_ready(app.wins[k].b) { continue }
+        if capture { bfl_say(mut app,target,"Save one of the unfinished captures before merging windows."); return }
+        capture=true
+    }
+    for other in others {
+        let i=bfl_index(app,other) ?? continue
+        let names=app.wins[i].b.tabs.clone()
+        let active=app.wins[i].b.name.clone()
+        let start=if bfl_index(app,id) is .Some(k) { app.wins[k].b.tabs.len() } else { return }
+        // The open note goes last, so that none has to be loaded in between.
+        let at=0u64
+        let place=0u64
+        for name in names {
+            if name==active { place=at; at+=1; continue }
+            if bfl_move(mut app,other,name,.Some(id),start+at,false).is_none() { return }
+            at+=1
+        }
+        if bfl_move(mut app,other,active,.Some(id),start+place,false).is_none() { return }
+    }
+}

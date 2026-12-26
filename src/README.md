@@ -7,6 +7,7 @@
 | Change | Files |
 | --- | --- |
 | Window layout or input | [Host and event loop](ui/shell/bui_host.blood), [scene](ui/shell/bui_shell.blood), [live resize](ui/shell/bui_resize.blood) |
+| Mac windows and tab dragging | [Windows and note ownership](ui/windows/), [menu bar commands](ui/shell/bui_menu.blood), [native menus and drag preview](macos/windows.m) |
 | Block editing | [Document model](editor/model.blood), [undo](editor/history.blood), [Blood UI editor](ui/editor/), [block controls](ui/blocks/) |
 | Markdown preview | [Markdown reader](editor/markdown/markdown_reader.blood), [editor media](ui/editor/bui_editor_media.blood), [preview selection](ui/editor/bui_markdown_select.blood) |
 | Notes and projects | [Library and persistence](library/), [Blood UI store](ui/store/), [projects](projects/), [workspace and tiles](workspace/) |
