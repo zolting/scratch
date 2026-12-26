@@ -49,11 +49,29 @@ Hover a block header to bring its controls into focus. Pause over an icon to see
 
 You can float one tile at a time. Floating and full view are temporary. Both use the original block, so your edits stay in the note. Choose **Stack blocks** from **…** to return to a single column.
 
+## Theme studio
+
+Open **Settings → Appearance**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search and light or dark filters. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch** in Classic restores the default appearance.
+
+[Browse the Web 2.0 collection](images/theme-studio.png) · [See Glitter ’08 in the editor](images/glitter-08.png)
+
+Try **Piczo Sticker** for pink polka dots or **Skyblog ’06** for square posts and cyan confetti. **Blingee Gold** adds sparkling hearts over champagne facets. For something quieter, try **Wet Slate**, **Herbarium** or **E-paper**.
+
+- **Mix…** opens three options. **All** applies the entire design. Choose **Colors** to keep your current effects and layout, or **Style** to keep your current colors. For example, apply **Tidal**, open **Mix…**, switch to **Style**, then choose **Guestbook** to keep Tidal’s sea greens and add glossy tabs, a grid and hearts.
+- In **Customize**, click the sample’s sidebar, canvas, header, writing surface or math result to edit that color. **Reset color** restores the underlying color scheme’s value. **Colors → Custom colors → Edit** exposes the full set of 16 color controls, including syntax, caret and selection.
+- **Customize** changes the canvas, intensity, ornaments, twinkle, edges, headers, tabs, corner radius and spacing. **Shuffle** changes the pattern or ornament positions. **Clear effects** keeps the colors. Minimal layout and reduced transparency hide the wallpaper.
+- On Mac, **Picture…** accepts PNG or JPEG up to 8 MiB, 4,194,304 pixels and 4,096 pixels per side. Scratch keeps a static PNG copy beside the library, scaled to at most 1,920 pixels on the longest edge. The copy must fit in 8 MiB. Scratch keeps it while it belongs to the current look, Previous or any saved look. The original picture stays untouched.
+- **Controls → Auto** follows the corner radius and uses sharp corners for square tabs. Choose **Square**, **Soft** or **Round** to override it. **Sidebar → Auto** follows the theme. Choose **Plain**, **Tint**, **Ink** or **Gloss** for an independent finish.
+- Open **Display** to choose a color mode, set light and dark palettes for automatic switching, or adjust window transparency.
+- Open **Saved** or click **Save as…**. Give your combination a name and click **Save look**. Each library holds up to 24 named looks. **Export…** in the color editor shares a JSON file with the palette and styling. Pictures stay local. Importing an older palette preserves the current styling.
+
+Scratch renders Tide, Bloom, Silk and Prism with Blood’s shader package. It caches a 72 × 48 map and recolors it when the palette changes. The editor and sample share a texture per window. Grids, dots and ornaments use bounded drawing commands. Twinkle updates at most twice per second, pauses while typing and respects Reduce Motion and the Off animation setting.
+
 ## Liquid Glass on Mac
 
 Offscreen previews of the Nightfall demo show the [light workspace](images/blood-ui-light.png), [dark workspace](images/blood-ui-dark.png) and [command palette](images/blood-ui-palette.png). The native desktop backdrop and window buttons appear only in a live Mac window.
 
-Open **Settings → Appearance → Liquid Glass**. On supported Macs it starts on. Try **⇧ ⌘ P** over a colorful document, then press Escape or click outside the palette to dismiss it. **⌘ P**, **⌘ L**, Find, the project switcher, Quick Capture and the new and rename dialogs also float over the workspace.
+Open **Settings → Appearance → Display → Liquid Glass**. On supported Macs it starts on. Try **⇧ ⌘ P** over a colorful document, then press Escape or click outside the palette to dismiss it. **⌘ P**, **⌘ L**, Find, the project switcher, Quick Capture and the new and rename dialogs also float over the workspace.
 
 Blood UI hosts one native macOS glass backdrop behind the toolbar and sidebar. The active tab, menus and floating palettes use Blood UI's Metal glass rendering. Palettes and menus blur the content behind them. Blood UI still handles text, focus, keyboard input and hit testing.
 
@@ -80,10 +98,16 @@ During a macOS resize drag, [`bui_resize.blood`](../src/ui/shell/bui_resize.bloo
 ```sh
 blood check
 blood test
+blood lint
 blood build --release -o scratch
 ./scratch --ui-stress
+./scratch --ui-stress --themes
+./scratch --ui-stress --gallery
+SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/theme.png" --look "Blingee Gold"
 SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/preview.png"
 ```
+
+Use `--ui-stress --themes` for 30 warm resize samples per gallery look with 200 blocks and 5,003 notes. Use `--ui-stress --gallery` to measure the five Appearance pages and a generated 1,920 × 1,080 photo under the same load. For snapshots, `--look` applies a gallery design to the offscreen window only. Append `--studio` to capture its settings page.
 
 The snapshot command needs a fresh PNG filename. It renders offscreen without registering shortcuts or listening for agent connections. It cannot show the macOS title bar controls. Check those in a real window with the sidebar open and closed. The UI stress command posts resize events through the same live callback in a headless window with 5,003 note names. It measures initial layout and 30 warm resize samples for short notes, 200 blocks and an 8,000-line block. Times include event handling, scene work and submission, and exclude physical display latency. The tab drag samples cover moves within a strip, over the desktop and over another window. They leave out the native preview window.
 
