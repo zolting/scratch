@@ -31,7 +31,9 @@ priv struct LinkedError {
 
 priv struct LinkedBudget {
     steps: u64 = 0
-    nodes: u64 = 0
+    // One immutable document per evaluation, including nested Math calls.
+    json_block: Option<u64> = .None
+    json: Result<JVal, LinkedError> = .Ok(.Null)
 }
 
 priv enum JVal {
@@ -209,9 +211,9 @@ priv fn linked_suggest_name(doc: Document, index: u64) -> str {
 
 // ---- JSON data references ------------------------------------------------
 
-priv fn linked_from_json(v: std.json.Value, depth: u64, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
-    budget.nodes += 1
-    if budget.nodes > LINKED_MAX_JSON_NODES {
+priv fn linked_from_json(v: std.json.Value, depth: u64, mut nodes: u64) -> JVal fails { LinkedError } {
+    nodes += 1
+    if nodes > LINKED_MAX_JSON_NODES {
         fail LinkedError { message: "JSON data is too large" }
     }
     if depth > LINKED_MAX_JSON_DEPTH {
@@ -236,7 +238,7 @@ priv fn linked_from_json(v: std.json.Value, depth: u64, mut budget: LinkedBudget
             }
             let out: Vec<JVal> = []
             for i in 0..items.len() {
-                out.push(linked_from_json(items[i].clone(), depth + 1, mut budget)?)
+                out.push(linked_from_json(items[i], depth + 1, mut nodes)?)
             }
             JVal.Arr { items: move out }
         },
@@ -248,21 +250,35 @@ priv fn linked_from_json(v: std.json.Value, depth: u64, mut budget: LinkedBudget
             let out_values: Vec<JVal> = []
             for i in 0..keys.len() {
                 out_keys.push(keys[i].clone())
-                out_values.push(linked_from_json(values[i].clone(), depth + 1, mut budget)?)
+                out_values.push(linked_from_json(values[i], depth + 1, mut nodes)?)
             }
             JVal.Obj { keys: move out_keys, values: move out_values }
         },
     }
 }
 
-priv fn linked_parse_json(text: str, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
+priv fn linked_parse_json(text: str) -> JVal fails { LinkedError } {
     if text.len() > LINKED_MAX_JSON_BYTES {
         fail LinkedError { message: "JSON block exceeds 256 KiB" }
     }
     let value = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => fail LinkedError { message: "invalid JSON" },
     }
-    linked_from_json(value, 0, mut budget)?
+    let nodes: u64 = 0
+    linked_from_json(value, 0, mut nodes)?
+}
+
+// Cache the parse (including failures), never a path result. The caller still
+// checks aliases, cycles and the reference budget for every occurrence.
+priv fn linked_json_ref<T>(doc: Document, target: u64, segs: Vec<str>, mut budget: LinkedBudget, render: JVal -> T) -> T fails { LinkedError } {
+    if budget.json_block != .Some(target) {
+        budget.json = try linked_parse_json(doc.blocks[target].text)
+        budget.json_block = .Some(target)
+    }
+    match budget.json {
+        .Ok(root) => linked_read_path(root, segs, 0, render)?,
+        .Err(error) => fail error.clone(),
+    }
 }
 
 priv fn linked_clone_jval(v: JVal) -> JVal {
@@ -289,7 +305,13 @@ priv fn linked_clone_jval(v: JVal) -> JVal {
 }
 
 priv fn linked_extract_path(value: JVal, segs: Vec<str>, from: u64) -> JVal fails { LinkedError } {
-    if from >= segs.len() { return linked_clone_jval(value) }
+    linked_read_path(value, segs, from, linked_clone_jval)?
+}
+
+// Render directly from the borrowed selection, even for a whole JSON block.
+// Only array projections and chart callers need an owned result.
+priv fn linked_read_path<T>(value: JVal, segs: Vec<str>, from: u64, read: JVal -> T) -> T fails { LinkedError } {
+    if from >= segs.len() { return read(value) }
     if from >= LINKED_MAX_PATH_DEPTH {
         fail LinkedError { message: "JSON reference path is too deep" }
     }
@@ -298,7 +320,7 @@ priv fn linked_extract_path(value: JVal, segs: Vec<str>, from: u64) -> JVal fail
         .Obj { keys, values } => {
             for i in 0..keys.len() {
                 if keys[i] == seg {
-                    return linked_extract_path(linked_clone_jval(values[i]), segs, from + 1)?
+                    return linked_read_path(values[i], segs, from + 1, read)?
                 }
             }
             fail LinkedError { message: "missing JSON field .$seg" }
@@ -311,12 +333,11 @@ priv fn linked_extract_path(value: JVal, segs: Vec<str>, from: u64) -> JVal fail
                 if index >= items.len() {
                     fail LinkedError { message: "JSON array index .$seg is out of bounds" }
                 }
-                return linked_extract_path(linked_clone_jval(items[index]), segs, from + 1)?
+                return linked_read_path(items[index], segs, from + 1, read)?
             }
             let out: Vec<JVal> = []
             for i in 0..items.len() {
-                let item = items[i].clone()
-                let got = linked_extract_path(item, segs, from)?
+                let got = linked_extract_path(items[i], segs, from)?
                 match got {
                     .Arr { items: inner } => {
                         for j in 0..inner.len() {
@@ -334,7 +355,7 @@ priv fn linked_extract_path(value: JVal, segs: Vec<str>, from: u64) -> JVal fail
                     },
                 }
             }
-            JVal.Arr { items: move out }
+            read(JVal.Arr { items: move out })
         },
         _ => fail LinkedError { message: "cannot read .$seg from a non-object value" },
     }
@@ -423,7 +444,7 @@ priv fn linked_val_to_literal(v: JVal, mut count: u64) -> str fails { LinkedErro
             let out = "["
             for i in 0..items.len() {
                 if i > 0 { out.push(", ") }
-                out.push(linked_val_to_literal(linked_clone_jval(items[i]), mut count)?)
+                out.push(linked_val_to_literal(items[i], mut count)?)
             }
             out.push("]")
             out
@@ -441,7 +462,7 @@ priv fn linked_jval_to_prose(v: JVal) -> str {
         .Str { value } => value.clone(),
         .Arr { .. } => {
             let count: u64 = 0
-            let literal = try { linked_val_to_literal(linked_clone_jval(v), mut count)? } catch {
+            let literal = try { linked_val_to_literal(v, mut count)? } catch {
                 LinkedError { message } => return "[error: $message]",
             }
             let rendered = calculate(literal)
@@ -454,7 +475,7 @@ priv fn linked_jval_to_prose(v: JVal) -> str {
                 if i > 0 { out.push(", ") }
                 out.push(keys[i])
                 out.push(": ")
-                out.push(linked_jval_to_prose(linked_clone_jval(values[i])))
+                out.push(linked_jval_to_prose(values[i]))
             }
             out.push("}")
             out
@@ -541,7 +562,7 @@ priv fn linked_numeric_result(rendered: str, label: str) -> f64 fails { LinkedEr
     parsed
 }
 
-priv fn linked_resolve_ref_value(doc: Document, r: LinkedRef, path: Vec<u64>, rates: str, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
+priv fn linked_resolve_math_literal(doc: Document, r: LinkedRef, path: Vec<u64>, rates: str, mut budget: LinkedBudget) -> str fails { LinkedError } {
     let .Some(target) = linked_block_by_alias(doc, r.name) else {
         fail LinkedError { message: "unknown reference ${linked_ref_text(r)}" }
     }
@@ -550,13 +571,15 @@ priv fn linked_resolve_ref_value(doc: Document, r: LinkedRef, path: Vec<u64>, ra
     }
     let lang = doc.blocks[target].lang.clone()
     if lang == "JSON" {
-        let local = LinkedBudget {}
-        let root = linked_parse_json(doc.blocks[target].text, mut local)?
-        return linked_extract_path(root, r.segs, 0)?
+        let literal = linked_json_ref(doc, target, r.segs, mut budget) { value =>
+            let count: u64 = 0
+            try linked_val_to_literal(value, mut count)
+        }?
+        return literal?
     }
     if lang == "Math" {
         let value = linked_eval_math_block_value(doc, target, r.segs, rates, path, mut budget)?
-        return JVal.Num { value: value }
+        return linked_num_literal(value)
     }
     fail LinkedError { message: "${linked_ref_text(r)} is not a Math or JSON block" }
 }
@@ -610,9 +633,7 @@ priv fn linked_transform_line(doc: Document, line: str, rates: str, path: Vec<u6
             if budget.steps > LINKED_MAX_BUDGET {
                 fail LinkedError { message: "reference limit exceeded" }
             }
-            let value = linked_resolve_ref_value(doc, r, path, rates, mut budget)?
-            let count: u64 = 0
-            let lit = linked_val_to_literal(value, mut count)?
+            let lit = linked_resolve_math_literal(doc, r, path, rates, mut budget)?
             if lit.len() > CALC_MAX_LINE_BYTES {
                 fail LinkedError { message: "referenced array expands beyond the line limit" }
             }
@@ -771,7 +792,7 @@ priv fn linked_math_variable_block(doc: Document, name: str) -> Option<u64> {
     .None
 }
 
-priv fn linked_resolve_markdown_ref(doc: Document, r: LinkedRef, owner: u64, rates: str, mut budget: LinkedBudget) -> JVal fails { LinkedError } {
+priv fn linked_md_resolve_text(doc: Document, r: LinkedRef, owner: u64, rates: str, mut budget: LinkedBudget) -> str fails { LinkedError } {
     budget.steps += 1
     if budget.steps > LINKED_MAX_BUDGET {
         fail LinkedError { message: "reference limit exceeded" }
@@ -784,13 +805,11 @@ priv fn linked_resolve_markdown_ref(doc: Document, r: LinkedRef, owner: u64, rat
         if target >= doc.blocks.len() { fail LinkedError { message: "reference target is unavailable" } }
         let lang = doc.blocks[target].lang.clone()
         if lang == "JSON" {
-            let local = LinkedBudget {}
-            let root = linked_parse_json(doc.blocks[target].text, mut local)?
-            return linked_extract_path(root, r.segs, 0)?
+            return linked_json_ref(doc, target, r.segs, mut budget, linked_jval_to_prose)?
         }
         if lang == "Math" {
             let value = linked_eval_math_block_value(doc, target, r.segs, rates, path, mut budget)?
-            return JVal.Num { value: value }
+            return linked_format_number(value)
         }
         fail LinkedError { message: "${linked_ref_text(r)} is not a Math or JSON block" }
     }
@@ -802,7 +821,7 @@ priv fn linked_resolve_markdown_ref(doc: Document, r: LinkedRef, owner: u64, rat
     }
     let segs: Vec<str> = [r.name.clone()]
     let value = linked_eval_math_block_value(doc, target, segs, rates, path, mut budget)?
-    JVal.Num { value: value }
+    linked_format_number(value)
 }
 
 priv fn linked_md_scan_fence(line: str) -> (u8, u64, bool) {
@@ -819,11 +838,6 @@ priv fn linked_md_scan_fence(line: str) -> (u8, u64, bool) {
     let j = i
     while j < n && (line.byte(j) == ' ' || line.byte(j) == '\t' || line.byte(j) == '\r') { j += 1 }
     (c, count, j == n)
-}
-
-priv fn linked_md_resolve_text(doc: Document, r: LinkedRef, owner: u64, rates: str, mut budget: LinkedBudget) -> str fails { LinkedError } {
-    let value = linked_resolve_markdown_ref(doc, r, owner, rates, mut budget)?
-    linked_jval_to_prose(value)
 }
 
 priv fn linked_markdown_needs(text: str) -> bool {
@@ -1389,8 +1403,7 @@ priv fn linked_series_from_reference(doc: Document, r: LinkedRef, rates: str, mu
     let .Some(target) = linked_block_by_alias(doc, r.name) else { return }
     let block = doc.blocks[target]
     if block.lang == "JSON" {
-        let local = LinkedBudget {}
-        let root = linked_parse_json(block.text, mut local) catch {
+        let root = linked_parse_json(block.text) catch {
             LinkedError { .. } => return,
         }
         let projected = linked_extract_path(root, r.segs, 0) catch {
@@ -1426,8 +1439,7 @@ priv fn linked_plot_data(doc: Document, index: u64) -> Vec<LinkedSeries> {
     if index >= doc.blocks.len() { return out }
     let block = doc.blocks[index]
     if block.lang == "JSON" {
-        let local = LinkedBudget {}
-        let root = linked_parse_json(block.text, mut local) catch {
+        let root = linked_parse_json(block.text) catch {
             LinkedError { .. } => return out,
         }
         let label = if block.alias is .Some(name) { "@$name" } else { "block ${index + 1}" }
