@@ -107,7 +107,9 @@ class Turn:
         if word == "empty":
             return self.end("  ", "done")
         self.say("Echo ")
-        time.sleep(0.25)
+        # Only the streaming scenario needs to hold back the second chunk.
+        if prompt == "First /draft":
+            time.sleep(0.25)
         self.say("夜 \x00\ufffc" if word == "odd" else prompt)
         self.end("", "done")
 
