@@ -60,6 +60,7 @@ priv struct SavedReplacement {
 
 @derive(std.Json)
 priv struct SavedChange {
+    split: Option<SplitHistory> = .None
     project_move: Option<str> = .None
     destination: u64 = 0
     replacements: Vec<SavedReplacement> = []
@@ -94,11 +95,7 @@ priv fn revision_fail(message: str) -> RevisionResult {
 }
 
 priv fn revision_context_ok(base: str, name: str) -> bool {
-    if base.is_empty() || has_nul(base) { return false }
-    if name.is_empty() || has_nul(name) || name.len() > 750 { return false }
-    if name == "Scratchpad" { return true }
-    if reserved_name(name) { return false }
-    safe_name(name)
+    library_base_ok(base) && (name == "Scratchpad" || safe_name(name))
 }
 
 priv fn revision_kind(path: str) -> u8 needs { std.sys.Fs } {
@@ -239,7 +236,6 @@ priv fn revision_load_meta(base: str, name: str) -> RevisionLoaded needs { std.s
 }
 
 priv fn revision_write_meta(base: str, name: str, meta: RevisionMeta) -> bool needs { std.sys.Fs } {
-    if !revision_context_ok(base, name) { return false }
     if !revision_ensure_buffer_dir(base, name) { return false }
     let path = revision_meta_path(base, name)
     let state = revision_kind(path)
@@ -253,12 +249,7 @@ priv fn revision_write_meta(base: str, name: str, meta: RevisionMeta) -> bool ne
 
 priv fn revision_delete_file_quiet(path: str) needs { std.sys.Fs } {
     if revision_kind(path) != 2 { return }
-    let _ = try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
+    std.sys.Fs.remove(path) ?? ()
 }
 
 priv fn revision_delete_snapshot_quiet(base: str, name: str, id: u64) needs { std.sys.Fs } {
@@ -391,6 +382,7 @@ priv fn revision_save_change(change: Change) -> SavedChange {
         replacements.push(SavedReplacement { index: item.index, old: item.old.clone(), new: item.new.clone() })
     }
     SavedChange {
+        split: change.split.clone(),
         project_move: change.project_move.clone(),
         destination: change.destination,
         replacements,
@@ -418,6 +410,7 @@ priv fn revision_load_change(saved: SavedChange) -> Change {
         replacements.push(TextReplacement { index: item.index, old: item.old.clone(), new: item.new.clone() })
     }
     Change {
+        split: saved.split.clone(),
         project_move: saved.project_move.clone(),
         destination: saved.destination,
         replacements,
@@ -518,6 +511,18 @@ priv fn revision_saved_change_ok(change: SavedChange) -> bool {
     if change.bytes < HISTORY_ENTRY_OVERHEAD || change.bytes > HISTORY_MAX_BYTES { return false }
     if change.kind != 1 && (change.metadata_changed || change.source_changed) { return false }
     let expected = HISTORY_ENTRY_OVERHEAD
+    if change.split is .Some(layout) {
+        // A split inserts one block after its anchor. Undo focuses index - 1.
+        if change.kind != 1 || change.index == 0 || !change.before.is_empty() || change.after.len() != 1 { return false }
+        if change.metadata_changed || change.source_changed { return false }
+        if layout.after.len() < 3 || layout.after.len() >= 2 * TILE_MAX || tile_nodes(layout.after).is_none() { return false }
+        if layout.before is .Some(tokens) {
+            if tokens.is_empty() || tokens.len() > 2 * TILE_MAX { return false }
+            let start = if tokens[0] == "list" { 1u64 } else { 0u64 }
+            if tile_nodes(tokens.slice(start, tokens.len())).is_none() { return false }
+        }
+        expected += split_history_size(layout)
+    }
     if change.kind == 0 {
         if !change.replacements.is_empty() || !change.before.is_empty() || !change.after.is_empty() { return false }
         if change.removed.is_empty() && change.inserted.is_empty() { return false }
@@ -604,6 +609,15 @@ priv fn revision_save_undo(base: str, name: str, doc: Document, history: History
     revision_kind(path) == 2
 }
 
+priv fn revision_saved_stack_ok(stack: Vec<SavedChange>, mut total: u64) -> bool {
+    for change in stack {
+        if !revision_saved_change_ok(change) { return false }
+        total += change.bytes
+        if total > HISTORY_MAX_BYTES { return false }
+    }
+    true
+}
+
 priv fn revision_restore_undo(mut s: Session, base: str, name: str) needs { std.sys.Fs } {
     if !revision_context_ok(base, name) { return }
     if !s.history.undo.is_empty() || !s.history.redo.is_empty() { return }
@@ -620,23 +634,11 @@ priv fn revision_restore_undo(mut s: Session, base: str, name: str) needs { std.
     if saved.version != 1 { return }
     if !revision_saved_signature_ok(saved.doc_sig) { return }
     if saved.doc_sig != revision_doc_signature(s.doc) { return }
-    if saved.undo.len() > HISTORY_MAX_CHANGES || saved.redo.len() > HISTORY_MAX_CHANGES { return }
     if saved.undo.len() + saved.redo.len() > HISTORY_MAX_CHANGES { return }
     let total: u64 = 0
-    let valid_saved = true
-    for change in saved.undo {
-        if !revision_saved_change_ok(change) { valid_saved = false; break }
-        total += change.bytes
-        if total > HISTORY_MAX_BYTES { valid_saved = false; break }
-    }
-    if valid_saved {
-        for change in saved.redo {
-            if !revision_saved_change_ok(change) { valid_saved = false; break }
-            total += change.bytes
-            if total > HISTORY_MAX_BYTES { valid_saved = false; break }
-        }
-    }
-    if !valid_saved || total != saved.bytes { return }
+    if !revision_saved_stack_ok(saved.undo, mut total) { return }
+    if !revision_saved_stack_ok(saved.redo, mut total) { return }
+    if total != saved.bytes { return }
     let undo: Vec<Change> = []
     for change in saved.undo { undo.push(revision_load_change(change)) }
     let redo: Vec<Change> = []
@@ -648,7 +650,6 @@ priv fn revision_restore_undo(mut s: Session, base: str, name: str) needs { std.
 /// Sidecar failures never turn a committed note save into a failed save.
 priv fn revision_after_save(mut s: Session) needs { std.sys.Fs } {
     if !s.revision_enabled { return }
-    if !revision_context_ok(s.revision_base, s.revision_name) { return }
     let loaded = revision_load_meta(s.revision_base, s.revision_name)
     if !loaded.ok || !loaded.present {
         if loaded.ok { s.revision_enabled = false }
@@ -715,7 +716,6 @@ priv fn revision_on_load(mut s: Session) needs { std.sys.Fs } {
     s.revision_base = base.clone()
     s.revision_name = name.clone()
     s.revision_enabled = false
-    if !revision_context_ok(base, name) { return }
     let loaded = revision_load_meta(base, name)
     if !loaded.ok || !loaded.present { return }
     s.revision_enabled = loaded.meta.enabled
@@ -750,9 +750,7 @@ priv fn revision_apply_document(mut s: Session, target: Document) -> bool {
 /// readable, signature-valid snapshot for this library path without writing
 /// anything or touching the failed primary file.
 priv fn revision_recovery(path: str) -> Option<Document> needs { std.sys.Fs } {
-    if path.is_empty() || has_nul(path) { return .None }
     let (base, name) = revision_bind_path(path)
-    if !revision_context_ok(base, name) { return .None }
     let loaded = revision_load_meta(base, name)
     if !loaded.ok || !loaded.present { return .None }
     let i = loaded.meta.entries.len()
@@ -794,19 +792,23 @@ priv fn revision_replace_block(mut s: Session, block: Block, at: u64) -> bool {
 
 // ---- Private action entry points (wired by menu.blood) -------------------
 
-priv fn revision_toggle_auto(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+priv fn revision_action_meta(d: Desk, mut s: Session) -> Option<RevisionMeta> needs { Mac, std.sys.Fs } {
     s.revision_base = d.base.clone()
     s.revision_name = d.name.clone()
     if !revision_context_ok(d.base, d.name) {
         status(d, "Versions require a library buffer")
-        return
+        return .None
     }
     let loaded = revision_load_meta(d.base, d.name)
     if !loaded.ok {
         status(d, "Version metadata is unreadable")
-        return
+        return .None
     }
-    let meta = if loaded.present { loaded.meta } else { RevisionMeta { name: d.name.clone() } }
+    .Some(move loaded.meta)
+}
+
+priv fn revision_toggle_auto(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
+    let .Some(meta) = revision_action_meta(d, mut s) else { return }
     let next_enabled = !meta.enabled
     meta.enabled = next_enabled
     if !revision_write_meta(d.base, d.name, meta) {
@@ -838,18 +840,7 @@ priv fn revision_toggle_auto(mut d: Desk, mut s: Session) needs { Mac, std.sys.F
 }
 
 priv fn revision_manual_snapshot(mut d: Desk, mut s: Session) needs { Mac, std.sys.Fs } {
-    s.revision_base = d.base.clone()
-    s.revision_name = d.name.clone()
-    if !revision_context_ok(d.base, d.name) {
-        status(d, "Versions require a library buffer")
-        return
-    }
-    let loaded = revision_load_meta(d.base, d.name)
-    if !loaded.ok {
-        status(d, "Version metadata is unreadable")
-        return
-    }
-    let meta = if loaded.present { loaded.meta } else { RevisionMeta { name: d.name.clone() } }
+    let .Some(meta) = revision_action_meta(d, mut s) else { return }
     let was_enabled = meta.enabled
     let at = revision_now_ns()
     let result = revision_capture(mut meta, d.base, d.name, s.doc, false, at)

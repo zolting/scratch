@@ -116,15 +116,6 @@ priv fn search_flatten_rows(r: SearchResults) -> Vec<SearchRow> {
     rows
 }
 
-priv fn search_row_count(r: SearchResults) -> u64 {
-    let count: u64 = 0
-    for group in r.groups {
-        count += 1
-        if group.open { count += group.hits.len() }
-    }
-    count
-}
-
 priv fn search_group_display(name: str) -> (str, str) {
     let slash = name.find("/") ?? std.u64.MAX
     if slash == std.u64.MAX { return (name.clone(), "") }
@@ -162,35 +153,6 @@ priv fn save_search_toggles(r: SearchResults, base: str) -> bool needs { std.sys
     }
 }
 
-priv fn scalar_bytes(c: u32) -> u64 {
-    if c <= 0x7F { 1 }
-    else if c <= 0x7FF { 2 }
-    else if c <= 0xFFFF { 3 }
-    else { 4 }
-}
-
-priv fn search_utf16_len(text: str) -> u64 {
-    let total: u64 = 0
-    for c in text.chars() {
-        if c > 65535 { total += 2 } else { total += 1 }
-    }
-    total
-}
-
-/// Byte offset of the scalar containing or starting at a UTF-16 index.
-priv fn byte_at_utf16(text: str, target: u64) -> u64 {
-    let bytes: u64 = 0
-    let units: u64 = 0
-    for c in text.chars() {
-        if units >= target { return bytes }
-        let width: u64 = if c > 65535 { 2 } else { 1 }
-        if units + width > target { return bytes }
-        units += width
-        bytes += scalar_bytes(c)
-    }
-    bytes
-}
-
 /// Ranges of Heynote `<∞...∞>` syntax tags in UTF-16 units.
 /// Tracks running byte/UTF-16 offsets so scanning stays O(L) even with thousands of tags.
 priv fn syntax_tags(line: str) -> Vec<TagSpan> {
@@ -205,8 +167,8 @@ priv fn syntax_tags(line: str) -> Vec<TagSpan> {
         let close = line.find_from("∞>", start + 4) ?? line.len()
         if close >= line.len() { break }
         let end = close + 4
-        let u16_start = u16_at + search_utf16_len(line[at..start])
-        let u16_end = u16_start + search_utf16_len(line[start..end])
+        let u16_start = u16_at + utf16_width(line[at..start])
+        let u16_end = u16_start + utf16_width(line[start..end])
         removed += u16_end - u16_start
         tags.push(TagSpan { removed, byte_start: start, byte_end: end, u16_start, u16_end })
         at = end
@@ -270,7 +232,7 @@ priv fn build_preview(display: str, spans: Vec<TextSpan>) -> PreviewWindow {
             break
         }
         units += cw
-        bytes += scalar_bytes(c)
+        bytes += ms_utf8_width(c)
     }
     if !have_start {
         start_byte = bytes
@@ -298,17 +260,8 @@ priv fn build_preview(display: str, spans: Vec<TextSpan>) -> PreviewWindow {
 
 priv fn make_engine(query: str, case_sensitive: bool, whole_word: bool, regex: bool) -> SearchEngine needs { Mac } {
     let pattern = replace_pattern(query, regex, whole_word)
-    let options: u64 = if case_sensitive { 0 } else { 1 }
-    let obj = Mac.three(
-        Mac.cls(c"NSRegularExpression"),
-        Mac.sel(c"regularExpressionWithPattern:options:error:"),
-        ns(pattern), options, 0
-    )
-    SearchEngine {
-        probe: if regex { "" } else { literal_probe(query) },
-        regex,
-        regex_obj: obj,
-    }
+    let probe = if regex { "" } else { literal_probe(query) }
+    make_engine_for(pattern, case_sensitive, regex, probe)
 }
 
 /// Match one line and produce a bounded UTF-16 preview with highlight spans.
@@ -428,7 +381,7 @@ priv fn scan_document(mut engine: SearchEngine, mut r: SearchResults, name: str,
                 }
             }
             if !has_newline { break }
-            line_abs += search_utf16_len(line) + 1
+            line_abs += utf16_width(line) + 1
             line_no += 1
             pos = line_end + 1
         }
@@ -474,10 +427,7 @@ priv fn search_plan(r: SearchResults) -> (SearchPlan, bool) needs { Mac } {
     let count = q.terms.len()
     if count == 1 {
         let term = q.terms[0]
-        let use_regex = r.regex && !term.quoted
-        let pattern = replace_pattern(term.text, use_regex, r.whole_word)
-        let probe = if use_regex { "" } else { literal_probe(term.text) }
-        let eng = make_engine_for(pattern, r.case_sensitive, use_regex, probe)
+        let eng = make_engine(term.text, r.case_sensitive, r.whole_word, r.regex && !term.quoted)
         if eng.regex_obj == 0 { invalid = true }
         highlight = move eng
     } else if count > 1 {
@@ -499,10 +449,7 @@ priv fn search_plan(r: SearchResults) -> (SearchPlan, bool) needs { Mac } {
         highlight = move eng
     }
     for term in q.negatives {
-        let use_regex = r.regex && !term.quoted
-        let pattern = replace_pattern(term.text, use_regex, r.whole_word)
-        let probe = if use_regex { "" } else { literal_probe(term.text) }
-        let eng = make_engine_for(pattern, r.case_sensitive, use_regex, probe)
+        let eng = make_engine(term.text, r.case_sensitive, r.whole_word, r.regex && !term.quoted)
         if eng.regex_obj == 0 { invalid = true }
         negatives.push(move eng)
     }
@@ -588,21 +535,13 @@ priv fn search_scan_buffer(
         if !skip_block && filter_ok && c.block_index < filters.len() {
             if !search_filter_may_match(plan.need, filters[c.block_index]) { skip_block = true }
         }
-        if skip_block {
+        if skip_block || c.line_pos >= block.text.len() {
             c.block_index += 1
             c.line_pos = 0
             c.line_no = 1
             c.line_abs = 0
             continue
         }
-        if block.text.is_empty() || c.line_pos >= block.text.len() {
-            c.block_index += 1
-            c.line_pos = 0
-            c.line_no = 1
-            c.line_abs = 0
-            continue
-        }
-        if search_page_full(c) { return false }
         if c.group_index == std.u64.MAX && c.page_groups >= SEARCH_MAX_GROUPS { return false }
         let text_len = block.text.len()
         let line_end = block.text.find_from("\n", c.line_pos) ?? text_len
@@ -652,7 +591,7 @@ priv fn search_scan_buffer(
         if has_newline {
             c.line_pos = line_end + 1
             c.line_no += 1
-            c.line_abs += search_utf16_len(line) + 1
+            c.line_abs += utf16_width(line) + 1
         } else {
             c.block_index += 1
             c.line_pos = 0
@@ -680,8 +619,6 @@ priv fn search_scan_page(
     while true {
         if !c.in_buffer && c.buffer_index >= names.len() {
             c.finished = true
-            c.active = false
-            c.in_buffer = false
             break
         }
         if search_page_full(c) { break }
@@ -733,23 +670,13 @@ priv fn search_scan_page(
                 }
             }
             let pidx = search_persistent_lookup(r.cache, name, path, stamp)
-            if plan.query.modified.is_empty() {
-                let skip_buf = false
-                if pidx is .Some(pi) {
-                    if pi < r.cache.persistent.entries.len() {
-                        let entry = r.cache.persistent.entries[pi]
-                        if !entry.truncated && !search_persistent_buffer_may_match(entry, plan.need) {
-                            skip_buf = true
-                        }
-                    }
-                }
-                if skip_buf {
-                    r.cache.persistent_skips += 1
-                    c.in_buffer = false
-                    c.buffer_index += 1
-                    c.group_index = std.u64.MAX
-                    continue
-                }
+            if plan.query.modified.is_empty() && pidx is .Some(pi)
+                && !search_persistent_buffer_may_match(r.cache.persistent.entries[pi], plan.need) {
+                r.cache.persistent_skips += 1
+                c.in_buffer = false
+                c.buffer_index += 1
+                c.group_index = std.u64.MAX
+                continue
             }
             let resolved = search_cache_resolve(mut r.cache, base, name, path, .Some(stamp))
             let .Some(idx) = resolved else {
@@ -761,18 +688,11 @@ priv fn search_scan_page(
             }
             let file_day = if plan.query.modified.is_empty() { "" } else { search_stamp_day(stamp) }
             if pidx is .Some(pi) {
-                if pi < r.cache.persistent.entries.len() {
-                    finished_buf = search_scan_buffer(
-                        mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
-                        name, r.cache.entries[idx].doc, plan, true,
-                        r.cache.persistent.entries[pi].blocks, file_day
-                    )
-                } else {
-                    finished_buf = search_scan_buffer(
-                        mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
-                        name, r.cache.entries[idx].doc, plan, false, no_filters, file_day
-                    )
-                }
+                finished_buf = search_scan_buffer(
+                    mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
+                    name, r.cache.entries[idx].doc, plan, true,
+                    r.cache.persistent.entries[pi].blocks, file_day
+                )
             } else {
                 finished_buf = search_scan_buffer(
                     mut c, mut r.groups, mut r.result_count, mut r.scanned_bytes,
@@ -841,13 +761,6 @@ priv fn search_library(
         query_key: search_query_key(r),
         base: base.clone(),
         names_len: names.len(),
-        buffer_index: 0,
-        block_index: 0,
-        line_pos: 0,
-        line_no: 1,
-        line_abs: 0,
-        group_index: std.u64.MAX,
-        in_buffer: false,
     }
     r.cursor = c
     search_scan_page(mut r, base, names, current_name, current_doc, plan)

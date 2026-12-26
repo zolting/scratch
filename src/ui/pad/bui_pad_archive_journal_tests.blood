@@ -1,0 +1,162 @@
+namespace scratch
+
+/// Plan and run an action, and return its record.
+priv fn bpat_record(op:str,rows:Vec<u64>)->BPadJournal needs {Mac,std.sys.Fs} {
+    let s=bpat_file()
+    let a=bpat_archive()
+    let j=BPadJournal {}
+    let picked=bpt_picked(bpat_ids(rows))
+    let lost=0u64
+    let why=if op=="clear" {bpa_plan_clear(s.doc,a,picked,mut j)} else {bpa_plan_restore(s.doc,a,picked,mut j,mut lost)}
+    assert why==""
+    let disk=s.doc.clone()
+    why=bpa_transfer(BST,mut s,disk,mut a,mut j)
+    assert why==""
+    j
+}
+priv fn bpat_raw()->(str,str) needs {std.sys.Fs} {
+    (std.sys.Fs.read_text(BST) ?? "",std.sys.Fs.read_text(bpa_path(BST)) ?? "")
+}
+priv fn bpat_stop(j:BPadJournal,note:str,list:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.write_text(bpa_op_path(BST),std.json.encode(j))?
+    std.sys.write_text(BST,note)?
+    if list.is_empty() { if std.sys.Fs.exists(bpa_path(BST))? { std.sys.Fs.remove(bpa_path(BST))? } } else { std.sys.write_text(bpa_path(BST),list)? }
+}
+
+test "pad archive: recovery finishes or drops an action from every point" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bpat_start(["a","b","c"])?
+        assert bpa_recover(BST)=="" && std.sys.Fs.list("lib")?.len()==1
+        for op in ["clear","restore"] {
+            let (n0,l0)=bpat_raw()
+            let j=bpat_record(op,[0,2])
+            let (n1,l1)=bpat_raw()
+            assert n0!=n1 && l0!=l1
+            for note in [n0.clone(),n1.clone()] {
+                for list in [l0.clone(),l1.clone()] {
+                    bpat_stop(j,note,list)?
+                    assert bpa_recover(BST)=="" && bpat_idle()
+                    let (n,l)=bpat_raw()
+                    // Nothing had happened, or all of it did.
+                    if note==n0 && list==l0 { assert n==n0 && l==l0 } else { assert n==n1 && l==l1 }
+                    assert bpa_recover(BST)=="" && bpat_raw()==(n.clone(),l.clone())
+                }
+            }
+        }
+        assert bst_text("Scratchpad")=="a|b|c"
+    }
+}
+
+test "pad archive: recovery stops at changes it doesn't know" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bpat_start(["a","b","c"])?
+        let (n0,l0)=bpat_raw()
+        let j=bpat_record("clear",[0])
+        let (n1,l1)=bpat_raw()
+        let edited=n0.replace("\"c\"","\"changed\"")
+        bpat_stop(j,edited,l1)?
+        assert bpa_recover(BST).contains("Every copy was kept") && bpat_raw()==(edited.clone(),l1.clone()) && !bpat_idle()
+        // Nothing else is done while it is open.
+        assert bpat_do("keep",[1]).contains("Every copy was kept")
+        assert bpa_set_aside(BST)=="" && bpat_idle() && bpa_recover(BST)==""
+        // Both copies are left. The one in the pad wins over a restore.
+        assert bpat_do("restore",[0]).contains("already in the Scratchpad") && bpat_do("clear",[0]).contains("already has a cleared copy")
+        let s=bpat_file()
+        let a=bpat_archive()
+        assert bpa_apply(BST,mut s,mut a,"erase",["b_pad_0"])=="" && a.report.contains("set aside")
+        // Edits made after an action was complete don't stop it.
+        let later=n1.replace("\"c\"","\"changed\"")
+        bpat_stop(j,later,l1)?
+        assert bpa_recover(BST)=="" && bpat_raw()==(later.clone(),l1.clone())
+        bpat_stop(j,later,l0)?
+        assert bpa_recover(BST)=="" && bpat_raw()==(later.clone(),l1.clone())
+        std.sys.write_text(BST,n1)?
+        let back=bpat_record("restore",[0])
+        let (n2,l2)=bpat_raw()
+        bpat_stop(back,n2.replace("\"c\"","\"changed\""),l1)?
+        assert bpa_recover(BST)=="" && bst_text("Scratchpad")=="a|b|changed" && bpat_raw().1==l2
+        bpat_stop(back,n2.replace("\"a\"","\"changed\""),l1)?
+        assert bpa_recover(BST)!="" && bpat_cleared()=="a" && bst_text("Scratchpad")=="changed|b|c"
+    }
+}
+
+test "pad archive: files it can't use are left alone" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bpat_start(["a","b"])?
+        assert bpat_do("clear",[0])==""
+        let good=std.sys.Fs.read_text(bpa_path(BST))?
+        for raw in ["","{","{}","{\"version\":2,\"future\":[1]}",good.replace("\"version\":1","\"version\":9"),good.replace("b_pad_0","nope"),good.replace("\"Text\"","\"Nope\"")] {
+            std.sys.write_text(bpa_path(BST),raw)?
+            let why=""
+            assert bpa_read(BST,mut why).is_none() && why.contains(bpa_path(BST))
+            let s=bpat_file()
+            for op in ["keep","clear","restore","erase"] {
+                let a=BPadArchive {}
+                assert bpa_apply(BST,mut s,mut a,op,["b_pad_1"])!=""
+            }
+            assert std.sys.Fs.read_text(bpa_path(BST))?==raw && bst_text("Scratchpad")=="b"
+        }
+        std.sys.write_text(bpa_path(BST),good)?
+        for raw in ["","{}","{\"version\":7}"] {
+            std.sys.write_text(bpa_op_path(BST),raw)?
+            assert bpa_recover(BST).contains(bpa_op_path(BST)) && bpat_do("restore",[0])!=""
+            assert std.sys.Fs.read_text(bpa_op_path(BST))?==raw && bpat_cleared()=="a"
+        }
+        std.sys.Fs.remove(bpa_op_path(BST))?
+        assert bpat_do("restore",[0])=="" && bst_text("Scratchpad")=="a|b"
+    }
+}
+
+test "pad archive: a write that fails leaves both sides as they were" {
+    provide {Mac,std.sys.MemFs,BpatDeny} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bpat_start(["a","b","c"])?
+        assert bpat_do("keep",[0])=="" && bpat_do("clear",[1])==""
+        let before=bpat_raw()
+        for name in ["pad.json","pad.json.pad-archive","pad.json.pad-archive-op"] {
+            bpat_deny(name,true)?
+            for (op,row) in [("clear",0u64),("restore",1u64)] {
+                assert bpat_do(op,[row]).contains("Nothing was") && bpat_idle()
+                let (n,l)=bpat_raw()
+                assert (n,l)==before
+            }
+            bpat_deny(name,false)?
+        }
+        bpat_deny("pad.json.pad-archive",true)?
+        assert bpat_do("erase",[1]).contains("Nothing was erased") && bpat_do("unkeep",[0])!="" && bpat_raw()==before
+        bpat_deny("pad.json.pad-archive",false)?
+        assert bpat_do("clear",[0])=="" && bpat_do("restore",[0,1])=="" && bst_text("Scratchpad")=="a|b|c"
+        // No temporary files either.
+        assert std.sys.Fs.list("lib")?.len()==2
+    }
+}
+
+priv fn bpat_real(base:str)->bool needs {Mac,std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(base,encode_document(bui_test_document("pad",["a","b"])))?
+    let s=Session {path:base.clone(),doc:blank()}
+    let r=load(mut s)
+    let a=BPadArchive {}
+    assert r.ok && bpa_apply(base,mut s,mut a,"clear",["b_pad_0"])==""
+    let mode=std.sys.Fs.lstat(bpa_path(base))?.mode.to_u64()&0o777
+    assert mode==0o600
+    assert bpa_apply(base,mut s,mut a,"restore",["b_pad_0"])=="" && s.doc.blocks[0].text=="a" && s.doc.blocks.len()==2
+    !std.sys.Fs.exists(bpa_op_path(base))?
+}
+
+test "pad archive: on a real disk only the owner can read it" {
+    provide {Mac,std.sys.SystemEnv,std.sys.SystemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let dir=std.r#test.TempDir.with_prefix("pad-archive")?
+        let ok=bpat_real("${dir.path()}/pad.json") ?? false
+        std.r#test.TempDir.close(move dir)?
+        assert ok
+    }
+}

@@ -6,12 +6,17 @@ namespace scratch
 // removes identical copies from the other side. Repeating a step is harmless,
 // which is all recovery does.
 //
-// Finished moves stay on record so each can be undone, up to PGA_KEEP. The undo
+// Finished moves stay on record so each can be undone, up to PGA_KEEP and as
+// long as the record fits PGA_LIMIT. The undo
 // entry in the original note carries the ID of its move. Local history must never
 // step over such an entry alone, as that leaves the blocks in two notes.
+//
+// Moves out of the Scratchpad use the same record, with an ID of their own, as
+// several can go to one note. bui_pad_transfer.blood makes, undoes and recovers
+// those. Here they are only kept, and never mistaken for a project move.
 
 const PGA_OWNER:u64 = 0x4741544800000000 // The low half says which move.
-const PGA_KEEP:u64 = 32
+const PGA_KEEP:u64 = 32          // Of each kind.
 const PGA_ROW:f64 = 26.0
 const PGA_LINE:f64 = 17.0
 const PGA_SHOWN:u64 = 4
@@ -37,6 +42,17 @@ priv struct GatherJournal {
     spare:str = ""               // The blank block left when every block moved.
     blocks:Vec<Block> = []       // Kept only while a step is under way.
     seen:Vec<GatherSeen> = []    // The blocks as they were moved.
+    // Only for moves out of the Scratchpad, which are version 2. Versions of
+    // Scratch that don't know them then refuse the record instead of undoing a
+    // move in a way that could delete the target.
+    id:str = ""
+    existing:bool = false        // The target was there before. Never remove it.
+    prev:str = ""                // Where the blocks went, by the IDs around them.
+    next:str = ""
+    seat:Option<Block> = .None   // The blank block of a target that was empty.
+    note_tiles:Option<Vec<str>> = .None
+    note_arranged:Option<Vec<str>> = .None
+    kept:Vec<str> = []           // Blocks with Keep on.
 }
 
 /// Oldest first. At most one is unfinished, and only that one holds text.
@@ -56,13 +72,17 @@ priv fn pga_path(base:str)->str { "$base.gather" }
 priv fn pga_name_ok(name:str)->bool { name=="Scratchpad" || safe_name(name) }
 
 priv fn pga_journal_ok(j:GatherJournal)->bool {
-    if j.version!=1 || j.origin_uid.is_empty() || j.note_uid.is_empty() || j.origin_uid==j.note_uid { return false }
+    if j.version!=(if j.id.is_empty() { 1 } else { 2 }) || (!j.id.is_empty() && j.origin!="Scratchpad") { return false }
+    if j.origin_uid.is_empty() || j.note_uid.is_empty() || j.origin_uid==j.note_uid { return false }
     if !pga_name_ok(j.origin) || !safe_name(j.note) { return false }
     if j.stage=="moved" { return !j.seen.is_empty() }
     if (j.stage!="moving" && j.stage!="undoing") || j.blocks.is_empty() { return false }
     for b in j.blocks { if (b.uid ?? "").is_empty() { return false } }
     valid(Document {blocks:j.blocks.clone()})
 }
+
+/// What tells one move from another. A project move always makes a new note.
+priv fn pga_key(j:GatherJournal)->str { if j.id.is_empty() { j.note_uid.clone() } else { j.id.clone() } }
 
 /// 0 no record, 1 readable, 2 present but not usable by this version.
 priv fn pga_load(base:str)->(u8,Vec<GatherJournal>) needs { std.sys.Fs } {
@@ -97,31 +117,68 @@ priv fn pga_store(base:str,move items:Vec<GatherJournal>)->bool needs { std.sys.
         return true
     }
     let raw=std.json.encode(GatherBook {version:2,items:move items})
-    if raw.len()>PGA_LIMIT { return false }
+    raw.len()<=PGA_LIMIT && pga_save(base,raw)
+}
+
+priv fn pga_save(base:str,raw:str)->bool needs { std.sys.Fs } {
     std.sys.Fs.write_atomic(pga_path(base),raw) ?? return false
     pga_sync(pga_path(base))
 }
 
+/// The record in at most `limit` bytes. The oldest finished moves go first, those
+/// of the same kind as `key` before the others. None if it is still too long with
+/// only `key` and what is unfinished.
+priv fn pga_fit(move items:Vec<GatherJournal>,key:str,limit:u64)->Option<str> {
+    let book=GatherBook {version:2,items:move items}
+    let raw=std.json.encode(book)
+    if raw.len()<=limit { return .Some(move raw) }
+    let total=raw.len()
+    raw=""
+    let project=for x in book.items { if pga_key(x)==key { break x.id.is_empty() } } else { false }
+    let sizes=[std.json.encode(x).len() for x in book.items]
+    for same in [true,false] {
+        let i=0u64
+        while total>limit && i<book.items.len() {
+            let x=book.items[i].stage=="moved" && pga_key(book.items[i])!=key && (book.items[i].id.is_empty()==project)==same
+            if !x { i+=1; continue }
+            // The move and its comma. The one with `key` always stays.
+            total-=sizes[i]+1
+            let _=book.items.try_remove(i)
+            let _=sizes.try_remove(i)
+        }
+    }
+    if total>limit { return .None }
+    .Some(std.json.encode(book))
+}
+
 /// Add a move or replace what is known about it. The oldest finished ones go
-/// first when there are too many. An unreadable record is never replaced.
+/// first when there are too many of a kind or the record gets too long. An
+/// unreadable record is never replaced.
 priv fn pga_write(base:str,j:GatherJournal)->bool needs { std.sys.Fs } {
     if !pga_journal_ok(j) { return false }
     let (state,items)=pga_load(base)
     if state==2 { return false }
-    let at=for i in 0..items.len() { if items[i].note_uid==j.note_uid { break i } } else { items.len() }
+    let key=pga_key(j)
+    let at=for i in 0..items.len() { if pga_key(items[i])==key { break i } } else { items.len() }
     if at<items.len() { items[at]=j.clone() } else { items.push(j.clone()) }
-    while items.len()>PGA_KEEP {
-        let old=for i in 0..items.len() { if items[i].stage=="moved" && items[i].note_uid!=j.note_uid { break i } } else { items.len() }
+    loop {
+        let count=0u64
+        for x in items { if x.id.is_empty()==j.id.is_empty() { count+=1 } }
+        if count<=PGA_KEEP { break }
+        let old=for i in 0..items.len() {
+            if items[i].stage=="moved" && items[i].id.is_empty()==j.id.is_empty() && pga_key(items[i])!=key { break i }
+        } else { items.len() }
         if items.try_remove(old) is .None { return false }
     }
-    pga_store(base,move items)
+    let raw=pga_fit(move items,key,PGA_LIMIT) ?? return false
+    pga_save(base,raw)
 }
 
-priv fn pga_drop(base:str,note_uid:str)->bool needs { std.sys.Fs } {
+priv fn pga_drop(base:str,key:str)->bool needs { std.sys.Fs } {
     let (state,items)=pga_load(base)
     if state!=1 { return state==0 }
     let kept:Vec<GatherJournal> = []
-    for j in items { if j.note_uid!=note_uid { kept.push(j.clone()) } }
+    for j in items { if pga_key(j)!=key { kept.push(j.clone()) } }
     if kept.len()==items.len() { return true }
     pga_store(base,move kept)
 }
@@ -185,6 +242,8 @@ priv fn pga_same(j:GatherJournal,c:Change)->bool {
 }
 
 priv fn pga_made(j:GatherJournal,c:Change)->bool {
+    // Moves out of the Scratchpad leave no undo step in it.
+    if !j.id.is_empty() { return false }
     if c.project_move is .Some(id) { return !id.is_empty() && id==j.note_uid && pga_same(j,c) }
     if c.owner==0 { pga_same(j,c) } else { c.owner==pga_owner(j.note_uid) }
 }
@@ -285,8 +344,9 @@ priv fn pga_remaining(doc:Document,blocks:Vec<Block>)->(Vec<Block>,u64) {
 /// The moved blocks as they are now.
 priv fn pga_back(doc:Document,j:GatherJournal)->GatherBack {
     let out=GatherBack {}
+    let rows=pga_positions(doc)
     for item in j.seen {
-        let .Some(i)=ag_index(doc,item.uid) else { out.missing+=1; continue }
+        let .Some(i)=rows.lookup(item.uid) else { out.missing+=1; continue }
         if pga_sig(doc.blocks[i])!=item.sig { out.edited+=1 }
         out.blocks.push(doc.blocks[i].clone())
     }
@@ -365,10 +425,10 @@ priv fn pga_uses(doc:Document,index:u64)->Vec<u64> {
     if b.lang!="Folio" && b.lang!="SQL" { return out }
     let i=0u64
     while i<b.text.len() {
-        if b.text.byte(i)!='@' || (i>0 && linked_is_ident_part(b.text.byte(i-1))) { i+=1; continue }
+        if b.text.byte(i)!='@' || (i>0 && ascii_ident_part(b.text.byte(i-1))) { i+=1; continue }
         let from=i+1
         let to=from
-        while to<b.text.len() && linked_is_ident_part(b.text.byte(to)) { to+=1 }
+        while to<b.text.len() && ascii_ident_part(b.text.byte(to)) { to+=1 }
         i=std.num.max(to,from)
         if to==from { continue }
         let name=b.text[from..to].clone()
@@ -468,18 +528,49 @@ priv fn pga_add(mut to:Session,j:GatherJournal,undoing:bool)->str needs { Mac,st
     pga_commit(mut to,before,j,if undoing { 1 } else { 2 })
 }
 
+/// All that `pga_alike` compares, as text. Exact, as copies are removed based on it.
+priv fn pga_content(b:Block)->str {
+    let c=b.clone()
+    c.uid=.None
+    c.alias=.None
+    c.folded=.None
+    c.preview=.None
+    std.json.encode(c)
+}
+
+priv fn pga_positions(doc:Document)->Map<str,u64> {
+    let rows:Map<str,u64> = Map.new()
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].uid is .Some(id) && !id.is_empty() && !rows.contains(id) { rows.insert(id.clone(),i) }
+    }
+    rows
+}
+
+/// Whether each of these blocks is there, under its ID or another one.
+priv fn pga_holds(doc:Document,blocks:Vec<Block>)->bool {
+    let rows=pga_positions(doc)
+    // Rarely needed, so only read when a block isn't found by its ID.
+    let texts:Option<Set<str>> = .None
+    for b in blocks {
+        if rows.lookup(b.uid ?? "") is .Some(i) && pga_alike(doc.blocks[i],b) { continue }
+        if texts.is_none() {
+            let all:Set<str> = Set.new()
+            for x in doc.blocks { let _=all.insert(pga_content(x)) }
+            texts=.Some(move all)
+        }
+        if texts is .Some(all) && all.contains(pga_content(b)) { continue }
+        return false
+    }
+    true
+}
+
 /// Read the file again. Copies are only removed once these are on disk.
 priv fn pga_landed(base:str,name:str,blocks:Vec<Block>)->bool needs { std.sys.Fs } {
     let path=buffer_path(base,name)
     if !pga_sync(path) { return false }
     let s=Session {path:move path,doc:blank()}
     if !read_snapshot(mut s).ok || s.disk.is_none() { return false }
-    for b in blocks {
-        if ag_index(s.doc,b.uid ?? "") is .Some(i) && pga_alike(s.doc.blocks[i],b) { continue }
-        let found=for x in s.doc.blocks { if pga_alike(x,b) { break true } } else { false }
-        if !found { return false }
-    }
-    true
+    pga_holds(s.doc,blocks)
 }
 
 /// A new move knows its note doesn't exist yet, so nothing is searched.
@@ -526,7 +617,7 @@ priv fn pga_seal(base:str,mut j:GatherJournal) needs { std.sys.Fs } {
     j.seen=[]
     for b in j.blocks { j.seen.push(GatherSeen {uid:b.uid.clone() ?? "",sig:pga_sig(b)}) }
     j.blocks=[]
-    if !pga_write(base,j) { let _=pga_drop(base,j.note_uid) }
+    if !pga_write(base,j) { let _=pga_drop(base,pga_key(j)) }
 }
 
 /// Nothing left the original, so an untouched new note is only a spare copy.
@@ -682,6 +773,7 @@ priv fn proj_recover(mut d:Desk) needs { Mac,std.sys.Fs } {
     let (state,j)=pga_read(d.base)
     if state==2 { status(d,"The record of an earlier project move can’t be read. Your notes are unchanged."); return }
     if state==0 || j.stage=="moved" { return }
+    if !j.id.is_empty() { status(d,"A move out of the Scratchpad is unfinished. Open Scratch without --classic to finish it."); return }
     if !d.projects.loaded { proj_load(mut d) }
     let origin=pga_find(d.base,j.origin,j.origin_uid)
     if !origin.is_empty() { j.origin=origin.clone() }
@@ -832,15 +924,11 @@ priv fn pga_review(back:GatherBack,j:GatherJournal,origin:str)->bool needs { Mac
 }
 
 priv fn proj_undo_move(mut d:Desk,mut s:Session)->bool needs { Mac,std.sys.Fs } {
-    pga_undo(mut d,mut s,true)
-}
-
-/// Without `ask`, a move whose blocks were edited since is left alone.
-priv fn pga_undo(mut d:Desk,mut s:Session,ask:bool)->bool needs { Mac,std.sys.Fs } {
-    pga_undo_move(mut d,mut s,"",ask)
+    pga_undo_move(mut d,mut s,"",true)
 }
 
 /// `uid` is the note a move made. Empty means the latest move.
+/// Without `ask`, a move whose blocks were edited since is left alone.
 priv fn pga_undo_move(mut d:Desk,mut s:Session,uid:str,ask:bool)->bool needs { Mac,std.sys.Fs } {
     let (_,open)=pga_read(d.base)
     if !pga_settle(mut d,mut s) { status(d,"The last project move could not be read or finished. Your notes are unchanged."); return false }
@@ -848,8 +936,9 @@ priv fn pga_undo_move(mut d:Desk,mut s:Session,uid:str,ask:bool)->bool needs { M
     // An undo that had stopped halfway was finished just now.
     if open.stage=="undoing" && (uid.is_empty() || uid==open.note_uid) { return true }
     if state==0 { status(d,"No project move to undo"); return false }
-    let k=for i in 0..items.len() { if items[i].note_uid==uid { break i } } else { items.len() }
-    if uid.is_empty() { k=items.len()-1 }
+    let k=for i in 0..items.len() { if items[i].id.is_empty() && items[i].note_uid==uid { break i } } else { items.len() }
+    if uid.is_empty() { for i in 0..items.len() { if items[i].id.is_empty() { k=i } } }
+    if uid.is_empty() && k==items.len() { status(d,"No project move to undo"); return false }
     if k>=items.len() { status(d,"The record of this project move is gone. Your notes are unchanged."); return false }
     let j=items[k].clone()
     for i in k+1..items.len() {
@@ -1098,7 +1187,6 @@ priv fn pga_checked(p:GatherPanel,total:u64)->Vec<u64> needs { Mac } {
     out
 }
 
-/// Say what to fix in place of the explanation and put the cursor there.
 priv fn pga_tell(p:GatherPanel,problem:str) needs { Mac } {
     set(p.detail,c"setStringValue:",ns(if problem.is_empty() { p.about.clone() } else { problem.clone() }))
     set(p.detail,c"setTextColor:",if problem.is_empty() { ins_muted(dark()) } else { ins_text(dark()) })

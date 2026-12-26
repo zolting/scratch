@@ -1,0 +1,118 @@
+namespace scratch
+
+// Capture latency on a real disk with 10,000 active blocks, or as many as
+// SCRATCH_PAD_BLOCKS says. The full run is
+//   SCRATCH_PAD_TRIALS=100 blood test src/ui/pad/bui_pad_recovery_bench_tests.blood --release --show-output
+// Without the variable it takes a few trials, so the suite still covers it.
+//
+// With the writer, a checkpoint is timed twice: until typing can go on, and
+// until the draft is on disk. A hide always follows a checkpoint that has just
+// been handed over, so it includes waiting for the writer.
+
+priv fn bpb_doc(n:u64)->Document {
+    let langs=["Text","Markdown","Text","JSON","Text","Python","Text","Math"]
+    let doc=Document {uid:.Some("d_bench"),blocks:[]}
+    for i in 0..n {
+        let text=match langs[i%8] {
+            "Markdown" => "## Ferry $i\n\n- leaves at 7:14\n- “café” on deck 3\n- [timetable](https://example.com/$i)"
+            "JSON" => "{\"id\": $i, \"tags\": [\"a\", \"b\"], \"note\": \"line\\nbreak\"}"
+            "Python" => "def stop_$i(x):\n    return x * $i + 1\n"
+            "Math" => "$i * 1.14 + 20"
+            _ => "Door code $i. Ask Clark about the print swap before noon, then call back."
+        }
+        doc.blocks.push(Block {lang:langs[i%8].clone(),text:move text,uid:.Some("b_bench_$i"),created:.Some("2026-09-01T10:00:00Z")})
+    }
+    doc
+}
+
+priv fn bpb_report(what:str,move ns:Vec<u64>) needs {std.sys.Stdio} {
+    ns.sort()
+    let n=ns.len()
+    std.sys.Stdio.eprintln("$what · $n trials · p50 ${ns[n/2]/1000} µs · p95 ${ns[n*95/100]/1000} µs · max ${ns[n-1]/1000} µs")
+}
+
+/// False if any capture was lost or doubled.
+priv fn bpb_run(base:str,blocks:u64,trials:u64)->bool needs {Mac,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(base,encode_document(bpb_doc(blocks)))?
+    std.sys.Fs.make_dir_all("$base.buffers")?
+    std.sys.Fs.write_atomic(buffer_path(base,"Other"),encode_document(bui_test_document("other",["elsewhere"])))?
+    std.sys.Stdio.eprintln("${std.sys.Fs.lstat(base)?.len} bytes, $blocks blocks")
+    let total=blocks
+    for mode in 0u64..4 {
+        let away=mode%2==1
+        let live=mode>=2
+        let b=Bui {base:base.clone()}
+        if !bui_store_start(mut b) { return false }
+        // A library opens on the note it was left on, so always go to the right one.
+        let name=if away {"Other"} else {"Scratchpad"}
+        if b.name!=name { bst_do(mut b,"open",name) }
+        if b.name!=name || bps_here(b)==away { return false }
+        if live && !bpad_writer_start(b) { return false }
+        let left:Vec<u64>=[0,0,0,0,0,0]
+        let disk:Vec<u64>=[]
+        let load:Vec<u64>=[]
+        let first:Vec<u64>=[]
+        let key:Vec<u64>=[]
+        let hide:Vec<u64>=[]
+        let recover:Vec<u64>=[]
+        for i in 0..trials {
+            let pool=Mac.pool()
+            defer Mac.drain(pool)
+            b.pad=BPad {}
+            let t0=std.perf.now_ns()
+            if !bpad_load(mut b) { return false }
+            let t1=std.perf.now_ns()
+            bpst_draft(mut b,"C")
+            let c0=std.perf.now_ns()
+            if !bpad_checkpoint(mut b) { return false }
+            let c1=std.perf.now_ns()
+            b.pad.draft.text="Capture $i. Bring the tickets."
+            let c2=std.perf.now_ns()
+            if !bpad_checkpoint(mut b) { return false }
+            first.push(c1-c0)
+            key.push(std.perf.now_ns()-c2)
+            if live {
+                if Mac.draft_wait(bpr_path(base),mut left)!=0 { return false }
+                disk.push(std.perf.now_ns()-c2)
+                b.pad.draft.text.push(" ")
+                if !bpad_checkpoint(mut b) { return false }
+            }
+            let t2=std.perf.now_ns()
+            if !bpad_save(mut b) { return false }
+            let t3=std.perf.now_ns()
+            load.push(t1-t0)
+            hide.push(t3-t2)
+            // The same again, with the app gone before the save.
+            bpst_draft(mut b,"Interrupted $i")
+            if !bpad_checkpoint(mut b) { return false }
+            b.pad=BPad {}
+            let t4=std.perf.now_ns()
+            if !bpad_load(mut b) { return false }
+            bpad_recover(mut b)
+            recover.push(std.perf.now_ns()-t4)
+            if !b.pad.error.is_empty() { return false }
+        }
+        if live && !bpad_writer_stop(mut b) { return false }
+        total+=2*trials
+        let where="${if away {"another note open"} else {"Scratchpad open"}}, ${if live {"writer"} else {"no writer"}}"
+        bpb_report("Load, $where",move load)
+        bpb_report("First checkpoint, $where",move first)
+        bpb_report("Next checkpoint, $where",move key)
+        if live { bpb_report("Next checkpoint on disk, $where",move disk) }
+        bpb_report("Durable hide, $where",move hide)
+        bpb_report("Load and recover, $where",move recover)
+    }
+    let doc:Document=std.json.decode(std.sys.Fs.read_text(base) ?? "") ?? return false
+    doc.blocks.len()==total
+}
+
+test "pad bench: capture latency with 10,000 blocks" {
+    provide {Mac,std.sys.Host} {
+        let trials=std.num.clamp(std.num.parse_u64(std.sys.Env.var("SCRATCH_PAD_TRIALS") ?? "3") ?? 3,1,1000)
+        let blocks=std.num.clamp(std.num.parse_u64(std.sys.Env.var("SCRATCH_PAD_BLOCKS") ?? "10000") ?? 10000,1,1000000)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-pad")?
+        let ok=bpb_run("${tmp.path()}/pad.json",blocks,trials) ?? false
+        tmp.close()?
+        assert ok
+    }
+}

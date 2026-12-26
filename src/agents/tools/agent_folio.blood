@@ -123,22 +123,17 @@ priv fn ag_folio_action(doc:Document,act:FolioAction)->str {
 // `after` is passed, failed or unavailable. Prose cannot produce one.
 priv fn ag_folio_checks(doc:Document,page:FolioPage)->str {
     let out=AgFolioList {}
-    let passed=0u64
-    let failed=0u64
-    let unavailable=0u64
+    let tally=AgFolioTally {}
     for act in page.actions {
         if act.kind!="check" { continue }
-        if act.after=="passed" { passed+=1 } else if act.after=="failed" { failed+=1 } else { unavailable+=1 }
+        ag_folio_count_check(mut tally,act.after)
         let id=if act.block<doc.blocks.len() { std.json.encode(doc.blocks[act.block].uid) } else { "null" }
         ag_folio_add(mut out,"{\"status\":${std.json.encode(act.after)},\"detail\":${std.json.encode(act.detail)},\"row\":${act.row},\"id\":$id,\"line\":${act.line}}")
     }
-    "{\"passed\":$passed,\"failed\":$failed,\"unavailable\":$unavailable,\"items\":${ag_folio_json(out)},\"omitted\":${out.omitted}}"
+    "{\"passed\":${tally.passed},\"failed\":${tally.failed},\"unavailable\":${tally.unavailable},\"items\":${ag_folio_json(out)},\"omitted\":${out.omitted}}"
 }
 
 /// Rendered rows, diagnostics and actions for one window of a page.
-priv fn ag_folio_page(doc:Document,page:FolioPage,offset:u64,limit:u64)->str {
-    ag_folio_rows(doc,page,offset,limit,true)
-}
 priv fn ag_folio_rows(doc:Document,page:FolioPage,offset:u64,limit:u64,full:bool)->str {
     let rows=pg_split_lines(page.text)
     let end=std.num.min(rows.len(),offset+std.num.min(limit,AG_FOLIO_ROWS))
@@ -278,27 +273,26 @@ priv fn ag_folio_card(doc:Document,i:u64,offset:u64,limit:u64)->str {
         at+=1
     }
     let next=if at<open.len() { "$at" } else { "null" }
-    let passed=0u64
-    let failed=0u64
-    let unavailable=0u64
+    let tally=AgFolioTally {}
     let attention:Vec<str> = []
     for act in page.actions {
         if act.kind!="check" { continue }
-        if act.after=="passed" { passed+=1; continue }
-        if act.after=="failed" { failed+=1 } else { unavailable+=1 }
+        ag_folio_count_check(mut tally,act.after)
+        if act.after=="passed" { continue }
         if attention.len()<8 { attention.push("{\"status\":${std.json.encode(act.after)},\"detail\":${std.json.encode(ag_folio_short(act.detail))},\"line\":${act.line}}") }
     }
     let issues:Vec<str> = []
     for item in page.diagnostics { if issues.len()<8 { issues.push(ag_folio_short(item)) } }
-    "{$head,\"rows\":${pg_split_lines(page.text).len()},\"checks\":{\"passed\":$passed,\"failed\":$failed,\"unavailable\":$unavailable,\"attention\":[${std.text.join(attention,",")}]},\"diagnostics\":{\"total\":${page.diagnostics.len()},\"items\":${std.json.encode(issues)}},\"unanswered\":$inputs,\"plans\":${ag_folio_plans(page).len()},\"open\":${open.len()},\"actions\":[${std.text.join(items,",")}],\"next_action\":$next}"
+    "{$head,\"rows\":${pg_split_lines(page.text).len()},\"checks\":{\"passed\":${tally.passed},\"failed\":${tally.failed},\"unavailable\":${tally.unavailable},\"attention\":[${std.text.join(attention,",")}]},\"diagnostics\":{\"total\":${page.diagnostics.len()},\"items\":${std.json.encode(issues)}},\"unanswered\":$inputs,\"plans\":${ag_folio_plans(page).len()},\"open\":${open.len()},\"actions\":[${std.text.join(items,",")}],\"next_action\":$next}"
 }
 priv fn ag_folio_brief(doc:Document,name:str,a:std.json.Value)->str {
     let head="\"buffer\":${std.json.encode(name)},\"uid\":${std.json.encode(doc.uid)},\"revision\":${std.json.encode(ag_revision(doc))}"
     let offset=ag_num(a,"offset",0)
     if agb_has(a,"id") {
-        let target=ag_folio_target(doc,ag_str(a,"id"))
-        if target is .Err { error } { return ag_err(error) }
-        let .Ok {value:i}=target else { return ag_err("Unknown block ID") }
+        let i=match move ag_folio_target(doc,ag_str(a,"id")) {
+            .Ok(index) => index,
+            .Err(error) => return ag_err(error),
+        }
         let limit=std.num.clamp(ag_num(a,"limit",100),1,500)
         return ag_ok("{$head,\"total\":1,\"pages\":[${ag_folio_card(doc,i,offset,limit)}],\"next\":null}")
     }
@@ -329,9 +323,10 @@ priv fn ag_folio_header(doc:Document,name:str,i:u64,rev:str)->str {
 }
 
 priv fn ag_folio_read(doc:Document,name:str,a:std.json.Value)->str {
-    let target=ag_folio_target(doc,ag_str(a,"id"))
-    if target is .Err { error } { return ag_err(error) }
-    let .Ok {value:i}=target else { return ag_err("Unknown block ID") }
+    let i=match move ag_folio_target(doc,ag_str(a,"id")) {
+        .Ok(index) => index,
+        .Err(error) => return ag_err(error),
+    }
     let page=folio_page(doc,i)
     let offset=ag_num(a,"offset",0)
     if offset>pg_count_lines(page.text) { return ag_err("Offset past the last row") }
@@ -342,24 +337,26 @@ priv fn ag_folio_read(doc:Document,name:str,a:std.json.Value)->str {
 /// `rev` is the revision the caller already matched against the document.
 priv fn ag_folio_try(doc:Document,name:str,rev:str,a:std.json.Value)->str needs { Mac } {
     let id=ag_str(a,"id")
-    let target=ag_folio_target(doc,id)
-    if target is .Err { error } { return ag_err(error) }
-    let .Ok {value:i}=target else { return ag_err("Unknown block ID") }
+    let i=match move ag_folio_target(doc,id) {
+        .Ok(index) => index,
+        .Err(error) => return ag_err(error),
+    }
     let next=doc.clone()
     let staged=ag_stage(mut next,"transaction",a)
     if !staged.ok { return ag_err(staged.error) }
     if !valid(next) { return ag_err("Invalid transaction") }
     if ag_index(next,id).is_none() { return ag_err("These steps remove the Folio block being tried") }
-    let landed=ag_folio_target(next,id)
-    if landed is .Err { error } { return ag_err("After these steps: $error") }
-    let .Ok {value:j}=landed else { return ag_err("Invalid transaction") }
+    let j=match move ag_folio_target(next,id) {
+        .Ok(index) => index,
+        .Err(error) => return ag_err("After these steps: $error"),
+    }
     let delta=ag_delta(doc,next)
     let before=folio_page(doc,i)
     let after=folio_page(next,j)
     let trial=if ag_str(a,"detail")=="full" {
         let offset=ag_num(a,"offset",0)
         if offset>pg_count_lines(after.text) { return ag_err("Offset past the last row") }
-        ag_folio_page(next,after,offset,std.num.clamp(ag_num(a,"limit",AG_FOLIO_ROWS),1,AG_FOLIO_ROWS))
+        ag_folio_rows(next,after,offset,std.num.clamp(ag_num(a,"limit",AG_FOLIO_ROWS),1,AG_FOLIO_ROWS),true)
     } else {
         let issues=ag_folio_strings(after.diagnostics)
         "{\"checks\":${ag_folio_checks(next,after)},\"diagnostics\":${ag_folio_json(issues)},\"diagnostics_omitted\":${issues.omitted}}"

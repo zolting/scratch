@@ -70,26 +70,21 @@ class Turn:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             self.say("Still going")
             time.sleep(60)
-        if word == "wait":
-            self.say("So far")
-            for message in source:
-                if self.is_stop(message):
-                    log("stop", 1)
-                    return self.end("", "stopped")
-        if word == "tool":
-            self.tool()
-            for message in source:
-                if self.is_stop(message):
-                    log("stop", 1)
-                    return self.end("", "stopped")
         if word == "ask":
             self.ask()
             log("answer", next(source))
-        if word == "long":
-            for i in range(1, 80):
-                self.say("x" * 1024)
+        if word in ("wait", "tool", "long"):
+            if word == "wait":
+                self.say("So far")
+            elif word == "tool":
+                self.tool()
+            else:
+                for i in range(1, 80):
+                    self.say("x" * 1024)
             for message in source:
                 if self.is_stop(message):
+                    if word != "long":
+                        log("stop", 1)
                     return self.end("", "stopped")
         if word == "reply":
             body = prompt.split("\n\n")[0][6:]

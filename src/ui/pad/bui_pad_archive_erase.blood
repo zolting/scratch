@@ -1,0 +1,123 @@
+namespace scratch
+
+// Erase removes cleared blocks for good, and the pictures only they used. The
+// name of a picture is unique, so any file of this library that contains it may
+// need the picture. If that can't be settled the picture stays and the user is told.
+
+priv fn bpa_pictures(n:u64)->str { if n==1 {"1 picture is"} else {"$n pictures are"} }
+
+priv fn bpa_leaves(blocks:Vec<Block>)->Vec<str> {
+    let seen:Set<str> = Set.new()
+    let out:Vec<str> = []
+    for b in blocks {
+        let own=inline_leaves(b)
+        if b.lang=="Image" { own.push(b.text.clone()) }
+        for asset in b.assets ?? [] { own.push(asset.leaf.clone()) }
+        for leaf in own { if !leaf.is_empty() && seen.insert(leaf.clone()) { out.push(leaf.clone()) } }
+    }
+    out
+}
+
+priv fn bpa_erase(base:str,mut archive:BPadArchive,live:Option<Vec<str>>,picked:Set<str>)->str needs {Mac,std.sys.Fs} {
+    let j=BPadJournal {}
+    let blocks:Vec<Block> = []
+    let error=bpa_plan_erase(archive,picked,mut j,mut blocks)
+    if !error.is_empty() { return error }
+    let leaves=bpa_leaves(blocks)
+    if live is .Some(used) { for leaf in leaves { if !used.contains(leaf) { j.leaves.push(leaf.clone()) } } }
+    let next=archive.clone()
+    bpa_shift(mut next,j)
+    // Only needed to finish deleting pictures. It never holds text.
+    if !j.leaves.is_empty() && !bpa_begin(base,j) { return "The recovery record couldn’t be written. $BPA_FULL Nothing was erased." }
+    let solid=true
+    if !bpa_write(base,mut next,mut solid) {
+        let _=bpa_drop(base)
+        return "The cleared blocks couldn’t be updated. $BPA_FULL Nothing was erased."
+    }
+    archive=move next
+    let left=leaves.len()-j.leaves.len()+bpa_sweep(base,j.leaves)
+    let _=bpa_drop(base)
+    let notes:Vec<str> = []
+    if left>0 { notes.push("${bpa_pictures(left)} still used elsewhere or couldn’t be checked, so ${if left==1 {"its file was"} else {"their files were"}} kept.") }
+    if !bpa_forget_undo(base,j.ids) { notes.push("Saved undo steps may still hold erased text.") }
+    if bpa_asides(base) { notes.push("A recovery record that was set aside may still hold erased text. It is beside the library.") }
+    archive.report=std.text.join(notes," ")
+    ""
+}
+
+/// Every file of this library except the pictures and the record under way.
+/// False if something can't be looked at.
+priv fn bpa_files(base:str,mut out:Vec<str>)->bool needs {std.sys.Fs} {
+    let dir=std.path.parent(base) ?? "."
+    let name=std.path.file_name(base) ?? return false
+    let entries=std.sys.Fs.list(dir) ?? return false
+    for e in entries {
+        if !e.name.starts_with(name) { continue }
+        let path=std.path.join(dir,e.name)
+        if e.name=="$name.images" || e.name=="$name.pad-archive-op" { continue }
+        if !bpa_walk(path,0,mut out) { return false }
+    }
+    true
+}
+
+priv fn bpa_walk(path:str,depth:u64,mut out:Vec<str>)->bool needs {std.sys.Fs} {
+    let stamp=std.sys.Fs.lstat(path) ?? return false
+    if stamp.kind is .File { out.push(path.clone()); return true }
+    if !(stamp.kind is .Dir) || depth>16 { return false }
+    let entries=std.sys.Fs.list(path) ?? return false
+    for e in entries { if !bpa_walk(std.path.join(path,e.name),depth+1,mut out) { return false } }
+    true
+}
+
+/// A name that JSON may write differently can't be searched for.
+priv fn bpa_plain(leaf:str)->bool {
+    for i in 0..leaf.len() {
+        let c=leaf.byte(i)
+        if (!word_byte(c) && c!='-' && c!='_' && c!='.') || c>=128 { return false }
+    }
+    attach_safe_leaf(leaf)
+}
+
+/// Delete the pictures that nothing on disk mentions. Returns how many are left.
+priv fn bpa_sweep(base:str,leaves:Vec<str>)->u64 needs {std.sys.Fs} {
+    if leaves.is_empty() { return 0 }
+    let files:Vec<str> = []
+    if !bpa_files(base,mut files) { return leaves.len() }
+    let free:Vec<str> = []
+    for leaf in leaves { if bpa_plain(leaf) { free.push(leaf.clone()) } }
+    for path in files {
+        if free.is_empty() { break }
+        let raw=std.sys.Fs.read(path) ?? return leaves.len()
+        free.retain { leaf => std.bytes.find(raw,0,raw.len(),leaf)==raw.len() }
+    }
+    let left=leaves.len()-free.len()
+    // A linked folder leads out of the library.
+    let folder=bpr_stamp(attachment_dir(base)) ?? return leaves.len()
+    let .Some(dir)=folder else { return left }
+    if !(dir.kind is .Dir) { return leaves.len() }
+    for leaf in free {
+        let path=attachment_path(base,leaf)
+        let found=bpr_stamp(path) ?? { left+=1; continue }
+        let .Some(stamp)=found else { continue }
+        if !(stamp.kind is .File) || !attach_remove(path) { left+=1 }
+    }
+    left
+}
+
+/// Remove the Scratchpad's saved undo steps if they mention an erased block.
+priv fn bpa_forget_undo(base:str,ids:Vec<str>)->bool needs {std.sys.Fs} {
+    let path=revision_undo_path(base,"Scratchpad")
+    try {
+        if bpr_stamp(path)?.is_none() { return true }
+        let raw=std.sys.Fs.read(path)?
+        for id in ids { if std.bytes.find(raw,0,raw.len(),id)<raw.len() { std.sys.Fs.remove(path)?; break } }
+        true
+    } catch { std.sys.IoError {..} => false }
+}
+
+priv fn bpa_asides(base:str)->bool needs {std.sys.Fs} {
+    let name="${std.path.file_name(base) ?? return false}.pad-archive-op.aside-"
+    let entries=std.sys.Fs.list(std.path.parent(base) ?? ".") ?? return false
+    for e in entries { if e.name.starts_with(name) { return true } }
+    false
+}

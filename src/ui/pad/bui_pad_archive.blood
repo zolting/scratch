@@ -1,0 +1,192 @@
+namespace scratch
+
+// Kept and cleared blocks of the Scratchpad. They live in one private file beside
+// the library, outside the notes, and stay there until they are erased.
+//
+// An action takes exact block IDs and does all of them or none. It is refused if
+// the pad or the archive is no longer what the caller was looking at. What
+// changes is worked out in bui_pad_archive_plan.blood. Clear and Restore change
+// two files, which bui_pad_archive_journal.blood makes safe to interrupt.
+
+const BPA_STALE:str = "The Scratchpad changed in the meantime. Check the blocks and try again."
+
+/// Where a cleared block was. The neighbors may be cleared themselves, so that
+/// following them leads to one that isn't. Empty is the start or the end.
+@derive(std.Json)
+priv struct BPadPlace { id:str = "", prev:str = "", next:str = "", kept:bool = false }
+
+/// What one Clear took out, in the order of the document.
+@derive(std.Json)
+priv struct BPadBatch {
+    id:str = ""
+    created:str = ""
+    /// ID of the document it came from.
+    note:str = ""
+    blocks:Vec<Block> = []
+    /// One for each block.
+    places:Vec<BPadPlace> = []
+    /// Tiles before and after. The first come back if the second are unchanged.
+    tiles:Option<Vec<str>> = .None
+    arranged:Option<Vec<str>> = .None
+}
+
+priv struct BPadArchive {
+    /// Active blocks only. A cleared block has it in its place.
+    kept:Vec<str> = []
+    /// Newest first.
+    batches:Vec<BPadBatch> = []
+    /// The file as it was read. None if there was none.
+    stamp:Option<std.sys.Stat> = .None
+    /// For Erase: the pictures that open notes, drafts and undo steps use. Files
+    /// aren't deleted without it. It counts for one action.
+    live:Option<Vec<str>> = .None
+    /// What else to tell the user after an action succeeded.
+    report:str = ""
+}
+
+@derive(std.Json)
+priv struct BPadArchiveFile { version:u64 = 0, kept:Vec<str> = [], batches:Vec<BPadBatch> = [] }
+
+@derive(std.Json)
+priv struct BPadKept { version:u64 = 0, kept:Vec<str> = [] }
+
+@derive(std.Json, Copy)
+priv struct BPadVersion { version:u64 = 0 }
+
+priv fn bpa_path(base:str)->str { "$base.pad-archive" }
+
+priv fn bpa_encode(a:BPadArchive)->str {
+    std.json.encode(BPadArchiveFile {version:1,kept:a.kept.clone(),batches:a.batches.clone()})
+}
+
+priv fn bpa_batch_ok(b:BPadBatch)->bool {
+    if b.id.is_empty() || b.blocks.is_empty() || b.blocks.len()!=b.places.len() { return false }
+    for i in 0..b.blocks.len() {
+        if !tile_leaf_valid(b.places[i].id) || b.blocks[i].uid!=.Some(b.places[i].id.clone()) { return false }
+    }
+    valid(Document {blocks:b.blocks.clone()})
+}
+
+priv fn bpa_ok(a:BPadArchive)->bool {
+    let seen:Set<str> = Set.new()
+    for id in a.kept { if !tile_leaf_valid(id) { return false } }
+    for b in a.batches {
+        if !bpa_batch_ok(b) || !seen.insert(b.id.clone()) { return false }
+        for p in b.places { if !seen.insert(p.id.clone()) { return false } }
+    }
+    true
+}
+
+/// The archive, or None and the reason. Writes nothing.
+priv fn bpa_read(base:str,mut why:str)->Option<BPadArchive> needs {Mac,std.sys.Fs} {
+    why=""
+    let path=bpa_path(base)
+    let bad="Cleared blocks couldn’t be read, so nothing was changed. They are still at\n$path"
+    if !library_base_ok(base) { why="The library isn’t open."; return .None }
+    let found=bpr_stamp(path) ?? { why=move bad; return .None }
+    let .Some(stamp)=found else { return .Some(BPadArchive {}) }
+    if !(stamp.kind is .File) { why=move bad; return .None }
+    let raw=std.sys.Fs.read_text(path) ?? { why=move bad; return .None }
+    let head:BPadVersion=std.json.decode(raw) ?? { why=move bad; return .None }
+    if head.version>1 {
+        why="A newer version of Scratch stored the cleared blocks. Update Scratch to use them. They are at\n$path"
+        return .None
+    }
+    let file:BPadArchiveFile=std.json.decode(raw) ?? { why=move bad; return .None }
+    let after=bpr_stamp(path) ?? { why=move bad; return .None }
+    let a=BPadArchive {kept:move file.kept,batches:move file.batches,stamp:.Some(stamp)}
+    if head.version!=1 || after!=a.stamp || !bpa_ok(a) { why=move bad; return .None }
+    .Some(move a)
+}
+
+/// Whether the file still holds what the session shows. Folds and tiles are
+/// layout. An ID that is only in memory can't be the key to anything.
+priv fn bpa_fresh(file:Session,mut disk:Session)->bool needs {std.sys.Fs} {
+    if disk_changed(file) || !read_snapshot(mut disk).ok || disk.disk!=file.disk { return false }
+    bpt_revision(file.doc)==bpt_revision(disk.doc)
+}
+
+/// Every block needs an ID of its own, or an action could hit the wrong one.
+priv fn bpa_identified(doc:Document)->bool {
+    if doc.uid.is_none() { return false }
+    let seen:Set<str> = Set.new()
+    for b in doc.blocks {
+        let id=b.uid.clone() ?? ""
+        if !tile_leaf_valid(id) || !seen.insert(move id) { return false }
+    }
+    true
+}
+
+/// Do `op` to exactly these blocks. Returns the reason if nothing was done, or
+/// if it couldn't be finished. Either way `file` and `archive` are what is on
+/// disk. The session has to be the saved Scratchpad.
+///
+/// `keep`, `unkeep` and `clear` take IDs from the pad, `restore` and `erase`
+/// IDs from the archive. Clear and Restore start the undo history over.
+priv fn bpa_apply(base:str,mut file:Session,mut archive:BPadArchive,op:str,ids:Vec<str>)->str needs {Mac,std.sys.Fs} {
+    let live=std.mem.take(mut archive.live)
+    archive.report=""
+    if !library_base_ok(base) || file.path!=buffer_path(base,"Scratchpad") { return "The Scratchpad’s file path changed. Open it again first." }
+    let picked:Set<str> = Set.new()
+    for id in ids { if id.is_empty() || !picked.insert(id.clone()) { return BPA_STALE.clone() } }
+    if ids.is_empty() { return "Choose at least one block." }
+    if !file.loaded || file.dirty || file.disk.is_none() { return "Save the Scratchpad first. Nothing was changed." }
+    let why=bpa_recover(base)
+    if !why.is_empty() { return why }
+    let now=bpr_stamp(bpa_path(base)) ?? return "Cleared blocks couldn’t be read. Nothing was changed."
+    if now!=archive.stamp { return BPA_STALE.clone() }
+    let disk=Session {path:file.path.clone(),doc:blank()}
+    if !bpa_fresh(file,mut disk) { return BPA_STALE.clone() }
+    if !bpa_identified(disk.doc) { return "Some blocks don’t have an ID of their own. Open the Scratchpad note and save it, then try again." }
+    match op {
+        "keep" | "unkeep" => bpa_keep(base,file.doc,mut archive,op=="keep",ids),
+        "clear" => {
+            let j=BPadJournal {}
+            let error=bpa_plan_clear(file.doc,archive,picked,mut j)
+            if error.is_empty() { bpa_transfer(base,mut file,disk.doc,mut archive,mut j) } else { error }
+        }
+        "restore" => {
+            let j=BPadJournal {}
+            let lost=0u64
+            let error=bpa_plan_restore(file.doc,archive,picked,mut j,mut lost)
+            if error.is_empty() { error=bpa_transfer(base,mut file,disk.doc,mut archive,mut j) }
+            if error.is_empty() { archive.report=bpa_restored(base,j,lost) }
+            error
+        }
+        "erase" => bpa_erase(base,mut archive,live,picked),
+        _ => "Unknown Scratchpad action."
+    }
+}
+
+priv fn bpa_keep(base:str,doc:Document,mut archive:BPadArchive,on:bool,ids:Vec<str>)->str needs {Mac,std.sys.Fs} {
+    let here:Set<str> = Set.new()
+    for b in doc.blocks { let _=here.insert(b.uid.clone() ?? "") }
+    let next=archive.kept.clone()
+    let kept=bpt_picked(archive.kept)
+    let off:Set<str> = Set.new()
+    for id in ids {
+        if !here.contains(id) { return BPA_STALE.clone() }
+        if !on { let _=off.insert(id.clone()) } else if kept.insert(id.clone()) { next.push(id.clone()) }
+    }
+    if !on { next.retain { id => !off.contains(id) } }
+    if next==archive.kept { return "" }
+    let prior=std.mem.replace(mut archive.kept,move next)
+    let solid=true
+    if !bpa_write(base,mut archive,mut solid) {
+        archive.kept=move prior
+        return "This couldn’t be saved. Check file permissions and free space."
+    }
+    ""
+}
+
+/// What came back differently from how it was.
+priv fn bpa_restored(base:str,j:BPadJournal,lost:u64)->str needs {std.sys.Fs} {
+    let notes:Vec<str> = []
+    if lost>0 { notes.push("${pga_count(lost)} went in by date, as the blocks around ${if lost==1 {"it"} else {"them"}} are gone.") }
+    let blocks:Vec<Block> = []
+    for a in j.add { blocks.push(a.block.clone()) }
+    let missing=0u64
+    for leaf in bpa_leaves(blocks) { if !(std.sys.Fs.exists(attachment_path(base,leaf)) ?? false) { missing+=1 } }
+    if missing>0 { notes.push("${bpa_pictures(missing)} missing.") }
+    std.text.join(notes," ")
+}

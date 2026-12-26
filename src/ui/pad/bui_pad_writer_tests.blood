@@ -1,0 +1,255 @@
+namespace scratch
+
+// The writer uses the real disk, so each test has a folder of its own.
+
+priv fn bpwt_open(base:str)->Bui needs {Mac,std.sys.Fs} {
+    let b=Bui {base:base.clone()}
+    let ok=bui_store_start(mut b)
+    assert ok && bpad_load(mut b)
+    b
+}
+/// A library with one block, and its writer.
+priv fn bpwt_start(base:str)->Bui needs {Mac,std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(base,encode_document(bui_test_document("pad",["pad"])))?
+    let b=bpwt_open(base)
+    assert bpad_writer_start(b) && bpad_writer_start(b)
+    b
+}
+priv fn bpwt_text(base:str)->str needs {std.sys.Fs} {
+    let doc:Document=std.json.decode(std.sys.Fs.read_text(base) ?? "") ?? return "unreadable"
+    let all:Vec<str>=[]
+    for block in doc.blocks { all.push(block.text.clone()) }
+    std.text.join(all,"|")
+}
+/// The text in the record. "-" if there is no record.
+priv fn bpwt_record(base:str)->str needs {std.sys.Fs} {
+    let path=bpr_path(base)
+    if !(std.sys.Fs.exists(path) ?? true) { return "-" }
+    let r:BPadRecord=std.json.decode(std.sys.Fs.read_text(path) ?? "") ?? return "unreadable"
+    r.text.clone()
+}
+priv fn bpwt_type(mut b:Bui,text:str)->bool needs {Mac,std.sys.Fs} {
+    b.pad.draft.text=text.clone()
+    bpad_checkpoint(mut b)
+}
+/// Wait for the writer without taking over from it. How many jobs it has done.
+priv fn bpwt_wait(b:Bui)->u64 needs {Mac} {
+    let out:Vec<u64>=[0,0,0,0,0,0]
+    let _=Mac.draft_wait(bpr_path(b.base),mut out)
+    out[5]
+}
+priv fn bpwt_hold(b:Bui) needs {Mac} { Mac.draft_hold(bpr_path(b.base)) }
+priv fn bpwt_clean(dir:str)->bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    for e in std.sys.Fs.list(dir)? { if e.name.contains("pad-draft") { return false } }
+    true
+}
+
+test "pad writer: typing never waits, and only the newest draft is written" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let b=bpwt_start(base)?
+        bpwt_hold(b)
+        for i in 0..200 { assert bpwt_type(mut b,"draft $i") }
+        assert bpwt_record(base)=="-" && b.pad.store.op.queued && !bpad_writer_tick(mut b)
+        assert bpwt_wait(b)==1 && bpwt_record(base)=="draft 199"
+        // The same text again is not another write.
+        assert bpad_checkpoint(mut b) && bpwt_wait(b)==1
+        assert bpwt_type(mut b,"next") && bpwt_wait(b)==2 && bpwt_record(base)=="next"
+        assert bpad_writer_stop(mut b)
+    }
+}
+
+test "pad writer: saving and discarding finish the writer first" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let b=bpwt_start(base)?
+        for i in 0..20 {
+            // Held, so there is always something left to finish.
+            bpwt_hold(b)
+            assert bpwt_type(mut b,"keep $i")
+            let id=b.pad.store.op.id.clone()
+            assert bpad_save(mut b) && b.pad.store.recent[0].uid==.Some(id) && bpwt_record(base)=="-"
+            assert Mac.draft_state(bpr_path(base))==0
+            bpwt_hold(b)
+            b.pad.draft=BSearchDraft {}
+            assert bpwt_type(mut b,"drop $i") && bpad_forget(mut b) && bpwt_record(base)=="-"
+            assert Mac.draft_state(bpr_path(base))==0
+            assert bpwt_wait(b)==2*(i+1) && bpwt_clean(tmp.path())?
+        }
+        let text=bpwt_text(base)
+        assert text.starts_with("pad|keep 0|keep 1|") && text.ends_with("|keep 19") && !text.contains("drop")
+        // An edit goes through the same steps.
+        bpst_edit(mut b,"keep 19, better")
+        assert bpad_checkpoint(mut b) && bpad_save(mut b) && bpwt_text(base).ends_with("|keep 18|keep 19, better")
+        b.pad.editing=false
+        assert bpad_writer_stop(mut b) && bpwt_clean(tmp.path())?
+    }
+}
+
+test "pad writer: recovery waits for a pad that was dropped" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let b=bpwt_start(base)?
+        bpwt_hold(b)
+        assert bpwt_type(mut b,"half a thought")
+        b.pad=BPad {}
+        assert bpad_load(mut b)
+        bpad_recover(mut b)
+        assert bpwt_text(base)=="pad|half a thought" && b.pad.error.is_empty() && !b.notice.is_empty() && bpwt_record(base)=="-"
+        // The app is gone after the write. Another start brings the draft back once.
+        assert bpwt_type(mut b,"second") && bpwt_wait(b)>0
+        for _ in 0..2 {
+            let next=bpwt_open(base)
+            bpad_recover(mut next)
+            assert next.pad.error.is_empty() && bpwt_text(base)=="pad|half a thought|second" && bpwt_record(base)=="-"
+        }
+        // This one still thinks it has a record. It must not write a stale one.
+        assert bpad_forget(mut b) && bpad_writer_stop(mut b) && bpwt_clean(tmp.path())?
+    }
+}
+
+test "pad writer: a record from someone else is left alone" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let path=bpr_path(base)
+        let b=bpwt_start(base)?
+        // There before the first write, then replaced between two of them.
+        for early in [true,false] {
+            if !early { assert bpwt_type(mut b,"mine") && bpwt_wait(b)>0 && bpwt_record(base)=="mine" }
+            std.sys.Fs.write_atomic(path,"theirs")?
+            assert bpwt_type(mut b,"mine, more") && bpwt_wait(b)>0
+            assert bpad_writer_tick(mut b) && b.pad.error==BPR_UNSAFE && !bpad_writer_tick(mut b)
+            assert std.sys.Fs.read_text(path)?=="theirs"
+            // Nor is it removed, by an emptied draft, a discard or a save.
+            assert bpwt_type(mut b,"") && bpwt_wait(b)>0 && std.sys.Fs.read_text(path)?=="theirs"
+            assert bpwt_type(mut b,"again") && bpad_forget(mut b) && std.sys.Fs.read_text(path)?=="theirs"
+            assert bpwt_type(mut b,"saved") && bpad_save(mut b) && std.sys.Fs.read_text(path)?=="theirs"
+            b.pad.draft=BSearchDraft {}
+            std.sys.Fs.remove(path)?
+        }
+        assert bpwt_text(base)=="pad|saved|saved" && bpad_writer_stop(mut b)
+    }
+}
+
+test "pad writer: a failed write is reported, and the next one clears it" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let b=bpwt_start(base)?
+        assert bpwt_type(mut b,"good") && bpwt_wait(b)==1
+        // A folder in the way of the temporary file fails every write.
+        let block=tmp.join(".pad.json.pad-draft.writing")?
+        std.sys.Fs.make_dir_all(block)?
+        assert bpwt_type(mut b,"lost") && b.pad.error.is_empty() && bpwt_wait(b)==2
+        assert bpad_writer_tick(mut b) && b.pad.error==BPR_UNSAFE && bpwt_record(base)=="good"
+        // The same text is tried again, and still fails.
+        assert bpad_checkpoint(mut b) && bpwt_wait(b)==3 && !bpad_writer_tick(mut b) && b.pad.error==BPR_UNSAFE
+        std.sys.Fs.remove_tree(block)?
+        assert bpad_checkpoint(mut b) && bpwt_wait(b)==4 && bpwt_record(base)=="lost"
+        assert bpad_writer_tick(mut b) && b.pad.error.is_empty() && !bpad_writer_tick(mut b)
+        // Another message is not replaced or cleared.
+        std.sys.Fs.make_dir_all(block)?
+        b.pad.error="Something else."
+        assert bpwt_type(mut b,"later") && bpwt_wait(b)==5 && !bpad_writer_tick(mut b) && b.pad.error=="Something else."
+        // A save doesn't need the writer to have worked.
+        assert bpad_save(mut b) && b.pad.error.is_empty() && bpwt_text(base)=="pad|later" && bpwt_record(base)=="-"
+        // Closing says so if the last write failed.
+        b.pad.draft=BSearchDraft {}
+        assert bpwt_type(mut b,"unsafe") && !bpad_writer_stop(mut b) && b.pad.error==BPR_UNSAFE
+        std.sys.Fs.remove_tree(block)?
+    }
+}
+
+test "pad writer: an emptied draft leaves nothing, and the next is another block" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let b=bpwt_start(base)?
+        // Nothing to remove, so the writer isn't asked.
+        assert bpwt_type(mut b," ") && bpwt_wait(b)==0
+        assert bpwt_type(mut b,"x") && bpwt_wait(b)==1 && bpwt_record(base)=="x"
+        let id=b.pad.store.op.id.clone()
+        bpwt_hold(b)
+        assert bpwt_type(mut b,"") && bpwt_record(base)=="x" && b.pad.store.op.id.is_empty()
+        assert bpwt_wait(b)==2 && bpwt_record(base)=="-"
+        // Typed again before the removal was done.
+        assert bpwt_type(mut b,"x") && bpwt_wait(b)==3
+        bpwt_hold(b)
+        assert bpwt_type(mut b,"") && bpwt_type(mut b,"y") && b.pad.store.op.id!=id && bpwt_record(base)=="x"
+        assert bpwt_wait(b)==4 && bpwt_record(base)=="y"
+        assert bpad_save(mut b) && bpwt_text(base)=="pad|y" && bpad_writer_stop(mut b) && bpwt_clean(tmp.path())?
+    }
+}
+
+test "pad writer: stopping keeps the last draft, and nothing is written later" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let b=bpwt_start(base)?
+        for round in 0..20 {
+            bpwt_hold(b)
+            assert bpwt_type(mut b,"last $round") && bpad_writer_stop(mut b) && bpwt_record(base)=="last $round"
+            let left=bpr_stamp(bpr_path(base))?
+            assert left==b.pad.store.op.stamp && !b.pad.store.op.queued && bpad_writer_stop(mut b)
+            // Without the thread, checkpoints are done when they return.
+            assert bpwt_type(mut b,"direct $round") && !b.pad.store.op.queued && bpwt_record(base)=="direct $round"
+            assert bpad_writer_start(b)
+        }
+        // Stopped by another window. This one can still go on from its record.
+        assert bpwt_type(mut b,"mine") && Mac.draft_stop(bpr_path(base))==0
+        assert bpwt_type(mut b,"mine still") && bpwt_record(base)=="mine still" && b.pad.error.is_empty()
+        assert bpad_save(mut b) && bpwt_text(base)=="pad|mine still" && bpwt_clean(tmp.path())?
+        // A library that isn't open gets no writer.
+        assert !bpad_writer_start(Bui {base:base.clone()}) && !bpad_writer_start(Bui {})
+    }
+}
+
+test "pad writer: pictures and drafts too large to record" {
+    provide {Mac,std.sys.Host} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let tmp=std.r#test.TempDir.with_prefix("scratch-writer")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let base=tmp.join("pad.json")?
+        let b=bpwt_start(base)?
+        std.sys.Fs.make_dir_all(attachment_dir(base))?
+        std.sys.write_text(attachment_path(base,"shot.png"),"png")?
+        b.pad.draft.images=["shot.png"]
+        assert bpwt_type(mut b,"see") && bpwt_wait(b)==1
+        let next=bpwt_open(base)
+        bpad_recover(mut next)
+        assert next.pad.error.is_empty() && bpwt_text(base)=="pad|see|shot.png" && bpad_forget(mut b)
+        b=bpwt_open(base)
+        assert bpwt_type(mut b,"small") && bpwt_wait(b)>0
+        assert !bpwt_type(mut b,std.text.repeat("0123456789abcdef",1048577)) && b.pad.error==BPR_UNSAFE
+        // The writer is idle and fine, but it doesn't have this draft.
+        assert bpwt_wait(b)>0 && !bpad_writer_tick(mut b) && b.pad.error==BPR_UNSAFE && bpwt_record(base)=="small"
+        assert bpwt_type(mut b,"small") && b.pad.error.is_empty()
+        assert bpad_save(mut b) && bpad_writer_stop(mut b) && bpwt_clean(tmp.path())?
+    }
+}

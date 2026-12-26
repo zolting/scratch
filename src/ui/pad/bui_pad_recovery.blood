@@ -1,0 +1,181 @@
+namespace scratch
+
+// The draft on the pad, kept beside the library until it is in the Scratchpad.
+// One small file holds one draft, and each change replaces it whole, so the
+// cost never depends on how much the Scratchpad holds.
+//
+// The new block's ID and time are chosen before the first write and used by the
+// save. After a crash, a block with both is proof that the save got through.
+// The order is: record, Scratchpad flushed to disk, record removed.
+
+const BPR_LIMIT:u64 = 16777216
+const BPR_UNSAFE:str = "This draft couldn’t be backed up. Keep the Scratchpad open until it’s saved."
+
+/// The draft's identity, and the record as this window last left it.
+priv struct BPadOp {
+    id:str = ""
+    created:str = ""
+    raw:str = ""
+    images:Vec<str> = []
+    stamp:Option<std.sys.Stat> = .None
+    /// Set while bui_pad_writer.blood is ahead of `stamp`. See there.
+    queued:bool = false
+    /// The newest draft was never handed to the writer.
+    refused:bool = false
+}
+
+@derive(std.Json)
+priv struct BPadRecord {
+    version:u64 = 0
+    id:str = ""
+    created:str = ""
+    text:str = ""
+    lang:str = "Text"
+    images:Vec<str> = []
+    chosen:bool = false
+    pasted:bool = false
+    /// The block being edited, as it was, and its row.
+    target:Option<Block> = .None
+    row:u64 = 0
+}
+
+priv fn bpr_path(base:str)->str { "$base.pad-draft" }
+
+priv fn bpr_ok(r:BPadRecord)->bool {
+    if r.version!=1 || !known_lang(r.lang) { return false }
+    for leaf in r.images { if !attach_safe_leaf(leaf) { return false } }
+    r.target.is_some() || (tile_leaf_valid(r.id) && !r.created.is_empty())
+}
+
+/// The record's stamp, or None if there is no record. Fails if that is unclear.
+priv fn bpr_stamp(path:str)->Option<std.sys.Stat> needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.lstat(path)?)
+}
+
+priv fn bpr_read(path:str,stamp:std.sys.Stat)->Option<BPadRecord> needs {std.sys.Fs} {
+    if !(stamp.kind is .File) || stamp.len>BPR_LIMIT { return .None }
+    let raw=std.sys.Fs.read_text(path) ?? return .None
+    let r:BPadRecord=std.json.decode(raw) ?? return .None
+    if bpr_ok(r) {.Some(move r)} else {.None}
+}
+
+/// The draft as a record, and its pictures. None if it can't be one.
+priv fn bpr_encode(mut b:Bui,mut images:Vec<str>)->Option<str> needs {Mac} {
+    if b.pad.store.op.id.is_empty() {
+        b.pad.store.op.id="b_${ag_uuid()}"
+        b.pad.store.op.created=creation_time()
+    }
+    let r=BPadRecord {version:1,id:b.pad.store.op.id.clone(),created:b.pad.store.op.created.clone(),
+        text:b.pad.draft.text.clone(),lang:b.pad.draft.lang.clone(),images:b.pad.draft.images.clone(),pasted:b.pad.pasted,chosen:b.pad.chosen}
+    if b.pad.editing { r.target=b.pad.store.target.clone(); r.row=b.pad.store.row }
+    if !bpr_ok(r) { return .None }
+    let raw=std.json.encode(r)
+    if raw.len()>BPR_LIMIT { return .None }
+    images=r.images.clone()
+    .Some(move raw)
+}
+
+/// Bring the record up to date before returning. A record this window didn't
+/// write or take over holds someone's work, so it is left alone.
+priv fn bpr_write(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    if !b.store.ready || !library_base_ok(b.base) { return false }
+    let _=bpw_settle(mut b)
+    let images:Vec<str>=[]
+    let .Some(raw)=bpr_encode(mut b,mut images) else { return false }
+    if raw==b.pad.store.op.raw { return true }
+    let path=bpr_path(b.base)
+    if (bpr_stamp(path) ?? return false)!=b.pad.store.op.stamp { return false }
+    if b.pad.store.op.images!=images {
+        // A picture was written just before this. The record is no use without it.
+        for leaf in images { let _=pga_sync(attachment_path(b.base,leaf)) }
+        if !images.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(attachment_dir(b.base))) ?? () }
+        b.pad.store.op.images=move images
+    }
+    let ok=try { std.sys.Fs.write_durable(path,raw,.Ordered)?; true } catch { std.sys.IoError {..} => false }
+    // A failed folder flush still leaves the new record in place.
+    b.pad.store.op.stamp=bpr_stamp(path) ?? .None
+    b.pad.store.op.raw=if ok {move raw} else {""}
+    ok
+}
+
+/// Record the draft. Call after every accepted change. False means that only
+/// memory holds it, and `error` says so. With a writer, true means it is on its
+/// way, and `bpad_writer_tick` reports how that went.
+priv fn bpad_checkpoint(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    let _=bpad_writer_tick(mut b)
+    let needed=bpad_needed(b.pad)
+    let handed=if needed {bpw_write(mut b)} else {bpw_forget(mut b)}
+    let ok=if handed is .Some(took) {took} else if needed {bpr_write(mut b)} else {bpad_forget(mut b)}
+    b.pad.store.op.refused=!ok
+    if ok && b.pad.store.op.queued { let _=bpad_writer_tick(mut b); return true }
+    if ok { if b.pad.error==BPR_UNSAFE { b.pad.error="" } }
+    else if b.pad.error.is_empty() { b.pad.error=BPR_UNSAFE.clone() }
+    ok
+}
+
+/// Remove this window's record. The next draft gets a new identity. False means
+/// the record is still there and could come back the next time the pad opens.
+priv fn bpad_forget(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    let _=bpw_settle(mut b)
+    let op=std.mem.replace(mut b.pad.store.op,BPadOp {})
+    let .Some(old)=op.stamp else { return true }
+    let path=bpr_path(b.base)
+    let gone=try {
+        if bpr_stamp(path)?==.Some(old) { std.sys.Fs.remove(path)? }
+        true
+    } catch { std.sys.IoError {..} => false }
+    // Still ours, so the next draft may replace it.
+    if !gone { b.pad.store.op.stamp=.Some(old) }
+    gone
+}
+
+/// Whether the save of this capture reached the document, even if the block has
+/// been edited since. The first capture takes over the empty block's ID, so the
+/// ID alone doesn't say.
+priv fn bpr_saved(doc:Document,op:BPadOp)->bool {
+    let i=ag_index(doc,op.id) ?? return false
+    doc.blocks[i].created==.Some(op.created.clone())
+}
+
+/// Finish what a crash interrupted. Call after `bpad_load`, on an empty draft.
+/// The draft is saved as it would have been on closing the pad, and the writing
+/// line stays empty. If it can't be saved, or the block it was editing changed,
+/// it is back on the pad with `error` set and the record is kept.
+priv fn bpad_recover(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if !b.store.ready || !library_base_ok(b.base) { return }
+    if b.fleet.on { for w in b.fleet.windows { if w.id!=b.me && w.pad { return } } }
+    let _=bpw_settle(mut b)
+    let path=bpr_path(b.base)
+    let found=bpr_stamp(path) ?? { b.pad.error="An unfinished draft couldn’t be read. It is still at $path"; return }
+    let .Some(stamp)=found else { return }
+    let .Some(r)=bpr_read(path,stamp) else {
+        let aside="$path.unreadable-${ag_uuid()}"
+        let ok=try { std.sys.Fs.rename(path,aside)?; true } catch { std.sys.IoError {..} => false }
+        b.pad.error="An unfinished draft couldn’t be read. It is kept at ${if ok {aside} else {path}}"
+        return
+    }
+    b.pad.store.op=BPadOp {id:r.id.clone(),created:r.created.clone(),images:r.images.clone(),stamp:.Some(stamp)}
+    b.pad.editing=r.target.is_some()
+    if !b.pad.editing {
+        let saved=if bps_here(b) {bpr_saved(b.s.doc,b.pad.store.op)}
+            else if b.pad.store.file is .Some(file) {bpr_saved(file.doc,b.pad.store.op)} else {false}
+        if saved { let _=bpad_forget(mut b); return }
+    }
+    let end=r.text.len()
+    b.pad.draft=BSearchDraft {text:r.text.clone(),lang:r.lang.clone(),images:r.images.clone(),anchor:end,caret:end}
+    b.pad.chosen=r.chosen
+    b.pad.pasted=r.pasted
+    if b.pad.editing {
+        b.pad.store.target=r.target.clone()
+        b.pad.store.row=r.row
+        b.pad.index=if r.row<=b.pad.store.last {b.pad.store.last-r.row} else {0}
+    }
+    if !bpad_save(mut b) { return }
+    b.pad.draft=BSearchDraft {}
+    b.pad.editing=false
+    b.pad.chosen=false
+    b.pad.pasted=false
+    b.pad.index=0
+    b.notice="Recovered the block you hadn’t finished."
+}

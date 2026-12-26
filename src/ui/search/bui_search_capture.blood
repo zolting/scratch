@@ -35,6 +35,7 @@ priv struct BSearchDraft {
     wheel_remainder:f32 = 0.0
     /// Composition not yet committed, shown at the caret.
     mark:str = ""
+    mark_at:u64 = 0
     images:Vec<str> = []
     undo:Vec<BSearchPast> = []
     redo:Vec<BSearchPast> = []
@@ -43,6 +44,10 @@ priv struct BSearchDraft {
     place:str = ""
     /// The language the text would get.
     lang:str = "Text"
+    fixed_lang:bool = false
+    revision:u64 = 0
+    wrap_cols:u64 = 0
+    wrap:Vec<(u64,u64)> = []
     why:str = ""
 }
 
@@ -67,7 +72,7 @@ priv fn bsd_lines(text:str,cols:u64)->Vec<(u64,u64)> {
     let used=0u64
     let gap=0u64
     for c in text.chars() {
-        let next=at+scalar_bytes(c)
+        let next=at+ms_utf8_width(c)
         if c==10 {
             out.push((start,at))
             start=next; at=next; used=0; gap=0
@@ -93,9 +98,13 @@ priv fn bsd_lines(text:str,cols:u64)->Vec<(u64,u64)> {
 
 /// The line a caret is on. At a soft break it belongs to the later line.
 priv fn bsd_line_of(lines:Vec<(u64,u64)>,at:u64)->u64 {
-    let i=lines.len()
-    while i>1 { i-=1; let (start,_)=lines[i]; if start<=at { return i } }
-    0
+    let lo=0u64
+    let hi=lines.len()
+    while lo+1<hi {
+        let mid=(lo+hi)/2
+        if lines[mid].0<=at { lo=mid } else { hi=mid }
+    }
+    lo
 }
 
 priv fn bsd_column(text:str,start:u64,at:u64)->u64 {
@@ -113,7 +122,6 @@ priv fn bsd_byte(text:str,line:(u64,u64),column:u64)->u64 {
         let next=std.num.min(std.text.next_grapheme(text,at),end)
         let wide=bsd_column(text,at,next)
         if used+(wide+1)/2>column { break }
-        if used+wide>column+wide/2 { break }
         used+=wide
         at=next
     }
@@ -143,7 +151,13 @@ priv fn bsd_remember(mut d:BSearchDraft,typing:bool) {
     if typing && d.typing { return }
     d.typing=typing
     d.redo=[]
-    if d.undo.len()>=BSD_UNDO { let _=d.undo.try_remove(0) }
+    // A pasted book shouldn't buy 200 copies of itself in the undo stack.
+    let bytes=d.text.len()
+    for past in d.undo { bytes+=past.text.len() }
+    while !d.undo.is_empty() && (d.undo.len()>=BSD_UNDO || bytes>16777216) {
+        bytes-=d.undo[0].text.len()
+        let _=d.undo.try_remove(0)
+    }
     d.undo.push(BSearchPast {text:d.text.clone(),anchor:d.anchor,caret:d.caret})
 }
 
@@ -164,6 +178,9 @@ priv fn bsd_edit(mut d:BSearchDraft,from:u64,to:u64,text:str,typing:bool) {
 
 /// Detecting reads the text, so a long paste is judged by its beginning.
 priv fn bsd_language(mut d:BSearchDraft) {
+    d.wrap_cols=0
+    d.revision+=1
+    if d.fixed_lang { return }
     d.lang=capture_language(d.text[0..d.text.floor_char_boundary(std.num.min(d.text.len(),65536))].clone())
 }
 
@@ -194,9 +211,12 @@ priv fn bsd_go(mut d:BSearchDraft,to:u64,extend:bool) {
 /// Keep the caret's line among the `rows` in view.
 priv fn bsd_show(mut d:BSearchDraft,cols:u64,rows:u64) {
     d.wheel_remainder=0.0
-    let lines=bsd_lines(d.text,cols)
-    let at=bsd_line_of(lines,d.caret)
-    let most=if lines.len()>rows {lines.len()-rows} else {0}
+    if d.wrap_cols!=cols || d.wrap.is_empty() {
+        d.wrap=bsd_lines(d.text,cols)
+        d.wrap_cols=cols
+    }
+    let at=bsd_line_of(d.wrap,d.caret)
+    let most=if d.wrap.len()>rows {d.wrap.len()-rows} else {0}
     if at<d.top { d.top=at }
     if at>=d.top+rows { d.top=at+1-rows }
     if d.top>most { d.top=most }
@@ -209,8 +229,8 @@ priv fn bsd_wheel(mut d:BSearchDraft,dy:f32,most:u64) {
     d.wheel_remainder=y-d.top.to_f32()*BSD_LINE
 }
 
-priv fn bsd_vertical(mut d:BSearchDraft,cols:u64,by:u64,up:bool,extend:bool) {
-    let lines=bsd_lines(d.text,cols)
+priv fn bsd_vertical(mut d:BSearchDraft,by:u64,up:bool,extend:bool) {
+    let lines=d.wrap
     let at=bsd_line_of(lines,d.caret)
     let (start,_)=lines[at]
     let goal=if d.goal==BSD_NONE {bsd_column(d.text,start,d.caret)} else {d.goal}
@@ -285,7 +305,11 @@ priv fn bsd_event(move e:ui.InputEvent,cols:u64,rows:u64,cell:f32,pad:f32,top:u6
         .Move => .Send(bsd_message("drag",place,cols,rows,e.mods))
         .Wheel {dy,..} => .Send(bsd_message("wheel","${bui_lib_pack(dy)}",cols,rows,e.mods))
         .Text {text} => .Send(bsd_message("text",text,cols,rows,e.mods))
-        .Composing {text,..} => .Send(bsd_message("mark",text,cols,rows,e.mods))
+        .Composing {text,caret} => {
+            let msg=bsd_message("mark",text,cols,rows,e.mods)
+            msg.j=caret
+            .Send(move msg)
+        }
         .Key {key,..} => {
             let what=bsd_key(key,e.mods)
             if what.is_empty() {.Pass} else {.Send(bsd_message(what,"",cols,rows,e.mods))}
@@ -302,13 +326,6 @@ priv fn bsd_point(text:str,lines:Vec<(u64,u64)>,at:str)->u64 {
     bsd_byte(text,lines[row],std.num.parse_u64(parts[1]) ?? 0)
 }
 
-priv fn bsd_clipboard(text:str) needs {Mac} {
-    let board=get(Mac.cls(c"NSPasteboard"),c"generalPasteboard")
-    if board==0 { return }
-    let _=get(board,c"clearContents")
-    let _=Mac.pair(board,Mac.sel(c"setString:forType:"),ns(text),ns("public.utf8-plain-text"))
-}
-
 /// Text first. An image on the clipboard becomes its own block.
 priv fn bsd_paste(mut b:Bui,board:u64) needs {Mac,std.sys.Fs} {
     let text=capture_pasteboard_text(board).replace("\r\n","\n").replace("\r","\n")
@@ -322,48 +339,60 @@ priv fn bsd_paste(mut b:Bui,board:u64) needs {Mac,std.sys.Fs} {
 priv fn bsr_draft_on(mut b:Bui,m:BMsg) needs {Mac,std.sys.Fs} {
     let cols=std.num.max(m.i/4096,1)
     let rows=std.num.max(m.i%4096,1)
-    let shift=m.j&1!=0
-    let opt=m.j&2!=0
-    let cmd=m.j&4!=0
     match m.value {
         "save" => { bsr_draft_save(mut b); return }
         "place" | "place-back" => { bsr_draft_next(mut b,m.value=="place-back"); return }
         "paste" => { bsd_paste(mut b,get(Mac.cls(c"NSPasteboard"),c"generalPasteboard")); bsd_show(mut b.search.draft,cols,rows); return }
+        _ => bsd_input(mut b.search.draft,mut b.pending,m,cols,rows)
+    }
+}
+
+priv fn bsd_input(mut d:BSearchDraft,mut pending:Vec<BMsg>,m:BMsg,cols:u64,rows:u64) needs {Mac} {
+    let shift=m.j&1!=0
+    let opt=m.j&2!=0
+    let cmd=m.j&4!=0
+    match m.value {
         "copy" | "cut" => {
-            let (from,to)=bsd_range(b.search.draft)
+            let (from,to)=bsd_range(d)
             if from==to { return }
-            let text=b.search.draft.text[from..to].clone()
-            if linux_host() { b.pending.push(BMsg {op:"clipboard-write",text:move text}) }
-            else { bsd_clipboard(text) }
-            if m.value=="cut" { bsd_edit(mut b.search.draft,from,to,"",false); bsd_show(mut b.search.draft,cols,rows) }
+            let text=d.text[from..to].clone()
+            if linux_host() { pending.push(BMsg {op:"clipboard-write",text:move text}) }
+            else { let _=pg_clipboard_copy(text) }
+            if m.value=="cut" { bsd_edit(mut d,from,to,"",false); bsd_show(mut d,cols,rows) }
             return
         }
         "wheel" => {
-            let count=bsd_lines(b.search.draft.text,cols).len()
+            let count=if d.wrap_cols==cols {d.wrap.len()} else {bsd_lines(d.text,cols).len()}
             let most=if count>rows {count-rows} else {0}
             let by=bui_lib_unpack(std.num.parse_u64(m.text) ?? return)
-            bsd_wheel(mut b.search.draft,by,most)
+            bsd_wheel(mut d,by,most)
             return
         }
         _ => ()
     }
-    let d=std.mem.replace(mut b.search.draft,BSearchDraft {})
     bsd_apply(mut d,m,cols,rows,shift,opt,cmd)
     bsd_show(mut d,cols,rows)
-    b.search.draft=move d
 }
 
 priv fn bsd_apply(mut d:BSearchDraft,m:BMsg,cols:u64,rows:u64,shift:bool,opt:bool,cmd:bool) {
     let (from,to)=bsd_range(d)
     let size=d.text.len()
-    let lines=bsd_lines(d.text,cols)
+    // Plain commits do not need the previous layout, only the new caret line.
+    if m.value=="text" || m.value=="line" || m.value=="tab" {
+        d.mark=""
+        if m.value=="text" { bsd_insert(mut d,m.text,true) }
+        else { bsd_insert(mut d,if m.value=="line" {"\n"} else {"\t"},false) }
+        return
+    }
+    if d.wrap_cols!=cols || d.wrap.is_empty() { d.wrap=bsd_lines(d.text,cols); d.wrap_cols=cols }
+    let lines=d.wrap
     let (start,end)=lines[bsd_line_of(lines,d.caret)]
     if m.value!="mark" { d.mark="" }
     match m.value {
-        "text" => bsd_insert(mut d,m.text,true)
-        "mark" => d.mark=m.text.clone()
-        "line" => bsd_insert(mut d,"\n",false)
-        "tab" => bsd_insert(mut d,"\t",false)
+        "mark" => {
+            d.mark=m.text.clone()
+            d.mark_at=m.text.floor_char_boundary(std.num.min(m.j,m.text.len()))
+        }
         "all" => { d.anchor=0; d.caret=size; d.typing=false }
         "undo" => bsd_history(mut d,false)
         "redo" => bsd_history(mut d,true)
@@ -379,10 +408,10 @@ priv fn bsd_apply(mut d:BSearchDraft,m:BMsg,cols:u64,rows:u64,shift:bool,opt:boo
         "line-end" => bsd_go(mut d,end,shift)
         "top" => bsd_go(mut d,0,shift)
         "bottom" => bsd_go(mut d,size,shift)
-        "up" => if cmd { bsd_go(mut d,0,shift) } else { bsd_vertical(mut d,cols,1,true,shift) }
-        "down" => if cmd { bsd_go(mut d,size,shift) } else { bsd_vertical(mut d,cols,1,false,shift) }
-        "page-up" => bsd_vertical(mut d,cols,rows,true,shift)
-        "page-down" => bsd_vertical(mut d,cols,rows,false,shift)
+        "up" => if cmd { bsd_go(mut d,0,shift) } else { bsd_vertical(mut d,1,true,shift) }
+        "down" => if cmd { bsd_go(mut d,size,shift) } else { bsd_vertical(mut d,1,false,shift) }
+        "page-up" => bsd_vertical(mut d,rows,true,shift)
+        "page-down" => bsd_vertical(mut d,rows,false,shift)
         "back" => {
             let cut=if from!=to {from} else if cmd {start} else if opt {bsd_word_left(d.text,to)} else {bsd_prev(d.text,to)}
             bsd_edit(mut d,if cut==to && from==to {bsd_prev(d.text,to)} else {cut},to,"",from==to && !cmd && !opt)
@@ -459,7 +488,6 @@ priv fn bsr_draft_begin(mut b:Bui) needs {Mac,std.sys.Fs} {
     b.search.heads=[]
     for i in 0..b.search.draft.places.len() { b.search.rows.push(BSearchRow {kind:BSR_PLACE,at:i}) }
     bsr_rows_done(mut b,row)
-    if !b.search.seed.is_empty() { bsd_insert(mut b.search.draft,b.search.seed.clone(),false); b.search.seed="" }
 }
 
 priv fn bsr_draft_place(mut b:Bui) {

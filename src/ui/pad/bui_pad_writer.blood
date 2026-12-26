@@ -1,0 +1,104 @@
+namespace scratch
+
+// Backs the draft up away from the input thread. bui_pad_writer.c owns the
+// thread, and replaces or removes a record only if this app left it there.
+//
+// While `op.queued` is set, the writer is ahead of `op.stamp`. Everything but a
+// checkpoint starts with `bpw_settle`, which waits for the writer and takes
+// over its stamp. After that nothing is left that could write later, so saving,
+// discarding and recovery go on as they would without a writer.
+//
+// A library without a writer, as in most tests, is written to in place.
+
+/// Start backing up drafts of the open library in the background. False means
+/// that checkpoints stay on the calling thread. Call it on a real disk only.
+priv fn bpad_writer_start(b:Bui)->bool needs {Mac} {
+    b.store.ready && library_base_ok(b.base) && Mac.draft_start(bpr_path(b.base))==1
+}
+
+/// Finish the writes that are left and end the thread. Nothing reaches the disk
+/// after this. False means that the draft isn't backed up.
+priv fn bpad_writer_stop(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    if !library_base_ok(b.base) { return true }
+    let ok=bpw_settle(mut b)
+    let _=Mac.draft_stop(bpr_path(b.base))
+    if !ok && b.pad.error.is_empty() { b.pad.error=BPR_UNSAFE.clone() }
+    ok
+}
+
+/// Take in how the last writes went, without waiting. Call once per turn. True
+/// if `error` changed and the pad has to be drawn again.
+priv fn bpad_writer_tick(mut b:Bui)->bool needs {Mac} {
+    if !b.pad.store.op.queued { return false }
+    let state=Mac.draft_state(bpr_path(b.base))
+    if state<0 { return false }
+    if state>=2 {
+        // Allow the same text to be tried again.
+        if state==2 { b.pad.store.op.raw="" }
+        if !b.pad.error.is_empty() { return false }
+        b.pad.error=BPR_UNSAFE.clone()
+        return true
+    }
+    if state!=0 || b.pad.store.op.refused || b.pad.error!=BPR_UNSAFE { return false }
+    b.pad.error=""
+    true
+}
+
+/// Wait for the writer and take over from it. False if its last job failed.
+priv fn bpw_settle(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    let path=bpr_path(b.base)
+    let left:Vec<u64>=[0,0,0,0,0,0]
+    // Also without `queued`. A pad that was dropped may have left something.
+    let state=Mac.draft_wait(path,mut left)
+    if !b.pad.store.op.queued { return true }
+    b.pad.store.op.queued=false
+    // If the record isn't as the writer left it, it isn't ours to replace.
+    let now=bpr_stamp(path) ?? .None
+    b.pad.store.op.stamp=if left[0]==1 && bpw_words(now)==left.slice(0,5) {now} else {.None}
+    if state==0 { return true }
+    b.pad.store.op.raw=""
+    b.pad.store.op.images=[]
+    false
+}
+
+/// A stamp as the writer compares it.
+priv fn bpw_words(stamp:Option<std.sys.Stat>)->Vec<u64> {
+    let .Some(s)=stamp else { return [0,0,0,0,0] }
+    [1,s.len,s.inode,bpw_time(s.modified),bpw_time(s.changed)]
+}
+priv fn bpw_time(t:std.time.Timestamp)->u64 { if t.ns>0 {t.ns.to_u64()} else {0} }
+
+/// Hand a job over. None if this library has no writer.
+priv fn bpw_submit(mut b:Bui,raw:str,images:Vec<str>,drop:bool)->Option<bool> needs {Mac} {
+    let path=bpr_path(b.base)
+    if Mac.draft_state(path)<0 { return .None }
+    let list=std.bytes.Bytes.new()
+    for leaf in images { list.push_str(attachment_path(b.base,leaf)); list.push_byte(0) }
+    // The first job starts from what this window saw. Later ones follow on.
+    let expect=bpw_words(b.pad.store.op.stamp)
+    let from:Option<[u64]>=if b.pad.store.op.queued {.None} else {.Some(expect.view_of())}
+    let got=Mac.draft_submit(path,raw,list.view_of(),from,if drop {1} else {0})
+    if got<0 { return .None }
+    if got==1 { b.pad.store.op.queued=true }
+    .Some(got==1)
+}
+
+/// `bpr_write` without the wait. True once the writer has it.
+priv fn bpw_write(mut b:Bui)->Option<bool> needs {Mac} {
+    if !b.store.ready || !library_base_ok(b.base) { return .None }
+    let images:Vec<str>=[]
+    let .Some(raw)=bpr_encode(mut b,mut images) else { return .Some(false) }
+    if raw==b.pad.store.op.raw { return .Some(true) }
+    let ok=bpw_submit(mut b,raw,images,false)?
+    if ok { b.pad.store.op.raw=move raw; b.pad.store.op.images=move images }
+    .Some(ok)
+}
+
+/// `bpad_forget` without the wait. The next draft gets a new identity.
+priv fn bpw_forget(mut b:Bui)->Option<bool> needs {Mac} {
+    let op=b.pad.store.op
+    if !op.queued && op.stamp.is_none() { b.pad.store.op=BPadOp {}; return .Some(true) }
+    let ok=bpw_submit(mut b,"",[],true)?
+    b.pad.store.op=BPadOp {stamp:b.pad.store.op.stamp,queued:b.pad.store.op.queued}
+    .Some(ok)
+}

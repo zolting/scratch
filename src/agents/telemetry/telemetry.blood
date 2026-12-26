@@ -164,36 +164,44 @@ priv fn tm_reply(t:TmTable,name:str,table:str,id:str,revision:str,rows:bool)->st
     body
 }
 
-/// Reached through ag_doc_call, after the grant, target and disk checks.
-priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+// Starting goes through ordinary block editing. Only changed reports need
+// the host to update the document and carry forward its undo and redo history.
+priv enum TmAction {
+    Reply { line:str },
+    Start { table:str, data:TmTable, op:str, edit:std.json.Value },
+    Report { table:str, data:TmTable, index:u64, id:str, tally:TmTally, text:str }
+}
+
+priv fn tm_reject(issue:str)->TmAction { .Reply {line:ag_err(issue)} }
+priv fn tm_prepare(doc:Document,name:str,method:str,a:std.json.Value)->TmAction {
     let table=linked_sanitize_alias(ag_str(a,"table"))
-    if table.is_empty() || !linked_valid_alias(table) { return ag_err("Name the table with letters, digits and _, such as trace") }
+    if table.is_empty() || !linked_valid_alias(table) { return tm_reject("Name the table with letters, digits and _, such as trace") }
     let run=ag_str(a,"run")
-    if (method!="telemetry.read" || !run.is_empty()) && !tm_id_ok(run) { return ag_err("Use a run ID of 1–$TM_ID bytes without commas, quotes or control characters") }
+    if (method!="telemetry.read" || !run.is_empty()) && !tm_id_ok(run) { return tm_reject("Use a run ID of 1–$TM_ID bytes without commas, quotes or control characters") }
     let expected=ag_str(a,"revision")
-    if !expected.is_empty() && expected!=ag_revision(s.doc) { return ag_err("Revision conflict. Read the current buffer before retrying.") }
-    let found=linked_block_by_alias(s.doc,table)
-    if found is .Some(i) && s.doc.blocks[i].lang!="JSON" { return ag_err("@$table is a ${s.doc.blocks[i].lang} block. Use a JSON block.") }
-    if found.is_none() && method!="telemetry.start" { return ag_err("There’s no block named @$table in this buffer. Create it with telemetry.start.") }
-    let t=if found is .Some(i) { tm_table(s.doc.blocks[i].text) } else { TmTable {} }
+    if !expected.is_empty() && expected!=ag_revision(doc) { return tm_reject("Revision conflict. Read the current buffer before retrying.") }
+    let found=linked_block_by_alias(doc,table)
+    if found is .Some(i) && doc.blocks[i].lang!="JSON" { return tm_reject("@$table is a ${doc.blocks[i].lang} block. Use a JSON block.") }
+    if found.is_none() && method!="telemetry.start" { return tm_reject("There’s no block named @$table in this buffer. Create it with telemetry.start.") }
+    let t=if found is .Some(i) { tm_table(doc.blocks[i].text) } else { TmTable {} }
     // Mixed runs are the one problem that starting again puts right.
     let mixed=!t.error.is_empty() && !t.rows.is_empty() && t.error.starts_with("holds rows")
-    if !t.error.is_empty() && !(mixed && method=="telemetry.start") { return ag_err("@$table ${t.error}") }
-    if method=="telemetry.start" { return tm_start(mut d,mut s,g,name,active,table,run,found,t,a) }
-    let .Some(index)=found else { return ag_err("Unknown table") }
-    let id=s.doc.blocks[index].uid.clone() ?? ""
-    if !run.is_empty() && !t.run.is_empty() && run!=t.run { return ag_err("@$table is following run ${std.json.encode(t.run)}. Begin this one with telemetry.start, or use another table.") }
-    if method=="telemetry.read" { return ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),true)}}") }
+    if !t.error.is_empty() && !(mixed && method=="telemetry.start") { return tm_reject("@$table ${t.error}") }
+    if method=="telemetry.start" { return tm_start_edit(doc,move table,run,found,t,a) }
+    let .Some(index)=found else { return tm_reject("Unknown table") }
+    let id=doc.blocks[index].uid.clone() ?? ""
+    if !run.is_empty() && !t.run.is_empty() && run!=t.run { return tm_reject("@$table is following run ${std.json.encode(t.run)}. Begin this one with telemetry.start, or use another table.") }
+    if method=="telemetry.read" { return .Reply {line:ag_ok("{${tm_reply(t,name,table,id,ag_revision(doc),true)}}")} }
 
     let events:Vec<TmEvent> = []
     if agb_has(a,"events") {
-        for key in ["step","status","label","after","tool","latency_ms","tokens","error","seq"] { if agb_has(a,key) { return ag_err("Put $key inside each event, or leave out events") } }
+        for key in ["step","status","label","after","tool","latency_ms","tokens","error","seq"] { if agb_has(a,key) { return tm_reject("Put $key inside each event, or leave out events") } }
         let (list,issue)=tm_events(ag_get(a,"events"),"event")
-        if !issue.is_empty() { return ag_err(issue) }
+        if !issue.is_empty() { return tm_reject(issue) }
         events=move list
     } else {
         let e=tm_event(a,["table","run","revision","target","agent"])
-        if !e.bad.is_empty() { return ag_err("This event ${e.bad}") }
+        if !e.bad.is_empty() { return tm_reject("This event ${e.bad}") }
         events.push(move e)
     }
     let tally=TmTally {}
@@ -201,13 +209,64 @@ priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:s
     for i in 0..events.len() {
         let issue=tm_merge(mut t,run,events[i],mut tally)
         // All or none, so a retry of the same batch is safe.
-        if !issue.is_empty() { return ag_err(if events.len()==1 { "This event $issue" } else { "Event ${i+1} $issue" }) }
+        if !issue.is_empty() { return tm_reject(if events.len()==1 { "This event $issue" } else { "Event ${i+1} $issue" }) }
     }
     if tally.applied>0 {
         let text=tm_encode(t.rows)
-        if text.len()>LINKED_MAX_JSON_BYTES { return ag_err("@$table would be larger than 256 KB") }
-        let old=s.doc.blocks[index].text.clone()
-        if text!=old {
+        if text.len()>LINKED_MAX_JSON_BYTES { return tm_reject("@$table would be larger than 256 KB") }
+        if text!=doc.blocks[index].text {
+            return .Report {table:move table,data:move t,index,id:move id,tally:move tally,text:move text}
+        }
+    }
+    .Reply {line:tm_report_reply(doc,name,table,id,t,tally)}
+}
+
+priv fn tm_report_reply(doc:Document,name:str,table:str,id:str,t:TmTable,tally:TmTally)->str {
+    ag_ok("{${tm_reply(t,name,table,id,ag_revision(doc),false)},\"applied\":${tally.applied},\"stale\":${tally.stale},\"unchanged\":${tally.unchanged}}")
+}
+
+priv fn tm_start_edit(doc:Document,move table:str,run:str,found:Option<u64>,old:TmTable,a:std.json.Value)->TmAction {
+    let plan:Vec<TmEvent> = []
+    if agb_has(a,"steps") {
+        let (list,issue)=tm_events(ag_get(a,"steps"),"step")
+        if !issue.is_empty() { return tm_reject(issue) }
+        plan=move list
+        for i in 0..plan.len() { if plan[i].seq.is_some() { return tm_reject("Step ${i+1} cannot set seq. Numbering starts with the first report.") } }
+    }
+    let t=tm_begin(old,run,plan)
+    if !t.error.is_empty() { return tm_reject(t.error) }
+    let text=tm_encode(t.rows)
+    if text.len()>LINKED_MAX_JSON_BYTES { return tm_reject("@$table would be larger than 256 KB") }
+    let edit=std.json.object()
+    edit.push("text",.Str {value:move text})
+    let op=if found is .Some(i) {
+        edit.push("id",.Str {value:doc.blocks[i].uid.clone() ?? ""})
+        edit.push("revision",.Str {value:ag_revision(doc)})
+        "block.replace"
+    } else {
+        edit.push("lang",.Str {value:"JSON"})
+        edit.push("alias",.Str {value:table.clone()})
+        "block.new"
+    }
+    .Start {table:move table,data:move t,op:move op,edit:edit.finish()}
+}
+
+priv fn tm_started(doc:Document,name:str,table:str,t:TmTable,move reply:str)->str {
+    if !ag_good(reply) { return move reply }
+    let .Some(i)=linked_block_by_alias(doc,table) else { return ag_err("The table is no longer available") }
+    ag_ok("{${tm_reply(t,name,table,doc.blocks[i].uid.clone() ?? "",ag_revision(doc),false)}}")
+}
+
+/// Reached through ag_doc_call, after the grant, target and disk checks.
+priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
+    match move tm_prepare(s.doc,name,method,a) {
+        .Reply {line} => move line,
+        .Start {table,data,op,edit} => {
+            let reply=ag_doc_call(mut d,mut s,g,name,active,op,edit)
+            tm_started(s.doc,name,table,data,move reply)
+        },
+        .Report {table,data,index,id,tally,text} => {
+            let old=s.doc.blocks[index].text.clone()
             let sel=if active { selected(d.panes[d.active].editor) } else { Range {start:0,length:0} }
             let reading=if active { ag_reading(d,s.doc) } else { AgReading {} }
             tm_store(mut s,index,text)
@@ -219,37 +278,7 @@ priv fn tm_call(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,method:s
             let uid=s.doc.uid.clone() ?? ""
             tm_note(mut d.agents,g.label,name,uid,id,index,tally.applied,ag_wall())
             tm_emit(mut d.agents,g.label,name,uid,id)
+            tm_report_reply(s.doc,name,table,id,data,tally)
         }
     }
-    ag_ok("{${tm_reply(t,name,table,id,ag_revision(s.doc),false)},\"applied\":${tally.applied},\"stale\":${tally.stale},\"unchanged\":${tally.unchanged}}")
-}
-
-/// Starting is an ordinary block edit with its own undo step, so the rows of
-/// the previous run can be brought back.
-priv fn tm_start(mut d:Desk,mut s:Session,g:AgGrant,name:str,active:bool,table:str,run:str,found:Option<u64>,old:TmTable,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
-    let plan:Vec<TmEvent> = []
-    if agb_has(a,"steps") {
-        let (list,issue)=tm_events(ag_get(a,"steps"),"step")
-        if !issue.is_empty() { return ag_err(issue) }
-        plan=move list
-        for i in 0..plan.len() { if plan[i].seq.is_some() { return ag_err("Step ${i+1} cannot set seq. Numbering starts with the first report.") } }
-    }
-    let t=tm_begin(old,run,plan)
-    if !t.error.is_empty() { return ag_err(t.error) }
-    let text=tm_encode(t.rows)
-    if text.len()>LINKED_MAX_JSON_BYTES { return ag_err("@$table would be larger than 256 KB") }
-    let id=if found is .Some(i) { s.doc.blocks[i].uid.clone() ?? "" } else { "" }
-    let edit=std.json.object()
-    edit.push("text",.Str {value:move text})
-    if found is .Some(_) {
-        edit.push("id",.Str {value:id.clone()})
-        edit.push("revision",.Str {value:ag_revision(s.doc)})
-    } else {
-        edit.push("lang",.Str {value:"JSON"})
-        edit.push("alias",.Str {value:table.clone()})
-    }
-    let reply=ag_doc_call(mut d,mut s,g,name,active,if found.is_some() { "block.replace" } else { "block.new" },edit.finish())
-    if !ag_good(reply) { return move reply }
-    let .Some(i)=linked_block_by_alias(s.doc,table) else { return ag_err("The table is no longer available") }
-    ag_ok("{${tm_reply(t,name,table,s.doc.blocks[i].uid.clone() ?? "",ag_revision(s.doc),false)}}")
 }

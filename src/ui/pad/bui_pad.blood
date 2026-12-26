@@ -1,0 +1,294 @@
+namespace scratch
+
+/// The pad is independent of both the current note and Quick Capture's destination.
+priv struct BPad {
+    manage:BPadManage = BPadManage {}
+    commits:BPadUndo = BPadUndo {}
+    store:BPadStore = BPadStore {}
+    draft:BSearchDraft = BSearchDraft {}
+    result:str = ""
+    editing:bool = false
+    browsing:bool = false
+    index:u64 = 0
+    list:BPadBrowse = BPadBrowse {}
+    languages:bool = false
+    chosen:bool = false
+    filter:ui.TextField = ui.TextField {}
+    choice:u64 = 0
+    pending_finish:str = ""
+    discard:bool = false
+    pasted:bool = false
+    retry_hide:bool = false
+    error:str = ""
+}
+
+/// Calculate on a draft or source change, outside the paint and scroll paths.
+priv fn bpad_calculate(mut b:Bui) {
+    let d=b.pad.draft
+    if d.lang!="Math" || d.text.is_empty() { b.pad.result=""; return }
+    let row=if b.pad.editing {b.pad.store.row} else {bpad_doc(b).blocks.len()}
+    let result=linked_sheet_result(bpad_doc(b),row,d.text,b.prefs.rates)
+    b.pad.result=move result
+}
+
+priv fn bpad_keys(map:Keymap)->str {
+    if lookup_key(map,"p",MOD_CMD|MOD_OPT).is_empty() {"⌥⌘P"} else {""}
+}
+
+priv fn bpad_focus()->ui.Id { ui.key("root").child("pad").child("panel").child("write").child("draft") }
+
+priv fn bpad_open(mut b:Bui) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if b.panel=="pad" { b.focus=bpad_focus(); return }
+    if (!b.panel.is_empty() && b.panel!="commands") || bui_editor_busy(b) { return }
+    if b.confirm_capture || b.drafts.ask.active || !b.blocks.menu.is_empty() || !b.library.strip.menu.is_empty() ||
+        b.blocks.lift.moving || !b.library.strip.drag.is_empty() || !b.drafts.picker.mode.is_empty() { return }
+    if b.fleet.on {
+        // A background tab has no live session. Keep the invoking window in
+        // front unless another window actually owns the editor or the pad.
+        let owner:Option<u64> = .None
+        for w in b.fleet.windows {
+            if w.id==b.me { continue }
+            if w.pad { owner=.Some(w.id); break }
+            if w.name=="Scratchpad" && w.stuck { owner=.Some(w.id) }
+        }
+        if owner is .Some(id) {
+            bui_panel(mut b,"")
+            bfl_ask(mut b,BMsg {op:"window-pad",i:id})
+            return
+        }
+    }
+    bui_panel(mut b,"pad")
+    b.pad=BPad {}
+    let _=bpad_load(mut b)
+    bpm_summon(mut b)
+    bpad_recover(mut b)
+    if b.pad.editing && !b.pad.draft.text.is_empty() && b.pad.store.target is .Some(target) &&
+        !bpad_doc(b).blocks.is_empty() && bps_find(bpad_doc(b),target,b.pad.store.row).is_none() {
+        // A different version was saved after the crash. Keep both and leave
+        // a blank line for the thought that brought the user here.
+        b.pad.editing=false
+        if bpad_save(mut b) {
+            b.pad.draft=BSearchDraft {why:"Recovered your edit as a separate block."}
+            b.pad.pasted=false
+            b.pad.chosen=false
+        } else { b.pad.editing=true }
+    }
+    if !b.pad.draft.text.is_empty() { bsd_show(mut b.pad.draft,44,3) }
+    bpad_index(mut b)
+    b.focus=bpad_focus()
+}
+
+priv fn bpad_needed(p:BPad)->bool {
+    if !p.draft.images.is_empty() { return true }
+    if p.editing {
+        let .Some(target)=p.store.target else { return true }
+        return p.draft.text!=target.text
+    }
+    if p.draft.text.is_empty() { return false }
+    if p.pasted || p.draft.lang!="Text" { return true }
+    for i in 0..p.draft.text.len() { let c=p.draft.text.byte(i); if c!=32 && c!=9 && c!=10 && c!=13 { return true } }
+    false
+}
+
+/// Both explicit dismissal and host teardown go through this barrier.
+priv fn bpad_finish(mut b:Bui,hide:bool)->bool needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if b.panel!="pad" { return true }
+    b.pad.list.months=false
+    if b.pad.list.finding { bpad_find(mut b,false) }
+    b.focus=bpad_field(b)
+    if !b.pad.draft.mark.is_empty() {
+        b.pad.draft.why="Finish composing to save."
+        b.pad.pending_finish=if hide {"hide"} else {"new"}
+        return false
+    }
+    let write=bpad_needed(b.pad)
+    let prior=bpad_history(b)
+    b.pad.retry_hide=hide
+    if write {
+        if !bpad_save(mut b) {
+            let why=b.pad.error.clone()
+            if !bps_here(b) { let _=bpad_load(mut b) }
+            b.pad.error=move why
+            bpad_index(mut b)
+            return false
+        }
+    } else if !bpad_forget(mut b) { return bps_fail(mut b,"The backup couldn’t be removed. Try again.") }
+    if write && b.name=="Scratchpad" { b.reset=true }
+    if hide {
+        b.pad=BPad {}
+        bui_panel(mut b,"")
+    } else {
+        let reload=!write && !b.pad.error.is_empty()
+        let commits=if write {bpad_record(b,prior)} else {b.pad.commits.clone()}
+        let store=std.mem.replace(mut b.pad.store,BPadStore {})
+        let list=std.mem.replace(mut b.pad.list,BPadBrowse {})
+        let next=BPadBrowse {revision:list.revision,collapsed:move list.collapsed,kept:move list.kept}
+        if write && !b.pad.editing { next.collapsed.retain { day => day!=list.today } }
+        if b.pad.editing { next.scroll=list.scroll }
+        let manage=std.mem.replace(mut b.pad.manage,BPadManage {})
+        b.pad=BPad {store:move store,commits:move commits,list:move next,manage:move manage}
+        bpm_reset(mut b.pad)
+        if reload { let _=bpad_load(mut b) }
+        bpad_index(mut b)
+    }
+    true
+}
+
+priv fn bpad_can_edit(block:Block)->bool {
+    block.lang!="Image" && (block.images ?? []).is_empty() && (block.assets ?? []).is_empty()
+}
+
+priv fn bpad_resume(mut b:Bui,index:u64,cols:u64,rows:u64) needs {Mac} {
+    if b.pad.editing || !b.pad.draft.text.is_empty() ||
+       !b.pad.draft.mark.is_empty() || !b.pad.draft.images.is_empty() { return }
+    let block=bpad_back(bpad_doc(b),index) ?? return
+    if !bpad_can_edit(block) { b.pad.draft.why="Edit this attachment in the full note."; return }
+    let end=block.text.len()
+    b.pad.draft=BSearchDraft {fixed_lang:true,text:block.text.clone(),lang:block.lang.clone(),anchor:end,caret:end}
+    if b.pad.list.finding { bpad_find(mut b,false) }
+    b.pad.index=index
+    b.pad.store.row=bpad_doc(b).blocks.len()-1-index
+    b.pad.store.target=.Some(move block)
+    b.pad.editing=true
+    b.pad.browsing=false
+    bsd_show(mut b.pad.draft,cols,rows)
+    bpad_calculate(mut b)
+    bpad_reindex(mut b)
+}
+
+priv fn bpad_copy(mut b:Bui,move text:str) needs {Mac} {
+    if linux_host() { b.pending.push(BMsg {op:"clipboard-write",text:move text}) }
+    else { let _=pg_clipboard_copy(text) }
+}
+
+priv fn bpad_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if b.panel!="pad" { return }
+    if m.op=="show-pad" && m.value=="focus" { b.focus=bpad_field(b); return }
+    if m.op=="show-pad" { m.op="pad-escape" }
+    if m.op=="pad-input" && m.value=="all" && m.j&1!=0 && !b.pad.list.finding { m.op="pad-select" }
+    let revision=b.pad.draft.revision
+    let images=b.pad.draft.images.len()
+    let lang=b.pad.draft.lang.clone()
+    let checkpoint=m.op=="pad-input" || m.op=="pad-remove" || m.op=="pad-language"
+    bpad_dispatch(mut b,move m)
+    if checkpoint && b.panel=="pad" && (b.pad.draft.revision!=revision || b.pad.draft.images.len()!=images || b.pad.draft.lang!=lang) {
+        bpad_calculate(mut b)
+        let _=bpad_checkpoint(mut b)
+    }
+}
+
+priv fn bpad_dispatch(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    let cols=std.num.max(m.i/4096,1)
+    let rows=std.num.max(m.i%4096,1)
+    if m.op!="pad-input" { b.focus=bpad_field(b) }
+    if b.pad.languages { bpad_language_on(mut b,m); return }
+    if b.pad.discard {
+        if m.op!="pad-discard-confirm" && m.op!="pad-escape" { return }
+        b.pad.discard=false
+        if m.op=="pad-discard-confirm" {
+            if bpad_forget(mut b) {
+                b.pad=BPad {}
+                bui_panel(mut b,"")
+            } else { b.pad.error="The draft couldn’t be discarded. Try again." }
+        }
+        return
+    }
+    if (m.op=="pad-copy" || m.op=="pad-resume" || m.op=="pad-day" || m.op=="pad-reveal" || m.op=="pad-jump") &&
+        !m.value.is_empty() && m.value!="${b.pad.list.revision}" { return }
+    if m.op!="pad-input" && !b.pad.draft.mark.is_empty() && m.op!="pad-hide" && m.op!="pad-new" && m.op!="show-pad" && m.op!="pad-escape" { return }
+    if bpm_on(mut b,m) { return }
+    if bpad_browse(mut b,m) { return }
+    if b.pad.list.finding && m.op=="pad-input" { b.focus=bpad_field(b); return }
+    match m.op {
+        "pad-escape" => {
+            if b.pad.browsing { b.pad.browsing=false; return }
+            if !b.pad.draft.mark.is_empty() { b.pad.draft.mark=""; return }
+            let _=bpad_finish(mut b,true)
+        }
+        "pad-hide" | "show-pad" => { let _=bpad_finish(mut b,true) }
+        "pad-new" => { let _=bpad_finish(mut b,false) }
+        "pad-discard" => b.pad.discard=true
+        "pad-retry" => {
+            let hide=b.pad.retry_hide
+            let _=bpad_finish(mut b,hide)
+        }
+        "pad-save-copy" => {
+            if !b.pad.editing || b.pad.error.is_empty() || b.pad.draft.text.is_empty() { return }
+            let pasted=b.pad.pasted
+            let retry=b.pad.retry_hide
+            b.pad.editing=false
+            b.pad.pasted=true
+            if !bpad_finish(mut b,false) { b.pad.editing=true; b.pad.pasted=pasted; b.pad.retry_hide=retry }
+        }
+        "pad-copy" => {
+            if bpad_back(bpad_doc(b),m.i) is .Some(block) && block.lang!="Image" {
+                bpad_copy(mut b,block.text.clone())
+                b.pad.draft.why="Copied"
+            }
+        }
+        "pad-languages" => {
+            if !b.pad.editing && !b.pad.list.months && !b.pad.list.finding && b.pad.draft.mark.is_empty() {
+                b.pad.languages=true
+                b.pad.filter=ui.TextField {}
+                b.pad.choice=0
+                b.focus=bpad_language_focus()
+            }
+        }
+        "pad-remove" => { b.pad.draft.images=[]; b.pad.draft.why="" }
+        "pad-recover" => bpad_copy(mut b,b.pad.draft.text.clone())
+        "pad-reveal" => bpad_reveal(mut b,m.j)
+        "pad-resume" => bpad_resume(mut b,m.j,cols,rows)
+        "pad-choose" => bpad_choose(mut b,cols,rows)
+        "pad-input" => {
+            if m.value=="blur" { b.pad.draft.mark=""; b.pad.pending_finish=""; return }
+            if m.value!="text" && m.value!="mark" && b.pad.draft.mark.is_empty() { b.pad.pending_finish="" }
+            if m.value=="save" && m.j&4!=0 { let _=bpad_finish(mut b,false); return }
+            if !b.pad.draft.mark.is_empty() && m.value!="text" && m.value!="mark" { return }
+            if !b.pad.editing && b.pad.draft.text.is_empty() && b.pad.draft.images.is_empty() &&
+                ((m.value=="undo" && b.pad.draft.undo.is_empty()) || (m.value=="redo" && b.pad.draft.redo.is_empty())) {
+                if m.value=="undo" && b.pad.commits.available==0 && !b.pad.manage.move_undo.is_empty() {
+                    bpm_move_back(mut b,false)
+                    return
+                }
+                if m.value=="undo" && b.pad.commits.available==0 && !b.pad.manage.undo.is_empty() {
+                    let _=bpm_on(mut b,BMsg {op:"pad-undo-clear"})
+                    return
+                }
+                bpad_undo(mut b,m.value=="redo")
+                return
+            }
+            b.pad.draft.fixed_lang=true
+            if !b.pad.editing && b.pad.draft.images.is_empty() && b.pad.draft.text.is_empty() && b.pad.draft.mark.is_empty() && m.j==0 && !b.pad.store.recent.is_empty() {
+                if m.value=="down" || (b.pad.browsing && m.value=="up") { bpad_step(mut b,m.value=="down"); return }
+                if m.value=="up" {
+                    bpad_resume(mut b,0,cols,rows)
+                    return
+                }
+                if b.pad.browsing && m.value=="save" { bpad_choose(mut b,cols,rows); return }
+            }
+            b.pad.browsing=false
+            if m.value=="save" { m.value="line" }
+            if m.value=="paste" {
+                let text=if linux_host() {m.text.clone()} else {capture_pasteboard_text(get(Mac.cls(c"NSPasteboard"),c"generalPasteboard"))}
+                if text.is_empty() {
+                    if !linux_host() && !b.pad.editing && b.pad.draft.images.is_empty() {
+                        let leaf=capture_pasteboard_image(b.base,get(Mac.cls(c"NSPasteboard"),c"generalPasteboard"))
+                        if !leaf.is_empty() { b.pad.draft.images.push(move leaf); return }
+                    }
+                    b.pad.draft.why=if linux_host() {"No text to paste."} else {"Paste text or start a new block for an image."}
+                    return
+                }
+                b.pad.pasted=true
+                bsd_insert(mut b.pad.draft,bed_clean(text),false)
+                bsd_show(mut b.pad.draft,cols,rows)
+            } else { bsd_input(mut b.pad.draft,mut b.pending,m,cols,rows) }
+            if b.pad.draft.text.is_empty() { b.pad.pasted=false }
+            if !b.pad.pending_finish.is_empty() && b.pad.draft.mark.is_empty() && m.value=="text" {
+                let hide=b.pad.pending_finish=="hide"
+                b.pad.pending_finish=""
+                let _=bpad_finish(mut b,hide)
+            }
+        }
+        _ => ()
+    }
+}

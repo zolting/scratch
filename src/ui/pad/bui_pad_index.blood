@@ -1,0 +1,320 @@
+namespace scratch
+
+// The Scratchpad as a dated stack: which rows it has, in what order and how
+// tall each one is. Nothing here draws or reads files.
+//
+// Days run newest first and follow the document. A block with no date, or with
+// one that contradicts its neighbors, goes under Earlier at the end.
+
+const BPI_HEADING:f32 = 34.0
+const BPI_LINES:u64 = 3
+
+priv struct BPadRow {
+    /// Distance from the last block of the document, which is 0. A heading has
+    /// that of its first counted block.
+    back:u64 = 0
+    /// YYYYMMDD in local time, or 0 for Earlier.
+    day:i32 = 0
+    heading:bool = false
+    /// Headings only. The day has no rows because it is folded.
+    collapsed:bool = false
+    kept:bool = false
+    hit:u64 = 0
+    /// Heading text. The view formats clocks for visible rows only.
+    label:str = ""
+    /// Blocks under a heading, folded or not. 1 for a block.
+    count:u64 = 0
+    top:f32 = 0.0
+    height:f32 = 0.0
+}
+
+priv struct BPadMonth {
+    /// YYYYMM, or 0 for Earlier.
+    month:i32 = 0
+    label:str = ""
+    count:u64 = 0
+    /// The month's first row.
+    at:u64 = 0
+}
+
+priv struct BPadIndex {
+    rows:Vec<BPadRow> = []
+    months:Vec<BPadMonth> = []
+    /// Every block that matches, including folded ones and the one being edited.
+    count:u64 = 0
+    kept:u64 = 0
+    total:f32 = 0.0
+}
+
+/// A search, ready to run on many blocks.
+priv struct BPadFind {
+    text:str = ""
+    /// Set only if the search goes beyond ASCII.
+    fold:Vec<std.text.Char> = []
+}
+
+/// `collapsed` holds days as rows do, with 0 for Earlier. Any filter shows
+/// matches from folded days too. `skip` is the `back` of the block being
+/// edited, which is counted but has no row.
+priv fn bpi_build(doc:Document,today:i32,collapsed:Vec<i32>,query:str,skip:Option<u64>,lang:str,kept_only:bool,kept:Vec<str>)->BPadIndex needs {Mac} {
+    bpi_rows(doc,bpi_days(doc),today,collapsed,query,skip,lang,kept_only,kept)
+}
+
+priv fn bpi_rows(doc:Document,days:Vec<i32>,today:i32,collapsed:Vec<i32>,query:str,skip:Option<u64>,lang:str,kept_only:bool,kept:Vec<str>)->BPadIndex {
+    let ix=BPadIndex {}
+    let n=doc.blocks.len()
+    let headings=for day in days { if day>=0 && day!=today { break true } } else { false }
+    let find=bpi_find(query)
+    let filtered=!find.text.is_empty() || !lang.is_empty() || kept_only
+    let marks=bpt_picked(kept)
+    for earlier in [false,true] {
+        let day:i32 = -1
+        let head:u64 = 0
+        let shut=false
+        let end=n
+        while end>0 {
+            // Undated scraps keep their original manual document order.
+            let start=if earlier {0} else {bpi_start(doc,end-1)}
+            for i in start..end {
+                if days[i]<0 || (days[i]==0)!=earlier { continue }
+                let block=doc.blocks[i]
+                if !lang.is_empty() && block.lang!=lang { continue }
+                let mark=if marks.len()==0 {false} else if block.uid is .Some(uid) {marks.contains(uid)} else {false}
+                if kept_only && !mark { continue }
+                let hit=if find.text.is_empty() {0u64} else {bpi_offset(block.text,find)}
+                if hit==std.u64.MAX && !bpi_metadata(block,find) { continue }
+                let back=n-1-i
+                if days[i]!=day {
+                    day=days[i]
+                    head=ix.rows.len()
+                    shut=headings && !filtered && collapsed.contains(day)
+                    if ix.months.is_empty() || ix.months[ix.months.len()-1].month!=day/100 {
+                        ix.months.push(BPadMonth {month:day/100,label:bpi_month_label(day,today),at:head})
+                    }
+                    if headings {
+                        bpi_push(mut ix,BPadRow {back,day,heading:true,collapsed:shut,label:bpi_day_label(day,today),height:BPI_HEADING})
+                    }
+                }
+                ix.count+=1
+                if mark { ix.kept+=1 }
+                if headings { ix.rows[head].count+=1 }
+                let month=ix.months.len()-1
+                ix.months[month].count+=1
+                if shut || skip==.Some(back) { continue }
+                bpi_push(mut ix,BPadRow {back,day,kept:mark,hit,count:1,height:bpi_height(block,hit)})
+            }
+            end=start
+        }
+    }
+    // A lone block that is being edited leaves nothing to jump to.
+    if ix.rows.is_empty() { ix.months=[] }
+    ix
+}
+
+/// The row at `y`, limited to the first and last. 0 if there are no rows.
+priv fn bpi_at(ix:BPadIndex,y:f32)->u64 {
+    let lo:u64 = 0
+    let hi=ix.rows.len()
+    while hi-lo>1 {
+        let mid=lo+(hi-lo)/2
+        if ix.rows[mid].top<=y { lo=mid } else { hi=mid }
+    }
+    lo
+}
+
+priv fn bpi_push(mut ix:BPadIndex,move row:BPadRow) {
+    row.top=ix.total
+    ix.total+=row.height
+    ix.rows.push(move row)
+}
+
+/// The day of each block, 0 for Earlier and -1 for a blank one, which is no
+/// capture and isn't listed.
+priv fn bpi_days(doc:Document)->Vec<i32> needs {Mac} {
+    let days:Vec<i32> = Vec.with_capacity(doc.blocks.len())
+    let last:i32 = 0
+    let ordered=true
+    for block in doc.blocks {
+        let day=if bpi_blank(block) {-1} else {bpi_block_day(block)}
+        if day>0 {
+            if day<last { ordered=false }
+            last=day
+        }
+        days.push(day)
+    }
+    if !ordered { bpi_settle(mut days) }
+    days
+}
+
+priv fn bpi_day(stamp:str)->i32 needs {Mac} {
+    let time=std.time.parse_rfc3339(stamp) ?? return 0
+    let day=Mac.local_day(time.ns/1000000000)
+    std.num.max(day,0)
+}
+
+/// Move the fewest blocks to Earlier that leave the other days in document
+/// order. One wrong clock then can't pull the rest of the pad out of place.
+priv fn bpi_settle(mut days:Vec<i32>) {
+    // ends[k] is where the best run of k+1 days ends, before[i] what precedes i.
+    let ends:Vec<u64> = []
+    let before:Vec<u64> = Vec.with_capacity(days.len())
+    for i in 0..days.len() {
+        before.push(std.u64.MAX)
+        if days[i]<=0 { continue }
+        let lo:u64 = 0
+        let hi=ends.len()
+        while lo<hi {
+            let mid=lo+(hi-lo)/2
+            if days[ends[mid]]<=days[i] { lo=mid+1 } else { hi=mid }
+        }
+        if lo>0 { before[i]=ends[lo-1] }
+        if lo==ends.len() { ends.push(i) } else { ends[lo]=i }
+    }
+    let next=if ends.is_empty() {std.u64.MAX} else {ends[ends.len()-1]}
+    let i=days.len()
+    while i>0 {
+        i-=1
+        if i==next { next=before[i] } else if days[i]>0 { days[i]=0 }
+    }
+}
+
+/// Where the capture that ends at `i` starts. A paste can add several blocks at
+/// once, named id, id_1, id_2 and so on, and they stay in reading order. A
+/// shared time alone means nothing.
+priv fn bpi_start(doc:Document,i:u64)->u64 {
+    if doc.blocks[i].capture is .Some(capture) && !capture.group.is_empty() {
+        let start=i
+        while start>0 && doc.blocks[start-1].capture==doc.blocks[i].capture { start-=1 }
+        return start
+    }
+    let .Some(uid)=doc.blocks[i].uid else { return i }
+    let cut=std.text.rfind(uid,"_") ?? return i
+    let part=std.num.parse_u64(uid[cut+1..uid.len()]) ?? return i
+    if part==0 || part>i { return i }
+    let first=i-part
+    let .Some(id)=doc.blocks[first].uid else { return i }
+    if id.len()!=cut || !uid.starts_with(id) { return i }
+    for j in 1..=part {
+        let block=doc.blocks[first+j]
+        if block.created!=doc.blocks[first].created || block.uid!=.Some("${id}_$j") { return i }
+    }
+    first
+}
+
+priv fn bpi_blank(block:Block)->bool {
+    block.lang=="Text" && block.text.is_empty() && block.alias.is_none() && (block.images ?? []).is_empty() && (block.assets ?? []).is_empty()
+}
+
+priv fn bpi_find(query:str)->BPadFind {
+    let text=query.trim().clone()
+    let find=BPadFind {}
+    let plain=true
+    for c in text.chars() {
+        if c>=128 { plain=false }
+        find.fold.push(std.text.fold_char(std.text.Char(c)))
+    }
+    if plain { find.fold=[] }
+    find.text=move text
+    find
+}
+
+/// Text, name and the attachment names a person wrote. Stored image files have
+/// generated names, which would only match by accident.
+priv fn bpi_metadata(block:Block,find:BPadFind)->bool {
+    if block.alias is .Some(name) && bpi_has(name,find) { return true }
+    if block.assets is .Some(assets) {
+        for asset in assets { if bpi_has(asset.path,find) { return true } }
+    }
+    false
+}
+
+priv fn bpi_has(text:str,find:BPadFind)->bool {
+    bpi_offset(text,find)!=std.u64.MAX
+}
+
+priv fn bpi_offset(text:str,find:BPadFind)->u64 {
+    if find.fold.is_empty() { return std.text.find_fold_from(text,find.text,0) ?? std.u64.MAX }
+    let at:u64 = 0
+    while at<text.len() {
+        let c=std.text.decode_char(text,at)
+        at+=c.len
+        if std.text.fold_char(c.c)==find.fold[0] && bpi_rest(text,at,find.fold) { return at-c.len }
+    }
+    std.u64.MAX
+}
+
+priv fn bpi_rest(text:str,from:u64,fold:Vec<std.text.Char>)->bool {
+    let at=from
+    for i in 1..fold.len() {
+        if at>=text.len() { return false }
+        let c=std.text.decode_char(text,at)
+        if std.text.fold_char(c.c)!=fold[i] { return false }
+        at+=c.len
+    }
+    true
+}
+
+/// A block's height with the gap below it.
+priv fn bpi_height(block:Block,hit:u64)->f32 { 18.0+8.0+22.0*bpi_lines(block,hit).to_f32() }
+
+priv fn bpi_snippet_start(text:str,hit:u64)->u64 {
+    if hit<text.len() && hit>24 {text.floor_char_boundary(hit-24)} else {0}
+}
+
+/// A preview follows explicit lines. Long lines are fitted at paint time.
+/// Its height therefore stays exact at every panel width, even mid-resize.
+/// Inspect at most the same prefix as the snippet renderer.
+priv fn bpi_lines(block:Block,hit:u64=0)->u64 {
+    if block.lang=="Image" { return 1 }
+    let text:[u8] = block.text
+    let lines:u64 = 1
+    let start=bpi_snippet_start(block.text,hit)
+    for i in start..std.num.min(text.len(),start+512) {
+        if text[i]==10 && i+1<text.len() { lines+=1 }
+        if lines==BPI_LINES { break }
+    }
+    lines
+}
+
+priv fn bpi_date(day:i32)->Option<std.time.Date> {
+    if day<=0 { return .None }
+    let year=day/10000
+    let month=day/100%100
+    let date=day%100
+    if month<1 || month>12 || date<1 || date>31 { return .None }
+    .Some(std.time.date(year,std.time.Month(month.to_u8()),std.time.Day(date.to_u8())) ?? return .None)
+}
+
+priv fn bpi_day_label(day:i32,today:i32)->str {
+    let .Some(date)=bpi_date(day) else { return "Earlier" }
+    if day==today { return "Today" }
+    if bpi_date(today) is .Some(now) && std.time.days_from_civil(now)-std.time.days_from_civil(date)==1 { return "Yesterday" }
+    let label="${std.time.weekday_long(std.time.weekday(date))}, ${std.time.month_long(date.month)} ${day%100}"
+    if day/10000==today/10000 {label} else {"$label, ${date.year}"}
+}
+
+priv fn bpi_month_label(day:i32,today:i32)->str {
+    let .Some(date)=bpi_date(day) else { return "Earlier" }
+    let label=std.time.month_long(date.month).clone()
+    if day/10000==today/10000 {label} else {"$label ${date.year}"}
+}
+
+priv fn bpad_capture(group:str,stamp:str)->PadCapture needs {Mac} {
+    let time=std.time.parse_rfc3339(stamp) ?? return PadCapture {group:group.clone(),day:0,minute:-1}
+    let second=time.ns/1000000000
+    PadCapture {group:group.clone(),day:Mac.local_day(second),minute:Mac.local_minute(second)}
+}
+
+priv fn bpi_block_day(block:Block)->i32 needs {Mac} {
+    if block.capture is .Some(capture) { return capture.day }
+    bpi_day(block.created ?? "")
+}
+
+priv fn bpad_minute(block:Block)->i32 needs {Mac} {
+    if block.capture is .Some(capture) { return capture.minute }
+    bpc_minute(block.created ?? "")
+}
+
+priv fn bpad_clock(minute:i32)->str {
+    if minute>=0 && minute<1440 {"${minute/60}:${time_pad2((minute%60).to_u64())}"} else {""}
+}

@@ -1,0 +1,465 @@
+namespace scratch
+
+// Moving blocks from the Scratchpad to a note, new or existing, and back.
+//
+// The caller names exact block IDs and an exact place, and gets all of it or
+// nothing. A preview holds what it showed. If that is no longer so, the move is
+// refused and has to be previewed again. Nothing is renamed to make it fit.
+//
+// The files are changed in bui_pad_transfer_journal.blood. The note on screen
+// is only touched if it is the target itself. Both notes start their undo
+// history over, as a text step can't change two files. `undo` can.
+
+const BPT_PLACE:str = "The blocks around these are gone from the Scratchpad. They will go at its beginning."
+const BPT_BOOK:str = "The project list can’t be read, so nothing was moved."
+
+/// Where blocks go. Only `name` is needed for a new note. For an existing one
+/// it comes from `bpt_destination`, so that typing a name never adds to a note.
+priv struct BPadDestination {
+    name:str = ""
+    existing:bool = false
+    /// ID and content of the existing note as previewed.
+    uid:str = ""
+    revision:str = ""
+    /// "top", "after" or "bottom", and the IDs on both sides. Empty is the
+    /// start or the end, or a block that has no ID yet.
+    at:str = "bottom"
+    prev:str = ""
+    next:str = ""
+    /// The blocks as previewed, from `bpt_source`.
+    source:str = ""
+    /// Agents that can read this note but not the Scratchpad. The move needs
+    /// `disclosed`, which means that the user saw exactly these.
+    audience:Vec<str> = []
+    // In memory only. Labels can be reused by a different connection.
+    grants:Vec<(str,str)> = []
+    disclosed:bool = false
+}
+
+priv struct BPadSpot { id:str = "", label:str = "", lang:str = "" }
+
+/// A move worked out in full before anything is written.
+priv struct BPadPlan {
+    blocks:Vec<Block> = []
+    order:Vec<str> = []
+    at:u64 = 0
+    /// The target afterwards.
+    doc:Document = Document {blocks:[]}
+    seat:Option<Block> = .None
+}
+
+// ---- Preview ---------------------------------------------------------------
+
+/// Content and order. How a note is folded or tiled can change in between.
+priv fn bpt_revision(doc:Document)->str {
+    let c=doc.clone()
+    c.tiles=.None
+    bpa_sig(c)
+}
+
+priv fn bpt_picked(ids:Vec<str>)->Set<str> {
+    let out:Set<str> = Set.new()
+    for id in ids { let _=out.insert(id.clone()) }
+    out
+}
+
+priv fn bpt_rows(doc:Document,ids:Vec<str>)->Vec<u64> {
+    let picked=bpt_picked(ids)
+    [i for i in 0..doc.blocks.len() if picked.contains(doc.blocks[i].uid ?? "")]
+}
+
+/// The chosen blocks as they are now, for `BPadDestination.source`.
+priv fn bpt_source(b:Bui,ids:Vec<str>)->str {
+    let blocks:Vec<Block> = []
+    for i in bpt_rows(bpad_doc(b),ids) { blocks.push(bpad_doc(b).blocks[i].clone()) }
+    bpt_revision(Document {blocks:move blocks})
+}
+
+/// What keeps a note from being changed, before looking inside.
+priv fn bpt_closed(b:Bui,name:str)->str {
+    if name=="Scratchpad" { return "Choose a note other than the Scratchpad." }
+    if b.store.book_broken { return BPT_BOOK.clone() }
+    if bui_store_project(b.book,bui_store_owner(b.book,name)) is .Some(i) && b.book.items[i].archived {
+        return "“${leaf_name(b.book.items[i].folder)}” is archived. Restore it first."
+    }
+    if bfl_stuck(b,name) { return "“$name” has unsaved edits in another window. Save them there first." }
+    if name==b.name && bui_editor_busy(b) { return "Finish the edit in “$name” first." }
+    ""
+}
+
+/// Replacing a file ignores its own permissions, so look at them here.
+priv fn bpt_locked(s:Session)->bool { s.disk is .Some(st) && st.mode!=0 && st.mode&0o222==0 }
+
+/// An existing note as this window has it. Writes nothing.
+priv fn bpt_look(b:Bui,name:str,mut why:str)->Option<Session> needs {std.sys.Fs} {
+    why=bpt_closed(b,name)
+    if !why.is_empty() { return .None }
+    let s=Session {path:buffer_path(b.base,name),doc:blank()}
+    if library_buffer_file_path(b.base,name).is_none() { why="“$name” is missing."; return .None }
+    let reply=read_snapshot(mut s)
+    if !reply.ok || s.disk.is_none() { why="“$name” could not be opened. ${reply.error}"; return .None }
+    if bpt_locked(s) { why="“$name” is read-only."; return .None }
+    if name==b.name {
+        if !b.s.loaded || b.s.disk!=s.disk { why="“$name” changed on disk. Refresh it first."; return .None }
+        s.doc=b.s.doc.clone()
+    }
+    .Some(move s)
+}
+
+/// Agents with access to this note that can't see the Scratchpad already.
+priv fn bpt_audience(b:Bui,name:str,uid:str)->(Vec<str>,Vec<(str,str)>) {
+    let grants:Vec<(str,str)> = []
+    let out:Vec<str> = []
+    for g in b.agent.a.grants {
+        let sees=if g.scope=="project" { prg_covers(g,name,uid) && bag_live(b.book,g.project,g.epoch) }
+            else { g.scope!="library" && !uid.is_empty() && g.buffer==name && g.uid==uid }
+        if sees {
+            grants.push((g.token.clone(),g.scope.clone()))
+            out.push(g.label.clone())
+        }
+    }
+    (move out,move grants)
+}
+
+/// An existing note, with the end as the place. None sets `why`.
+priv fn bpt_destination(b:Bui,name:str,mut why:str)->Option<BPadDestination> needs {Mac,std.sys.Fs} {
+    let s=bpt_look(b,name,mut why) ?? return .None
+    let uid=s.doc.uid.clone() ?? ""
+    let (audience,grants)=bpt_audience(b,name,uid)
+    let to=BPadDestination {name:name.clone(),existing:true,revision:bpt_revision(s.doc),audience:move audience,grants:move grants,uid:move uid}
+    bpt_neighbors(s.doc,mut to,s.doc.blocks.len())
+    .Some(move to)
+}
+
+/// A new note. The name has to be free under the rules of the library.
+priv fn bpt_new(b:Bui,name:str,mut why:str)->Option<BPadDestination> needs {Mac,std.sys.Fs} {
+    let to=BPadDestination {name:name.trim().clone()}
+    why=if to.name.is_empty() {"Enter a name for the note."} else {bpt_free(b,to.name)}
+    if why.is_empty() {.Some(move to)} else {.None}
+}
+
+priv fn bpt_free(b:Bui,name:str)->str needs {std.sys.Fs} {
+    let why=bpt_closed(b,name)
+    if !why.is_empty() { return why }
+    if !tree_visible_name(name) { return "That note name isn’t valid." }
+    let problem=library_destination_problem(b.base,name)
+    if problem=="Buffer already exists." { return "“$name” already exists. Choose it from the list to add to it." }
+    bui_store_words(problem)
+}
+
+/// The blocks of an existing note, to choose one to go after. Empty for a blank
+/// note, or one that can't be used.
+priv fn bpt_spots(b:Bui,name:str)->Vec<BPadSpot> needs {Mac,std.sys.Fs} {
+    let why=""
+    let s=bpt_look(b,name,mut why) ?? return []
+    if bps_vacant(s.doc) { return [] }
+    [BPadSpot {id:x.uid.clone() ?? "",label:pga_label(x),lang:x.lang.clone()} for x in s.doc.blocks]
+}
+
+/// Choose another place in the note that `to` was previewed with. Returns why
+/// that isn't possible, and then `to` is as it was.
+priv fn bpt_place(b:Bui,mut to:BPadDestination,at:str,after:str)->str needs {Mac,std.sys.Fs} {
+    let why=""
+    let s=bpt_look(b,to.name,mut why) ?? return why
+    if (s.doc.uid.clone() ?? "")!=to.uid || bpt_revision(s.doc)!=to.revision { return bpt_moved_on(to.name) }
+    let row=match at {
+        "top" => 0
+        "bottom" => s.doc.blocks.len()
+        "after" => { let i=ag_index(s.doc,after) ?? return "That place is no longer in “${to.name}”."; i+1 }
+        _ => return "Choose a place in “${to.name}”."
+    }
+    to.at=at.clone()
+    bpt_neighbors(s.doc,mut to,row)
+    ""
+}
+
+priv fn bpt_moved_on(name:str)->str { "“$name” changed in the meantime. Check it and choose the place again." }
+
+priv fn bpt_id(doc:Document,i:u64)->str { if i<doc.blocks.len() {doc.blocks[i].uid.clone() ?? ""} else {""} }
+
+priv fn bpt_neighbors(doc:Document,mut to:BPadDestination,row:u64) {
+    to.prev=if row==0 {""} else {bpt_id(doc,row-1)}
+    to.next=bpt_id(doc,row)
+}
+
+/// The row for the first moved block. Both neighbors have to be as previewed.
+priv fn bpt_row(doc:Document,to:BPadDestination)->Option<u64> {
+    let row=match to.at {
+        "top" => 0
+        "bottom" => doc.blocks.len()
+        "after" => { let i=ag_index(doc,to.prev) ?? return .None; i+1 }
+        _ => return .None
+    }
+    let prev=if row==0 {""} else {bpt_id(doc,row-1)}
+    if prev==to.prev && bpt_id(doc,row)==to.next {.Some(row)} else {.None}
+}
+
+// ---- Plan ------------------------------------------------------------------
+
+/// Every name has to mean the same block as before: among the blocks that move,
+/// and in the note they go to. A name nothing answered to must stay that way.
+priv fn bpt_same_meaning(was:Document,rows:Vec<u64>,to:Document,merged:Document)->str {
+    let links:Vec<(str,str)> = []
+    bpa_links(was,rows,mut links)
+    bpa_links(to,[i for i in 0..to.blocks.len()],mut links)
+    let left:Set<str> = Set.new()
+    for (user,used) in links { let _=left.insert("$user $used") }
+    for i in 0..merged.blocks.len() {
+        for k in pga_uses(merged,i) {
+            // IDs have no spaces.
+            if left.remove("${bpt_id(merged,i)} ${bpt_id(merged,k)}") { continue }
+            return "“${pga_label(merged.blocks[i])}” would use ${linked_block_name(merged,k)} there, which it doesn’t now. Rename one first. Nothing was moved."
+        }
+    }
+    if left.is_empty() {""} else {"A formula would lose a block that it uses. Nothing was moved."}
+}
+
+priv fn bpt_clash(to:Document,blocks:Vec<Block>,name:str)->str {
+    let ids:Set<str> = Set.new()
+    let names:Set<str> = Set.new()
+    for x in to.blocks {
+        if x.uid is .Some(id) && !id.is_empty() { let _=ids.insert(id.clone()) }
+        if x.alias is .Some(alias) { let _=names.insert(alias.clone()) }
+    }
+    for x in blocks {
+        if ids.contains(x.uid ?? "") { return "“${pga_label(x)}” is already in “$name”. Nothing was moved." }
+        if x.alias is .Some(alias) && names.contains(alias) {
+            return "“$name” already has a block named @$alias. Rename one first. Nothing was moved."
+        }
+    }
+    ""
+}
+
+priv fn bpt_pictures(base:str,blocks:Vec<Block>)->str needs {std.sys.Fs} {
+    for leaf in bpa_leaves(blocks) {
+        let path=attachment_path(base,leaf)
+        if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return "A picture in these blocks is missing. Nothing was moved." }
+    }
+    ""
+}
+
+priv fn bpt_insert(to:Document,at:u64,blocks:Vec<Block>)->Document {
+    let doc=to.clone()
+    if bps_vacant(doc) { doc.blocks=[] }
+    let row=std.num.min(at,doc.blocks.len())
+    let next=doc.blocks.slice(0,row)
+    for x in blocks { next.push(x.clone()) }
+    for i in row..doc.blocks.len() { next.push(doc.blocks[i].clone()) }
+    doc.blocks=move next
+    pga_retile(mut doc)
+    doc
+}
+
+/// `to_doc` is the target, or has no blocks for a new note.
+priv fn bpt_plan(base:str,pad:Document,ids:Vec<str>,to:BPadDestination,to_doc:Document,mut why:str)->Option<BPadPlan> needs {Mac,std.sys.Fs} {
+    let rows=bpt_rows(pad,ids)
+    if ids.is_empty() || bps_vacant(pad) { why="Choose at least one block."; return .None }
+    if rows.len()!=ids.len() || bpt_picked(ids).len()!=ids.len() { why=BPA_STALE.clone(); return .None }
+    let plan=BPadPlan {blocks:pga_blocks(pad,rows),doc:to_doc.clone()}
+    for x in pad.blocks { plan.order.push(x.uid.clone() ?? "") }
+    why=bpa_tied(pga_breaks(pad,rows))
+    if why.is_empty() { why=bpt_pictures(base,plan.blocks) }
+    if !why.is_empty() { return .None }
+    if to.existing {
+        if (to_doc.uid.clone() ?? "")!=to.uid || bpt_revision(to_doc)!=to.revision { why=bpt_moved_on(to.name); return .None }
+        if bpt_row(to_doc,to) is .Some(row) { plan.at=row } else { why=bpt_moved_on(to.name); return .None }
+        why=bpt_clash(to_doc,plan.blocks,to.name)
+        if !why.is_empty() { return .None }
+        // Take the place of the block that stands for an empty note.
+        if bps_vacant(to_doc) { plan.seat=.Some(to_doc.blocks[0].clone()) }
+    }
+    plan.doc=bpt_insert(to_doc,plan.at,plan.blocks)
+    why=bpt_same_meaning(pad,rows,to_doc,plan.doc)
+    if why.is_empty() && !valid(plan.doc) { why="These blocks can’t be moved safely. Nothing was moved." }
+    if why.is_empty() {.Some(move plan)} else {.None}
+}
+
+// ---- Actions ---------------------------------------------------------------
+
+/// Finish an earlier move, and get the saved Scratchpad with an ID for every
+/// block. None sets `why`.
+priv fn bpt_ready(mut b:Bui,mut why:str)->Option<Session> needs {Mac,std.sys.Fs} {
+    if !b.store.ready { why="The library isn’t open."; return .None }
+    if b.store.book_broken { why=BPT_BOOK.clone(); return .None }
+    let (state,j)=pga_read(b.base)
+    if state==2 { why="The record of an earlier move can’t be read, so nothing was moved. It is kept at\n${pga_path(b.base)}"; return .None }
+    if state==1 && j.stage!="moved" {
+        let before=b.error.clone()
+        let said=""
+        let done=bui_store_recover(mut b,mut said)
+        why=if done {""} else {b.error.clone()}
+        b.error=move before
+        if !done { return .None }
+    }
+    // Nothing follows the file while the pad is closed. Opening it sets the day.
+    if b.pad.list.today==0 {
+        if !bps_here(b) { b.pad.store.file=.None }
+        if !bpad_load(mut b) { why=b.pad.error.clone(); return .None }
+        bpm_load(mut b)
+    }
+    if !bpm_prepare(mut b) { why=b.pad.error.clone(); b.pad.error=""; return .None }
+    let pad=if bps_here(b) {b.s.clone()} else if b.pad.store.file is .Some(file) {file.clone()} else {Session {path:"",doc:blank()}}
+    let disk=Session {path:pad.path.clone(),doc:blank()}
+    if !pad.loaded || pad.disk.is_none() || !bpa_fresh(pad,mut disk) { why=BPA_STALE.clone(); return .None }
+    if bpt_locked(pad) { why="The Scratchpad is read-only."; return .None }
+    .Some(move pad)
+}
+
+/// The target as saved, with what was typed in this window.
+priv fn bpt_open(mut b:Bui,name:str,mut why:str)->Option<Session> needs {std.sys.Fs} {
+    let seen=bpt_look(b,name,mut why) ?? return .None
+    if name!=b.name {
+        let s=bui_store_read(b.base,name,mut why) ?? return .None
+        if s.disk!=seen.disk { why=bpt_moved_on(name); return .None }
+        return .Some(move s)
+    }
+    let before=b.error.clone()
+    let saved=bui_store_write(mut b,true)
+    if !saved { why=b.error.clone() }
+    b.error=move before
+    if saved {.Some(b.s.clone())} else {.None}
+}
+
+/// The order of the Scratchpad, with the blocks of earlier moves where they
+/// were. So several moves can be undone in any order and come back in this one.
+priv fn bpt_order(base:str,uid:str,order:Vec<str>)->Vec<str> needs {std.sys.Fs} {
+    let out=order.clone()
+    // Oldest first, as a later record already counts on the ones before it.
+    for j in pga_load(base).1 {
+        if j.id.is_empty() || j.stage!="moved" || j.origin_uid!=uid { continue }
+        let away=bpt_picked(pga_ids(j))
+        let rows:Map<str,u64> = Map.new()
+        for i in 0..out.len() { rows.insert(out[i].clone(),i) }
+        // For each row, and the end, the IDs that go before it.
+        let gaps:Vec<Vec<str>> = Vec.filled(out.len()+1,[])
+        let gap=0u64
+        for id in j.order {
+            if rows.lookup(id) is .Some(row) { gap=row+1 } else if away.contains(id) { gaps[gap].push(id.clone()) }
+        }
+        let next:Vec<str> = []
+        for row in 0..gaps.len() {
+            for id in gaps[row] { next.push(id.clone()) }
+            if row<out.len() { next.push(out[row].clone()) }
+        }
+        out=move next
+    }
+    move out
+}
+
+/// Projects can list blocks of the Scratchpad. Those have to be able to follow.
+priv fn bpt_links_ready(mut b:Bui,uid:str,ids:Vec<str>)->str needs {std.sys.Fs} {
+    let picked=bpt_picked(ids)
+    let any=false
+    for p in b.book.items { for r in p.refs { if r.uid==uid && picked.contains(r.block) { any=true } } }
+    if !any { return "" }
+    let before=b.error.clone()
+    let ok=bui_store_commit(mut b)
+    let why=if ok {""} else {b.error.clone()}
+    b.error=move before
+    why
+}
+
+/// Move exactly these blocks. Returns why nothing was moved, or nothing. `undo`
+/// then takes the move back with `bpm_untransfer`, also after a restart, and is
+/// empty if the record of it couldn't be kept.
+priv fn bpm_transfer(mut b:Bui,ids:Vec<str>,to:BPadDestination,mut undo:str)->str needs {Mac,std.sys.Fs} {
+    undo=""
+    if ids.is_empty() { return "Choose at least one block." }
+    if b.pad.editing && b.pad.store.target is .Some(x) && ids.contains(x.uid ?? "") { return "Finish the edit first." }
+    let why=""
+    let pad=bpt_ready(mut b,mut why) ?? return why
+    if !to.source.is_empty() && bpt_source(b,ids)!=to.source { return BPA_STALE.clone() }
+    let target=Session {path:"",doc:Document {blocks:[]}}
+    if !to.existing { why=bpt_free(b,to.name) }
+    else if bpt_open(mut b,to.name,mut why) is .Some(open) { target=move open }
+    if !why.is_empty() { return why }
+    let plan=bpt_plan(b.base,pad.doc,ids,to,target.doc,mut why) ?? return why
+    if to.existing {
+        let (audience,grants)=bpt_audience(b,to.name,to.uid)
+        if audience!=to.audience || grants!=to.grants || (!audience.is_empty() && !to.disclosed) {
+            return "Access to “${to.name}” changed. Review who can see the note and confirm again."
+        }
+    }
+    why=bpt_links_ready(mut b,pad.doc.uid ?? "",ids)
+    if !why.is_empty() { return why }
+    if to.existing {
+        // Older notes get their IDs first, in a save of their own. The place is
+        // still the same row.
+        let _=ag_assign(mut target.doc)
+        why=bpt_identify(mut b,to.name,mut target)
+        if !why.is_empty() { return "$why Nothing was moved." }
+        if plan.seat.is_some() { plan.seat=.Some(target.doc.blocks[0].clone()) }
+        plan.doc=bpt_insert(target.doc,plan.at,plan.blocks)
+    } else { plan.doc.uid=.Some("d_${ag_uuid()}") }
+    let blank=plan.seat.is_some()
+    let j=GatherJournal {version:2,id:"t_${ag_uuid()}",stage:"moving",origin:"Scratchpad",origin_uid:pad.doc.uid.clone() ?? "",
+        note:to.name.clone(),note_uid:plan.doc.uid.clone() ?? "",existing:to.existing,
+        prev:if blank || plan.at==0 {""} else {bpt_id(target.doc,plan.at-1)},next:if blank {""} else {bpt_id(target.doc,plan.at)},
+        note_tiles:target.doc.tiles.clone(),note_arranged:plan.doc.tiles.clone(),seat:plan.seat.clone(),
+        spare:"b_${ag_uuid()}",tiles:pad.doc.tiles.clone(),blocks:plan.blocks.clone(),
+        order:bpt_order(b.base,pad.doc.uid ?? "",plan.order)}
+    let selected=bpt_picked(ids)
+    for id in b.pad.manage.archive.kept { if selected.contains(id) { j.kept.push(id.clone()) } }
+    why=bpt_move(mut b,move pad,move target,plan.doc,mut j)
+    if !why.is_empty() { return why }
+    for item in pga_load(b.base).1 { if item.id==j.id { undo=j.id.clone() } }
+    ""
+}
+
+/// The last completed move for `bpm_untransfer`: its token and the note the
+/// blocks are in, or ("",""). It is also there after a restart. This reads the
+/// record, so call it when Undo is chosen and not to draw or open something.
+///
+/// A move whose undo stopped halfway comes first, as undoing again finishes it.
+/// While a move itself is unfinished there is none, since the one before it isn't
+/// the last. Whether the blocks can still go back is for `bpm_untransfer` to say.
+priv fn bpt_latest(base:str)->(str,str) needs {std.sys.Fs} {
+    let last:Option<GatherJournal> = .None
+    for j in pga_load(base).1 {
+        if j.id.is_empty() { continue }
+        if j.stage=="moving" { return ("","") }
+        last=.Some(j.clone())
+        if j.stage=="undoing" { break }
+    }
+    let .Some(j)=last else { return ("","") }
+    // The note may have a new name since. If it is gone the old one has to do.
+    let name=pga_find(base,j.note,j.note_uid)
+    (j.id.clone(),if name.is_empty() {j.note.clone()} else {name})
+}
+
+/// Take back the move `undo`. Returns why nothing changed, or nothing. If it
+/// returns BPT_PLACE, ask, and then call it again with `anywhere`.
+priv fn bpm_untransfer(mut b:Bui,undo:str,anywhere:bool=false)->str needs {Mac,std.sys.Fs} {
+    let why=""
+    let (_,open)=pga_read(b.base)
+    let pad=bpt_ready(mut b,mut why) ?? return why
+    let found:Option<GatherJournal> = .None
+    for item in pga_load(b.base).1 { if !undo.is_empty() && item.id==undo { found=.Some(item.clone()) } }
+    let .Some(j)=found else {
+        // An earlier try had stopped halfway, and was finished just now.
+        if !undo.is_empty() && open.id==undo && open.stage=="undoing" { return "" }
+        return "The record of this move is gone. Your notes are unchanged."
+    }
+    if pad.doc.uid!=.Some(j.origin_uid.clone()) { return "The Scratchpad is now a different note. Your blocks are still in “${j.note}”." }
+    let note=pga_find(b.base,j.note,j.note_uid)
+    if note.is_empty() { return "“${j.note}” is no longer in the library. Nothing was moved." }
+    j.note=note.clone()
+    let from=bpt_open(mut b,note,mut why) ?? return why
+    let back=pga_back(from.doc,j)
+    if back.edited>0 || back.missing>0 { return "The moved blocks changed in “$note” since. Copy back what you need from there." }
+    let ids=pga_ids(j)
+    if b.pad.editing && b.pad.store.target is .Some(x) && ids.contains(x.uid ?? "") { return "Finish the edit first." }
+    let rows=bpt_rows(from.doc,ids)
+    why=bpa_tied(pga_breaks(from.doc,rows))
+    if why.is_empty() { why=bpt_clash(pad.doc,back.blocks,"Scratchpad") }
+    if !why.is_empty() { return why }
+    let lost=false
+    let doc=bpt_returned(pad.doc,j,back.blocks,mut lost)
+    why=bpt_same_meaning(from.doc,rows,pad.doc,doc)
+    if why.is_empty() && !valid(doc) { why="These blocks can’t be moved safely. Nothing was moved." }
+    if why.is_empty() { why=bpt_links_ready(mut b,j.note_uid,ids) }
+    if !why.is_empty() { return why }
+    if lost && !anywhere { return BPT_PLACE.clone() }
+    j.blocks=move back.blocks
+    bpt_back(mut b,move pad,move from,move doc,mut j)
+}

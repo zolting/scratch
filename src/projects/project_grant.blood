@@ -29,26 +29,28 @@ priv fn prg_methods()->Vec<AgentMethod> {
 /// A grant holds only while its project is active and unchanged since approval.
 priv fn prg_live(d:Desk,id:str,epoch:u64)->bool {
     if d.projects.broken { return false }
-    let .Some(i)=proj_index(d,id) else { return false }
-    !d.projects.book.items[i].archived && d.projects.book.items[i].epoch==epoch
-}
-priv fn prg_folder(d:Desk,id:str)->str {
-    let .Some(i)=proj_index(d,id) else { return "" }
-    d.projects.book.items[i].folder.clone()
+    bag_live(d.projects.book,id,epoch)
 }
 priv fn prg_names(d:Desk,id:str)->Vec<str> {
+    prg_owned(d.projects.book,d.names,id)
+}
+priv fn prg_owned(book:ProjectBook,names:Vec<str>,id:str)->Vec<str> {
     let out:Vec<str> = []
     if id.is_empty() { return move out }
-    for name in d.names { if proj_owner(d,name)==id { out.push(name.clone()) } }
+    for name in names { if bui_store_owner(book,name)==id { out.push(name.clone()) } }
     move out
 }
-/// Match an ID or whole folder path, then an unambiguous last component.
 priv fn prg_find(d:Desk,text:str,archived:bool)->Option<u64> {
-    if text.is_empty() || d.projects.broken { return .None }
+    if d.projects.broken { return .None }
+    prg_lookup(d.projects.book,text,archived)
+}
+/// Match an ID or whole folder path, then an unambiguous last component.
+priv fn prg_lookup(book:ProjectBook,text:str,archived:bool)->Option<u64> {
+    if text.is_empty() { return .None }
     let found:Option<u64> = .None
     let many=false
-    for i in 0..d.projects.book.items.len() {
-        let p=d.projects.book.items[i]
+    for i in 0..book.items.len() {
+        let p=book.items[i]
         if p.archived && !archived { continue }
         if p.id==text || p.folder==text { return .Some(i) }
         if leaf_name(p.folder)==text { many=found.is_some(); found=.Some(i) }
@@ -65,6 +67,9 @@ priv fn prg_covers(g:AgGrant,buffer:str,uid:str)->bool {
 /// again here, because the folder can change between requests.
 priv fn prg_narrow(d:Desk,g:AgGrant,target:str)->Option<AgGrant> {
     if !prg_live(d,g.project,g.epoch) || proj_owner(d,target)!=g.project { return .None }
+    prg_for_note(g,target)
+}
+priv fn prg_for_note(g:AgGrant,target:str)->Option<AgGrant> {
     for n in g.notes {
         if n.buffer!=target { continue }
         return .Some(AgGrant {token:g.token.clone(),label:g.label.clone(),scope:if n.edit { "edit" } else { "propose" },
@@ -85,7 +90,7 @@ priv fn prg_sweep(mut d:Desk,full:bool) needs { Mac } {
         let id=d.agents.grants[i].project.clone()
         if prg_live(d,id,d.agents.grants[i].epoch) {
             if all {
-                d.agents.grants[i].place=prg_folder(d,id)
+                d.agents.grants[i].place=bag_folder(d.projects.book,id)
                 let kept:Vec<PrgNote> = []
                 for n in d.agents.grants[i].notes {
                     if proj_owner(d,n.buffer)==id && d.names.contains(n.buffer) { kept.push(n.clone()) }
@@ -161,9 +166,12 @@ priv fn prg_mark_ok(p:AgProposal)->bool {
     true
 }
 
+priv fn prg_targets(d:Desk,id:str,a:std.json.Value)->Result<Vec<str>,str> {
+    prg_edit_targets(d.projects.book,d.names,id,a)
+}
 /// Names from a string or a list, as given or relative to the project folder.
 /// Anything else is refused whole instead of being skipped.
-priv fn prg_targets(d:Desk,id:str,a:std.json.Value)->Result<Vec<str>,str> {
+priv fn prg_edit_targets(book:ProjectBook,roster:Vec<str>,id:str,a:std.json.Value)->Result<Vec<str>,str> {
     let asked:Vec<str> = []
     match ag_get(a,"edit") {
         .Null => (),
@@ -175,8 +183,8 @@ priv fn prg_targets(d:Desk,id:str,a:std.json.Value)->Result<Vec<str>,str> {
         },
         _ => return .Err { error:"List note names in edit" }
     }
-    let names=prg_names(d,id)
-    let folder=prg_folder(d,id)
+    let names=prg_owned(book,roster,id)
+    let folder=bag_folder(book,id)
     let out:Vec<str> = []
     for text in asked {
         let full=if names.contains(text) { text.clone() } else { "$folder/$text" }
@@ -232,7 +240,7 @@ priv fn prg_approve(mut d:Desk,mut s:Session,label:str,id:str,epoch:u64,names:Ve
     let notes=prg_snapshot(mut d,mut s,id,names,edits)
     if notes.is_empty() { return ag_err("Scratch could not read any notes in this project") }
     let token=ag_uuid()
-    let folder=prg_folder(d,id)
+    let folder=bag_folder(d.projects.book,id)
     let count=notes.len()
     d.agents.grants.push(AgGrant {label:label.clone(),scope:"project",token:token.clone(),buffer:"",uid:"",
         project:id.clone(),epoch,place:folder.clone(),notes:move notes,used:ag_now(),wall:ag_wall()})
@@ -255,61 +263,63 @@ priv fn prg_grow(mut d:Desk,mut s:Session,token:str,add:Vec<str>,edits:Vec<str>)
     d.agents.grants[k].notes=move notes
     ag_note(mut d.agents,AgAct {at:ag_wall(),agent:d.agents.grants[k].label.clone(),buffer:d.agents.grants[k].place.clone(),uid:"",kind:"project.expand"})
     status(d,"${d.agents.grants[k].label} can use more of ${d.agents.grants[k].place}")
-    prg_inspect(d,d.agents.grants[k])
+    prg_inspect(d.projects.book,d.names,d.agents.grants[k],d.agents.seq)
 }
 
 // ---- Replies ---------------------------------------------------------------
 
-/// Count newer notes without naming them. Their names are not approved yet.
-priv fn prg_newer(d:Desk,g:AgGrant)->u64 {
-    let seen:Set<str> = Set.new()
-    for n in g.notes { let _=seen.insert(n.buffer.clone()) }
-    let count=0u64
-    for name in prg_names(d,g.project) { if !seen.contains(name) { count+=1 } }
-    count
-}
 priv fn prg_role(p:Project,uid:str)->str {
     if uid.is_empty() { "note" } else if uid==p.brief { "brief" } else if uid==p.inbox { "inbox" } else { "note" }
 }
-priv fn prg_inspect(d:Desk,g:AgGrant)->str {
-    let .Some(i)=proj_index(d,g.project) else { return ag_err("Project unavailable") }
-    let p=d.projects.book.items[i]
+priv fn prg_inspect(book:ProjectBook,names:Vec<str>,g:AgGrant,seq:u64)->str {
+    let .Some(i)=bui_store_project(book,g.project) else { return ag_err("Project unavailable") }
+    let p=book.items[i]
     let rows:Vec<str> = []
+    let seen:Set<str> = Set.new()
     for n in g.notes {
+        let _=seen.insert(n.buffer.clone())
         rows.push("{\"buffer\":${std.json.encode(n.buffer)},\"uid\":${std.json.encode(n.uid)},\"access\":\"${if n.edit { "edit" } else { "propose" }}\",\"role\":\"${prg_role(p,n.uid)}\"}")
     }
-    ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":\"project\",\"project\":${std.json.encode(p.folder)},\"id\":${std.json.encode(p.id)},\"newer\":${prg_newer(d,g)},\"seq\":${d.agents.seq},\"notes\":[${std.text.join(rows,",")}]}")
+    // Count newer notes without naming them. Their names are not approved yet.
+    let newer=0u64
+    for name in prg_owned(book,names,g.project) { if !seen.contains(name) { newer+=1 } }
+    ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":\"project\",\"project\":${std.json.encode(p.folder)},\"id\":${std.json.encode(p.id)},\"newer\":$newer,\"seq\":$seq,\"notes\":[${std.text.join(rows,",")}]}")
 }
-priv fn prg_list(d:Desk,g:AgGrant)->str {
+priv fn prg_list(book:ProjectBook,names:Vec<str>,g:AgGrant)->str {
     let rows:Vec<str> = []
-    for p in d.projects.book.items {
-        let own=g.scope=="project"
+    let own=g.scope=="project"
+    for p in book.items {
         if own && p.id!=g.project { continue }
-        let count=if own { g.notes.len() } else { prg_names(d,p.id).len() }
-        rows.push("{\"id\":${std.json.encode(p.id)},\"project\":${std.json.encode(p.folder)},\"archived\":${p.archived},\"active\":${p.id==d.projects.book.active},\"notes\":$count}")
+        let count=if own { g.notes.len() } else { prg_owned(book,names,p.id).len() }
+        rows.push("{\"id\":${std.json.encode(p.id)},\"project\":${std.json.encode(p.folder)},\"archived\":${p.archived},\"active\":${p.id==book.active},\"notes\":$count}")
     }
     ag_ok("[${std.text.join(rows,",")}]")
 }
+priv fn prg_reply(book:ProjectBook,names:Vec<str>,broken:bool,g:AgGrant,seq:u64,method:str,a:std.json.Value)->str {
+    if method=="project.ls" { return prg_list(book,names,g) }
+    let name=ag_str(a,"name")
+    let own=g.scope=="project"
+    let named:Option<u64> = if broken || name.is_empty() { .None } else { prg_lookup(book,name,!own) }
+    if own {
+        // One reply for another project and for none, so names stay private.
+        if !name.is_empty() {
+            let .Some(i)=named else { return ag_err("This grant is for a different project") }
+            if book.items[i].id!=g.project { return ag_err("This grant is for a different project") }
+        }
+        return prg_inspect(book,names,g,seq)
+    }
+    let .Some(i)=(if name.is_empty() { bui_store_project(book,book.active) } else { named }) else { return ag_err("Name a project from project.ls") }
+    let p=book.items[i]
+    let rows:Vec<str> = []
+    for n in prg_owned(book,names,p.id) { rows.push("{\"buffer\":${std.json.encode(n)},\"access\":\"library\"}") }
+    ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":\"library\",\"project\":${std.json.encode(p.folder)},\"id\":${std.json.encode(p.id)},\"archived\":${p.archived},\"seq\":$seq,\"notes\":[${std.text.join(rows,",")}]}")
+}
 priv fn prg_call(mut d:Desk,mut s:Session,g:AgGrant,method:str,a:std.json.Value)->str needs { Mac,std.sys.Fs } {
-    if method=="project.ls" { return prg_list(d,g) }
     if method=="project.expand" {
         if g.scope!="project" { return ag_err("Full library control already covers every project") }
         return prg_expand(mut d,mut s,g,a)
     }
-    let name=ag_str(a,"name")
-    if g.scope=="project" {
-        // One reply for another project and for none, so names stay private.
-        if !name.is_empty() {
-            let .Some(i)=prg_find(d,name,false) else { return ag_err("This grant is for a different project") }
-            if d.projects.book.items[i].id!=g.project { return ag_err("This grant is for a different project") }
-        }
-        return prg_inspect(d,g)
-    }
-    let .Some(i)=(if name.is_empty() { proj_index(d,d.projects.book.active) } else { prg_find(d,name,true) }) else { return ag_err("Name a project from project.ls") }
-    let p=d.projects.book.items[i]
-    let rows:Vec<str> = []
-    for n in prg_names(d,p.id) { rows.push("{\"buffer\":${std.json.encode(n)},\"access\":\"library\"}") }
-    ag_ok("{\"agent\":${std.json.encode(g.label)},\"scope\":\"library\",\"project\":${std.json.encode(p.folder)},\"id\":${std.json.encode(p.id)},\"archived\":${p.archived},\"seq\":${d.agents.seq},\"notes\":[${std.text.join(rows,",")}]}")
+    prg_reply(d.projects.book,d.names,d.projects.broken,g,d.agents.seq,method,a)
 }
 priv fn prg_scope_text(g:AgGrant)->str {
     if g.scope!="project" { return ag_scope_text(g.scope,g.buffer) }

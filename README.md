@@ -123,6 +123,20 @@ Press **⇧ ⌘ P** and search by menu or task, such as `tile columns` or `agent
 
 ## Capture and organize
 
+Click the stack in the toolbar or press **⌥ ⌘ P** (**Ctrl+Alt+P** on Linux) to show the Scratchpad. On macOS it floats above your work. On Linux it opens in the current window. **Return** adds a line. **⌘ Return** (**Ctrl+Enter** on Linux) saves the block and starts a fresh one. **Esc** saves and hides a floating pad or sheet. In the dock, it saves and returns focus to the note. From a blank line, press **↑** to edit the latest block or click a recent text block. The pad groups blocks by day and shows the newest first. The full Scratchpad note keeps its original order. Click a date to fold that day or use **Search** to find a block even when its day is folded.
+
+Click the bookmark beside a time to keep a block. **More → Clear Scratchpad** includes all days and leaves bookmarked blocks in place. **More → Cleared blocks** lets you search, restore or permanently erase cleared blocks. They stay there until you erase them. Erasing a block leaves independent copies in saved versions, exports and backups alone.
+
+Use **More → Select blocks** or **⇧ ⌘ A** to select several blocks. Space toggles a block and Shift extends the range. **Clear** in the selection bar affects just those blocks, including any bookmarked blocks you explicitly select. **Move to note** shows the blocks in the order they will have in the destination. Type a new name to create a note or choose an existing note from the list. Use **Position** to choose an insertion point. **Esc** backs out without moving anything.
+
+Choose **Dock** to keep the Scratchpad beside an open note when there’s room. Drag a block by its time and drop it at the line between two blocks. To move a group, select the blocks first. The **Position** picker works in narrow windows too. A move that gives another agent access needs a separate **Move and share** confirmation.
+
+Click **Undo** after a move or choose **More → Undo last move…** after reopening the pad. The transfer log keeps up to 32 recent moves within a space limit. If you’ve edited the moved blocks, Scratch leaves those edits in place and refuses the undo.
+
+Choose **File → Add Page…** in a note to make a sibling page. If the note is at the library root, Scratch previews a folder for both pages. You can change the folder name or cancel before anything moves. Scratch checks existing note links and reports any it can’t check.
+
+In **Settings → Appearance**, the Light and Dark defaults use separate colors for the workspace, navigation, writing surfaces and Math results. Choose **Custom colors → Edit** to adjust them or choose a preset.
+
 Use **Capture → Quick Capture** to jot down text or paste an image. Click the destination in the header or press **⌘ D** to cycle through the current buffer, Scratchpad, Today’s Note, available project inboxes and recent buffers. **⇧ ⌘ D** goes back. Choosing a destination keeps your draft and leaves the main editor in place.
 
 **Return** appends the draft. Capturing to a project inbox or sending a thought elsewhere while working in a project leaves the editor in place. Use **Undo** on the confirmation or **Capture → Undo Last Capture** for the last such capture this session. Regular captures open their destination and support **⌘ Z** there within the usual history limits. **⇧ Return** adds a newline and **Esc** cancels. Choosing Today’s Note creates the dated buffer under `Daily` only when you append.
@@ -130,6 +144,8 @@ Use **Capture → Quick Capture** to jot down text or paste an image. Click the 
 If the current buffer changes, another file takes the chosen name or the date changes after you pick Today’s Note, check the destination before pressing Return again. For a destination over 4 MiB, Quick Capture checks file metadata and asks again after any outside edit. If a recent buffer is missing, use **⌘ D** to choose another.
 
 When a save fails, the panel keeps the draft for retry. If you merged conflicting edits and saving that merge failed, the capture stays in the unsaved buffer instead.
+
+On macOS, click the Scratch menu bar icon to show the pad from another app. Right-click for the menu. To assign a global shortcut, open **Settings → Shortcuts → Show Scratchpad**.
 
 Enable **⌥ Space** for Quick Capture or **⇧ ⌥ Space** for clipboard append in Settings. **Open Today’s Scratchpad** opens the daily buffer directly. You can also float a selection or block as a snapshot, optionally for ten minutes.
 
@@ -157,6 +173,10 @@ Choose **Workspace → Pin Reference Right** or **Pin Reference Below** to keep 
 **HTTP Request** requires review and confirmation before sending. It accepts HTTPS and local HTTP, rejects redirects and limits response data to 1 MiB. Check the address, headers and body before sending secrets. **Ask Local Model** previews the prompt before sending it to a separately installed Ollama-compatible service at `127.0.0.1:11434`. The service controls what happens to its inputs. Results can be edited or copied before explicitly inserting them. Neither tool is required for editing.
 
 ## Color themes
+
+Open **Settings → [Appearance](docs/blood-ui.md#theme-studio)** in the Blood UI. **Classic** combines the built-in color themes with ten quieter studio designs. **Funky** has 50 designs with patterns, ornaments and distinctive finishes. Search by name, filter by light or dark, or try **Mix…** to combine one theme’s colors with another’s styling. [Browse the Web 2.0 collection](docs/images/theme-studio.png) or [see Glitter ’08](docs/images/glitter-08.png).
+
+### Classic color themes
 
 **⌥ ⌘ T** opens **View → Color Theme**. Filter by name or type `light` or `dark`. Use arrows, Page Up, Page Down or the scroll wheel to preview a palette on the open document. Press Return or click a row to apply it. Escape restores the original appearance. The picker sits on the right to leave the start of each line visible.
 

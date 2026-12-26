@@ -1,0 +1,207 @@
+namespace scratch
+
+priv fn bpst_draft(mut b:Bui,text:str) { b.pad.draft=BSearchDraft {text:text.clone()}; b.pad.editing=false }
+priv fn bpst_edit(mut b:Bui,text:str) { bpst_draft(mut b,text); b.pad.editing=true }
+priv fn bpst_recent(b:Bui)->str { std.text.join([x.text.clone() for x in b.pad.store.recent],"|") }
+
+test "pad store: a new library appends without an empty block" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        std.sys.Fs.make_dir_all("lib")?
+        let b=bst_open()
+        assert bpad_load(mut b) && b.pad.store.recent.is_empty()
+        assert std.sys.Fs.list("lib")?.is_empty()
+        bpst_draft(mut b,"  first\n")
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="  first\n"
+        assert b.pad.draft.text=="  first\n" && b.pad.store.recent.len()==1
+        assert b.pad.store.recent[0].uid.is_some() && b.pad.store.recent[0].created.is_some()
+        bpst_draft(mut b,"second")
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="  first\n|second" && bpst_recent(b)=="second|  first\n"
+        // One step each, back to the empty note.
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks.len()==1
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && bps_vacant(b.s.doc)
+    }
+}
+
+test "pad store: the open note keeps its edits, place and undo" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let b=bst_open()
+        bst_edit(mut b,0,"pad typed")
+        b.store.cursor=5
+        let was=b.generation
+        bpst_draft(mut b,"new")
+        assert bpad_load(mut b) && bpst_recent(b)=="pad typed"
+        assert bpad_save(mut b) && !b.s.dirty && bst_text("Scratchpad")=="pad typed|new"
+        assert b.active==0 && b.store.cursor==5 && b.generation==was+1 && b.s.history.undo.len()==2
+        let uid=b.pad.store.recent[0].uid.clone()
+        bpst_edit(mut b,"newer")
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="pad typed|newer" && b.pad.editing
+        assert b.pad.store.recent[0].uid==uid && b.s.doc.blocks[1].uid==uid
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks[1].text=="new"
+    }
+}
+
+test "pad store: another note stays as it is and undo waits for the Scratchpad" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let b=bst_open()
+        bst_edit(mut b,0,"pad typed")
+        bst_do(mut b,"open","Alpha")
+        bst_edit(mut b,1,"unsaved")
+        b.active=1
+        b.store.cursor=3
+        b.search.draft.text="quick"
+        let was=b.generation
+        assert bpad_load(mut b)
+        bpst_draft(mut b,"jot")
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="pad typed|jot"
+        assert b.name=="Alpha" && b.active==1 && b.store.cursor==3 && b.generation==was && b.s.dirty
+        assert b.s.history.undo.len()==1 && b.tabs==["Scratchpad","Alpha"] && bst_text("Alpha")=="Alpha one|Alpha two"
+        assert b.search.draft.text=="quick"
+        bst_do(mut b,"open","Scratchpad")
+        assert b.name=="Scratchpad" && b.notice.is_empty() && b.s.history.undo.len()==2
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks.len()==1
+        assert undo_change(mut b.s.history,mut b.s.doc,false).is_some() && b.s.doc.blocks[0].text=="pad"
+    }
+}
+
+test "pad store: an edit keeps identity, type and metadata" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let doc=bui_test_document("pad",["one","1+1"])
+        doc.metadata=.Some("kept")
+        doc.blocks[1].lang="Math"
+        doc.blocks[1].created=.Some("2026-01-02T03:04:05Z")
+        doc.blocks[1].alias=.Some("sum")
+        doc.blocks[1].folded=.Some(true)
+        bst_put("Scratchpad",doc)?
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        assert bpad_load(mut b)
+        bpst_edit(mut b,"1+2")
+        b.pad.draft.lang="Text"
+        assert bpad_save(mut b)
+        let saved:Document=std.json.decode(std.sys.Fs.read_text(BST)?)?
+        doc.blocks[1].text="1+2"
+        assert std.json.encode(saved)==std.json.encode(doc)
+        // Blocks from before IDs existed are found by row, then get one.
+        bst_put("Scratchpad",bui_test_document("",["old","older"]))?
+        b.pad.editing=false
+        assert bpad_load(mut b)
+        bpst_edit(mut b,"changed")
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="old|changed" && b.pad.store.recent[0].uid.is_some()
+    }
+}
+
+test "pad store: an edit never lands on a block that changed or arrived" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        assert bpad_load(mut b)
+        bst_put("Scratchpad",bui_test_document("pad",["pad","late"]))?
+        bpst_edit(mut b,"mine")
+        // Loading during the edit shows the new block and keeps the target.
+        assert bpad_load(mut b) && bpst_recent(b)=="late|pad"
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="mine|late"
+        b.pad.editing=false
+        assert bpad_load(mut b)
+        for other in ["mine|theirs","mine"] {
+            bst_put("Scratchpad",bui_test_document("pad",other.split("|")))?
+            bpst_edit(mut b,"lost")
+            assert !bpad_save(mut b) && !b.pad.error.is_empty() && b.pad.draft.text=="lost"
+            assert bst_text("Scratchpad")==other
+        }
+    }
+}
+
+test "pad store: a refused save changes nothing" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let b=bst_open()
+        bst_edit(mut b,0,"mine")
+        let was=b.generation
+        let kept=bui_store_read(BST,"Scratchpad",mut "") ?? { assert false; return }
+        bst_put("Scratchpad",bui_test_document("pad",["theirs","too"]))?
+        bpst_draft(mut b,"jot")
+        assert !bpad_save(mut b) && b.pad.error.contains("changed on disk") && bst_text("Scratchpad")=="theirs|too"
+        assert b.s.dirty && b.s.doc.blocks.len()==1 && b.s.history.undo.len()==1 && b.generation==was && b.error.is_empty()
+        // A missing picture stops the save after the session was taken out.
+        bst_put("Scratchpad",kept.doc)?
+        let next=bst_open()
+        bpst_draft(mut next,"jot")
+        next.pad.draft.images=["gone.png"]
+        assert !bpad_save(mut next) && next.s.doc.blocks.len()==1 && !next.s.dirty && next.s.path==BST
+        next.pad.draft.images=[]
+        assert bpad_save(mut next) && next.pad.error.is_empty() && bst_text("Scratchpad")=="pad|jot"
+        // Damaged, and never opened.
+        bst_do(mut next,"open","Alpha")
+        std.sys.write_text(BST,"{ broken")?
+        assert !bpad_load(mut next) && !bpad_save(mut next) && std.sys.Fs.read_text(BST)?=="{ broken"
+        let closed=Bui {base:BST}
+        bpst_draft(mut closed,"jot")
+        assert !bpad_save(mut closed) && !closed.pad.error.is_empty()
+    }
+}
+
+test "pad store: a failed write rolls back and can be retried once" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        std.sys.Fs.make_dir_all("lib")?
+        let b=bst_open()
+        std.sys.Fs.rename("lib","away")?
+        bpst_draft(mut b,"jot")
+        assert !bpad_save(mut b) && b.pad.error.contains("Save failed")
+        assert !b.s.dirty && bps_vacant(b.s.doc) && b.s.history.undo.is_empty()
+        std.sys.Fs.rename("away","lib")?
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="jot"
+    }
+}
+
+test "pad store: only dirty Scratchpad sessions block another window" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        let b=bst_open()
+        bst_do(mut b,"open","Alpha")
+        b.me=1
+        b.fleet=BFleet {on:true,windows:[BOwn {id:1,name:"Alpha",tabs:["Alpha"]},BOwn {id:2,name:"Scratchpad",stuck:true,tabs:["Scratchpad","Beta"]}]}
+        bpst_draft(mut b,"jot")
+        assert bpad_load(mut b) && !bpad_save(mut b) && b.pad.error.contains("another window") && bst_text("Scratchpad")=="pad"
+        b.fleet.windows[1].stuck=false
+        assert bpad_save(mut b) && bst_text("Scratchpad")=="pad|jot"
+    }
+}
+
+test "pad store: recent blocks are bounded and pictures follow the text" {
+    provide {Mac,std.sys.MemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        bst_library()?
+        bst_put("Scratchpad",bui_test_document("pad",["n$i" for i in 0u64..40]))?
+        let b=bst_open()
+        assert bpad_load(mut b) && b.pad.store.recent.len()==BPS_RECENT && b.pad.store.recent[0].text=="n39"
+        std.sys.Fs.make_dir_all(attachment_dir(BST))?
+        std.sys.write_text(attachment_path(BST,"shot.png"),"png")?
+        bpst_draft(mut b,"see")
+        b.pad.draft.images=["shot.png"]
+        assert bpad_save(mut b) && b.s.doc.blocks.len()==42 && b.s.history.undo.len()==1
+        assert b.pad.store.recent[0].lang=="Image" && b.pad.store.recent[1].text=="see"
+        bpst_edit(mut b,"no")
+        assert !bpad_save(mut b) && b.s.doc.blocks.len()==42
+    }
+}

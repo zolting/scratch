@@ -1,0 +1,486 @@
+namespace scratch
+
+// The list of cleared blocks: its rows, search and keys. The archive holds the
+// blocks, and bpm_request is the only way anything here changes them.
+//
+// A row keeps the ID of what it shows. Drawing and every action compare it with
+// the archive, so a row that outlived its block does nothing.
+
+const BPC_SECTION:u8 = 0
+const BPC_BATCH:u8 = 1
+const BPC_BLOCK:u8 = 2
+
+priv struct BClearedRow {
+    kind:u8 = 0
+    incomplete:bool = false
+    batch:u64 = 0
+    block:u64 = 0
+    /// The batch's or block's ID.
+    id:str = ""
+    /// Local clearing day for a batch, capture day for a block. 0 if unknown.
+    day:i32 = 0
+    minute:i32 = -1
+    /// Blocks of a batch that match the search, or all of them.
+    count:u64 = 0
+    /// Where the search is in the text, and its length in characters.
+    hit:u64 = 0
+    span:u64 = 0
+    top:f32 = 0.0
+    height:f32 = 0.0
+}
+
+/// The search is only kept here, and closing the list drops it.
+priv struct BPadCleared {
+    open:bool = false
+    query:ui.TextField = ui.TextField {}
+    rows:Vec<BClearedRow> = []
+    total:f32 = 0.0
+    /// Blocks in the list, folded or not.
+    count:u64 = 0
+    /// Batches whose blocks are shown.
+    expanded:Vec<str> = []
+    scroll:f32 = 0.0
+    /// The row in use. If `on` is false, it is only where the arrows start.
+    row:u64 = 0
+    on:bool = false
+    today:i32 = 0
+    revision:u64 = 0
+    /// The draft's own error, which this list must not hide for good.
+    error:str = ""
+}
+
+/// One word of a search.
+priv struct BClearedTerm {
+    find:BPadFind = BPadFind {}
+    /// Lowercase and without a comma, for dates and types.
+    word:str = ""
+    number:bool = false
+}
+
+priv fn bpc_focus(_b:Bui)->ui.Id { ui.key("root").child("pad").child("panel").child("find").child("search") }
+
+priv fn bpc_filtered(c:BPadCleared)->bool { !c.query.value.trim().is_empty() }
+
+priv fn bpc_open(mut b:Bui,query:str) needs {Mac,std.sys.Clock} {
+    let c=BPadCleared {open:true,error:b.pad.error.clone(),revision:b.pad.manage.cleared.revision+1}
+    c.query.set(query)
+    c.query.select_all()
+    if !b.pad.manage.archive.batches.is_empty() { c.expanded.push(b.pad.manage.archive.batches[0].id.clone()) }
+    b.pad.manage.cleared=move c
+    b.pad.error=""
+    b.pad.draft.why=""
+    bpc_index(mut b)
+    b.focus=bpc_focus(b)
+}
+
+priv fn bpc_close(mut b:Bui) {
+    let old=std.mem.replace(mut b.pad.manage.cleared,BPadCleared {})
+    b.pad.error=old.error.clone()
+    b.pad.draft.why=""
+    b.focus=bpad_field(b)
+}
+
+// ---- Rows ------------------------------------------------------------------
+
+/// Build the rows again. Call after anything changes the archive. The row in
+/// use is found by ID. If it is gone, nothing is, and the arrows go on from
+/// where it was, so a repeated key can't reach the row that took its place.
+priv fn bpc_index(mut b:Bui) needs {Mac,std.sys.Clock} {
+    if !b.pad.manage.cleared.open { return }
+    let c=std.mem.replace(mut b.pad.manage.cleared,BPadCleared {})
+    let (kind,id)=if c.on && c.row<c.rows.len() {(c.rows[c.row].kind,c.rows[c.row].id.clone())} else {(BPC_SECTION,"")}
+    c.today=std.num.max(Mac.local_day(std.sys.Clock.wall().ns/1000000000),0)
+    bpc_rows(mut c,b.pad.manage.archive)
+    c.revision+=1
+    c.on=false
+    if kind!=BPC_SECTION {
+        for i in 0..c.rows.len() { if c.rows[i].kind==kind && c.rows[i].id==id { c.row=i; c.on=bpc_usable(c,i); break } }
+    }
+    c.row=std.num.min(c.row,if c.rows.is_empty() {0} else {c.rows.len()-1})
+    b.pad.manage.cleared=move c
+    b.pad.manage.cleared.scroll=bpc_clamp(b,b.pad.manage.cleared.scroll)
+}
+
+priv fn bpc_rows(mut c:BPadCleared,archive:BPadArchive) needs {Mac} {
+    let terms=bpc_terms(c.query.value)
+    let phrase=bpi_find(c.query.value)
+    c.rows=[]
+    c.total=0.0
+    c.count=0
+    let section=""
+    for i in 0..archive.batches.len() {
+        let batch=archive.batches[i]
+        let day=bpi_day(batch.created)
+        let minute=bpc_minute(batch.created)
+        let shown:Vec<BClearedRow> = []
+        let open=!terms.is_empty() || c.expanded.contains(batch.id)
+        let count=0u64
+        let incomplete=false
+        let dates=if terms.is_empty() {""} else {bpc_dates(day,minute,c.today)}
+        for j in 0..batch.blocks.len() {
+            let block=batch.blocks[j]
+            if block.uid.is_none() { incomplete=true }
+            let hit=0u64
+            let span=0u64
+            if !terms.is_empty() && !bpc_match(block,terms,phrase,dates,mut hit,mut span) { continue }
+            count+=1
+            if open {
+                let id=if block.uid is .Some(uid) {uid.clone()} else {""}
+                shown.push(BClearedRow {kind:BPC_BLOCK,batch:i,block:j,id:move id,day:bpi_block_day(block),
+                    minute:bpad_minute(block),count:1,hit,span,height:52.0})
+            }
+        }
+        if count==0 { continue }
+        c.count+=count
+        let label=bpc_section(day,c.today)
+        if label!=section {
+            bpc_push(mut c,BClearedRow {batch:i,id:batch.id.clone(),day,height:30.0})
+            section=move label
+        }
+        bpc_push(mut c,BClearedRow {kind:BPC_BATCH,batch:i,id:batch.id.clone(),day,minute,count,incomplete,height:38.0})
+        for row in move shown { bpc_push(mut c,move row) }
+    }
+}
+
+priv fn bpc_push(mut c:BPadCleared,move row:BClearedRow) {
+    row.top=c.total
+    c.total+=row.height
+    c.rows.push(move row)
+}
+
+priv fn bpc_minute(stamp:str)->i32 needs {Mac} {
+    let time=std.time.parse_rfc3339(stamp) ?? return -1
+    Mac.local_minute(time.ns/1000000000)
+}
+
+/// Today, Yesterday, the rest of this week from Monday, the week before it,
+/// then months. A day has one section only.
+priv fn bpc_section(day:i32,today:i32)->str {
+    let .Some(date)=bpi_date(day) else { return "Earlier" }
+    let .Some(now)=bpi_date(today) else { return bpi_month_label(day,today) }
+    let there=std.time.days_from_civil(date)
+    let here=std.time.days_from_civil(now)
+    if there>=here-1 { return bpi_day_label(day,today) }
+    // 1970 started on a Thursday.
+    let monday=here-(here+3)%7
+    if there>=monday { return "Earlier this week" }
+    if there>=monday-7 { return "Last week" }
+    bpi_month_label(day,today)
+}
+
+/// "Dec 18", with the year if it isn't this one.
+priv fn bpc_date(day:i32,today:i32)->str {
+    let .Some(date)=bpi_date(day) else { return "" }
+    let label="${std.time.month_short(date.month)} ${day%100}"
+    if day/10000==today/10000 {label} else {"$label, ${day/10000}"}
+}
+
+/// A batch's time. Its section already says Today or Yesterday.
+priv fn bpc_when(day:i32,minute:i32,today:i32)->str {
+    let .Some(date)=bpi_date(day) else { return "Date unknown" }
+    let clock=bpad_clock(minute)
+    if bpc_section(day,today)==bpi_day_label(day,today) && !clock.is_empty() { return clock }
+    let label="${std.time.weekday_short(std.time.weekday(date))}, ${bpc_date(day,today)}"
+    if clock.is_empty() {label} else {"$label · $clock"}
+}
+
+// ---- Search ----------------------------------------------------------------
+
+priv fn bpc_terms(query:str)->Vec<BClearedTerm> {
+    let terms:Vec<BClearedTerm> = []
+    for part in query.replace("\t"," ").replace("\n"," ").split(" ") {
+        if part.is_empty() { continue }
+        let word=std.text.lower(part)
+        if word.len()>1 && word.ends_with(",") { word=word[0..word.len()-1].clone() }
+        let number=true
+        for i in 0..word.len() { if word.byte(i)<48 || word.byte(i)>57 { number=false } }
+        terms.push(BClearedTerm {find:bpi_find(part),word:move word,number})
+    }
+    terms
+}
+
+/// Every way to write the day it was cleared that the search understands.
+priv fn bpc_dates(day:i32,minute:i32,today:i32)->str {
+    let .Some(date)=bpi_date(day) else { return "earlier" }
+    let week=std.time.weekday(date)
+    let month=time_pad2((day/100%100).to_u64())
+    let number=time_pad2((day%100).to_u64())
+    std.text.lower("${bpi_day_label(day,today).replace(",","")} ${std.time.weekday_long(week)} ${std.time.month_long(date.month)} ${std.time.month_short(date.month)} ${day%100} ${day/10000} ${day/10000}-$month-$number ${bpad_clock(minute)}")
+}
+
+/// Whether a word starts with the term. A number has to be the whole word, or
+/// "2" would find every date of this century.
+priv fn bpc_word(words:str,term:BClearedTerm)->bool {
+    for word in words.split(" ") {
+        if word.is_empty() { continue }
+        if word==term.word || (!term.number && word.starts_with(term.word)) { return true }
+    }
+    false
+}
+
+/// Each word of the search has to be in the block's text, names, type or
+/// clearing date. The hit is the whole phrase if the text has it.
+priv fn bpc_match(block:Block,terms:Vec<BClearedTerm>,phrase:BPadFind,dates:str,mut hit:u64,mut span:u64)->bool {
+    // A picture's text is the generated name of its file.
+    let written=block.lang!="Image"
+    let kinds=std.text.lower("${block.lang} ${bsr_language_words(block.lang)}")
+    hit=std.u64.MAX
+    span=0
+    for term in terms {
+        let at=if written {bpi_offset(block.text,term.find)} else {std.u64.MAX}
+        if at!=std.u64.MAX {
+            if hit==std.u64.MAX { hit=at; span=bui_scalar_count(term.find.text) }
+        } else if !bpi_metadata(block,term.find) && !bpc_word(kinds,term) && !bpc_word(dates,term) { return false }
+    }
+    if written && terms.len()>1 {
+        let at=bpi_offset(block.text,phrase)
+        if at!=std.u64.MAX { hit=at; span=bui_scalar_count(phrase.text) }
+    }
+    true
+}
+
+// ---- Rows in use -----------------------------------------------------------
+
+/// Whether a row can be selected. A search shows part of a batch, so only its
+/// blocks can be: an action on the batch would take the hidden ones too.
+priv fn bpc_usable(c:BPadCleared,i:u64)->bool {
+    if i>=c.rows.len() || c.rows[i].id.is_empty() { return false }
+    c.rows[i].kind==BPC_BLOCK || (c.rows[i].kind==BPC_BATCH && !bpc_filtered(c))
+}
+
+/// Whether the archive still has what the row shows, in the same place.
+priv fn bpc_live(archive:BPadArchive,row:BClearedRow)->bool {
+    if row.batch>=archive.batches.len() { return false }
+    let batch=archive.batches[row.batch]
+    if row.kind!=BPC_BLOCK { return batch.id==row.id }
+    row.block<batch.blocks.len() && (batch.blocks[row.block].uid ?? "")==row.id
+}
+
+/// Exactly the blocks an action on this row is for. None if any has no ID.
+priv fn bpc_ids(b:Bui,i:u64)->Vec<str> {
+    let c=b.pad.manage.cleared
+    if !bpc_usable(c,i) || !bpc_live(b.pad.manage.archive,c.rows[i]) { return [] }
+    if c.rows[i].kind==BPC_BLOCK { return [c.rows[i].id.clone()] }
+    let ids:Vec<str> = []
+    for block in b.pad.manage.archive.batches[c.rows[i].batch].blocks {
+        let .Some(uid)=block.uid else { return [] }
+        ids.push(uid.clone())
+    }
+    ids
+}
+
+/// The whole archive, for Erase all. None if any block has no ID.
+priv fn bpc_all(b:Bui)->Vec<str> {
+    let ids:Vec<str> = []
+    for batch in b.pad.manage.archive.batches {
+        for block in batch.blocks {
+            let .Some(uid)=block.uid else { return [] }
+            ids.push(uid.clone())
+        }
+    }
+    ids
+}
+
+/// Room for rows. bpc_draw lays out the same heights.
+priv fn bpc_view(b:Bui)->f32 {
+    std.num.max<f32>(bpd_height(b)-134.0-(if b.pad.error.is_empty() {0.0} else {28.0}),1.0)
+}
+
+priv fn bpc_clamp(b:Bui,y:f32)->f32 {
+    std.num.clamp<f32>(y,0.0,std.num.max<f32>(b.pad.manage.cleared.total-bpc_view(b),0.0))
+}
+
+priv fn bpc_at(c:BPadCleared,y:f32)->u64 {
+    let lo=0u64
+    let hi=c.rows.len()
+    while hi-lo>1 {
+        let mid=lo+(hi-lo)/2
+        if c.rows[mid].top<=y { lo=mid } else { hi=mid }
+    }
+    lo
+}
+
+priv fn bpc_pick(mut b:Bui,i:u64) {
+    if !bpc_usable(b.pad.manage.cleared,i) { return }
+    b.pad.manage.cleared.row=i
+    b.pad.manage.cleared.on=true
+    let top=b.pad.manage.cleared.rows[i].top
+    let low=top+b.pad.manage.cleared.rows[i].height-bpc_view(b)
+    // The first batch brings its heading along.
+    if i<=1 { top=0.0 }
+    let y=bpc_clamp(b,b.pad.manage.cleared.scroll)
+    if y>top { y=top } else if y<low { y=low }
+    b.pad.manage.cleared.scroll=bpc_clamp(b,y)
+}
+
+priv fn bpc_step(mut b:Bui,down:bool,count:u64) {
+    let c=b.pad.manage.cleared
+    let n=c.rows.len()
+    let to:Option<u64> = .None
+    let left=count
+    // With nothing in use, Down takes the row at the old place itself.
+    let i=if down && !c.on {c.row} else if down {c.row+1} else {c.row}
+    if down {
+        while i<n && left>0 { if bpc_usable(c,i) { to=.Some(i); left-=1 }; i+=1 }
+    } else {
+        while i>0 && left>0 { i-=1; if bpc_usable(c,i) { to=.Some(i); left-=1 } }
+    }
+    if to is .Some(row) { bpc_pick(mut b,row) }
+    else if !down {
+        b.pad.manage.cleared.on=false
+        b.pad.manage.cleared.row=0
+        b.pad.manage.cleared.scroll=0.0
+    }
+}
+
+/// Show or hide a batch's blocks. The batch stays where it is.
+priv fn bpc_fold(mut b:Bui,i:u64,open:bool) needs {Mac,std.sys.Clock} {
+    if i>=b.pad.manage.cleared.rows.len() || b.pad.manage.cleared.rows[i].kind!=BPC_BATCH || bpc_filtered(b.pad.manage.cleared) { return }
+    let id=b.pad.manage.cleared.rows[i].id.clone()
+    if b.pad.manage.cleared.expanded.contains(id)==open { return }
+    if open { b.pad.manage.cleared.expanded.push(move id) }
+    else { b.pad.manage.cleared.expanded.retain { x => x!=id } }
+    bpc_index(mut b)
+}
+
+priv fn bpc_expanded(c:BPadCleared,i:u64)->bool { i<c.rows.len() && c.expanded.contains(c.rows[i].id) }
+
+// ---- Actions ---------------------------------------------------------------
+
+priv fn bpc_ask(mut b:Bui,op:str,ids:Vec<str>) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if ids.is_empty() { b.pad.error="These blocks have no saved identity. Nothing changed."; return }
+    b.pad.error=""
+    bpm_request(mut b,op,ids)
+    bpc_index(mut b)
+}
+
+priv fn bpc_on(mut b:Bui,m:BMsg) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if m.op=="pad-hide" {
+        bpc_close(mut b)
+        let _=bpad_finish(mut b,true)
+        return
+    }
+    if !m.op.starts_with("pad-") { return }
+    b.focus=bpc_focus(b)
+    if m.op=="pad-cleared-scroll" {
+        let y=bpc_clamp(b,b.pad.manage.cleared.scroll)
+        b.pad.manage.cleared.scroll=bpc_clamp(b,y+bui_lib_unpack(m.i))
+        return
+    }
+    if m.op=="pad-cleared-query" {
+        let old=b.pad.manage.cleared.query.value.clone()
+        let _=bsr_change(mut b.pad.manage.cleared.query,m)
+        if b.pad.manage.cleared.query.value!=old { bpc_search(mut b) }
+        return
+    }
+    if m.op=="pad-escape" {
+        if b.pad.manage.cleared.query.value.is_empty() { bpc_close(mut b); return }
+        b.pad.manage.cleared.query.set("")
+        bpc_search(mut b)
+        return
+    }
+    if m.op=="pad-find" { b.pad.manage.cleared.query.select_all(); return }
+    if m.op=="pad-cleared-back" { bpc_close(mut b); return }
+    // The rest is about the rows as they were drawn.
+    if !m.op.starts_with("pad-cleared-") || m.value!="${b.pad.manage.cleared.revision}" { return }
+    b.pad.draft.why=""
+    let row=b.pad.manage.cleared.row
+    let on=b.pad.manage.cleared.on
+    match m.op {
+        "pad-cleared-step" => {
+            let page=std.num.max((bpc_view(b)/52.0).to_u64(),1)
+            bpc_step(mut b,m.i==1,if m.j==1 {page} else {1})
+        }
+        "pad-cleared-pick" => {
+            // A first click opens a batch. Folding takes a second one, so
+            // choosing an open batch leaves its blocks in view.
+            let open=!(on && row==m.i) || !bpc_expanded(b.pad.manage.cleared,m.i)
+            bpc_pick(mut b,m.i)
+            bpc_fold(mut b,m.i,open)
+        }
+        "pad-cleared-fold" => { if on { bpc_fold(mut b,row,m.i==1) } }
+        "pad-cleared-choose" => {
+            if !on || row>=b.pad.manage.cleared.rows.len() { return }
+            if b.pad.manage.cleared.rows[row].kind==BPC_BATCH {
+                let open=!bpc_expanded(b.pad.manage.cleared,row)
+                bpc_fold(mut b,row,open)
+            } else {
+                let ids=bpc_ids(b,row)
+                bpc_ask(mut b,"restore",ids)
+            }
+        }
+        "pad-cleared-restore" | "pad-cleared-erase" => {
+            if !on { return }
+            let ids=bpc_ids(b,row)
+            bpc_ask(mut b,if m.op=="pad-cleared-erase" {"erase"} else {"restore"},ids)
+        }
+        "pad-cleared-all" => {
+            // Never from a search, which would hide most of what it erases.
+            if bpc_filtered(b.pad.manage.cleared) { return }
+            let ids=bpc_all(b)
+            bpc_ask(mut b,"erase",ids)
+        }
+        "pad-cleared-copy" => {
+            if !on || row>=b.pad.manage.cleared.rows.len() { return }
+            let r=b.pad.manage.cleared.rows[row].clone()
+            if r.kind!=BPC_BLOCK || !bpc_live(b.pad.manage.archive,r) { return }
+            let block=b.pad.manage.archive.batches[r.batch].blocks[r.block]
+            if block.lang=="Image" { return }
+            bpad_copy(mut b,block.text.clone())
+            b.pad.draft.why="Copied"
+        }
+        _ => ()
+    }
+}
+
+/// A new search starts at the top with nothing in use.
+priv fn bpc_search(mut b:Bui) needs {Mac,std.sys.Clock} {
+    b.pad.draft.why=""
+    b.pad.manage.cleared.on=false
+    b.pad.manage.cleared.row=0
+    b.pad.manage.cleared.scroll=0.0
+    bpc_index(mut b)
+}
+
+// ---- Saved versions --------------------------------------------------------
+
+/// What erasing leaves behind in the Scratchpad's saved versions, or "" if
+/// nothing. Versions are whole copies of the note, so erasing never edits them.
+/// It reads each one, so call it once per question.
+priv fn bpc_warning(base:str,ids:Vec<str>)->str needs {std.sys.Fs} {
+    if ids.is_empty() { return "" }
+    let these=if ids.len()==1 {"this block"} else {"these blocks"}
+    let loaded=revision_load_meta(base,"Scratchpad")
+    if !loaded.ok { return "Saved versions of the Scratchpad couldn’t be checked. They may still include $these." }
+    let wanted=bpt_picked(ids)
+    let known=0u64
+    let unknown=0u64
+    let listed:Set<str> = Set.new()
+    for entry in loaded.meta.entries {
+        let _=listed.insert("s-${entry.id}.json")
+        let .Some(doc)=revision_read_snapshot(base,"Scratchpad",entry) else { unknown+=1; continue }
+        let found=false
+        let nameless=false
+        for block in doc.blocks {
+            if block.uid is .Some(uid) { if wanted.contains(uid) { found=true; break } }
+            else if !bpi_blank(block) { nameless=true }
+        }
+        if found { known+=1 } else if nameless { unknown+=1 }
+    }
+    // Files the version list no longer mentions are still copies.
+    let dir=revision_buffer_dir(base,"Scratchpad")
+    if revision_kind(dir)==1 {
+        let files=std.sys.Fs.list(dir) ?? return "Saved versions of the Scratchpad couldn’t be checked. They may still include $these."
+        for file in files {
+            if file.name.starts_with("s-") && file.name.ends_with(".json") && !listed.contains(file.name) { unknown+=1 }
+        }
+    }
+    if known==0 && unknown==0 { return "" }
+    if known==0 { return "${bpc_versions(unknown)} of the Scratchpad couldn’t be checked and may still include $these." }
+    let any=if ids.len()==1 {"this block"} else {"some of these blocks"}
+    let text="${bpc_versions(known)} of the Scratchpad still ${if known==1 {"includes"} else {"include"}} $any."
+    if unknown>0 { text.push(" ${if unknown==1 {"1 more"} else {"$unknown more"}} couldn’t be checked.") }
+    text
+}
+
+priv fn bpc_versions(n:u64)->str { if n==1 {"1 saved version"} else {"$n saved versions"} }

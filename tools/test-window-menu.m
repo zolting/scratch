@@ -1,8 +1,9 @@
 // Standalone AppKit checks. No user input, application menus or library needed.
 #import "../src/macos/windows.m"
 
-static NSWindow *key, *modal;
+static NSWindow *key, *modal, *panel;
 static uint64_t delivery, count;
+static int64_t sent;
 
 @interface TestApplication : NSApplication
 @end
@@ -11,10 +12,11 @@ static uint64_t delivery, count;
 - (NSWindow *)modalWindow { return modal; }
 @end
 
-void *blood_mac_nswindow(uint64_t host) { return NULL; }
+void *blood_mac_nswindow(uint64_t host) { return host == 40 ? (__bridge void *)panel : NULL; }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     count++;
     delivery = host;
+    sent = a;
     return 1;
 }
 
@@ -33,6 +35,64 @@ static void check(NSInteger tag, NSNumber *rule, uint64_t expected) {
     count = delivery = 0;
     [menuTarget scratchBloodMenu:item];
     assert(delivery == expected && count == (expected != 0));
+}
+
+// Stands in for the menu bar icon, so that none shows up while this runs.
+@interface TestStatus : NSObject
+@property (strong) NSMenu *menu;
+@property (strong) NSButton *button;
+@end
+@implementation TestStatus
+@end
+
+// The floating Scratchpad, never on screen. Window 13 is in front.
+static void checkPad(void) {
+    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(90000, 90000, 560, 430)
+        styleMask:NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:YES];
+    panel.releasedWhenClosed = NO;
+    [NSWindow removeFrameUsingName:@"Scratchpad"];
+    scratch_pad_add(40);
+    assert(pad == panel && !pad.canHide && !pad.hidesOnDeactivate && (pad.styleMask & NSWindowStyleMaskResizable));
+    assert(pad.styleMask & NSWindowStyleMaskNonactivatingPanel);
+    assert(pad.contentMaxSize.height > 574);
+    assert(!hostFor(pad) && scratch_pad_state() == 0);
+    scratch_pad_place();
+    if (NSScreen.screens.count) {
+        BOOL inside = NO;
+        for (NSScreen *screen in NSScreen.screens) if (NSContainsRect(screen.visibleFrame, pad.frame)) inside = YES;
+        assert(inside);
+        NSRect placed = pad.frame;
+        scratch_pad_place();
+        assert(NSEqualRects(placed, pad.frame));
+    }
+    // With the keyboard in the pad, the menu bar must not edit the note behind.
+    scratch_menu_flags(3);
+    key = pad;
+    assert(scratch_pad_state() == 2 && scratch_window_key() == 0);
+    check(119, @3, 0);
+    check(1001, @1, 13); // From the icon's menu it still means the front window.
+    check(2028, @1, 13);
+    check(108, @1, 40);
+    assert(sent == 'w');
+    delivery = 0;
+    editPaste(pad.contentView, NULL, nil);
+    assert(delivery == 40 && sent == 'v');
+    key = windowFor(13);
+    delivery = 0;
+    editPaste(pad.contentView, NULL, nil);
+    assert(delivery == 0);
+    // The icon: a click is Show Scratchpad and its menu is kept.
+    TestStatus *status = [TestStatus new];
+    status.button = [NSButton new];
+    status.menu = [NSMenu new];
+    [status.menu addItemWithTitle:@"Quick Capture" action:nil keyEquivalent:@""];
+    NSMenu *menu = status.menu;
+    for (int n = 0; n < 2; n++) assert(scratch_status_click((uint64_t)(__bridge void *)status, 2028, (const uint8_t *)"Tip", 3) == (uint64_t)(__bridge void *)menu);
+    assert(!status.menu && menu.numberOfItems == 2 && menu.itemArray[0].tag == 2028 && [status.button.toolTip isEqualToString:@"Tip"]);
+    delivery = 0;
+    [status.button.target performSelector:@selector(click:) withObject:status.button];
+    assert(delivery == 13 && sent == 2028);
+    [NSWindow removeFrameUsingName:@"Scratchpad"];
 }
 
 int main(void) {
@@ -63,6 +123,8 @@ int main(void) {
         check(108, @1, 0);
         modal = key = nil;
         check(119, @3, 0);
+        checkPad();
+        key = nil;
         scratch_menu_flags(kParked | 1);
         check(101, @1, 13);
         check(2100, @1, 13);

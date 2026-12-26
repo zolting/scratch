@@ -22,6 +22,8 @@ The [Folio guide](folio/guide.md) covers supported syntax and interactions. The 
 
 ## Development and design history
 
+[Scratchpad first](scratchpad-first.md) proposes the capture, editing, recovery and note organization flow, with Paper boards and acceptance tests.
+
 Start with [Working alongside agents](agent-workspaces.md) for the proposed collaboration model. [Conversations and turns](agent-turns.md) explains how replies reach the same agent and maps the Paper screens to code. The [errand protocol](errand-protocol.md) covers isolated work, recovery and release gates. [Live review](live-collaboration.md) links the Paper studies to the editing rules and acceptance tests for suggestions on notes.
 
 Use the [source map](../src/README.md) and [build instructions](../README.md#build-and-verify) for development. See [feature coverage and benchmarks](parity.md), the [product review](review.md) and the [Folio review](folio/review.md) for test scenarios and known gaps.

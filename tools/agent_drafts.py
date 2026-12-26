@@ -1553,11 +1553,8 @@ class Conversation:
         # A refused message still uses its number, which keeps both sides aligned.
         draft = self.store.draft()
         turns.append(turn)
-        if not problem:
-            try:
-                self.store.save()
-            except OSError:
-                problem = "Scratch couldn’t save this message, so it wasn’t sent. Check your disk space."
+        if not problem and not self.keep():
+            problem = "Scratch couldn’t save this message, so it wasn’t sent. Check your disk space."
         if problem:
             turn.update(status="failed", error=problem)
             if not self.store.problem:
@@ -1770,8 +1767,6 @@ class Conversation:
         timer = loop.call_later(TURN_SECONDS, expiry)
         try:
             await asyncio.wait({live.work})
-            timer.cancel()
-            ticker.cancel()
             try:
                 answer = clean(live.work.result())
                 if live.reason not in ("", "stop", "slow"):

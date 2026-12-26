@@ -1,0 +1,337 @@
+namespace scratch
+
+// What an action on the archive changes, worked out before anything is written.
+// Nothing here touches a file. A journal describes the change to each side, so
+// that recovery makes the same change as the action would have.
+
+/// A block to put in. `at` is its row once all of them are in.
+@derive(std.Json)
+priv struct BPadAdd { at:u64 = 0, block:Block }
+
+@derive(std.Json)
+priv struct BPadJournal {
+    version:u64 = 1
+    id:str = ""
+    op:str = ""                  // clear, restore or erase
+    ids:Vec<str> = []
+    batch:Option<BPadBatch> = .None // What Clear adds to the archive.
+    // The change to the document.
+    remove:Vec<str> = []
+    add:Vec<BPadAdd> = []
+    tiles:Option<Vec<str>> = .None
+    // Pictures Erase may delete.
+    leaves:Vec<str> = []
+    // Both sides before and after.
+    doc_from:str = ""
+    doc_to:str = ""
+    archive_from:str = ""
+    archive_to:str = ""
+}
+
+/// Folding and preview are how a block is shown, not what it is.
+priv fn bpa_sig(doc:Document)->str {
+    let c=doc.clone()
+    for b in mut c.blocks { b.folded=.None; b.preview=.None }
+    revision_doc_signature(c)
+}
+
+// ---- Making the change ----------------------------------------------------
+
+priv fn bpa_edit(mut doc:Document,j:BPadJournal) {
+    let gone=bpt_picked(j.remove)
+    let out:Vec<Block> = []
+    let k=0u64
+    for b in doc.blocks {
+        if gone.contains(b.uid ?? "") { continue }
+        while k<j.add.len() && j.add[k].at<=out.len() { out.push(j.add[k].block.clone()); k+=1 }
+        out.push(b.clone())
+    }
+    while k<j.add.len() { out.push(j.add[k].block.clone()); k+=1 }
+    doc.blocks=move out
+    doc.tiles=j.tiles.clone()
+}
+
+priv fn bpa_shift(mut a:BPadArchive,j:BPadJournal) {
+    let picked=bpt_picked(j.ids)
+    if j.op=="clear" {
+        a.kept.retain { id => !picked.contains(id) }
+        let .Some(batch)=j.batch else { return }
+        let next:Vec<BPadBatch> = [batch.clone()]
+        for b in a.batches { next.push(b.clone()) }
+        a.batches=move next
+        return
+    }
+    let kept=bpt_picked(a.kept)
+    let gone:Map<str,BPadPlace> = Map.new()
+    let left:Vec<BPadBatch> = []
+    for b in a.batches {
+        let rest=BPadBatch {id:b.id.clone(),created:b.created.clone(),note:b.note.clone(),tiles:b.tiles.clone(),arranged:b.arranged.clone()}
+        for i in 0..b.blocks.len() {
+            let p=b.places[i]
+            if picked.contains(p.id) {
+                gone.insert(p.id.clone(),p.clone())
+                if j.op=="restore" && p.kept && kept.insert(p.id.clone()) { a.kept.push(p.id.clone()) }
+            } else { rest.blocks.push(b.blocks[i].clone()); rest.places.push(p.clone()) }
+        }
+        if !rest.blocks.is_empty() { left.push(move rest) }
+    }
+    a.batches=move left
+    if j.op!="erase" { return }
+    // Lead past the erased ones, so the others still find their way back.
+    for b in 0..a.batches.len() {
+        for i in 0..a.batches[b].places.len() {
+            a.batches[b].places[i].prev=bpa_past(gone,a.batches[b].places[i].prev,true)
+            a.batches[b].places[i].next=bpa_past(gone,a.batches[b].places[i].next,false)
+        }
+    }
+}
+
+priv fn bpa_past(gone:Map<str,BPadPlace>,from:str,back:bool)->str {
+    let id=from.clone()
+    for _ in 0..=gone.len() {
+        let .Some(p)=gone.lookup(id) else { return id }
+        id=if back {p.prev.clone()} else {p.next.clone()}
+    }
+    from.clone()
+}
+
+// ---- Places ---------------------------------------------------------------
+
+priv fn bpa_places(a:BPadArchive)->Map<str,BPadPlace> {
+    let out:Map<str,BPadPlace> = Map.new()
+    for b in a.batches { for p in b.places { out.insert(p.id.clone(),p.clone()) } }
+    out
+}
+
+/// The nearest neighbor in the document on one side, following cleared ones.
+/// Empty is the start or the end. None if the trail ends at a block that is gone.
+priv fn bpa_anchor(here:Map<str,u64>,places:Map<str,BPadPlace>,p:BPadPlace,back:bool)->Option<str> {
+    let id=if back {p.prev.clone()} else {p.next.clone()}
+    for _ in 0..=places.len() {
+        if id.is_empty() || here.contains(id) { return .Some(move id) }
+        let .Some(q)=places.lookup(id) else { return .None }
+        id=if back {q.prev.clone()} else {q.next.clone()}
+    }
+    .None
+}
+
+priv fn bpa_rows(doc:Document)->Map<str,u64> {
+    let out:Map<str,u64> = Map.new()
+    for i in 0..doc.blocks.len() { out.insert(doc.blocks[i].uid.clone() ?? "",i) }
+    out
+}
+
+/// Places for the picked blocks. A cleared block right next to one of them comes
+/// between it and its neighbor in the document.
+priv fn bpa_place(doc:Document,a:BPadArchive,picked:Set<str>)->Vec<BPadPlace> {
+    let here=bpa_rows(doc)
+    let places=bpa_places(a)
+    let before:Map<str,str> = Map.new()
+    let after:Map<str,str> = Map.new()
+    let k=a.batches.len()
+    while k>0 {
+        k-=1
+        for p in a.batches[k].places {
+            // Only an endpoint touching a live neighbor can become a new
+            // boundary. Walking every interior row would be quadratic.
+            if !here.contains(p.prev) && !here.contains(p.next) { continue }
+            // Blocks may have come in between since.
+            let prev=bpa_anchor(here,places,p,true) ?? continue
+            let next=bpa_anchor(here,places,p,false) ?? continue
+            let from=if prev.is_empty() {0} else {(here.lookup(prev) ?? 0)+1}
+            let to=if next.is_empty() {doc.blocks.len()} else {here.lookup(next) ?? 0}
+            if from!=to { continue }
+            if p.next==next && !next.is_empty() { before.insert(next.clone(),p.id.clone()) }
+            if p.prev==prev && !prev.is_empty() { after.insert(prev.clone(),p.id.clone()) }
+        }
+    }
+    let out:Vec<BPadPlace> = []
+    let kept=bpt_picked(a.kept)
+    let n=doc.blocks.len()
+    for i in 0..n {
+        let id=doc.blocks[i].uid.clone() ?? ""
+        if !picked.contains(id) { continue }
+        let prev=before.lookup(id) ?? (if i==0 {""} else {doc.blocks[i-1].uid.clone() ?? ""})
+        let next=after.lookup(id) ?? (if i+1==n {""} else {doc.blocks[i+1].uid.clone() ?? ""})
+        out.push(BPadPlace {id:id.clone(),prev:move prev,next:move next,kept:kept.contains(id)})
+    }
+    out
+}
+
+/// The order of the document with these blocks back in it. `lost` counts those
+/// that have neither neighbor any more. They go in by date.
+priv fn bpa_order(doc:Document,a:BPadArchive,picked:Set<str>,mut lost:u64)->Vec<str> {
+    // A ring. Entry 0 is both the start and the end.
+    let ids:Vec<str> = [""]
+    let dates:Vec<str> = [""]
+    let next:Vec<u64> = [0]
+    let prev:Vec<u64> = [0]
+    let here:Map<str,u64> = Map.new()
+    let places=bpa_places(a)
+    if !bps_vacant(doc) {
+        for b in doc.blocks { bpa_ring(mut ids,mut dates,mut next,mut prev,mut here,prev[0],b) }
+    }
+    let k=a.batches.len()
+    while k>0 {
+        k-=1
+        for i in 0..a.batches[k].blocks.len() {
+            let p=a.batches[k].places[i]
+            if !picked.contains(p.id) { continue }
+            let block=a.batches[k].blocks[i]
+            let after=0u64
+            if bpa_anchor(here,places,p,true) is .Some(id) { after=here.lookup(id) ?? 0 }
+            else if bpa_anchor(here,places,p,false) is .Some(id) { after=prev[here.lookup(id) ?? 0] }
+            else {
+                lost+=1
+                let date=block.created ?? ""
+                after=prev[0]
+                while after!=0 && !date.is_empty() && (dates[after].is_empty() || dates[after]>date) { after=prev[after] }
+            }
+            bpa_ring(mut ids,mut dates,mut next,mut prev,mut here,after,block)
+        }
+    }
+    let out:Vec<str> = []
+    let at=next[0]
+    while at!=0 { out.push(ids[at].clone()); at=next[at] }
+    out
+}
+
+priv fn bpa_ring(mut ids:Vec<str>,mut dates:Vec<str>,mut next:Vec<u64>,mut prev:Vec<u64>,mut here:Map<str,u64>,after:u64,b:Block) {
+    let at=ids.len()
+    let id=b.uid.clone() ?? ""
+    let follow=next[after]
+    ids.push(id.clone())
+    dates.push(b.created.clone() ?? "")
+    next.push(follow)
+    prev.push(after)
+    next[after]=at
+    prev[follow]=at
+    here.insert(move id,at)
+}
+
+/// For the preview of Restore: blocks that would go in by date.
+priv fn bpa_unplaced(doc:Document,a:BPadArchive,ids:Vec<str>)->u64 {
+    let picked=bpt_picked(ids)
+    let lost=0u64
+    let _=bpa_order(doc,a,picked,mut lost)
+    lost
+}
+
+// ---- Plans ----------------------------------------------------------------
+
+/// Say what ties the blocks to others, or nothing.
+priv fn bpa_tied(breaks:Vec<str>)->str {
+    if breaks.is_empty() { return "" }
+    let more=if breaks.len()>1 {" ${breaks.len()-1} more like it."} else {""}
+    "${breaks[0]}$more Nothing was changed."
+}
+
+priv fn bpa_plan_clear(doc:Document,a:BPadArchive,picked:Set<str>,mut j:BPadJournal)->str needs {Mac} {
+    if bps_vacant(doc) { return "There is nothing to clear." }
+    let places=bpa_places(a)
+    let rows:Vec<u64> = []
+    let batch=BPadBatch {id:"c_${ag_uuid()}",created:creation_time(),note:doc.uid.clone() ?? "",tiles:doc.tiles.clone(),places:bpa_place(doc,a,picked)}
+    for i in 0..doc.blocks.len() {
+        let id=doc.blocks[i].uid.clone() ?? ""
+        if !picked.contains(id) { continue }
+        if places.contains(id) { return "“${pga_label(doc.blocks[i])}” already has a cleared copy. Restore or erase that first." }
+        rows.push(i)
+        batch.blocks.push(doc.blocks[i].clone())
+        j.remove.push(move id)
+    }
+    if rows.len()!=picked.len() { return BPA_STALE.clone() }
+    let tied=bpa_tied(pga_breaks(doc,rows))
+    if !tied.is_empty() { return tied }
+    // A document can't be without blocks.
+    if rows.len()==doc.blocks.len() { j.add.push(BPadAdd {block:Block {uid:.Some("b_${ag_uuid()}"),lang:"Text",text:""}}) }
+    let next=doc.clone()
+    bpa_edit(mut next,BPadJournal {remove:j.remove.clone(),add:j.add.clone(),tiles:doc.tiles.clone()})
+    pga_retile(mut next)
+    j.id=batch.id.clone()
+    j.op="clear"
+    j.ids=j.remove.clone()
+    j.tiles=next.tiles.clone()
+    batch.arranged=next.tiles.clone()
+    j.batch=.Some(move batch)
+    ""
+}
+
+priv fn bpa_plan_restore(doc:Document,a:BPadArchive,picked:Set<str>,mut j:BPadJournal,mut lost:u64)->str needs {Mac} {
+    let here=bpa_rows(doc)
+    let blocks:Map<str,Block> = Map.new()
+    let whole:Option<u64> = .None
+    let touched=0u64
+    // Which restored block uses which, by ID.
+    let links:Vec<(str,str)> = []
+    for k in 0..a.batches.len() {
+        let b=a.batches[k]
+        let rows:Vec<u64> = []
+        for i in 0..b.blocks.len() {
+            let id=b.places[i].id
+            if !picked.contains(id) { continue }
+            if here.contains(id) { return "“${pga_label(b.blocks[i])}” is already in the Scratchpad. Nothing was restored." }
+            rows.push(i)
+            blocks.insert(id.clone(),b.blocks[i].clone())
+        }
+        if rows.is_empty() { continue }
+        touched+=1
+        if rows.len()==b.blocks.len() { whole=.Some(k) }
+        let own=Document {blocks:b.blocks.clone()}
+        let tied=bpa_tied(pga_breaks(own,rows))
+        if !tied.is_empty() { return tied }
+        bpa_links(own,rows,mut links)
+    }
+    if blocks.len()!=picked.len() { return BPA_STALE.clone() }
+    let all:Vec<u64> = [i for i in 0..doc.blocks.len()]
+    bpa_links(doc,all,mut links)
+    if bps_vacant(doc) { j.remove.push(doc.blocks[0].uid.clone() ?? "") }
+    let order=bpa_order(doc,a,picked,mut lost)
+    for i in 0..order.len() {
+        if blocks.lookup(order[i]) is .Some(b) { j.add.push(BPadAdd {at:i,block:move b}); j.ids.push(order[i].clone()) }
+    }
+    let next=doc.clone()
+    bpa_edit(mut next,BPadJournal {remove:j.remove.clone(),add:j.add.clone(),tiles:doc.tiles.clone()})
+    if whole is .Some(k) && touched==1 && a.batches[k].tiles.is_some() && doc.tiles==a.batches[k].arranged { next.tiles=a.batches[k].tiles.clone() }
+    pga_retile(mut next)
+    // A name may mean something else by now. Then a formula would quietly change.
+    let rows=bpa_rows(next)
+    for (user,used) in links {
+        let i=rows.lookup(user) ?? continue
+        let k=rows.lookup(used) ?? continue
+        if !pga_uses(next,i).contains(k) {
+            return "“${pga_label(next.blocks[i])}” uses ${linked_block_name(next,k)}, and restoring would point it at another block with that name. Rename one first. Nothing was restored."
+        }
+    }
+    j.id="r_${ag_uuid()}"
+    j.op="restore"
+    j.tiles=next.tiles.clone()
+    ""
+}
+
+priv fn bpa_links(doc:Document,rows:Vec<u64>,mut links:Vec<(str,str)>) {
+    for i in rows { for k in pga_uses(doc,i) { links.push((doc.blocks[i].uid.clone() ?? "",doc.blocks[k].uid.clone() ?? "")) } }
+}
+
+/// The blocks to erase, unless a cleared block that stays needs one of them.
+priv fn bpa_plan_erase(a:BPadArchive,picked:Set<str>,mut j:BPadJournal,mut blocks:Vec<Block>)->str needs {Mac} {
+    for b in a.batches {
+        let own=Document {blocks:b.blocks.clone()}
+        let from=blocks.len()
+        for i in 0..b.blocks.len() {
+            if picked.contains(b.places[i].id) { blocks.push(b.blocks[i].clone()); j.ids.push(b.places[i].id.clone()) }
+        }
+        if blocks.len()==from || blocks.len()-from==b.blocks.len() { continue }
+        for i in 0..b.blocks.len() {
+            if picked.contains(b.places[i].id) { continue }
+            for k in pga_uses(own,i) {
+                if picked.contains(b.places[k].id) {
+                    return "“${pga_label(b.blocks[i])}” still uses ${linked_block_name(own,k)}. Erase both, or restore them first. Nothing was erased."
+                }
+            }
+        }
+    }
+    if j.ids.len()!=picked.len() { return BPA_STALE.clone() }
+    j.id="e_${ag_uuid()}"
+    j.op="erase"
+    ""
+}

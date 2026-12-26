@@ -1,0 +1,483 @@
+namespace scratch
+
+/// Selection is transient. Only IDs cross an action or confirmation boundary.
+priv struct BPadManage {
+    drag:BPadDrag = BPadDrag {}
+    moving:BPadMove = BPadMove {}
+    moved:str = ""
+    move_undo:str = ""
+    archive:BPadArchive = BPadArchive {}
+    cleared:BPadCleared = BPadCleared {}
+    menu:bool = false
+    choice:u64 = 0
+    accept:bool = false
+    selecting:bool = false
+    picked:Set<str> = Set.new()
+    anchor:Option<u64> = .None
+    confirm:str = ""
+    ids:Vec<str> = []
+    revision:u64 = 0
+    protected:u64 = 0
+    warning:str = ""
+    undo:Vec<str> = []
+    blocked:str = ""
+    recovery:str = ""
+    deferred:bool = false
+}
+
+/// A summon only needs bookmarks. Skip decoding all archived documents
+/// until someone opens history or explicitly acts on blocks.
+priv fn bpm_summon(mut b:Bui) needs {Mac,std.sys.Fs} {
+    if !(std.sys.Fs.exists(bpa_op_path(b.base)) ?? true) {
+        let path=bpa_path(b.base)
+        let stamp=bpr_stamp(path) ?? { bpm_load(mut b); return }
+        if stamp.is_none() { return }
+        let raw=std.sys.Fs.read_text(path) ?? { bpm_load(mut b); return }
+        if !raw.is_empty() {
+            let header:BPadKept=std.json.decode(raw) ?? { bpm_load(mut b); return }
+            if header.version==1 && (bpr_stamp(path) ?? .None)==stamp {
+                b.pad.manage.deferred=true
+                b.pad.manage.archive.stamp=stamp
+                b.pad.list.kept=move header.kept
+                return
+            }
+        }
+    }
+    bpm_load(mut b)
+}
+
+priv fn bpm_expand(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    if !b.pad.manage.deferred { return true }
+    let expected=b.pad.manage.archive.stamp
+    bpm_load(mut b)
+    if !b.pad.manage.blocked.is_empty() { b.pad.error=b.pad.manage.blocked.clone(); return false }
+    if expected==b.pad.manage.archive.stamp { return true }
+    bpad_reindex(mut b)
+    bps_fail(mut b,"The Scratchpad changed. Review the blocks first.")
+}
+
+priv fn bpm_load(mut b:Bui) needs {Mac,std.sys.Fs} {
+    b.pad.manage.deferred=false
+    let why=""
+    if (std.sys.Fs.exists(bpa_op_path(b.base)) ?? true) {
+        b.pad.manage.recovery=bpa_recover(b.base)
+    } else { b.pad.manage.recovery="" }
+    let .Some(archive)=bpa_read(b.base,mut why) else {
+        b.pad.manage.blocked=if why.is_empty() {"Cleared blocks couldn’t be read."} else {move why}
+        return
+    }
+    b.pad.manage.blocked=""
+    b.pad.list.kept=archive.kept.clone()
+    b.pad.manage.archive=move archive
+}
+
+priv fn bpm_reset(mut p:BPad) {
+    p.manage.drag=BPadDrag {}
+    p.manage.moving=BPadMove {}
+    p.manage.menu=false
+    p.manage.accept=false
+    p.manage.selecting=false
+    p.manage.picked=Set.new()
+    p.manage.anchor=.None
+    p.manage.confirm=""
+    p.manage.ids=[]
+    p.manage.warning=""
+    if p.manage.cleared.open { p.error=p.manage.cleared.error.clone() }
+    p.manage.cleared=BPadCleared {}
+    p.browsing=false
+}
+
+priv fn bpm_dirty(b:Bui)->bool {
+    bfl_stuck(b,"Scratchpad") || (bps_here(b) && (b.s.dirty || b.s.save_blocked))
+}
+
+/// Save missing legacy identities only after an explicit action, with the same
+/// stamp check as a normal write. Never resolve duplicate IDs by guessing.
+priv fn bpm_prepare(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    if !bpm_expand(mut b) { return false }
+    if !b.pad.manage.recovery.is_empty() { return bps_fail(mut b,"Review the unfinished action in More first.") }
+    if !b.pad.manage.blocked.is_empty() { b.pad.error=b.pad.manage.blocked.clone(); return false }
+    if bpm_dirty(b) { return bps_fail(mut b,"Finish the edit in the Scratchpad note first.") }
+    let doc=bpad_doc(b)
+    if doc.blocks.is_empty() { return bps_fail(mut b,"Open the Scratchpad again to refresh it.") }
+    let seen:Set<str> = Set.new()
+    let missing=doc.uid.is_none()
+    for block in doc.blocks {
+        if block.uid is .Some(uid) {
+            if !tile_leaf_valid(uid) || !seen.insert(uid.clone()) { return bps_fail(mut b,"These blocks have conflicting identities. Nothing changed.") }
+        } else { missing=true }
+    }
+    if !missing { return true }
+    let why=""
+    let .Some(file)=bui_store_read(b.base,"Scratchpad",mut why) else { return bps_fail(mut b,why) }
+    let stamp:Option<std.sys.Stat> = if bps_here(b) {b.s.disk} else if b.pad.store.file is .Some(f) {f.disk} else {.None}
+    if file.disk!=stamp { return bps_fail(mut b,"The Scratchpad changed. Review it first.") }
+    let rebind:Option<u64> = if b.pad.editing && b.pad.store.target is .Some(old) {bps_find(file.doc,old,b.pad.store.row)} else {.None}
+    ag_ensure(mut file.doc)
+    file.dirty=true
+    let solid=true
+    why=bps_commit(mut file,mut solid)
+    if !why.is_empty() { return bps_fail(mut b,why) }
+    if rebind is .Some(at) {
+        b.pad.store.target=file.doc.blocks.get_cloned(at)
+        b.pad.store.row=at
+    }
+    bpm_publish(mut b,move file)
+    if rebind.is_some() && bpad_needed(b.pad) { let _=bpad_checkpoint(mut b) }
+    true
+}
+
+priv fn bpm_publish(mut b:Bui,move file:Session) needs {Mac} {
+    file.history=History {}
+    b.pad.commits=BPadUndo {}
+    b.agent.held.retain { h => h.name!="Scratchpad" }
+    b.store.places.retain { p => p.name!="Scratchpad" }
+    bps_recent(mut b.pad.store,file.doc,!b.pad.editing)
+    if bps_here(b) {
+        let active=b.s.doc.blocks.get_cloned(b.active)
+        b.s=move file
+        let fallback=std.num.min(b.active,b.s.doc.blocks.len()-1)
+        b.active=if active is .Some(block) {ag_index(b.s.doc,block.uid ?? "") ?? fallback} else {fallback}
+        b.store.cursor=safe_cursor(b.s.doc.blocks[b.active].text,b.store.cursor)
+        b.generation+=1
+        b.reset=true
+    } else { b.pad.store.file=.Some(move file) }
+    b.stir=true
+    bpad_calendar(mut b)
+    bpad_reindex(mut b)
+}
+
+priv fn bpm_request(mut b:Bui,op:str,ids:Vec<str>) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if ids.is_empty() && !(op=="clear" && bpm_extra(b)>0) { b.pad.draft.why="No eligible blocks."; return }
+    b.pad.manage.menu=false
+    let lost=if op=="restore" {bpa_unplaced(bpad_doc(b),b.pad.manage.archive,ids)} else {0}
+    if op=="clear" || op=="erase" || (op=="restore" && lost>0 && b.pad.manage.undo!=ids) {
+        b.pad.manage.accept=false
+        b.pad.manage.confirm=op.clone()
+        b.pad.manage.ids=ids.clone()
+        b.pad.manage.revision=b.pad.list.revision
+        b.pad.manage.protected=0
+        let kept=bpt_picked(b.pad.list.kept)
+        for id in ids { if kept.contains(id) { b.pad.manage.protected+=1 } }
+        b.pad.manage.warning=if op=="erase" {bpc_warning(b.base,ids)}
+            else if lost>0 {"${pga_count(lost)} will be placed by date because both neighbors are gone."} else {""}
+        b.focus=bpad_field(b)
+        return
+    }
+    bpm_apply(mut b,op,ids)
+}
+
+/// Saved histories are scanned on disk. The other windows and edits that
+/// only exist in RAM may still need a picture missing from every saved file.
+priv fn bpm_media(b:Bui)->Option<Vec<str>> {
+    if b.s.dirty || b.s.save_blocked || b.fleet.windows.len()>1 { return .None }
+    let live=b.pad.draft.images.clone()
+    for leaf in b.search.draft.images { live.push(leaf.clone()) }
+    bpm_history_media(b.s.history,mut live)
+    for p in b.store.places { bpm_history_media(p.history,mut live) }
+    for h in b.agent.held { bpm_history_media(h.history,mut live) }
+    .Some(move live)
+}
+
+priv fn bpm_history_media(h:History,mut live:Vec<str>) {
+    for step in h.undo { bpm_step_media(step,mut live) }
+    for step in h.redo { bpm_step_media(step,mut live) }
+}
+
+priv fn bpm_step_media(step:Change,mut live:Vec<str>) {
+    for leaf in bpa_leaves(step.before) { live.push(leaf.clone()) }
+    for leaf in bpa_leaves(step.after) { live.push(leaf.clone()) }
+}
+
+priv fn bpm_apply(mut b:Bui,op:str,ids:Vec<str>) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if ids.is_empty() || !bpm_prepare(mut b) { return }
+    if op=="erase" {
+        // An unsaved document or another window can refer to media that the
+        // disk sweep cannot see. Keep the files if reachability is uncertain.
+        b.pad.manage.archive.live=bpm_media(b)
+    }
+    let here=bps_here(b)
+    let file=if here {std.mem.replace(mut b.s,Session {path:"",doc:blank()})}
+        else {std.mem.replace(mut b.pad.store.file,.None) ?? return}
+    let before=file.disk
+    let error=bpa_apply(b.base,mut file,mut b.pad.manage.archive,op,ids)
+    let changed=before!=file.disk || (error.is_empty() && (op=="clear" || op=="restore" || op=="erase"))
+    if changed {
+        b.fleet.pad_revision+=1
+        b.pad_revision=b.fleet.pad_revision
+        b.pad_reload=false
+        revision_delete_file_quiet(revision_undo_path(b.base,"Scratchpad"))
+        b.pad.list.kept=b.pad.manage.archive.kept.clone()
+        bpm_publish(mut b,move file)
+    } else if here { b.s=move file } else { b.pad.store.file=.Some(move file) }
+    if !error.is_empty() {
+        b.pad.error=move error
+        bpm_load(mut b)
+        bpad_refresh(mut b)
+        bpad_reindex(mut b)
+        return
+    }
+    b.pad.error=""
+    if !changed {
+        b.pad.list.kept=b.pad.manage.archive.kept.clone()
+        bpad_reindex(mut b)
+    }
+    if op=="clear" {
+        b.pad.manage.move_undo=""
+        b.pad.manage.moved=""
+        b.pad.manage.undo=ids.clone()
+        b.pad.draft.why="Cleared ${pga_count(ids.len())}"
+    } else if op=="restore" || op=="erase" {
+        let removed=bpt_picked(ids)
+        b.pad.manage.undo.retain { id => !removed.contains(id) }
+        b.pad.draft.why=if op=="restore" {"Restored ${pga_count(ids.len())}"} else {"Erased ${pga_count(ids.len())}"}
+    }
+    if !b.pad.manage.archive.report.is_empty() { b.pad.draft.why=b.pad.manage.archive.report.clone() }
+    b.pad.manage.picked=Set.new()
+    b.pad.manage.selecting=false
+    b.pad.manage.anchor=.None
+    b.focus=bpad_field(b)
+}
+
+priv fn bpm_row_id(b:Bui,back:u64)->str {
+    let doc=bpad_doc(b)
+    if back>=doc.blocks.len() { return "" }
+    doc.blocks[doc.blocks.len()-1-back].uid ?? ""
+}
+
+priv fn bpm_picked(b:Bui)->Vec<str> {
+    let ids:Vec<str> = []
+    for id in b.pad.manage.picked.items_view() { ids.push(id.clone()) }
+    ids
+}
+
+priv fn bpm_pick(mut b:Bui,at:u64,extend:bool) {
+    if at>=b.pad.list.index.rows.len() || b.pad.list.index.rows[at].heading { return }
+    b.pad.draft.why=""
+    let anchor=if extend {b.pad.manage.anchor ?? at} else {at}
+    if anchor>=b.pad.list.index.rows.len() { return }
+    let uid=bpm_row_id(b,b.pad.list.index.rows[at].back).clone()
+    if uid.is_empty() { return }
+    if anchor==at && b.pad.manage.picked.contains(uid) { let _=b.pad.manage.picked.remove(uid) }
+    else {
+        for i in std.num.min(at,anchor)..=std.num.max(at,anchor) {
+            if b.pad.list.index.rows[i].heading { continue }
+            let id=bpm_row_id(b,b.pad.list.index.rows[i].back).clone()
+            if !id.is_empty() { let _=b.pad.manage.picked.insert(move id) }
+        }
+    }
+    b.pad.manage.anchor=.Some(anchor)
+    b.pad.manage.selecting=true
+    b.pad.list.focus=at
+    b.pad.browsing=true
+}
+
+priv fn bpm_clear_all(mut b:Bui) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if !bpm_prepare(mut b) { return }
+    bpm_request(mut b,"clear",bpm_eligible(b))
+}
+
+priv fn bpm_extra(b:Bui)->u64 {
+    if b.pad.editing || b.pad.manage.selecting || !bpad_needed(b.pad) { return 0 }
+    b.pad.draft.images.len()+(if b.pad.draft.text.is_empty() {0} else {1})
+}
+
+priv fn bpm_eligible(b:Bui)->Vec<str> {
+    let ids:Vec<str> = []
+    let kept=bpt_picked(b.pad.list.kept)
+    for block in bpad_doc(b).blocks {
+        if bpi_blank(block) { continue }
+        if block.uid is .Some(uid) && !kept.contains(uid) { ids.push(uid.clone()) }
+    }
+    ids
+}
+
+priv fn bpm_on(mut b:Bui,m:BMsg)->bool needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if m.op=="pad-escape" && b.pad.manage.drag.active { b.pad.manage.drag=BPadDrag {}; return true }
+    if bpm_moving(b.pad) { bpm_move_on(mut b,m); return true }
+    if !b.pad.manage.confirm.is_empty() {
+        if m.op=="pad-versions" && b.pad.manage.confirm=="erase" {
+            bpm_reset(mut b.pad)
+            if bpad_finish(mut b,true) { bpm_open_note(mut b,"Scratchpad",true) }
+            return true
+        }
+        if m.op=="pad-toggle-confirm" { b.pad.manage.accept=!b.pad.manage.accept; return true }
+        if m.op=="pad-confirm" {
+            let op=std.mem.replace(mut b.pad.manage.confirm,"")
+            let ids=std.mem.replace(mut b.pad.manage.ids,[])
+            if op=="aside" {
+                b.pad.error=bpa_set_aside(b.base)
+                bpm_load(mut b)
+                bpad_refresh(mut b)
+                if b.pad.error.is_empty() { b.pad.draft.why="Recovery record kept beside the library." }
+            } else if b.pad.manage.revision!=b.pad.list.revision {
+                b.pad.error="The Scratchpad changed. Review the blocks and try again."
+            } else if op=="unmove" || op=="move-back" { bpm_move_back(mut b,op=="unmove") }
+            else if op=="clear" && !b.pad.manage.selecting && (b.pad.editing || bpad_needed(b.pad)) {
+                let extra=bpm_extra(b)
+                bpad_refresh(mut b)
+                if b.pad.manage.revision!=b.pad.list.revision {
+                    b.pad.error="The Scratchpad changed. Review the blocks and try again."
+                } else if bpad_finish(mut b,false) {
+                    let now=bpm_eligible(b)
+                    if now.len()!=ids.len()+extra || now.slice(0,ids.len())!=ids {
+                        bpm_request(mut b,"clear",now)
+                    } else { bpm_apply(mut b,op,now) }
+                }
+            } else { bpm_apply(mut b,op,ids) }
+            if b.pad.manage.cleared.open { bpc_index(mut b) }
+        } else if m.op=="pad-escape" || m.op=="pad-cancel" {
+            b.pad.manage.confirm=""
+            b.pad.manage.ids=[]
+        }
+        b.focus=bpad_field(b)
+        return true
+    }
+    if b.pad.manage.cleared.open { bpc_on(mut b,m); return true }
+    if m.op=="pad-escape" && (b.pad.manage.menu || b.pad.manage.selecting) {
+        bpm_reset(mut b.pad)
+        b.focus=bpad_field(b)
+        return true
+    }
+    if b.pad.manage.menu {
+        if m.op=="pad-find" || m.op=="pad-languages" { b.pad.manage.menu=false }
+        if m.op=="pad-menu-step" {
+            let n=bpm_options(b).len()
+            b.pad.manage.choice=(b.pad.manage.choice+(if m.i==1 {1} else {n-1}))%n
+            return true
+        }
+    }
+    if b.pad.manage.selecting {
+        if m.op=="pad-find" { bpm_reset(mut b.pad) }
+        if m.op=="pad-day" || m.op=="pad-languages" { return true }
+    }
+    if m.op=="pad-input" && b.pad.manage.selecting {
+        if m.value=="up" || m.value=="down" {
+            let down=m.value=="down"
+            let focus=b.pad.list.focus
+            bpad_step(mut b,down)
+            while b.pad.browsing && b.pad.list.index.rows[b.pad.list.focus].heading {
+                if down && b.pad.list.focus+1==b.pad.list.index.rows.len() { b.pad.list.focus=focus; break }
+                bpad_step(mut b,down)
+            }
+            if !b.pad.browsing && focus<b.pad.list.index.rows.len() { b.pad.list.focus=focus; b.pad.browsing=true }
+            if m.j&1!=0 { let at=b.pad.list.focus; bpm_pick(mut b,at,true) }
+        } else if m.value=="save" || (m.value=="text" && m.text==" ") {
+            let at=b.pad.list.focus
+            bpm_pick(mut b,at,false)
+        } else if m.value=="copy" { let _=bpm_on(mut b,BMsg {op:"pad-copy-picked"}) }
+        return true
+    }
+    if m.op=="pad-input" && b.pad.manage.menu && m.value!="blur" { b.pad.manage.menu=false }
+    match m.op {
+        "pad-drag" => { bpm_drag_event(mut b,m); return true }
+        "pad-drop" => { bpm_drop(mut b); return true }
+        "pad-move" => {
+            b.pad.manage.menu=false
+            let ids=bpm_picked(b)
+            if ids.is_empty() {
+                if (b.pad.editing || bpad_needed(b.pad)) && !bpad_finish(mut b,false) { return true }
+                if !bpm_prepare(mut b) { return true }
+                let id=bpm_row_id(b,m.i).clone()
+                if !id.is_empty() { ids.push(move id) }
+            }
+            bpm_start_move(mut b,ids)
+        }
+        "pad-move-open" => {
+            let name=b.pad.manage.moved.clone()
+            if !name.is_empty() && bpad_finish(mut b,true) { bpm_open_note(mut b,name,false) }
+            return true
+        }
+        "pad-move-last" => {
+            bpm_reset(mut b.pad)
+            let (token,name)=bpt_latest(b.base)
+            if token.is_empty() { b.pad.draft.why="No recent move to undo." }
+            else {
+                b.pad.manage.move_undo=move token
+                b.pad.manage.moved=name.clone()
+                b.pad.manage.confirm="move-back"
+                b.pad.manage.revision=b.pad.list.revision
+                b.pad.manage.warning="Return the blocks moved to “$name”."
+            }
+        }
+        "pad-move-undo" => bpm_move_back(mut b,false)
+        "pad-recovery" => {
+            b.pad.manage.menu=false
+            b.pad.manage.accept=false
+            b.pad.manage.confirm="aside"
+            b.pad.manage.warning=b.pad.manage.recovery.clone()
+        }
+        "pad-more" => { b.pad.manage.menu=!b.pad.manage.menu; b.pad.manage.choice=0 }
+        "pad-select" => {
+            b.pad.manage.menu=false
+            if (b.pad.editing || bpad_needed(b.pad)) && !bpad_finish(mut b,false) { return true }
+            if bpm_prepare(mut b) {
+                b.pad.manage.selecting=true
+                for i in 0..b.pad.list.index.rows.len() {
+                    if !b.pad.list.index.rows[i].heading { b.pad.list.focus=i; b.pad.browsing=true; b.pad.manage.anchor=.Some(i); break }
+                }
+            }
+        }
+        "pad-pick" => {
+            if m.value=="${b.pad.list.revision}" { bpm_pick(mut b,m.i,m.j==1) }
+        }
+        "pad-keep" => {
+            if b.pad.manage.selecting { return true }
+            if m.value!="${b.pad.list.revision}" || !bpm_prepare(mut b) { return true }
+            let id=bpm_row_id(b,m.i).clone()
+            if !id.is_empty() {
+                let op=if b.pad.list.kept.contains(id) {"unkeep"} else {"keep"}
+                bpm_request(mut b,op,[id.clone()])
+            }
+        }
+        "pad-kept" => {
+            b.pad.manage.menu=false
+            bpad_find(mut b,true)
+            if b.pad.list.finding { b.pad.list.only_kept=!b.pad.list.only_kept; bpad_reindex(mut b) }
+        }
+        "pad-clear-all" => { b.pad.manage.menu=false; bpm_clear_all(mut b) }
+        "pad-clear-picked" => {
+            let ids=bpm_picked(b)
+            bpm_request(mut b,"clear",ids)
+        }
+        "pad-copy-picked" => {
+            let text:Vec<str> = []
+            for block in bpad_doc(b).blocks {
+                if block.lang!="Image" && block.uid is .Some(uid) && b.pad.manage.picked.contains(uid) { text.push(block.text.clone()) }
+            }
+            if !text.is_empty() { bpad_copy(mut b,std.text.join(text,"\n\n")) }
+            b.pad.draft.why=if text.is_empty() {"No text"} else if text.len()!=b.pad.manage.picked.len() {"Copied text"} else {"Copied"}
+        }
+        "pad-undo-clear" => {
+            let ids=b.pad.manage.undo.clone()
+            bpm_request(mut b,"restore",ids)
+        }
+        "pad-cleared" => {
+            if !bpm_expand(mut b) { b.pad.manage.menu=false; return true }
+            let query=b.pad.list.query.value.clone()
+            if b.pad.list.finding { bpad_find(mut b,false) }
+            bpm_reset(mut b.pad)
+            bpc_open(mut b,query)
+        }
+        _ => return false
+    }
+    b.focus=bpad_field(b)
+    true
+}
+
+/// Open the exact destination only after the pad saved. The floating
+/// panel must not switch a borrowed session behind another window's editor.
+priv fn bpm_open_note(mut b:Bui,name:str,versions:bool) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if b.fleet.on {
+        bfl_ask(mut b,BMsg {op:"window-pad-note",text:name.clone(),i:if versions {1} else {0}})
+    } else {
+        if b.name!=name { bui_store_on(mut b,BMsg {op:"open",text:name.clone()}) }
+        if versions && b.name==name { bui_panel(mut b,"history") }
+    }
+}
+
+priv fn bpm_writes(m:BMsg)->bool {
+    m.op=="pad-drop" || (m.op=="pad-move" || m.op=="pad-move-accept" || m.op=="pad-move-undo" || m.op=="pad-move-open") ||
+        m.op=="pad-versions" || m.op=="pad-keep" || m.op=="pad-select" || m.op=="pad-confirm" || m.op=="pad-clear-all" ||
+        m.op=="pad-undo-clear" || m.op.starts_with("pad-cleared-restore") || m.op=="pad-cleared-choose" || m.op=="pad-cleared-all"
+}

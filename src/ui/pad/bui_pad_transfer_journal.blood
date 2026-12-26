@@ -1,0 +1,384 @@
+namespace scratch
+
+// The steps of a move between the Scratchpad and a note, and finishing one that
+// was interrupted. The record is the one in project_gather.blood.
+//
+// The order is: record, the side that gains the blocks, a look at what reached
+// the disk, the side that loses them, what refers to them, record closed. So at
+// every moment at least one note has each block. Recovery decides by what is in
+// both notes. It finishes a move that got to the other side, drops one that
+// didn't, and never removes a copy that differs from the one it was made from.
+
+// ---- What follows the blocks -----------------------------------------------
+
+/// Turn Keep on or off for blocks that come or go. False means it is as before.
+/// While another action on the archive is unfinished it can't be changed.
+priv fn bpt_keep(base:str,ids:Vec<str>,on:bool)->bool needs {Mac,std.sys.Fs} {
+    if ids.is_empty() { return true }
+    if std.sys.Fs.exists(bpa_op_path(base)) ?? true { return false }
+    let why=""
+    let a=bpa_read(base,mut why) ?? return false
+    let next=a.kept.clone()
+    if on {
+        let kept=bpt_picked(next)
+        for id in ids { if kept.insert(id.clone()) { next.push(id.clone()) } }
+    } else {
+        let removed=bpt_picked(ids)
+        next.retain { id => !removed.contains(id) }
+    }
+    if next==a.kept { return true }
+    a.kept=move next
+    let solid=true
+    bpa_write(base,mut a,mut solid)
+}
+
+/// Projects that list these blocks find them in the other note.
+priv fn bpt_relink(mut b:Bui,ids:Vec<str>,was:str,note:str,uid:str) needs {std.sys.Fs} {
+    let picked=bpt_picked(ids)
+    let any=false
+    for p in mut b.book.items {
+        for r in mut p.refs {
+            if r.uid!=was || !picked.contains(r.block) { continue }
+            r.note=note.clone()
+            r.uid=uid.clone()
+            any=true
+        }
+    }
+    if !any { return }
+    // `bpt_links_ready` just saved this list. If it fails now, the change stays
+    // in memory and is written with the next one.
+    let before=b.error.clone()
+    let _=bui_store_commit(mut b)
+    b.error=move before
+}
+
+// ---- Showing it ------------------------------------------------------------
+
+/// The Scratchpad was saved. Nobody may undo across that, here or elsewhere.
+priv fn bpt_show_pad(mut b:Bui,move pad:Session) needs {Mac,std.sys.Fs} {
+    b.fleet.pad_revision+=1
+    b.pad_revision=b.fleet.pad_revision
+    b.pad_reload=false
+    revision_delete_file_quiet(revision_undo_path(b.base,"Scratchpad"))
+    bpm_load(mut b)
+    if b.pad.editing && b.pad.store.target is .Some(x) && ag_index(pad.doc,x.uid ?? "") is .Some(row) {
+        b.pad.store.row=row
+        b.pad.index=pad.doc.blocks.len()-1-row
+    }
+    let here=bpa_rows(pad.doc)
+    b.pad.manage.picked.retain { id => here.contains(id) }
+    b.pad.manage.anchor=.None
+    bpm_publish(mut b,move pad)
+}
+
+/// The other note was saved. If it is on screen the caret stays in its block.
+priv fn bpt_show_note(mut b:Bui,name:str,move s:Session) needs {std.sys.Fs} {
+    revision_delete_file_quiet(revision_undo_path(b.base,name))
+    s.history=History {}
+    b.agent.held.retain { h => h.name!=name }
+    for p in mut b.store.places {
+        if p.name!=name { continue }
+        p.history=History {}
+        if !p.pending { p.disk=s.disk }
+    }
+    b.stir=true
+    if b.name!=name { return }
+    let was=bpt_id(b.s.doc,b.active)
+    b.s=move s
+    bui_store_settle(mut b,was)
+    b.store.cursor=safe_cursor(b.s.doc.blocks[b.active].text,b.store.cursor)
+    b.reset=true
+}
+
+/// Give a note from before there were IDs its own, before a record needs them.
+priv fn bpt_identify(mut b:Bui,name:str,mut s:Session)->str needs {Mac,std.sys.Fs} {
+    let disk=Session {path:s.path.clone(),doc:blank()}
+    if bpa_fresh(s,mut disk) { return "" }
+    if disk_changed(s) { return bpt_moved_on(name) }
+    let doc=s.doc.clone()
+    let solid=true
+    let why=bpa_commit(mut s,move doc,mut solid)
+    if why.is_empty() { bpt_show_note(mut b,name,s.clone()) }
+    why
+}
+
+// ---- Either side -----------------------------------------------------------
+
+priv fn bpt_make(base:str,name:str,doc:Document)->str needs {std.sys.Fs} {
+    let created:Vec<str> = []
+    if !library_ensure_buffer_parent(base,name,493,mut created) {
+        library_remove_empty_dirs(created)
+        return "The folder for “$name” couldn’t be created."
+    }
+    let why=create_buffer(base,name,doc)
+    if !why.is_empty() { library_remove_empty_dirs(created); return bui_store_words(why) }
+    let _=bpa_flush(buffer_path(base,name))
+    ""
+}
+
+/// Remove a new note again, but only if it is exactly the one just made.
+priv fn bpt_unmake(base:str,j:GatherJournal)->bool needs {std.sys.Fs} {
+    let path=library_buffer_file_path(base,j.note) ?? return !(std.sys.Fs.exists(buffer_path(base,j.note)) ?? true)
+    let s=Session {path:path.clone(),doc:blank()}
+    if !read_snapshot(mut s).ok { return false }
+    // Someone else took the name first.
+    if s.doc.uid!=.Some(j.note_uid.clone()) { return true }
+    if !same_blocks(s.doc.blocks,j.blocks) || disk_changed(s) { return false }
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError {..} => false }
+}
+
+/// The Scratchpad lets go of identical copies. `left` counts those that were
+/// edited in the meantime and stay in both notes.
+priv fn bpt_let_go(mut pad:Session,mut j:GatherJournal,mut left:u64)->str needs {std.sys.Fs} {
+    let (rest,edited)=pga_remaining(pad.doc,j.blocks)
+    left=edited
+    if rest.len()==pad.doc.blocks.len() { return "" }
+    if rest.is_empty() { rest.push(Block {uid:.Some(j.spare.clone()),lang:"Text",text:""}) }
+    let doc=pad.doc.clone()
+    doc.blocks=move rest
+    pga_retile(mut doc)
+    j.arranged=doc.tiles.clone()
+    let solid=true
+    bpa_commit(mut pad,move doc,mut solid)
+}
+
+/// The Scratchpad with these blocks back in it, each after the nearest earlier
+/// one that is still there, otherwise before the nearest later one. `lost` means
+/// that both sides had neighbors once and none is left.
+priv fn bpt_returned(pad:Document,j:GatherJournal,blocks:Vec<Block>,mut lost:bool)->Document {
+    lost=false
+    let doc=pad.clone()
+    if bps_vacant(doc) { doc.blocks=[] }
+    let rows=bpa_rows(doc)
+    let own:Map<str,u64> = Map.new()
+    for i in 0..blocks.len() { own.insert(blocks[i].uid.clone() ?? "",i) }
+    // For each row, and the end, the blocks that go before it.
+    let gaps:Vec<Vec<u64>> = Vec.filled(doc.blocks.len()+1,[])
+    let gap:Option<u64> = .None
+    let earlier=false
+    let waiting:Vec<u64> = []
+    for id in j.order {
+        if own.lookup(id) is .Some(i) {
+            if gap is .Some(g) { gaps[g].push(i) } else if earlier { waiting.push(i) } else { gaps[0].push(i) }
+            continue
+        }
+        earlier=true
+        if rows.lookup(id) is .Some(row) {
+            if gap.is_none() { for i in waiting { gaps[row].push(i) }; waiting=[] }
+            gap=.Some(row+1)
+        } else if !waiting.is_empty() && !doc.blocks.is_empty() { lost=true }
+    }
+    if waiting.is_empty() { lost=false }
+    for i in waiting { gaps[0].push(i) }
+    let out:Vec<Block> = Vec.with_capacity(doc.blocks.len()+blocks.len())
+    for row in 0..gaps.len() {
+        for i in gaps[row] { out.push(blocks[i].clone()) }
+        if row<doc.blocks.len() { out.push(doc.blocks[row].clone()) }
+    }
+    doc.blocks=move out
+    // Bring the old arrangement back unless it was changed since.
+    if j.tiles.is_some() && doc.tiles==j.arranged { doc.tiles=j.tiles.clone() }
+    pga_retile(mut doc)
+    doc
+}
+
+/// Whether any window shows this note.
+priv fn bpt_shown(b:Bui,name:str)->bool {
+    if b.name==name { return true }
+    if b.fleet.on { for w in b.fleet.windows { if w.id!=b.me && w.name==name { return true } } }
+    false
+}
+
+/// The other note lets go. One that was there before stays, blank if it was
+/// blank. A new one goes to Recently Deleted if there is nothing but the move in
+/// it and nobody has it open, and then `gone` is true.
+priv fn bpt_drain(b:Bui,mut s:Session,j:GatherJournal,mut gone:bool)->str needs {std.sys.Fs} {
+    let (rest,_)=pga_remaining(s.doc,j.blocks)
+    if rest.len()==s.doc.blocks.len() { return "" }
+    if rest.is_empty() {
+        if !j.existing && s.doc.metadata.is_none() && s.doc.source_name.is_none() && same_blocks(s.doc.blocks,j.blocks) && !bpt_shown(b,j.note) {
+            if disk_changed(s) { return bpt_moved_on(j.note) }
+            gone=library_move_to_recovery(b.base,j.note).is_empty()
+            if gone { return "" }
+        }
+        rest.push(if j.seat is .Some(seat) {seat.clone()} else {Block {uid:.Some("${j.spare}_note"),lang:"Text",text:""}})
+    }
+    let doc=s.doc.clone()
+    doc.blocks=move rest
+    if doc.tiles==j.note_arranged { doc.tiles=j.note_tiles.clone() }
+    pga_retile(mut doc)
+    let solid=true
+    bpa_commit(mut s,move doc,mut solid)
+}
+
+// ---- Closing the record ----------------------------------------------------
+
+/// `pad` is the Scratchpad after it let go. A block that was edited in the
+/// meantime is still in it, and then so is its Keep.
+priv fn bpt_moved(mut b:Bui,pad:Document,mut j:GatherJournal) needs {Mac,std.sys.Fs} {
+    let here=bpa_rows(pad)
+    let gone:Vec<str> = []
+    for id in j.kept { if !here.contains(id) { gone.push(id.clone()) } }
+    // If this fails a flag stays for a block that isn't there, which is harmless.
+    let _=bpt_keep(b.base,gone,false)
+    bpt_relink(mut b,pga_ids(GatherJournal {blocks:j.blocks.clone()}),j.origin_uid,j.note,j.note_uid)
+    pga_seal(b.base,mut j)
+    b.store.unfinished=""
+}
+
+priv fn bpt_came_back(mut b:Bui,j:GatherJournal,gone:bool) needs {Mac,std.sys.Fs} {
+    bpt_relink(mut b,pga_ids(GatherJournal {blocks:j.blocks.clone()}),j.note_uid,"Scratchpad",j.origin_uid)
+    let _=pga_drop(b.base,j.id)
+    if gone { bui_store_forget(mut b,j.note) }
+    b.store.unfinished=""
+}
+
+// ---- Both directions -------------------------------------------------------
+
+/// Carry out a planned move. `s` is the target, or a session without a file for
+/// a new note, and `doc` is the target afterwards.
+priv fn bpt_move(mut b:Bui,move pad:Session,move s:Session,doc:Document,mut j:GatherJournal)->str needs {Mac,std.sys.Fs} {
+    let base=b.base.clone()
+    if !pga_write(base,j) {
+        let _=pga_drop(base,j.id)
+        return "The recovery record couldn’t be written. $BPA_FULL Nothing was moved."
+    }
+    b.store.unfinished=j.id.clone()
+    let was=s.doc.clone()
+    let stamp=s.disk
+    let solid=true
+    let error=if j.existing {bpa_commit(mut s,doc.clone(),mut solid)} else {bpt_make(base,j.note,doc)}
+    if error.is_empty() && !pga_landed(base,j.note,j.blocks) { error="“${j.note}” couldn’t be checked." }
+    let left=0u64
+    if error.is_empty() { error=bpt_let_go(mut pad,mut j,mut left) }
+    if !error.is_empty() {
+        // The Scratchpad still has everything, so the other note steps back.
+        let back=if j.existing {s.disk==stamp || bpa_commit(mut s,move was,mut solid).is_empty()} else {bpt_unmake(base,j)}
+        if back { back=pga_drop(base,j.id) }
+        if j.existing && s.disk!=stamp { bpt_show_note(mut b,j.note,move s) }
+        bui_store_names(mut b,buffer_names(base))
+        if back { b.store.unfinished=""; return "$error Nothing was moved." }
+        return "$error The blocks are safe in the Scratchpad. Scratch will settle this move before the next one."
+    }
+    let note=j.note.clone()
+    bpt_moved(mut b,pad.doc,mut j)
+    if j.existing { bpt_show_note(mut b,note,move s) }
+    else {
+        // A place left by an earlier note of this name belongs to that one.
+        b.store.places.retain { p => p.name!=note }
+        b.stir=true
+        bui_store_names(mut b,buffer_names(base))
+    }
+    bpt_show_pad(mut b,move pad)
+    ""
+}
+
+/// Carry out a planned undo. `doc` is the Scratchpad afterwards.
+priv fn bpt_back(mut b:Bui,move pad:Session,move s:Session,move doc:Document,mut j:GatherJournal)->str needs {Mac,std.sys.Fs} {
+    let base=b.base.clone()
+    // First, so that nothing can clear a kept block before its flag is back.
+    if !bpt_keep(base,j.kept,true) { return "Keep couldn’t be restored. $BPA_FULL Nothing was moved." }
+    j.stage="undoing"
+    let solid=true
+    let error=if pga_write(base,j) {bpa_commit(mut pad,move doc,mut solid)} else {"The recovery record couldn’t be written. $BPA_FULL"}
+    if !error.is_empty() {
+        let _=bpt_keep(base,j.kept,false)
+        pga_seal(base,mut j)
+        return "$error Nothing was moved."
+    }
+    b.store.unfinished=j.id.clone()
+    let stamp=s.disk
+    let gone=false
+    error=if pga_landed(base,"Scratchpad",j.blocks) {bpt_drain(b,mut s,j,mut gone)} else {"The Scratchpad couldn’t be checked."}
+    if error.is_empty() { bpt_came_back(mut b,j,gone) }
+    if !gone && s.disk!=stamp { bpt_show_note(mut b,j.note,move s) }
+    if gone { bui_store_names(mut b,buffer_names(base)) }
+    bpt_show_pad(mut b,move pad)
+    if error.is_empty() {""} else {"$error The blocks are safe in both notes. Undo again to finish."}
+}
+
+// ---- Recovery --------------------------------------------------------------
+
+/// A note for recovery, which must be the same in memory and on disk.
+priv fn bpt_settled(b:Bui,name:str,mut why:str)->Option<Session> needs {std.sys.Fs} {
+    if bfl_stuck(b,name) { why="Save “$name” in the other window first."; return .None }
+    if b.name!=name { return bui_store_read(b.base,name,mut why) }
+    if !b.s.loaded || b.s.dirty || disk_changed(b.s) { why="“$name” changed on disk."; return .None }
+    .Some(b.s.clone())
+}
+
+/// How many of these blocks a note has, and how many exactly as recorded.
+priv fn bpt_has(doc:Document,blocks:Vec<Block>)->(u64,u64) {
+    let rows=bpa_rows(doc)
+    let any=0u64
+    let same=0u64
+    for x in blocks {
+        if rows.lookup(x.uid ?? "") is .Some(i) { any+=1; if same_block(doc.blocks[i],x) { same+=1 } }
+    }
+    (any,same)
+}
+
+/// Settle a move, or the undo of one, that was cut short. Safe to repeat. False
+/// means that nothing was changed and `b.error` says why. Every copy is kept.
+priv fn bpt_recover(mut b:Bui,move j:GatherJournal,mut said:str)->bool needs {Mac,std.sys.Fs} {
+    b.store.unfinished=j.id.clone()
+    let moving=j.stage=="moving"
+    let base=b.base.clone()
+    let count=pga_count(j.blocks.len())
+    let head=if moving {"A move from the Scratchpad to “${j.note}” is unfinished."} else {"Moving blocks back from “${j.note}” is unfinished."}
+    if b.store.book_broken { return bui_store_fail(mut b,"$head Scratch will finish it once the project list can be read.") }
+    if std.sys.Fs.exists(bpa_op_path(base)) ?? true { return bui_store_fail(mut b,"$head Review the unfinished Scratchpad action first.") }
+    let why=""
+    let .Some(pad)=bpt_settled(b,"Scratchpad",mut why) else { return bui_store_fail(mut b,"$head $why") }
+    if pad.disk.is_none() || pad.doc.uid!=.Some(j.origin_uid.clone()) { return bui_store_fail(mut b,"$head The Scratchpad is now a different note.") }
+    let s=Session {path:"",doc:Document {blocks:[]}}
+    let note=pga_find(base,j.note,j.note_uid)
+    if !note.is_empty() {
+        j.note=note.clone()
+        if bpt_settled(b,note,mut why) is .Some(open) { s=move open } else { return bui_store_fail(mut b,"$head $why") }
+    }
+    let all=j.blocks.len()
+    let (here,here_same)=bpt_has(pad.doc,j.blocks)
+    let (there,there_same)=bpt_has(s.doc,j.blocks)
+    let pad_stamp=pad.disk
+    let stamp=s.disk
+    let gone=false
+    if (if moving {there_same} else {here_same})==all {
+        // It got to the other side. The first one still has to let go.
+        let left=0u64
+        let error=if moving {bpt_let_go(mut pad,mut j,mut left)} else if note.is_empty() {""} else {bpt_drain(b,mut s,j,mut gone)}
+        if !error.is_empty() { return bui_store_fail(mut b,"$head $error") }
+        if moving {
+            bpt_moved(mut b,pad.doc,mut j)
+            said=if left>0 {"Finished moving to “${j.note}”. ${pga_count(left)} edited since, kept in both notes."} else {"Finished moving $count to “${j.note}”."}
+        } else {
+            if !bpt_keep(base,j.kept,true) { return bui_store_fail(mut b,"$head Keep couldn’t be restored. $BPA_FULL") }
+            bpt_came_back(mut b,j,gone || note.is_empty())
+            said="Finished moving $count back to the Scratchpad."
+        }
+    } else if (if moving {there} else {here})==0 && (if moving {here} else {there})==all {
+        // It never got there, so nothing has changed.
+        if moving {
+            if !pga_drop(base,j.id) { return bui_store_fail(mut b,"$head The recovery record couldn’t be removed.") }
+            said="A move to “${j.note}” was interrupted. The blocks are still in the Scratchpad."
+        } else {
+            let _=bpt_keep(base,j.kept,false)
+            pga_seal(base,mut j)
+            said="Moving blocks back was interrupted. They are still in “${j.note}”."
+        }
+        b.store.unfinished=""
+    } else {
+        // Something else edited these notes in between. Don't guess.
+        let doc=pad.doc.clone()
+        for x in s.doc.blocks { doc.blocks.push(x.clone()) }
+        let (either,_)=bpt_has(doc,j.blocks)
+        if either<all { return bui_store_fail(mut b,"$head Both notes changed since, and some blocks are only in the recovery record at\n${pga_path(base)}") }
+        if !pga_drop(base,j.id) { return bui_store_fail(mut b,"$head The recovery record couldn’t be removed.") }
+        b.store.unfinished=""
+        said="The Scratchpad and “${j.note}” changed during a move. Every version was kept, so some blocks may be in both."
+    }
+    if !gone && s.disk!=stamp { let name=j.note.clone(); bpt_show_note(mut b,name,move s) }
+    bui_store_names(mut b,buffer_names(base))
+    if pad.disk!=pad_stamp { bpt_show_pad(mut b,move pad) }
+    true
+}

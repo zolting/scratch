@@ -1,0 +1,287 @@
+namespace scratch
+
+// What the Scratchpad surface reads and writes. The pad has no session of its
+// own. When this window has the Scratchpad note open, that session is used, so
+// its unsaved edits and undo stay whole. Otherwise the file is read, checked
+// and saved while the note on screen is left alone.
+//
+// A save either reaches the disk or changes nothing. The caller keeps the
+// draft until it is told the save worked. Until then bui_pad_recovery.blood
+// has it on disk too.
+
+const BPS_RECENT:u64 = 30
+
+priv struct BPadStore {
+    /// The last blocks of the Scratchpad, newest first.
+    recent:Vec<Block> = []
+    /// The block an edit applies to, as it was last seen, and its row. While
+    /// an edit is under way, loading leaves it alone.
+    target:Option<Block> = .None
+    last:u64 = 0
+    row:u64 = 0
+    /// The file as the pad read or wrote it, while another note is open. Saves
+    /// use it for as long as the file stays the same.
+    file:Option<Session> = .None
+    op:BPadOp = BPadOp {}
+}
+
+priv fn bps_fail(mut b:Bui,why:str)->bool {
+    b.pad.error=why.clone()
+    false
+}
+
+/// A document can't be without blocks. This one stands for an empty pad.
+priv fn bps_vacant(doc:Document)->bool {
+    doc.blocks.len()==1 && bpi_blank(doc.blocks[0])
+}
+
+priv fn bps_recent(mut store:BPadStore,doc:Document,retarget:bool) {
+    store.recent=[]
+    let n=if bps_vacant(doc) {0} else {doc.blocks.len()}
+    for back in 0..std.num.min(n,BPS_RECENT) { store.recent.push(doc.blocks[n-1-back].clone()) }
+    store.last=if n==0 {0} else {n-1}
+    if !retarget { return }
+    store.row=store.last
+    store.target=store.recent.get_cloned(0)
+}
+
+/// Where the block being edited is now. None if it is gone, or if anything but
+/// its fold changed since the pad read it.
+priv fn bps_find(doc:Document,seen:Block,row:u64)->Option<u64> {
+    if row<doc.blocks.len() && doc.blocks[row].uid==seen.uid && same_block(doc.blocks[row],seen) { return .Some(row) }
+    let i=ag_index(doc,seen.uid ?? "") ?? return .None
+    if same_block(doc.blocks[i],seen) {.Some(i)} else {.None}
+}
+
+/// This window shows the Scratchpad note, so its session is the only writer.
+priv fn bps_here(b:Bui)->bool { b.name=="Scratchpad" }
+
+/// Read the newest blocks. Writes nothing.
+priv fn bpad_load(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    let retarget=!b.pad.editing
+    if bps_here(b) {
+        if !b.s.loaded { return bps_fail(mut b,"The Scratchpad didn’t load.") }
+        bps_recent(mut b.pad.store,b.s.doc,retarget)
+    } else {
+        let file=Session {path:buffer_path(b.base,"Scratchpad"),doc:blank()}
+        let reply=read_snapshot(mut file)
+        if !reply.ok { return bps_fail(mut b,"The Scratchpad could not be opened. ${reply.error}") }
+        bps_recent(mut b.pad.store,file.doc,retarget)
+        b.pad.store.file=.Some(move file)
+    }
+    b.pad.error=""
+    true
+}
+
+/// `save`, but on disk for good before it returns. Without the flush, losing
+/// power could cost the whole note. The file is checked for other changes after
+/// the slow part. `solid` is false if the folder couldn't be flushed.
+priv fn bps_commit(mut s:Session,mut solid:bool)->str needs {std.sys.Fs} {
+    let failed="Save failed. Check file permissions and free space."
+    if !valid(s.doc) { return "Invalid document. Undo the last change before saving." }
+    if disk_changed(s) { return "Changed on disk. Save a copy to preserve both versions." }
+    let bytes=encode_document(s.doc)
+    let file=std.sys.AtomicFile.create(s.path,0o644) ?? return failed
+    let wrote=try { std.sys.AtomicFile.write_all(file,bytes)?; true } catch { std.sys.IoError {..} => false }
+    let (temp,fd)=std.sys.AtomicFile.into_parts(move file)
+    if wrote { wrote=try { std.sys.Fs.sync(fd,.Stable)?; true } catch { std.sys.IoError {..} => false } }
+    let closed=try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError {..} => false }
+    let changed=disk_changed(s)
+    let landed=wrote && closed && !changed &&
+        try { std.sys.Fs.rename_os(temp,std.path.OsPath.from_str(s.path))?; true } catch { std.sys.IoError {..} => false }
+    if !landed {
+        std.sys.Fs.remove_os(temp) ?? ()
+        return if changed {"Changed on disk. Save a copy to preserve both versions."} else {failed}
+    }
+    let dir=std.path.parent(s.path) ?? "."
+    solid=try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?; true } catch { std.sys.IoError {..} => false }
+    refresh_stamp(mut s)
+    s.disk_uid=s.doc.uid.clone() ?? ""
+    s.dirty=false
+    s.save_blocked=false
+    remember_ancestor(mut s)
+    revision_after_save(mut s)
+    s.agent_generation=.None
+    ""
+}
+
+/// Put the draft into a session, with one undo step. Returns the reason if it
+/// doesn't fit, before anything changed. A draft that is already there changes
+/// nothing.
+priv fn bps_apply(mut s:Session,mut b:Bui)->str needs {Mac,std.sys.Fs} {
+    let d=BSearchDraft {text:b.pad.draft.text.clone(),lang:b.pad.draft.lang.clone(),images:b.pad.draft.images.clone()}
+    if b.pad.editing {
+        let .Some(seen)=b.pad.store.target else { return "There is no block to edit." }
+        if !d.images.is_empty() { return "Pictures can’t be added while editing a block. Save them as a new one." }
+        if seen.lang=="Image" { return "A picture can’t be edited as text." }
+        let .Some(i)=bps_find(s.doc,seen,b.pad.store.row) else {
+            // It may have changed to just this, if a crash hid that the save worked.
+            let k=if seen.uid is .Some(uid) {ag_index(s.doc,uid) ?? s.doc.blocks.len()} else {b.pad.store.row}
+            if k<s.doc.blocks.len() && s.doc.blocks[k].text==d.text { return "" }
+            return "This block changed somewhere else. Your edit is still here."
+        }
+        let next=s.doc.blocks[i].clone()
+        next.text=d.text.clone()
+        if !inline_valid(next) { return "This block holds pictures. Open the Scratchpad note to edit it." }
+        if next.text==seen.text { return "" }
+        ag_ensure(mut s.doc)
+        s.doc.blocks[i].text=d.text.clone()
+        record_edit(mut s.history,i,seen.text,d.text)
+        s.dirty=true
+        return ""
+    }
+    let added:Vec<Block> = []
+    if !d.text.is_empty() {
+        // Whitespace is kept as typed. The language stays automatic, as it is
+        // for text typed into a note.
+        added.push(Block {lang:if known_lang(d.lang) {d.lang.clone()} else {"Text"},text:d.text.clone(),automatic:.Some(!b.pad.chosen && d.lang=="Text")})
+    }
+    for leaf in d.images {
+        let path=attachment_path(b.base,leaf)
+        if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return "A picture is missing. Remove it and paste it again." }
+        added.push(Block {lang:"Image",text:leaf.clone()})
+    }
+    if added.is_empty() { return "Nothing to save yet." }
+    if bpr_saved(s.doc,b.pad.store.op) && s.doc.blocks[ag_index(s.doc,b.pad.store.op.id) ?? 0].text==added[0].text { return "" }
+    ag_ensure(mut s.doc)
+    let vacant=bps_vacant(s.doc)
+    let own=b.pad.store.op.id.clone()
+    if vacant {
+        // Tiles and saved places may already point at the empty block. Take its
+        // ID, but only once the record says so too.
+        b.pad.store.op.id=s.doc.blocks[0].uid.clone() ?? ""
+        if !bpr_write(mut b) { b.pad.store.op.id=move own }
+    } else if ag_index(s.doc,own).is_some() {
+        b.pad.store.op.id="b_${ag_uuid()}"
+        let _=bpr_write(mut b)
+    }
+    let capture=bpad_capture(b.pad.store.op.id,b.pad.store.op.created)
+    for i in 0..added.len() {
+        added[i].capture=.Some(capture.clone())
+        added[i].uid=.Some(if i==0 {b.pad.store.op.id.clone()} else {"${b.pad.store.op.id}_$i"})
+        added[i].created=.Some(b.pad.store.op.created.clone())
+    }
+    let at=if vacant {0} else {s.doc.blocks.len()}
+    let before=if vacant {s.doc.blocks.clone()} else {[]}
+    if vacant { s.doc.blocks=[] }
+    for block in added { s.doc.blocks.push(block.clone()) }
+    record_owned_blocks(mut s.history,at,move before,move added)
+    s.dirty=true
+    ""
+}
+
+/// Save through the open session. If that fails, it is as it was, including
+/// edits of its own that were not saved yet.
+priv fn bps_save_here(mut b:Bui,mut solid:bool)->str needs {Mac,std.sys.Fs} {
+    if !b.s.loaded { return "The Scratchpad didn’t load, so nothing can be added to it." }
+    if b.s.path.is_empty() || b.s.path!=buffer_path(b.base,b.name) { return "The Scratchpad’s file path changed. Open it again first." }
+    if disk_changed(b.s) { return "The Scratchpad changed on disk. Your text is still here. Open the note to compare." }
+    let doc=b.s.doc.clone()
+    let history=b.s.history.clone()
+    let dirty=b.s.dirty
+    let s=std.mem.replace(mut b.s,Session {path:"",doc:blank()})
+    let why=bps_apply(mut s,mut b)
+    let changed=why.is_empty() && s.history.generation!=history.generation
+    if why.is_empty() && s.dirty { why=bps_commit(mut s,mut solid) }
+    if !why.is_empty() {
+        s.doc=move doc
+        s.history=move history
+        s.dirty=dirty
+    }
+    b.s=move s
+    if !why.is_empty() { return move why }
+    bui_store_calm(mut b)
+    if changed {
+        // The note keeps its active block. Only its caret may no longer fit.
+        b.active=std.num.min(b.active,b.s.doc.blocks.len()-1)
+        b.store.cursor=safe_cursor(b.s.doc.blocks[b.active].text,b.store.cursor)
+        b.generation+=1
+        b.stir=true
+    }
+    bps_recent(mut b.pad.store,b.s.doc,true)
+    ""
+}
+
+/// The Scratchpad's file, read again only if it changed.
+priv fn bps_file(mut b:Bui,mut why:str)->Option<Session> needs {std.sys.Fs} {
+    let path=buffer_path(b.base,"Scratchpad")
+    let file=Session {path:path.clone(),doc:blank()}
+    if b.pad.store.file is .Some(old) && old.path==path && !disk_changed(old) {
+        if std.mem.replace(mut b.pad.store.file,.None) is .Some(kept) { file=move kept }
+    }
+    let reply=read_snapshot(mut file)
+    if !reply.ok { why="“Scratchpad” could not be opened. ${reply.error}"; return .None }
+    file.history=History {}
+    revision_on_load(mut file)
+    .Some(move file)
+}
+
+/// Save to the file while another note is open.
+priv fn bps_save_away(mut b:Bui,mut solid:bool)->str needs {Mac,std.sys.Fs} {
+    // A clean session follows the checked write on its next refresh.
+    if bfl_stuck(b,"Scratchpad") { return "The Scratchpad has unsaved edits in another window. Save them there first." }
+    let why=""
+    let .Some(file)=bps_file(mut b,mut why) else { return move why }
+    let before=file.disk
+    // Undo steps from when the note was last open still fit the same file.
+    for p in b.store.places { if p.name=="Scratchpad" && !p.pending && p.disk==before && p.history.bytes>0 { file.history=p.history.clone() } }
+    for h in b.agent.held { if h.name=="Scratchpad" && h.disk==before { file.history=h.history.clone() } }
+    why=bps_apply(mut file,mut b)
+    if !why.is_empty() { b.pad.store.file=.Some(move file); return move why }
+    if file.dirty {
+        why=bps_commit(mut file,mut solid)
+        if !why.is_empty() {
+            return if disk_changed(file) {"The Scratchpad changed on disk while saving. Your text is still here. Try again."} else {why}
+        }
+        b.agent.held.retain { h => h.name!="Scratchpad" }
+        bps_keep(mut b,before,file)
+        b.stir=true
+    }
+    bps_recent(mut b.pad.store,file.doc,true)
+    b.pad.store.file=.Some(move file)
+    ""
+}
+
+/// Leave the undo steps where opening the note looks for them.
+priv fn bps_keep(mut b:Bui,before:Option<std.sys.Stat>,file:Session) {
+    let uid=file.doc.uid ?? ""
+    if bui_store_place(b,"Scratchpad") is .Some(i) {
+        // A place from a saved layout is checked when the note opens.
+        if b.store.places[i].pending { return }
+        if b.store.places[i].disk==before && b.store.places[i].uid.is_empty() { b.store.places[i].uid=uid.clone() }
+        b.store.places[i].disk=file.disk
+        b.store.places[i].history=file.history.clone()
+        if !b.store.places[i].excerpt.is_empty() { b.store.places[i].excerpt=bfl_excerpt(file.doc) }
+        return
+    }
+    b.store.places.push(BPlace {name:"Scratchpad",uid:uid.clone(),disk:file.disk,history:file.history.clone()})
+    bui_store_trim(mut b)
+}
+
+/// Append the draft to the Scratchpad, or replace the text of the block being
+/// edited. True once it is on disk. The draft and edit flag are the caller's.
+/// Saving the same draft again, even after a crash, adds nothing.
+priv fn bpad_save(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
+    if !b.store.ready { return bps_fail(mut b,"The library isn’t open.") }
+    if std.sys.Fs.exists(bpa_op_path(b.base)) ?? true {
+        b.pad.manage.recovery=bpa_recover(b.base)
+        if !b.pad.manage.recovery.is_empty() { return bps_fail(mut b,"Review the unfinished action in More first.") }
+        bpm_load(mut b)
+    }
+    // Without a record the save still counts. It just can't be resumed.
+    let _=bpr_write(mut b)
+    let solid=true
+    let why=if bps_here(b) {bps_save_here(mut b,mut solid)} else {bps_save_away(mut b,mut solid)}
+    if !why.is_empty() {
+        // The copy in memory went with the failed save. The list still needs one.
+        if !bps_here(b) && b.pad.store.file.is_none() {
+            let file=Session {path:buffer_path(b.base,"Scratchpad"),doc:blank()}
+            if read_snapshot(mut file).ok { b.pad.store.file=.Some(move file) }
+        }
+        return bps_fail(mut b,why)
+    }
+    if solid { let _=bpad_forget(mut b) }
+    else { b.pad.store.op=BPadOp {stamp:b.pad.store.op.stamp} }
+    b.pad.error=""
+    true
+}

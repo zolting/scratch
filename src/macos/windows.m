@@ -17,12 +17,17 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 enum { kEventKey = 7, kEventMenu = 9 };
 enum { kModCmd = 1, kModShift = 2 };
 
-// Windows in the order they opened. The number is Blood UI's handle.
 static NSMutableDictionary<NSNumber *, NSWindow *> *windows;
 static uint64_t frontHost;
 // What the front window allows right now. An item is on when all the bits it
 // needs are set. See bui_menu.blood for what they mean.
 static uint64_t menuFlags;
+
+// The floating Scratchpad. It isn't one of the windows: no tabs, no place in
+// the window order, and nothing in the menu bar acts on it.
+static NSWindow *pad;
+static uint64_t padHost;
+static BOOL padKey(void) { return pad && NSApp.keyWindow == pad; }
 
 static NSString *text(const uint8_t *bytes, size_t length) {
     return [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding] ?: @"";
@@ -48,7 +53,7 @@ static const uint64_t kOwnKey = 1ull << 31;
 // to the window. See ScratchMenu.
 static BOOL keyPass, keyHit;
 static BOOL yields(NSMenuItem *item) {
-    if (!keyPass || !hostFor(NSApp.keyWindow)) return NO;
+    if (!keyPass || (!hostFor(NSApp.keyWindow) && !padKey())) return NO;
     NSNumber *rule = item.representedObject;
     return ![rule isKindOfClass:NSNumber.class] || !(rule.unsignedLongLongValue & kOwnKey);
 }
@@ -56,7 +61,7 @@ static BOOL yields(NSMenuItem *item) {
 // About and other panels that AppKit opens. ⌘W closes them, not a tab.
 static NSWindow *panelInFront(NSMenuItem *item) {
     NSWindow *key = NSApp.keyWindow;
-    return item.tag == 108 && key && !hostFor(key) ? key : nil;
+    return item.tag == 108 && key && key != pad && !hostFor(key) ? key : nil;
 }
 
 @interface ScratchMenuTarget : NSObject <NSMenuItemValidation>
@@ -70,6 +75,7 @@ static BOOL appCommand(NSInteger tag) {
         case 160: case 186: case 187: case 188: // Settings and status item
         case 1000: case 1001:                  // Quick capture
         case 2001: case 2021:                  // New Window, Bring All to Front
+        case 2028:                             // Show Scratchpad
             return YES;
         default: return NO;
     }
@@ -81,7 +87,7 @@ static uint64_t menuHost(NSMenuItem *item) {
     uint64_t host = hostFor(key);
     if (host && host != frontHost) return 0;
     NSInteger tag = item.tag;
-    if (!host && key && tag == 1001) return 0; // Append Clipboard edits a note.
+    if (!host && key && key != pad && tag == 1001) return 0; // Append Clipboard edits a note.
     if (!host && !appCommand(tag)) {
         if (key || !(menuFlags & kParked)) return 0;
         if (tag != 101 && tag != 102 && tag != 2002 && !(tag >= 2100 && tag < 2150)) return 0;
@@ -97,6 +103,7 @@ static uint64_t menuHost(NSMenuItem *item) {
     if (yields(sender)) { keyHit = YES; return; }
     NSWindow *panel = panelInFront(sender);
     if (panel) { [panel performClose:sender]; return; }
+    if (sender.tag == 108 && padKey()) { blood_ui_post_event(padHost, kEventKey, kModCmd, 'w', 13); return; }
     uint64_t host = menuHost(sender);
     if (!host) return;
     // Between queueing and execution a preceding input can change tabs or
@@ -108,7 +115,7 @@ static uint64_t menuHost(NSMenuItem *item) {
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (NSApp.modalWindow) return NO;
-    if (yields(item) || panelInFront(item)) return YES;
+    if (yields(item) || panelInFront(item) || (item.tag == 108 && padKey())) return YES;
     NSNumber *rule = item.representedObject;
     uint64_t check = [rule isKindOfClass:NSNumber.class] ? rule.unsignedLongLongValue >> 32 : 0;
     if (check) item.state = (menuFlags & check) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -271,13 +278,13 @@ void scratch_menu_flags(uint64_t flags) { menuFlags = flags; }
 // send the key the shortcut would have been.
 
 static BOOL editHost(NSView *view) {
-    return !NSApp.modalWindow && view.window && view.window == NSApp.keyWindow && windowFor(frontHost) == view.window;
+    return !NSApp.modalWindow && view.window && view.window == NSApp.keyWindow && (windowFor(frontHost) == view.window || padKey());
 }
 
 static void sendKey(NSView *view, unichar key, uint32_t mods, int64_t code) {
     if (!editHost(view)) return;
     if (keyPass) { keyHit = YES; return; }
-    uint64_t host = hostFor(view.window);
+    uint64_t host = padKey() ? padHost : hostFor(view.window);
     if (host) blood_ui_post_event(host, kEventKey, mods, key, code);
 }
 static void editUndo(NSView *view, SEL cmd, id sender) { sendKey(view, 'z', kModCmd, 6); }
@@ -292,6 +299,7 @@ static BOOL editReady(NSView *view, SEL cmd, NSMenuItem *item) {
         action != @selector(copy:) && action != @selector(paste:) && action != @selector(selectAll:)) return NO;
     if (!editHost(view)) return NO;
     if (keyPass) return YES;
+    if (padKey()) return YES;
     // Bits 0 and 1: no panel, and the note has the keyboard. A text field in a
     // panel keeps its own history, which only the field knows.
     if ((menuFlags & 3) != 3) return YES;
@@ -395,18 +403,24 @@ void scratch_window_frame(uint64_t host, double *out) {
     out[0] = r.origin.x; out[1] = r.origin.y; out[2] = r.size.width; out[3] = r.size.height;
 }
 
+static NSScreen *screenForRect(NSRect r) {
+    NSScreen *best = nil;
+    CGFloat most = 0;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect part = NSIntersectionRect(screen.visibleFrame, r);
+        CGFloat area = part.size.width * part.size.height;
+        if (area > most) { most = area; best = screen; }
+    }
+    return best;
+}
+
 // Screens can have changed since a position was saved. Keep the title bar
 // where it can be reached.
 void scratch_window_place(uint64_t host, double x, double y, double w, double h) {
     NSWindow *window = windowFor(host);
     if (!window) return;
     NSRect r = NSMakeRect(x, y, w > 0 ? w : window.frame.size.width, h > 0 ? h : window.frame.size.height);
-    NSScreen *best = nil;
-    CGFloat most = 0;
-    for (NSScreen *screen in NSScreen.screens) {
-        NSRect part = NSIntersectionRect(screen.visibleFrame, r);
-        if (part.size.width * part.size.height > most) { most = part.size.width * part.size.height; best = screen; }
-    }
+    NSScreen *best = screenForRect(r);
     NSRect area = (best ?: NSScreen.mainScreen).visibleFrame;
     r.size.width = MIN(r.size.width, area.size.width);
     r.size.height = MIN(r.size.height, area.size.height);
@@ -551,4 +565,126 @@ uint64_t scratch_window_hit(double x, double y) {
     NSInteger number = [NSWindow windowNumberAtPoint:NSMakePoint(x, y) belowWindowWithWindowNumber:preview.isVisible ? preview.windowNumber : 0];
     for (NSNumber *host in windows) if (windows[host].windowNumber == number) return host.unsignedLongLongValue;
     return 0;
+}
+
+// The floating Scratchpad
+
+// Where the keyboard was before the pad took it. While another app is active
+// the pad only borrows it, and macOS gives it back by itself.
+static __weak NSWindow *padFrom;
+static NSRunningApplication *padApp;
+static BOOL padPlaced;
+
+// Set up a panel that Blood UI opened, before it is shown.
+void scratch_pad_add(uint64_t host) {
+    NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+    if (!window) return;
+    pad = window;
+    padHost = host;
+    window.styleMask |= NSWindowStyleMaskResizable;
+    window.canHide = NO; // It can come up while Scratch's windows are hidden.
+    window.hidesOnDeactivate = NO;
+    window.tabbingMode = NSWindowTabbingModeDisallowed;
+    window.animationBehavior = NSWindowAnimationBehaviorNone;
+    window.accessibilityTitle = @"Scratchpad";
+    window.opaque = NO;
+    window.backgroundColor = NSColor.clearColor;
+    window.hasShadow = YES;
+    NSView *view = window.contentView;
+    view.wantsLayer = YES;
+    view.layer.cornerRadius = 14;
+    view.layer.cornerCurve = kCACornerCurveContinuous;
+    view.layer.masksToBounds = YES;
+    teachEdit(view.subviews.lastObject);
+    padPlaced = [window setFrameUsingName:@"Scratchpad"];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        padFrom = nil;
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        // A click into a Scratch window while the pad is open.
+        if (!pad.isVisible || !hostFor(note.object)) return;
+        padFrom = note.object;
+        padApp = nil;
+    }];
+}
+
+// Before the pad comes up: remember where the keyboard is, and keep the whole
+// pad on a screen that is still there.
+uint64_t scratch_pad_place(void) {
+    if (!pad) return 0;
+    padFrom = NSApp.isActive && hostFor(NSApp.keyWindow) ? NSApp.keyWindow : nil;
+    padApp = NSApp.isActive ? nil : NSWorkspace.sharedWorkspace.frontmostApplication;
+    NSRect r = pad.frame;
+    NSScreen *best = padPlaced ? screenForRect(r) : nil;
+    BOOL fresh = !best;
+    if (fresh) for (NSScreen *screen in NSScreen.screens) if (NSMouseInRect(NSEvent.mouseLocation, screen.frame, NO)) best = screen;
+    if (!best) best = NSScreen.mainScreen;
+    if (!best) return 0;
+    NSRect area = best.visibleFrame;
+    r.size.width = MIN(r.size.width, area.size.width);
+    r.size.height = MIN(r.size.height, area.size.height);
+    if (fresh) r.origin = NSMakePoint(round(NSMidX(area) - r.size.width / 2), round(NSMaxY(area) - area.size.height * 0.18 - r.size.height));
+    r.origin.x = MIN(MAX(r.origin.x, NSMinX(area)), NSMaxX(area) - r.size.width);
+    r.origin.y = MIN(MAX(r.origin.y, NSMinY(area)), NSMaxY(area) - r.size.height);
+    if (!NSEqualRects(r, pad.frame)) [pad setFrame:r display:NO];
+    padPlaced = YES;
+    NSSize size = pad.contentView.bounds.size;
+    return ((uint64_t)llround(size.width * 16) << 32) | (uint32_t)llround(size.height * 16);
+}
+
+// Bit 0: on screen. Bit 1: has the keyboard.
+uint64_t scratch_pad_state(void) { return (pad.isVisible ? 1 : 0) | (padKey() ? 2 : 0); }
+
+// After the pad went away. `key` is set if it had the keyboard until then. If
+// not, the user is somewhere else already and stays there.
+void scratch_pad_done(uint64_t key) {
+    [pad saveFrameUsingName:@"Scratchpad"];
+    NSWindow *from = padFrom;
+    NSRunningApplication *app = padApp;
+    padFrom = nil;
+    padApp = nil;
+    if (!key || !NSApp.isActive) return;
+    if (from) { if (from.isVisible && !from.isMiniaturized) [from makeKeyWindow]; }
+    else if (app && !app.terminated && ![app isEqual:NSRunningApplication.currentApplication]) [app activateWithOptions:0];
+}
+
+// The menu bar icon: a click shows the Scratchpad, the right button or Control
+// opens the menu that the icon came with.
+static NSMenu *statusMenu;
+static __weak NSStatusItem *statusItem;
+
+@interface ScratchStatus : NSObject
+@end
+@implementation ScratchStatus
+- (void)click:(NSStatusBarButton *)sender {
+    NSEvent *event = NSApp.currentEvent;
+    BOOL menu = event.type == NSEventTypeRightMouseDown || (event.type == NSEventTypeLeftMouseUp && (event.modifierFlags & NSEventModifierFlagControl));
+    if (menu) {
+        // With a menu set, a click tracks it and returns when it closes.
+        statusItem.menu = statusMenu;
+        [sender performClick:nil];
+        statusItem.menu = nil;
+    } else if (!NSApp.modalWindow && windowFor(frontHost)) blood_ui_post_event(frontHost, kEventMenu, 0, sender.tag, 0);
+}
+@end
+
+// Returns the icon's menu, which AppKit no longer has.
+uint64_t scratch_status_click(uint64_t handle, uint64_t tag, const uint8_t *tip, size_t length) {
+    static ScratchStatus *target;
+    if (!target) target = [[ScratchStatus alloc] init];
+    NSStatusItem *item = (__bridge NSStatusItem *)(void *)handle;
+    if (item.menu) {
+        statusMenu = item.menu;
+        item.menu = nil;
+        NSMenuItem *show = [statusMenu insertItemWithTitle:@"Show Scratchpad" action:@selector(scratchBloodMenu:) keyEquivalent:@"" atIndex:0];
+        show.tag = (NSInteger)tag;
+        show.target = menuTarget;
+    }
+    statusItem = item;
+    item.button.tag = (NSInteger)tag;
+    item.button.target = target;
+    item.button.action = @selector(click:);
+    [item.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown];
+    item.button.toolTip = text(tip, length);
+    return (uint64_t)(__bridge void *)statusMenu;
 }

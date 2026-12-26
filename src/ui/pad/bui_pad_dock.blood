@@ -1,0 +1,294 @@
+namespace scratch
+
+// The Scratchpad as a column beside the workspace.
+//
+// While it is docked no panel is open, so the note, its tabs and its tools keep
+// working. The live pad stays in `b.pad`, at the same ids as the sheet, and
+// that is why the caret, the selection and a composition survive a change
+// between the two. `b.width` is the width of the workspace: whatever lays itself
+// out by it makes room without knowing about the dock.
+//
+// Everything in this file is memory only. A live resize can run all of it.
+// bui_pad_dock_on.blood has what saves and loads.
+
+const BPD_WIDTH:f32 = 400.0
+/// Extra room before the dock comes back, so that it can't flicker at the edge.
+const BPD_SPARE:f32 = 32.0
+
+/// What decides whether the workspace keeps its shape beside a dock.
+@derive(Eq, Copy)
+priv struct BDockSeen {
+    window:f32 = 0.0
+    side:f32 = 0.0
+    font:f64 = 0.0
+    generation:u64 = 0
+    blocks:u64 = 0
+    flags:u64 = 0
+}
+
+priv struct BPadDock {
+    on:bool = false
+    /// The panel has the pad for now. The column stays empty until it is back.
+    away:bool = false
+    /// The window got too narrow. The pad is still in `b.pad`, and waits for
+    /// the panel or for more room. `sheet` if it is on screen in the meantime.
+    lost:bool = false
+    sheet:bool = false
+    /// Undocked on purpose, so more room doesn't bring it back.
+    free:bool = false
+    /// The panel can't take it over.
+    stuck:bool = false
+    /// The pad has the keyboard.
+    keys:bool = false
+    /// A chooser opened from the pad. The keyboard returns there after it.
+    back:bool = false
+    name:str = ""
+    /// Go to the editor once the block is saved, and drop the focus first.
+    leave:bool = false
+    blur:bool = false
+    /// What had the keyboard before the pad.
+    from:ui.Id = ui.Id.none()
+    /// The note shown at the last look.
+    host:str = ""
+    /// The whole window, and the width last handed to the workspace.
+    window:f32 = 0.0
+    given:f32 = 0.0
+    seen:BDockSeen = BDockSeen {}
+    room:bool = false
+    spare:bool = false
+    /// For the panel: there is a window to dock in.
+    offer:bool = false
+}
+
+priv struct BPadDockTarget { index:u64, uid:str, after:bool, rect:ui.Rect, line:ui.Rect }
+
+// ---- What others ask -------------------------------------------------------
+
+priv fn bpd_on(b:Bui)->bool { b.dock.on && !b.dock.away && !b.pad_float }
+/// This window has the live pad, or its place, without a panel that says so.
+priv fn bpd_owns(b:Bui)->bool { !b.pad_float && (b.dock.on || b.dock.lost) }
+/// The column is on screen. Settings and other full tools cover the window, and
+/// the dock is back after them. `b.panel` is "pad" only while an action runs.
+priv fn bpd_shown(b:Bui)->bool { b.dock.on && !b.pad_float && (b.panel.is_empty() || b.panel=="pad" || bui_floating(b)) }
+priv fn bpd_keys(b:Bui)->bool { b.dock.keys && bpd_on(b) && bpd_shown(b) }
+priv fn bpd_can(b:Bui)->bool {
+    if b.pad_float { return b.dock.offer }
+    b.panel=="pad" && !b.dock.on && b.dock.room && b.name!="Scratchpad"
+}
+priv fn bpd_width(b:Bui)->f32 { if bpd_shown(b) {BPD_WIDTH} else {0.0} }
+priv fn bpd_window(b:Bui)->f32 { b.width+bpd_width(b) }
+/// The room bpad_draw works with, including what a sheet leaves around itself.
+priv fn bpd_space(b:Bui)->f32 { if bpd_shown(b) {BPD_WIDTH+24.0} else {b.width} }
+/// How high the pad is, whatever else is open.
+priv fn bpd_height(b:Bui)->f32 { if bpd_shown(b) {std.num.max<f32>(b.height-bpd_strip(b),150.0)} else {bui_sheet_height(b)} }
+
+/// GTK window buttons belong in the corner of the window. They move here once
+/// the header under them leaves them out.
+priv fn bpd_strip(b:Bui)->f32 {
+    if b.frame_window!=0 && frame_enabled(b.prefs.linux_controls,b.frame_tiling) && !frame_has_controls(b) {BLIB_BAR} else {0.0}
+}
+
+/// Nothing is open on top of the draft, so Escape means the pad itself.
+priv fn bpd_root(p:BPad)->bool {
+    !p.manage.drag.active && !p.languages && !p.discard && !p.browsing && !p.list.finding && !p.list.months && p.draft.mark.is_empty() &&
+        !p.manage.menu && !p.manage.selecting && p.manage.confirm.is_empty() && !p.manage.cleared.open && !bpm_moving(p)
+}
+
+// ---- Room ------------------------------------------------------------------
+
+/// Whether the workspace keeps its sidebar, side column and columns of tiles
+/// with this much less. `b.width` is what all of them measure by.
+priv fn bpd_fit(mut b:Bui,less:f32)->bool {
+    let was=b.width
+    let window=if b.dock.window>0.0 {b.dock.window} else {b.width}
+    b.width=window
+    let side=bui_library_side(b)
+    let aux=bui_aux_width(b)
+    let compact=drafts_compact(b)
+    let gap=bui_blocks_gap(b)
+    let tokens:Vec<str>=[]
+    if tile_enabled(b.s.doc) { tokens=tile_tokens(b.s.doc,tile_ids(b.s.doc)) }
+    let axes=if tokens.is_empty() {[]} else {tile_place(tokens,(bui_blocks_width(b,window)-gap).to_f64(),1000.0).axes.clone()}
+    b.width=window-less
+    // Larger text needs wider columns before a line is worth reading.
+    let scale=std.num.clamp<f32>((b.prefs.font_size/15.0).to_f32(),1.0,2.0)
+    let main=b.width-bui_library_side(b)-bui_aux_width(b)
+    let ok=!compact && !drafts_compact(b) && main>=BLIB_MAIN_MIN*scale &&
+        (side==0.0 || bui_library_side(b)>0.0) && (aux==0.0 || bui_aux_width(b)>0.0)
+    if ok && !tokens.is_empty() { ok=tile_place(tokens,((main-gap)/scale).to_f64(),1000.0).axes==axes }
+    b.width=was
+    ok
+}
+
+/// Keep `room` up to date. Costs a comparison while nothing changed.
+priv fn bpd_look(mut b:Bui) {
+    let flags=0u64
+    for (bit,set) in [(1u64,b.sidebar),(2u64,b.drafts.open),(4u64,b.drafts.review.is_some()),(8u64,b.reference.open),
+        (16u64,bag_beside(b)),(32u64,b.prefs.compact)] { if set { flags|=bit } }
+    flags|=b.prefs.finish.gap<<8
+    let now=BDockSeen {window:b.dock.window,side:b.library.side,font:b.prefs.font_size,generation:b.generation,blocks:b.s.doc.blocks.len(),flags}
+    if now==b.dock.seen { return }
+    b.dock.seen=now
+    b.dock.room=bpd_fit(mut b,BPD_WIDTH)
+    b.dock.spare=b.dock.room && bpd_fit(mut b,BPD_WIDTH+BPD_SPARE)
+}
+
+/// The pointer holds something in the workspace. Its shape waits.
+priv fn bpd_held(b:Bui)->bool {
+    b.blocks.cut.on || b.blocks.lift.moving || b.blocks.float.dragging || b.library.sizing.is_some() ||
+        !b.library.strip.drag.is_empty() || b.pad.manage.drag.active
+}
+
+/// Give up the column. With the keyboard in it the pad goes on as a sheet, so
+/// the next key still lands in the draft.
+priv fn bpd_evict(mut b:Bui) {
+    b.dock.on=false
+    if b.dock.away {
+        // The panel has it, and keeps it.
+        b.dock.away=false
+        return
+    }
+    b.dock.lost=true
+    b.dock.sheet=b.dock.keys && b.panel.is_empty()
+    if b.dock.sheet {
+        b.panel="pad"
+        // What is modal takes the focus. Hand it on to the same field.
+        b.focus=bpad_field(b)
+    }
+    b.dock.keys=false
+    b.dock.back=false
+}
+
+/// Settle who has which part of the window. Call before every layout. True if
+/// the workspace changed its width.
+priv fn bpd_measure(mut b:Bui)->bool {
+    if b.pad_float { return false }
+    if b.width!=b.dock.given { b.dock.window=b.width }
+    if b.dock.lost && b.dock.sheet && b.panel!="pad" { b.dock.lost=false; b.dock.sheet=false }
+    if b.dock.on || b.dock.lost || b.panel=="pad" { bpd_look(mut b) }
+    if b.dock.on && !b.dock.room && !bpd_held(b) { bpd_evict(mut b) }
+    else if b.dock.lost && !b.dock.free && b.dock.spare && !bpd_held(b) && b.name!="Scratchpad" &&
+        (if b.dock.sheet {b.panel=="pad"} else {b.panel.is_empty()}) {
+        b.dock.on=true
+        b.dock.lost=false
+        b.dock.keys=b.dock.sheet
+        if b.dock.sheet { b.panel=""; b.focus=bpad_field(b) }
+        b.dock.sheet=false
+    }
+    let want=if bpd_shown(b) {b.dock.window-BPD_WIDTH} else {b.dock.window}
+    let changed=want!=b.width
+    if changed {
+        b.width=want
+        b.blocks.ease=0
+        b.blocks.front=""
+    }
+    b.dock.given=want
+    changed
+}
+
+// ---- Focus -----------------------------------------------------------------
+
+priv fn bpd_inside(w:ui.Scene<BMsg>,id:ui.Id)->bool {
+    if id.is_none() { return false }
+    let pad=ui.key("root").child("pad")
+    let node=w.slab.v.decl.find(id) ?? return false
+    while node!=ui.NO_NODE {
+        if w.slab.v.decl.id[node.to_u64()]==pad { return true }
+        node=w.slab.v.decl.parent[node.to_u64()]
+    }
+    false
+}
+
+/// Note where the keyboard is. A row that went away with the focus on it
+/// leaves the pad its keys. True if other shortcuts apply now.
+priv fn bpd_track(mut b:Bui,w:ui.Scene<BMsg>)->bool {
+    if !bpd_on(b) || !bpd_shown(b) { return false }
+    let id=w.focused()
+    if id.is_none() { return false }
+    let keys=bpd_inside(w,id)
+    if !keys { b.dock.from=id }
+    if keys==b.dock.keys { return false }
+    b.dock.keys=keys
+    true
+}
+
+/// After a press at `x`. Anywhere in the column means the pad.
+priv fn bpd_press(mut b:Bui,w:ui.Scene<BMsg>,x:f32) {
+    if !bpd_on(b) || !b.panel.is_empty() { return }
+    if x>=b.width {
+        b.dock.keys=true
+        if b.focus.is_none() && !bpd_inside(w,w.focused()) { b.focus=bpad_field(b) }
+    } else if w.focused().is_none() { b.dock.keys=false }
+    b.dock.leave=false
+}
+
+/// Hand the keyboard back to where it was before the pad. A preview or a
+/// picture can't take it, and then nothing has it.
+priv fn bpd_blur(mut b:Bui,mut w:ui.Scene<BMsg>) {
+    if !b.dock.blur { return }
+    b.dock.blur=false
+    let _=w.eph.focus_to(ui.Id.none())
+    let id=b.dock.from
+    let row=for r in b.editor.rows { if r.field==id { break true } } else { false }
+    if !id.is_none() && !row && b.panel.is_empty() && !(w.control(id) is .None) {
+        b.focus=id
+        b.editor.want=false
+    }
+    w.invalidate()
+}
+
+// ---- Drawing ---------------------------------------------------------------
+
+/// Declared over the workspace, which leaves this part of the window free.
+priv fn bpd_draw(b:Bui,mut v:ui.View<BMsg>) {
+    v.row("pad",ui.Box {h:.Fill,pad:ui.Insets {left:b.width}}) { mut v =>
+        let edge=v.style(ui.Style {bg:.Some(b.t.border)})
+        v.rect("edge",ui.Box {style:edge,w:.Fixed(1.0),h:.Fill})
+        v.decorative()
+        let paper=v.style(ui.Style {bg:.Some(b.inks.side),clip_children:true})
+        v.col("panel",ui.Box {style:paper,h:.Fill}) { mut v =>
+            if bpd_strip(b)>0.0 {
+                v.row("title",frame_titlebar()) { mut v =>
+                    v.space()
+                    frame_controls(mut v,b.t)
+                }
+            }
+            if b.dock.away {
+                v.row("away",ui.Box {h:.Fixed(BLIB_BAR),align:.Center,pad:ui.Insets.xy(16.0,0.0)}) { mut v =>
+                    bsr_text(mut v,"name","Scratchpad is floating",b.t.muted,13.0,1,.Fill)
+                }
+            } else { bpad_draw(b,mut v) }
+        }
+    }
+}
+
+// ---- Dragging a block out --------------------------------------------------
+
+/// The block of the note next to a point in the window, and the line where
+/// something dropped there would go. None where the note isn't on screen.
+priv fn bpd_target(b:Bui,w:ui.Scene<BMsg>,x:f32,y:f32)->Option<BPadDockTarget> {
+    if b.pad_float || x>=b.width || !b.panel.is_empty() || b.name=="Scratchpad" { return .None }
+    let root=w.rect_of(bui_blocks_root()) ?? return .None
+    if x<root.x || x>=root.x+root.w || y<root.y || y>=root.y+root.h { return .None }
+    let n=b.s.doc.blocks.len()
+    // A long note only has cards for what is near the screen.
+    let tiled=tile_enabled(b.s.doc)
+    let from=if tiled || b.blocks.hi==0 {0} else {std.num.min(b.blocks.lo,n)}
+    let to=if tiled || b.blocks.hi==0 {n} else {std.num.min(b.blocks.hi,n)}
+    let best:Option<BPadDockTarget> = .None
+    let near=std.f32.MAX
+    for i in from..to {
+        let r=w.rect_of(bui_blocks_card_id(b,i)) ?? continue
+        if r.w<=0.0 || r.h<=0.0 || x<r.x-8.0 || x>r.x+r.w+8.0 || r.y>=root.y+root.h || r.y+r.h<=root.y { continue }
+        let far=if y<r.y {r.y-y} else if y>r.y+r.h {y-r.y-r.h} else {0.0}
+        if far>=near { continue }
+        near=far
+        // Aim by what shows of a card that is taller than the page.
+        let top=std.num.max<f32>(r.y,root.y)
+        let bottom=std.num.min<f32>(r.y+r.h,root.y+root.h)
+        let after=y>=(top+bottom)*0.5
+        let at=std.num.clamp<f32>(if after {r.y+r.h+1.0} else {r.y-3.0},root.y,root.y+root.h-2.0)
+        best=.Some(BPadDockTarget {index:i,uid:b.s.doc.blocks[i].uid.clone() ?? "",after,rect:r,line:ui.Rect.new(r.x,at,r.w,2.0)})
+    }
+    best
+}

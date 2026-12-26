@@ -1,0 +1,390 @@
+namespace scratch
+
+// The Scratchpad in a panel of its own, above the app you came from.
+//
+// The panel has no library state. For the length of one turn it borrows the
+// window that may write the Scratchpad: the one with that note open, or else
+// the front one. What the panel keeps for itself (the draft, its field, its
+// size) is swapped into that window's Bui and back out again. So everything in
+// bui_pad*.blood runs unchanged, there is one writer, and the window stays
+// usable in between because its own panel, editor and focus were never touched.
+//
+// bui_pad_float_live.blood has the native side.
+
+const BPF_WIDTH:f32 = 560.0
+const BPF_HEIGHT:f32 = 430.0
+/// The part at the top where the title can be dragged.
+const BPF_BAR:f32 = 44.0
+
+/// The fields of a Bui that differ between a window and the panel.
+priv struct BFloatSide {
+    floating:bool = true
+    pad:BPad = BPad {}
+    dock:BPadDock = BPadDock {}
+    panel:str = ""
+    query:str = ""
+    selected:u64 = 0
+    focus:ui.Id = ui.Id.none()
+    pending:Vec<BMsg> = []
+    width:f32 = 0.0
+    height:f32 = 0.0
+    editor:BEditor = BEditor {}
+    picker:DraftPicker = DraftPicker {}
+    asking:bool = false
+    /// Menus and questions of the window. The panel has none of these, so they
+    /// don't stand in its way.
+    confirm:bool = false
+    block_menu:str = ""
+    tab_menu:str = ""
+}
+
+priv fn bpf_side()->BFloatSide { BFloatSide {width:BPF_WIDTH+24.0,height:BPF_HEIGHT+56.0} }
+
+priv struct BFloatView {
+    sh:ui.Window
+    scene:ui.Scene<BMsg>
+    titlebar:u64 = 0
+}
+
+priv struct BFloat {
+    /// None or one. It opens at the first use and stays, hidden in between.
+    view:Vec<BFloatView> = []
+    side:BFloatSide = bpf_side()
+    /// On screen, and with the keyboard.
+    shown:bool = false
+    key:bool = false
+    /// Input since the last layout.
+    changed:bool = false
+    offscreen:bool = false
+    /// The document in the list: its window, and its state if it is open there.
+    source:Option<(u64,u64)> = .None
+    /// When to look at the file again.
+    check:u64 = 0
+    /// The settings that the shortcut and fonts were set up for.
+    styled:Option<u64> = .None
+    /// The window whose dock waits for the pad, while another app has it.
+    home:Option<u64> = .None
+    /// Dock was chosen. It needs all windows, so it runs after the actions.
+    dock:bool = false
+    /// The window that had room for it at the last look.
+    place:Option<u64> = .None
+}
+
+priv fn bpf_swap(mut b:Bui,mut s:BFloatSide) {
+    std.mem.swap(mut b.pad_float,mut s.floating)
+    std.mem.swap(mut b.pad,mut s.pad)
+    std.mem.swap(mut b.dock,mut s.dock)
+    std.mem.swap(mut b.panel,mut s.panel)
+    std.mem.swap(mut b.query,mut s.query)
+    std.mem.swap(mut b.selected,mut s.selected)
+    std.mem.swap(mut b.focus,mut s.focus)
+    std.mem.swap(mut b.pending,mut s.pending)
+    std.mem.swap(mut b.width,mut s.width)
+    std.mem.swap(mut b.height,mut s.height)
+    std.mem.swap(mut b.editor,mut s.editor)
+    std.mem.swap(mut b.drafts.picker,mut s.picker)
+    std.mem.swap(mut b.drafts.ask.active,mut s.asking)
+    std.mem.swap(mut b.confirm_capture,mut s.confirm)
+    std.mem.swap(mut b.blocks.menu,mut s.block_menu)
+    std.mem.swap(mut b.library.strip.menu,mut s.tab_menu)
+}
+
+/// The window that may write the Scratchpad.
+priv fn bpf_owner(app:BApp)->u64 {
+    for i in 0..app.wins.len() { if app.wins[i].b.name=="Scratchpad" { return i } }
+    for i in 0..app.wins.len() { if app.wins[i].b.tabs.contains("Scratchpad") { return i } }
+    app.front
+}
+
+/// Whether Show Scratchpad goes to the panel. Only the Mac's window loop has
+/// one. Everywhere else the pad is a sheet in the window.
+priv fn bpf_routes(b:Bui)->bool { !linux_host() && b.fleet.on && b.menu_target!=0 }
+
+/// The Scratchpad note itself is in the middle of something, so its document
+/// can't change under it.
+priv fn bpf_held(b:Bui)->bool {
+    b.name=="Scratchpad" && (bui_editor_busy(b) || bui_sketch_unsaved(b.sketch) || b.data.edit.on ||
+        b.blocks.lift.moving || b.blocks.float.dragging || b.blocks.cut.on)
+}
+
+/// Whether an action can write the document.
+priv fn bpf_saves(p:BPad,m:BMsg)->bool {
+    if p.languages || p.discard { return false }
+    if bpm_writes(m) { return true }
+    match m.op {
+        "pad-input" => match m.value {
+            "save" => m.j&4!=0
+            "undo" | "redo" => p.draft.text.is_empty() && !p.editing
+            // Composition that ends can finish what waited for it.
+            "text" => !p.pending_finish.is_empty()
+            _ => false
+        }
+        "pad-escape" => !p.browsing && !p.list.finding && !p.list.months && p.draft.mark.is_empty()
+        "pad-hide" | "show-pad" | "pad-new" | "pad-retry" | "pad-save-copy" => true
+        _ => false
+    }
+}
+
+/// Run actions as the panel, in window `i`, which has the shared state.
+priv fn bpf_run(mut f:BFloat,mut app:BApp,i:u64) needs {ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock} {
+    if f.side.pending.is_empty() { return }
+    let held=bpf_held(app.wins[i].b)
+    let generation=app.wins[i].b.generation
+    let notice=std.mem.replace(mut app.wins[i].b.notice,"")
+    bpf_swap(mut app.wins[i].b,mut f.side)
+    let rounds=0u64
+    while !app.wins[i].b.pending.is_empty() && rounds<32 {
+        rounds+=1
+        let work=std.mem.replace(mut app.wins[i].b.pending,[])
+        for m in move work {
+            if m.op=="pad-dock" { f.dock=true; continue }
+            let undo=m.value=="undo" || m.value=="redo"
+            if held && m.op=="show-pad" && app.wins[i].b.panel!="pad" &&
+                (std.sys.Fs.exists(bpr_path(app.wins[i].b.base)) ?? true) { continue }
+            if held && bpf_saves(app.wins[i].b.pad,m) && (bpm_writes(m) || undo || bpad_needed(app.wins[i].b.pad)) {
+                app.wins[i].b.pad.error="Finish the edit in the Scratchpad note first."
+                continue
+            }
+            bui_handle(mut app.wins[i].b,move m)
+        }
+    }
+    app.wins[i].b.pending=[]
+    // Say it here, where it was asked, and not in a window behind.
+    if !app.wins[i].b.notice.is_empty() { app.wins[i].b.pad.draft.why=app.wins[i].b.notice.clone() }
+    app.wins[i].b.notice=move notice
+    bpf_swap(mut app.wins[i].b,mut f.side)
+    f.changed=true
+    if generation!=app.wins[i].b.generation {
+        app.wins[i].b.reset=true
+        if app.wins[i].b.s.dirty { app.wins[i].b.save_at=std.sys.Clock.now()+250000000 }
+    }
+    if generation!=app.wins[i].b.generation || app.wins[i].b.reset {
+        app.wins[i].wake=true
+        app.wins[i].scene.invalidate()
+    }
+}
+
+/// Do one thing as the panel. Edits of other windows are on disk before.
+priv fn bpf_do(mut f:BFloat,mut app:BApp,move m:BMsg) needs {ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock} {
+    let i=bpf_owner(app)
+    if m.op=="show-pad" || bpf_saves(f.side.pad,m) { bfl_flush(mut app,i) }
+    bfl_hold(mut app,i)
+    f.side.pending.push(move m)
+    bpf_run(mut f,mut app,i)
+}
+
+/// Cancel what is open on top of the draft, without applying any of it.
+priv fn bpf_settle(mut b:Bui) needs {Mac} {
+    bpm_reset(mut b.pad)
+    b.pad.languages=false
+    b.pad.discard=false
+    b.pad.list.months=false
+    if b.pad.list.finding { bpad_find(mut b,false) }
+    b.pad.browsing=false
+}
+
+/// Finish the draft: hide the pad, or leave an empty line above the newest
+/// blocks. A pad that can't save stays as it is.
+priv fn bpf_finish(mut f:BFloat,mut app:BApp,hide:bool) needs {ui.desktop.Host,Mac,std.sys.Fs,std.sys.Clock} {
+    let i=bpf_owner(app)
+    bfl_hold(mut app,i)
+    bpf_swap(mut app.wins[i].b,mut f.side)
+    bpf_settle(mut app.wins[i].b)
+    bpf_swap(mut app.wins[i].b,mut f.side)
+    bpf_do(mut f,mut app,BMsg {op:if hide {"pad-hide"} else {"pad-new"}})
+}
+
+/// The list is drawn from the document itself, so keep up with a window that
+/// edits, opens or closes the Scratchpad. `disk` also looks for other changes.
+priv fn bpf_follow(mut f:BFloat,mut app:BApp,disk:bool) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    let i=bpf_owner(app)
+    let here=app.wins[i].b.name=="Scratchpad"
+    let now=(app.wins[i].b.me,if here {app.wins[i].b.generation+1} else {0})
+    let moved=f.source!=.Some(now)
+    if !moved && !disk { return }
+    f.source=.Some(now)
+    bfl_hold(mut app,i)
+    bpf_swap(mut app.wins[i].b,mut f.side)
+    // The window reads its own session again when the file changes.
+    let revision=app.wins[i].b.pad.list.revision
+    if !here || disk { bpad_refresh(mut app.wins[i].b) }
+    if moved { bpf_reindex(mut app.wins[i].b) }
+    if moved || app.wins[i].b.pad.list.revision!=revision || !app.wins[i].b.pad.error.is_empty() { f.changed=true }
+    bpf_swap(mut app.wins[i].b,mut f.side)
+}
+
+priv fn bpf_reindex(mut b:Bui) needs {Mac,std.sys.Clock} {
+    if bps_here(b) && b.s.loaded {
+        bps_recent(mut b.pad.store,b.s.doc,!b.pad.editing)
+        if b.pad.editing && b.pad.store.target is .Some(seen) {
+            let last=b.pad.store.last
+            b.pad.index=if bps_find(b.s.doc,seen,b.pad.store.row) is .Some(row) {last-row} else {last+1}
+        }
+    }
+    bpad_index(mut b)
+}
+
+priv fn bpf_open(f:BFloat)->bool { f.side.panel=="pad" }
+
+/// Show Scratchpad, from a shortcut, the menu bar icon or a window. With the
+/// keyboard in the panel it steps back or hides, like Escape. False when the
+/// pad can't float now.
+priv fn bpf_summon(mut f:BFloat,mut app:BApp)->bool needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    // Where floating failed before, the pad may still be a sheet.
+    for i in 0..app.wins.len() {
+        if app.wins[i].b.panel=="pad" && !app.wins[i].b.dock.lost { bfl_raise(mut app,i); return true }
+    }
+    if bpd_summon(mut f,mut app) is .Some(shown) { return shown }
+    if !bpf_ready(mut f,mut app) { return false }
+    if bpf_open(f) {
+        // Leave it when it has the keyboard. Come back to an empty line if not.
+        // Text that can't be saved now stays as it is.
+        if bpf_keyed(f) { bpf_do(mut f,mut app,BMsg {op:"pad-escape"}) } else { bpf_finish(mut f,mut app,false) }
+        if !bpf_open(f) { bpf_gone(mut f,mut app); return true }
+        if bpf_keyed(f) { return true }
+    } else {
+        bpf_do(mut f,mut app,BMsg {op:"show-pad"})
+        if !bpf_open(f) { return false }
+    }
+    bpf_reveal(mut f,mut app)
+}
+
+/// Save and hide the panel before the app quits. False keeps the app open.
+priv fn bpf_leave(mut f:BFloat,mut app:BApp)->bool needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if !bpf_open(f) { return true }
+    bpf_finish(mut f,mut app,true)
+    if !bpf_open(f) { bpf_gone(mut f,mut app); return true }
+    for w in mut app.wins { w.b.closing=false; w.b.quitting=false }
+    let _=bpf_reveal(mut f,mut app)
+    false
+}
+
+/// Take what was asked of the panel out of the windows' requests.
+priv fn bpf_asks(mut f:BFloat,mut app:BApp)->bool needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    let moved=bpd_adopt(mut f,mut app)
+    let some=for a in app.wins[app.held].b.fleet.asks { if a.m.op=="window-float" { break true } } else { false }
+    if !some { return moved }
+    app.wins[app.held].b.fleet.asks.retain { a => a.m.op!="window-float" }
+    if !bpf_summon(mut f,mut app) { bpf_inline(mut app) }
+    true
+}
+
+/// The sheet inside a window, when there can be no panel.
+priv fn bpf_inline(mut app:BApp) needs {Mac,ui.WindowHost} {
+    if bpd_holder(app) is .Some(k) && !app.wins[k].b.dock.away {
+        bfl_raise(mut app,k)
+        app.wins[k].b.pending.push(BMsg {op:"show-pad",value:"focus"})
+        return
+    }
+    let i=bpf_owner(app)
+    bfl_raise(mut app,i)
+    if app.wins[i].b.panel=="pad" { app.wins[i].b.focus=bpad_field(app.wins[i].b) }
+    else { app.wins[i].b.pending.push(BMsg {op:"show-pad",value:"here"}) }
+}
+
+/// The same sheet as in a window, filling the panel.
+priv fn bpf_draw(b:Bui,mut v:ui.View<BMsg>) {
+    let paper=v.style(ui.Style {bg:.Some(b.t.surface)})
+    v.stack("root",ui.Box {h:.Fill,style:paper}) { mut v =>
+        if b.panel!="pad" { return }
+        v.stack("pad",ui.Box {h:.Fill}) { mut v =>
+            bui_shortcuts(b,mut v)
+            let edge=std.num.max<f32>(0.0,(b.width-24.0-800.0)*0.5)
+            v.col("panel",ui.Box {h:.Fill,pad:ui.Insets.xy(edge,6.0)}) { mut v => bpad_draw(b,mut v) }
+        }
+    }
+}
+
+/// Lay out what changed and place the caret, so that the next key lands there.
+priv fn bpf_layout(mut f:BFloat,mut b:Bui) needs {ui.WindowHost} {
+    if f.changed || !b.focus.is_none() {
+        f.view[0].scene.invalidate()
+        let _=f.view[0].scene.step_host_with(b,mut f.view[0].sh,bpf_draw)
+        f.changed=false
+        f.view[0].scene.invalidate()
+    }
+    if !b.focus.is_none() {
+        ui.dispatch_with(mut f.view[0].scene,mut b,BMsg {op:"request-focus"},bpf_draw,bui_receive)
+        f.view[0].scene.invalidate()
+    }
+}
+
+/// Route what arrived in the panel. Actions run between events.
+priv fn bpf_events(mut f:BFloat,mut app:BApp,events:[ui.engine.HostEvent]) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    for e in events {
+        if e.kind==ui.engine.EV_HOTKEY {
+            if e.a.to_u64()==BPF_HOTKEY.to_u64() && !bpf_summon(mut f,mut app) { bpf_inline(mut app) }
+            continue
+        }
+        if e.kind==ui.engine.EV_QUIT {
+            if e.mods&ui.QUIT_APP!=0 { app.wins[app.front].b.closing=true; app.wins[app.front].b.quitting=true }
+            else { bpf_dismiss(mut f,mut app) }
+            continue
+        }
+        if e.kind==ui.engine.EV_FOCUS || e.kind==ui.engine.EV_BLUR { f.key=e.kind==ui.engine.EV_FOCUS }
+        if e.kind==ui.engine.EV_RESIZE { bpf_size(mut f,e) }
+        // Keys that were on their way when the panel closed belong to nobody.
+        let quiet=e.kind==ui.engine.EV_FOCUS || e.kind==ui.engine.EV_BLUR || e.kind==ui.engine.EV_RESIZE
+        if e.kind==ui.engine.EV_MENU || (!quiet && !bpf_open(f)) { continue }
+        if e.kind==ui.engine.EV_KEY {
+            let mods=ui.engine.mac_mods(e.mods)
+            if ui.engine.mac_key(e.a) is .Char {ch} && ch>=33 && ch<=126 {
+                let key=std.text.from_scalar(if ch>=65 && ch<=90 {ch+32} else {ch})
+                let mask:u64=0
+                if mods.cmd { mask|=MOD_CMD }
+                if mods.ctrl { mask|=MOD_CTRL }
+                if mods.opt { mask|=MOD_OPT }
+                if mods.shift { mask|=MOD_SHIFT }
+                if command_tag(lookup_key(app.wins[app.front].b.keymap,key,mask))==TAG_PAD {
+                    let _=bpf_summon(mut f,mut app)
+                    continue
+                }
+            }
+            let close=ui.engine.mac_key(e.a)==(ui.KeyIn.Char {ch:119}) && mods==(ui.Mods {cmd:true})
+            if close { bpf_dismiss(mut f,mut app); continue }
+        }
+        let i=bpf_owner(app)
+        bfl_hold(mut app,i)
+        bpf_swap(mut app.wins[i].b,mut f.side)
+        if e.kind==ui.engine.EV_KEY || e.kind==ui.engine.EV_TEXT || e.kind==ui.engine.EV_PREEDIT || e.kind==ui.engine.EV_COMMIT {
+            bpf_layout(mut f,mut app.wins[i].b)
+        }
+        for v in mut f.view { let _=v.sh.route_event_with(e,mut v.scene,mut app.wins[i].b,bpf_draw,bui_receive) }
+        if e.kind==ui.engine.EV_DOWN && f.view[0].scene.focused().is_none() {
+            app.wins[i].b.focus=bpad_field(app.wins[i].b)
+        }
+        bpf_swap(mut app.wins[i].b,mut f.side)
+        bpf_act(mut f,mut app,i)
+    }
+}
+
+/// Run what an event asked for, and hide the panel if that closed the pad.
+priv fn bpf_act(mut f:BFloat,mut app:BApp,i:u64) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if f.side.pending.is_empty() { return }
+    if for m in f.side.pending { if bpf_saves(f.side.pad,m) { break true } } else { false } {
+        bfl_flush(mut app,i)
+        bfl_hold(mut app,i)
+    }
+    bpf_run(mut f,mut app,i)
+    if f.dock { bpd_take(mut f,mut app); return }
+    if !bpf_open(f) { bpf_gone(mut f,mut app) }
+}
+
+priv fn bpf_dismiss(mut f:BFloat,mut app:BApp) needs {ui.desktop.Host,Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if !bpf_open(f) { return }
+    bpf_finish(mut f,mut app,true)
+    if !bpf_open(f) { bpf_gone(mut f,mut app) }
+}
+
+/// The pad is saved and closed. A dock that lent it gets it back.
+priv fn bpf_gone(mut f:BFloat,mut app:BApp) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    bpf_conceal(mut f)
+    bpd_return(mut f,mut app)
+}
+
+/// bpad_draw expects the room that a sheet leaves around itself.
+priv fn bpf_size(mut f:BFloat,e:ui.engine.HostEvent) {
+    f.side.width=e.a.to_f32()/16.0+24.0
+    f.side.height=e.b.to_f32()/16.0+56.0
+    f.changed=true
+}
