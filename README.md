@@ -10,7 +10,7 @@ A local, keyboard-first scratchpad for Apple Silicon Macs, with [experimental Li
 
 ## Run from source
 
-On an Apple Silicon Mac with macOS 15 or later, install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and the Xcode Command Line Tools. If you already use Blood, run `blood toolchain install 0.0.23`. Scratch and the icon generator select that version through their package manifests.
+On an Apple Silicon Mac with macOS 15 or later, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and the Xcode Command Line Tools. If you already use Blood, run `blood toolchain install 0.0.24`. Scratch and the icon generator select that version through their package manifests.
 
 With `blood` on your PATH, run
 
@@ -33,13 +33,13 @@ Use the main menu in the header or press **F10**. **Ctrl+T** opens a tab and **C
 
 ### Build Linux from source
 
-For Ubuntu 26.04 ARM64, use Blood 0.0.23, Clang 21 and a Vulkan driver. Install the Linux ARM64 archive from [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and put `blood` on your PATH. Install the system dependencies and unpack the matching [wgpu-native 29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) with its `include/webgpu/*.h` under `/usr/local/include/webgpu/` and `lib/libwgpu_native.so` under `/usr/local/lib/`. Run `sudo ldconfig` after installing the library.
+For Ubuntu 26.04 ARM64, use Blood 0.0.24, Clang 21 and a Vulkan driver. Install the Linux ARM64 archive from [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and put `blood` on your PATH. Install the system dependencies and unpack the matching [wgpu-native 29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) with its `include/webgpu/*.h` under `/usr/local/include/webgpu/` and `lib/libwgpu_native.so` under `/usr/local/lib/`. Run `sudo ldconfig` after installing the library.
 
 ```sh
 sudo apt install clang libc6-dev git pkg-config libgtk-3-dev libwayland-dev libx11-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers
 ```
 
-Blood UI requires Clang 19 or newer for C23 `#embed`. On Ubuntu 24.04, install `clang-19` and run `export PATH="/usr/lib/llvm-19/bin:$PATH"` first. From the repository root, use the [Clang wrapper](tools/linux/scratch-clang) for the pinned Blood UI package’s ELF linker directives and GTK integration.
+Blood UI requires Clang 19 or newer for C23 `#embed`. On Ubuntu 24.04, install `clang-19` and run `export PATH="/usr/lib/llvm-19/bin:$PATH"` first. From the repository root, use the [Clang wrapper](tools/linux/scratch-clang) to integrate Blood UI with GTK and Wayland.
 
 ```sh
 export BLOOD_CC="$PWD/tools/linux/scratch-clang"
@@ -324,7 +324,7 @@ Import reads a copy. Export uses [Heynote's version 2 text format](https://githu
 
 ## Build and verify
 
-Use Blood 0.0.23 and the Xcode command line tools on an Apple Silicon Mac.
+Use Blood 0.0.24 and the Xcode command line tools on an Apple Silicon Mac.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
