@@ -1443,7 +1443,18 @@ class Conversation:
                 line = await reader.readline()
                 if not line.endswith(b"\n"):
                     break  # closed, possibly part way through a message
-                await self.receive(json.loads(line))
+                message = json.loads(line)
+                if message.get("op") == "draft":
+                    draft = {k: message.get(k, "") for k in ("prompt", "attachment", "context")}
+                    try:
+                        self.store.save_draft(trim(draft))
+                        # A saved draft adds no output. Let a following Stop
+                        # through even if an earlier partial filled the socket.
+                        continue
+                    except OSError:
+                        self.emit({"kind": "warning", "error": "Couldn’t save this draft. Copy it before quitting."})
+                else:
+                    await self.receive(message)
                 await self.writer.drain()
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             # Never print content. A malformed socket cannot be resynchronized.
@@ -1511,12 +1522,6 @@ class Conversation:
                     return
                 self.store.uncertain = self.store.lost = True
             self.emit({"kind": "recovery-failed", "error": "Couldn’t restore the session."})
-        elif op == "draft":
-            try:
-                self.store.save_draft(trim({k: message.get(k, "") for k in
-                                            ("prompt", "attachment", "context")}))
-            except OSError:
-                self.emit({"kind": "warning", "error": "Couldn’t save this draft. Copy it before quitting."})
         elif op == "fresh":
             await self.finish()
             if self.engine:
