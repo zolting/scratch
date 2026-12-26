@@ -1359,6 +1359,27 @@ class TextTests(unittest.TestCase):
     def test_clean_joins_split_surrogates_and_replaces_strays(self):
         self.assertEqual(agent_drafts.clean("\ud83c\udf19 \ud83c"), "🌙 \ufffd")
 
+    def test_brief_normalizes_before_clipping_utf8(self):
+        brief = agent_drafts.brief
+        self.assertEqual(brief(None), "")
+        self.assertEqual(brief("\tA\x00\ufffc\udf19\u200b\n  B\ud83c"), "A\ufffd\ufffd\ufffd B\ufffd")
+        tail = "x" * 8192
+        with patch.object(agent_drafts, "clean", wraps=agent_drafts.clean) as clean:
+            self.assertEqual(brief("é" * 200 + tail), "é" * 200)
+            self.assertLess(len(clean.call_args.args[0]), len(tail))
+        self.assertEqual(brief("a" * 399 + "\n夜" + tail), "a" * 399 + " ")
+        # The high surrogate ends the first 512 characters. Its replacement
+        # would fit the remaining three bytes, but the complete moon does not.
+        self.assertEqual(brief(" " * 114 + "a" * 397 + "\ud83c\udf19" + tail), "a" * 397)
+
+    def test_refuse_classifies_only_the_visible_line(self):
+        engine = agent_drafts.Claude(TOOLS, True)
+        padding = "\t\u200b" * 4096
+        self.assertIn(engine.login, str(engine.refuse({"message": padding + "Sign\nin"})))
+        self.assertIn("usage limit", str(engine.refuse("Rate" + padding + "limit")))
+        self.assertEqual(str(engine.refuse("x" * 400 + padding + "quota /login")),
+                         str(engine.refuse("x" * 400)))
+
     def test_clip_never_splits_a_character(self):
         self.assertEqual(agent_drafts.clip("aé", 2), "a")
 
