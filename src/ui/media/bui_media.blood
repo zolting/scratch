@@ -25,6 +25,9 @@ priv struct BmShot {
     // Only a static Folio draw can make an image eligible to survive a fold.
     folio:bool = false
     held:bool = false
+    // Only file attachments can be reused after leaving a note.
+    disk:Option<std.sys.Stat> = .None
+    bytes:u64 = 0
 }
 
 /// A compiled diagram and where its camera is. `view` is empty when the
@@ -46,6 +49,9 @@ priv struct BmGrip { i:u64, width:f32, from:f32 }
 priv struct BMedia {
     pages:Vec<BmPage> = []
     shots:Vec<BmShot> = []
+    library:str = ""
+    tab:str = ""
+    spare:Vec<BmSpare> = []
     scenes:Vec<BmScene> = []
     asks:Vec<BmAsk> = []
     // Width of the picture being resized, before it is committed.
@@ -124,7 +130,11 @@ priv fn bm_pixels(source:u64)->BmPixels needs { Mac } {
     // Float, packed and planar layouts all settle into plain samples as PNG.
     let format=get(rep,c"bitmapFormat")
     let bits=get(rep,c"bitsPerSample")
-    if (bits!=8 && bits!=16) || format/4%2==1 || flag(rep,c"isPlanar") || get(rep,c"bitsPerPixel")!=get(rep,c"samplesPerPixel")*bits {
+    // A padding byte after each RGB triple needs no PNG round trip.
+    let samples=get(rep,c"samplesPerPixel")
+    let packed=get(rep,c"bitsPerPixel")
+    let rgbx=bits==8 && samples==3 && packed==32 && format==0
+    if (bits!=8 && bits!=16) || format/4%2==1 || flag(rep,c"isPlanar") || (!rgbx && packed!=samples*bits) {
         let png=Mac.pair(rep,Mac.sel(c"representationUsingType:properties:"),4,0)
         if png==0 { return none }
         rep=Mac.one(Mac.cls(c"NSBitmapImageRep"),Mac.sel(c"imageRepWithData:"),png)
@@ -140,11 +150,12 @@ priv fn bm_pixels(source:u64)->BmPixels needs { Mac } {
     let pixel=get(rep,c"bitsPerPixel")/8
     let bytes=get(rep,c"bitmapData")
     if w==0 || h==0 || parts==0 || parts>4 || deep==0 || deep>2 || bytes==0 || pixel<parts*deep || pixel>8 || stride<w*pixel || h>160000000/stride { return none }
-    let data=Mac.pair(Mac.cls(c"NSData"),Mac.sel(c"dataWithBytes:length:"),bytes,stride*h)
+    // The rep owns the source until getBytes finishes. Avoid another
+    // full-size allocation between the bitmap and the owned pixel buffer.
+    let data=Mac.three(Mac.cls(c"NSData"),Mac.sel(c"dataWithBytesNoCopy:length:freeWhenDone:"),bytes,stride*h,0)
     if data==0 { return none }
     let held=std.bytes.Bytes.zeroed(stride*h)
     let _=Mac.copy_text(data,Mac.sel(c"getBytes:length:"),mut held.slice_mut(0,stride*h),0)
-    let raw=held.view_of()
     let first=format%2==1
     let straight=format/2%2==1
     // Wide samples are in host order unless flagged big-endian, so the high
@@ -152,6 +163,13 @@ priv fn bm_pixels(source:u64)->BmPixels needs { Mac } {
     let high=if deep==2 && format/1024%2==0 { 1u64 } else { 0u64 }
     let back=deep==1 && parts==4 && format/512%2==1
     let step=std.num.max(1u64,(std.num.max(w,h)+BM_TEXTURE-1)/BM_TEXTURE)
+    // AppKit commonly returns tightly packed RGBX or RGBA. At native
+    // resolution the copy already has the right layout. Only fix alpha.
+    if step==1 && deep==1 && pixel==4 && stride==w*4 && (parts==3 || (parts==4 && !first && !back)) {
+        bm_native_alpha(mut held.slice_mut(0,stride*h),parts==3,straight)
+        return BmPixels {rgba:move held,w,h}
+    }
+    let raw=held.view_of()
     let tw=w/step
     let th=h/step
     if tw==0 || th==0 { return none }
@@ -196,6 +214,25 @@ priv fn bm_pixels(source:u64)->BmPixels needs { Mac } {
     BmPixels {rgba:move out,w:tw,h:th}
 }
 
+priv fn bm_native_alpha(mut bytes:[u8],opaque:bool,straight:bool) {
+    let q=0u64
+    if opaque {
+        while q<bytes.len() { bytes[q+3]=255; q+=4 }
+        return
+    }
+    while q<bytes.len() {
+        let a=bytes[q+3].to_u64()
+        if a==0 {
+            bytes[q]=0
+            bytes[q+1]=0
+            bytes[q+2]=0
+        } else if a<255 && !straight {
+            for j in q..q+3 { bytes[j]=std.num.min(255u64,(bytes[j].to_u64()*255+a/2)/a).to_u8() }
+        }
+        q+=4
+    }
+}
+
 priv fn bm_upload(mut sh:ui.Window,mut shot:BmShot,pixels:BmPixels) needs { ui.WindowHost } {
     let bytes=pixels.rgba.view_of()
     shot.image=if shot.image.is_none() { sh.upload_image(bytes,pixels.w,pixels.h) } else { sh.replace_image(shot.image,bytes,pixels.w,pixels.h) }
@@ -220,6 +257,7 @@ priv fn bm_load_picture(mut sh:ui.Window,mut shot:BmShot,base:str,href:str) need
     shot.w=std.num.max(1.0f64,size.w).to_f32()
     shot.h=std.num.max(1.0f64,size.h).to_f32()
     shot.error=""
+    shot.bytes=pixels.rgba.view_of().len()
     bm_upload(mut sh,mut shot,pixels)
 }
 
@@ -261,7 +299,7 @@ priv fn bm_load_diagram(mut sh:ui.Window,mut shot:BmShot,scene:BmScene,t:BTheme,
 
 // ---- Sync ----
 
-priv fn bm_want_picture(mut m:BMedia,mut sh:ui.Window,base:str,key:str,href:str) needs { Mac,ui.WindowHost } {
+priv fn bm_want_picture(mut m:BMedia,mut sh:ui.Window,base:str,key:str,href:str) needs { Mac,std.sys.Fs,ui.WindowHost } {
     if key.is_empty() { return }
     let at=bm_shot(m,key) ?? m.shots.len()
     if at<m.shots.len() {
@@ -270,8 +308,11 @@ priv fn bm_want_picture(mut m:BMedia,mut sh:ui.Window,base:str,key:str,href:str)
         if !m.shots[at].image.is_none() { return }
     } else {
         if m.shots.len()>=BM_SHOTS*2 { return }
+        if key.starts_with("file:") && bm_restore_picture(mut m,mut sh,base,key) { return }
         m.shots.push(BmShot {key:key.clone()})
     }
+    bm_reserve_active(mut m,mut sh)
+    if key.starts_with("file:") && !linux_host() { m.shots[at].disk=bm_file_stamp(base,key) }
     bm_load_picture(mut sh,mut m.shots[at],base,href)
 }
 
@@ -317,6 +358,7 @@ priv fn bm_sync_diagram(mut m:BMedia,mut sh:ui.Window,t:BTheme,d:BmDiagram) need
     for part in [c.z,c.x,c.y] { stamp=std.hash.mix64(stamp ^ std.f64.to_bits(part)) }
     if m.shots[at].stamp==stamp && !m.shots[at].image.is_none() { return }
     m.shots[at].stamp=stamp
+    bm_reserve_active(mut m,mut sh)
     bm_load_diagram(mut sh,mut m.shots[at],m.scenes[s],t,page.to_f64())
 }
 
@@ -326,9 +368,8 @@ priv fn bui_media_ask(mut b:Bui,source:str,width:f32) {
     if b.media.asks.len()<64 { b.media.asks.push(BmAsk {source:source.clone(),width}) }
 }
 
-/// Measure, decode and upload what the previews on screen need, and release
-/// the rest. Everything is cached by content, so an unchanged note costs a
-/// hash of each previewed block.
+/// Prepare the current previews. Keep a bounded set of file textures
+/// for other open tabs and validate each one before bringing it back.
 priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.WindowHost } {
     if !sh.is_open() { return }
     if !b.media.faces {
@@ -336,6 +377,7 @@ priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.Win
         b.media.faces=true
     }
     let m=std.mem.replace(mut b.media,BMedia {})
+    bm_switch_tab(mut m,mut sh,b)
     for p in mut m.pages { p.used=false }
     for s in mut m.shots { s.used=false; s.held=false }
     for s in mut m.scenes { s.used=false }
@@ -425,6 +467,7 @@ priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.Win
     for d in diagrams { bm_sync_diagram(mut m,mut sh,b.t,d) }
     bm_keep_folded(mut m,b)
     bm_sweep(mut m,mut sh)
+    bm_trim_spare(mut m,mut sh,b.tabs)
     b.media=move m
     if !b.read.root.is_none() {
         let i=b.read.i
