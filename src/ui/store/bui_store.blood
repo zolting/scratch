@@ -160,6 +160,16 @@ priv fn bui_store_place(b:Bui,name:str)->Option<u64> {
     .None
 }
 
+/// A batch of lookups must see the same first match as bui_store_place.
+/// Only append to places until the batch is done, so indices stay valid.
+priv fn bui_store_place_index(places:Vec<BPlace>)->Map<str,u64> {
+    let by_name:Map<str,u64> = Map.new()
+    for i in 0..places.len() {
+        if !by_name.contains(places[i].name) { by_name.insert(places[i].name.clone(),i) }
+    }
+    by_name
+}
+
 /// Put the open note's place and undo history aside before another replaces it.
 priv fn bui_store_stash(mut b:Bui) {
     if !b.s.loaded { return }
@@ -172,12 +182,17 @@ priv fn bui_store_stash(mut b:Bui) {
 
 /// Closed notes keep their undo history within the budget for a single note.
 priv fn bui_store_trim(mut b:Bui) {
+    // A loose window can have thousands of tabs but few stashed places.
+    let indexed=b.store.places.len()>16 && b.tabs.len()>16
+    let open:Set<str> = Set.new()
+    if indexed { for name in b.tabs { let _=open.insert(name.clone()) } }
     let kept=0u64
     let bytes=0u64
     let i=b.store.places.len()
     while i>0 {
         i-=1
-        if b.tabs.contains(b.store.places[i].name) { continue }
+        let name=b.store.places[i].name
+        if (if indexed { open.contains(name) } else { b.tabs.contains(name) }) { continue }
         kept+=1
         bytes+=b.store.places[i].history.bytes
         if kept<=BUI_STORE_CLOSED && bytes<=HISTORY_MAX_BYTES { continue }
@@ -367,13 +382,14 @@ priv fn bui_store_layout(b:Bui,id:str,prior:NamedLayout)->NamedLayout {
     out.name=id.clone()
     out.version=WS_VERSION
     out.buffers=[]
+    let places=bui_store_place_index(b.store.places)
     for name in b.tabs {
         if bui_store_owner(b.book,name)!=id { continue }
         let item=WorkspaceBuffer {name:name.clone()}
         if name==b.name {
             if !b.s.dirty { item.id=b.s.disk_uid.clone() }
             item.view=bui_store_here(b)
-        } else if bui_store_place(b,name) is .Some(i) {
+        } else if places.lookup(name) is .Some(i) {
             item.id=b.store.places[i].uid.clone()
             item.view=b.store.places[i].view.clone()
         } else { for old in prior.buffers { if old.name==name { item=old.clone(); item.absent=false } } }
@@ -481,16 +497,28 @@ priv fn bui_store_stand_in(names:Vec<str>,base:str,p:Project,mut found:str)->Opt
     .None
 }
 
+priv fn bui_store_pins(base:str)->Set<str> needs { std.sys.Fs } {
+    let pins:Set<str> = Set.new()
+    let path="$base.workspace"
+    if library_file_status(path)!=1 { return pins }
+    let raw=std.sys.Fs.read_text(path) ?? return pins
+    let state:WorkspaceState=std.json.decode(raw) ?? return pins
+    for name in move state.pinned { let _=pins.insert(move name) }
+    pins
+}
+
+priv fn bui_store_live_pin(base:str,pins:Set<str>,name:str)->bool needs { std.sys.Fs } {
+    pins.contains(name) && (name=="Scratchpad" || library_buffer_file_path(base,name).is_some())
+}
+
 /// Tabs among `tabs` that are pinned in the native window and still open.
 priv fn bui_store_pinned(base:str,tabs:Vec<str>)->Vec<str> needs { std.sys.Fs } {
-    let path="$base.workspace"
-    if library_file_status(path)!=1 { return [] }
-    let raw=std.sys.Fs.read_text(path) ?? return []
-    let state:WorkspaceState=std.json.decode(raw) ?? return []
+    let pins=bui_store_pins(base)
     let out:Vec<str> = []
     for name in tabs {
-        if !state.pinned.contains(name) || out.contains(name) { continue }
-        if name=="Scratchpad" || library_buffer_file_path(base,name).is_some() { out.push(name.clone()) }
+        if !bui_store_live_pin(base,pins,name) { continue }
+        let _=pins.remove(name)
+        out.push(name.clone())
     }
     out
 }
@@ -572,7 +600,10 @@ priv fn bui_store_view(mut b:Bui,id:str,want:str,block:str,keep:bool)->bool need
     }
     let pins=bui_store_pinned(b.base,b.tabs)
     let lost=0u64
-    for name in b.store.guests { if !pins.contains(name) { pins.push(name.clone()) } }
+    let seen:Set<str> = Set.new()
+    for name in open { let _=seen.insert(name.clone()) }
+    let places=bui_store_place_index(b.store.places)
+    let replaced:Set<str> = Set.new()
     for item in mut layout.buffers {
         if item.name!=target && bfl_else(b,item.name).is_some() { item.absent=false; continue }
         let here=item.name=="Scratchpad" || library_buffer_file_path(b.base,item.name).is_some()
@@ -580,20 +611,24 @@ priv fn bui_store_view(mut b:Bui,id:str,want:str,block:str,keep:bool)->bool need
         if bui_store_owner(b.book,item.name)!=id { here=false }
         if !here && !item.absent { lost+=1 }
         item.absent=!here
-        if !here || open.contains(item.name) { continue }
+        if !here || !seen.insert(item.name.clone()) { continue }
         open.push(item.name.clone())
-        if bui_store_place(b,item.name) is .Some(i) {
+        if places.lookup(item.name) is .Some(i) {
             if !b.store.places[i].pending { continue }
-            let _=b.store.places.try_remove(i)
+            let _=replaced.insert(item.name.clone())
         }
         b.store.places.push(BPlace {name:item.name.clone(),uid:item.id.clone(),view:item.view.clone(),pending:true})
     }
+    // Drop only the first old pending place for each replacement. The new
+    // places stay at the end in layout order, after all retained histories.
+    if replaced.len()>0 { b.store.places.retain { place => !replaced.remove(place.name) } }
     // Missing notes stay listed until they return.
     if bui_store_project(b.book,id) is .Some(i) { b.book.items[i].layout=move layout } else { b.book.home=move layout }
     b.book.active=id.clone()
     // Pinned tabs stay when the project changes, after the ones that belong.
-    if !open.contains(target) { open.push(target.clone()) }
-    for name in pins { if !open.contains(name) { open.push(name.clone()) } }
+    if seen.insert(target.clone()) { open.push(target.clone()) }
+    for name in pins { if seen.insert(name.clone()) { open.push(name.clone()) } }
+    for name in b.store.guests { if seen.insert(name.clone()) { open.push(name.clone()) } }
     b.tabs=move open
     bfl_guests_trim(mut b)
     bui_store_show(mut b,move session,target,block)
@@ -965,6 +1000,33 @@ priv fn bui_store_refresh(mut b:Bui)->bool needs { std.sys.Fs } {
     true
 }
 
+/// Restore each saved name once, in its first position. buffer_names puts the
+/// Scratchpad first and sorts the rest, so even a few tabs in a large library
+/// need no copy or scan of the whole list.
+priv fn bui_store_start_tabs(mut b:Bui,old:Vec<str>,restore:bool) needs { std.sys.Fs } {
+    let pins=bui_store_pins(b.base)
+    let names=b.names.view_of()[1..b.names.len()]
+    let seen:Set<u64> = Set.new()
+    for name in old {
+        let slot=if name=="Scratchpad" { 0u64 } else { (names.binary_search_by(|item| item.cmp(name)) ?? continue)+1 }
+        if !seen.insert(slot) { continue }
+        let owner=bui_store_owner(b.book,name)
+        if restore && owner!=b.book.active { b.store.guests.push(name.clone()) }
+        if owner.is_empty() || bui_store_live_pin(b.base,pins,name) { b.tabs.push(name.clone()) }
+    }
+}
+
+/// A project layout has no positions for borrowed tabs. Keep surviving tabs in
+/// the window's saved order, then append the rest in project order.
+priv fn bui_store_start_order(tabs:Vec<str>,old:Vec<str>)->Vec<str> {
+    let remaining:Set<str> = Set.new()
+    for name in tabs { let _=remaining.insert(name.clone()) }
+    let order:Vec<str>=[]
+    for name in old { if remaining.remove(name) { order.push(name.clone()) } }
+    for name in tabs { if remaining.remove(name) { order.push(name.clone()) } }
+    order
+}
+
 // ---- Entry points ----------------------------------------------------------
 
 /// Opening the library may write files to finish Scratchpad archive actions or
@@ -994,13 +1056,9 @@ priv fn bui_store_start(mut b:Bui)->bool needs { std.sys.Fs,Mac, std.sys.Clock }
     let resume=!b.book.items.is_empty() && (!id.is_empty() || !b.book.home.buffers.is_empty())
     // Tabs from before there were projects.
     let old=mark.open.clone() ?? []
-    let pins=bui_store_pinned(b.base,old)
     let restore=b.fleet.restoring
     b.fleet.restoring=false
-    for name in old {
-        if restore && b.names.contains(name) && bui_store_owner(b.book,name)!=id && !bfl_guest(b,name) { b.store.guests.push(name.clone()) }
-        if b.names.contains(name) && !b.tabs.contains(name) && (bui_store_owner(b.book,name).is_empty() || pins.contains(name)) { b.tabs.push(name.clone()) }
-    }
+    bui_store_start_tabs(mut b,old,restore)
     let shown=false
     if resume {
         if restore && bfl_guest(b,mark.name) { shown=bui_store_view(mut b,id,mark.name,"",false) }
@@ -1023,13 +1081,7 @@ priv fn bui_store_start(mut b:Bui)->bool needs { std.sys.Fs,Mac, std.sys.Clock }
         if !b.tabs.contains("Scratchpad") { b.tabs.push("Scratchpad") }
         b.generation+=1
     }
-    if restore {
-        // The project layout has no positions for tabs borrowed from another project.
-        let order:Vec<str>=[]
-        for name in old { if b.tabs.contains(name) && !order.contains(name) { order.push(name.clone()) } }
-        for name in b.tabs { if !order.contains(name) { order.push(name.clone()) } }
-        b.tabs=move order
-    }
+    if restore && resume { b.tabs=bui_store_start_order(b.tabs,old) }
     if (!resume || restore) && b.name==mark.name { bui_store_focus(mut b,WorkspaceView {index:mark.index,start:mark.cursor}) }
     if b.store.book_broken { b.error="The project list can’t be read, so it was left alone. Your notes are still in the library." }
     if !pad_error.is_empty() { b.error="$pad_error Open Scratchpad → More to review the recovery record." }

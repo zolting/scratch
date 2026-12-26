@@ -13,6 +13,9 @@ priv struct BEdRow {
     // The displayed revision can lag behind the note after undo or a remote edit.
     // SharedDocument keeps its bytes private. Mirror only accepted replacements.
     text:str
+    /// A known prefix of this text, in UTF-8 bytes and UTF-16 code units.
+    cursor_byte:u64 = 0
+    cursor_units:u64 = 0
     book:ui.SharedDocument
     pane:ui.authority.Owner
     /// The displayed field, or none while folded, previewed or not yet drawn.
@@ -143,6 +146,25 @@ priv fn bed_rebuild(mut b:Bui,i:u64)->bool {
     true
 }
 
+/// A text delta leaves sibling bytes untouched. After identity assignment,
+/// check row order and pending work without building tile IDs or rereading
+/// sibling text. Leave field replacement and focus changes to the full sync.
+priv fn bui_editor_history(mut b:Bui)->bool {
+    let i=b.active
+    if b.editor.note!="${b.s.path}\n${b.name}" || bed_font(b)!=b.editor.font ||
+        b.editor.rows.len()!=b.s.doc.blocks.len() || i>=b.editor.rows.len() ||
+        b.editor.rows[i].field.is_none() || b.editor.block!=b.editor.rows[i].key { return false }
+    for j in 0..b.editor.rows.len() {
+        let row=b.editor.rows[j]
+        let block=b.s.doc.blocks[j]
+        let .Some(key)=block.uid else { return false }
+        if row.key!=key || row.lang!=block.lang || row.behind ||
+            (j!=i && row.text.len()!=block.text.len()) { return false }
+    }
+    b.editor.rows[i].behind=b.editor.rows[i].text!=b.s.doc.blocks[i].text
+    true
+}
+
 /// Match the editors to the open note. Rows follow their block's identity, so
 /// a caret survives reordering, undo and edits made elsewhere.
 priv fn bui_editor_sync(mut b:Bui) {
@@ -193,7 +215,7 @@ priv fn bui_editor_sync(mut b:Bui) {
     if fresh {
         let at=ms_byte_at(b.s.doc.blocks[b.active].text,b.store.cursor,false)
         let row=b.active
-        bed_place(mut b,row,at,at,false)
+        let _=bed_place(mut b,row,at,at,false)
     }
     if fresh || b.editor.block!=keys[b.active] { bui_editor_focus(mut b) }
     b.editor.block=keys[b.active].clone()
@@ -231,26 +253,50 @@ priv fn bui_editor_select(mut b:Bui,i:u64,start:u64,end:u64) {
     if b.editor.rows[i].behind { let _=bed_rebuild(mut b,i) }
     b.active=i
     b.editor.block=b.editor.rows[i].key.clone()
-    bed_place(mut b,i,start,end,false)
+    let _=bed_place(mut b,i,start,end,false)
     bui_editor_focus(mut b)
 }
 
 /// Move the selection. Ends any run of typing, so undo stops here.
-priv fn bed_place(mut b:Bui,i:u64,anchor:u64,caret:u64,trail:bool) {
+priv fn bed_place(mut b:Bui,i:u64,anchor:u64,caret:u64,trail:bool)->bool {
     let n=b.editor.rows[i].text.len()
     let rev=bed_revision(b.editor.rows[i])
     let pane=b.editor.rows[i].pane
     let to=ui.doc.Selection {anchor:std.num.min(anchor,n),caret:std.num.min(caret,n)}
-    if !b.editor.rows[i].book.position(pane,rev,to,0.0) { return }
+    if !b.editor.rows[i].book.position(pane,rev,to,0.0) { return false }
     b.editor.rows[i].trail=trail
     b.editor.group=0
     b.editor.reveal=true
-    if i==b.active { bed_store_cursor(mut b,i) }
+    if i==b.active { b.store.cursor=bed_store_cursor(mut b.editor.rows[i]) }
+    true
 }
 
-priv fn bed_store_cursor(mut b:Bui,i:u64) {
-    let caret=bed_sel(b.editor.rows[i]).caret
-    b.store.cursor=utf16_width(b.editor.rows[i].text[0..caret])
+/// Count only the span crossed by the accepted caret, or start at zero if closer.
+priv fn bed_store_cursor(mut row:BEdRow)->u64 {
+    let caret=bed_sel(row).caret
+    let at=row.cursor_byte
+    // Only ASCII has equal byte and unit counts. Keep the whole known prefix.
+    if caret<=at && at==row.cursor_units { return caret }
+    if caret>=at { row.cursor_units+=utf16_width(row.text[at..caret]) }
+    else if at-caret<caret { row.cursor_units-=utf16_width(row.text[caret..at]) }
+    else { row.cursor_units=utf16_width(row.text[0..caret]) }
+    row.cursor_byte=caret
+    row.cursor_units
+}
+
+/// Keep only bytes before the accepted edit. For a nearby backspace, count
+/// the span we lose while it is still in the old mirror. Leave longer scans
+/// to the next placement, which knows where the caret actually landed.
+priv fn bed_cursor_prefix(row:BEdRow,at:u64)->(u64,u64) {
+    let end=row.cursor_byte
+    let units=row.cursor_units
+    if end>row.text.len() || !row.text.is_char_boundary(end) || units>end { return (0,0) }
+    if end<=at { return (end,units) }
+    if end==units { return (at,at) }
+    if end-at>=at || end-at>4096 { return (0,0) }
+    let lost=utf16_width(row.text[at..end])
+    if lost>units { return (0,0) }
+    (at,units-lost)
 }
 
 /// Carry colors across an edit until the block is highlighted again.
@@ -277,7 +323,10 @@ priv fn bed_commit(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str)-
     let delta=w.edit_document(mut b.editor.rows[i].book,field,rev,.Replace {selection:range,text:text.clone()})?
     let old=b.editor.rows[i].text
     let end=delta.at+delta.deleted_len
+    let (byte,units)=bed_cursor_prefix(b.editor.rows[i],delta.at)
     b.editor.rows[i].text="${old[..delta.at]}$text${old[end..]}"
+    b.editor.rows[i].cursor_byte=byte
+    b.editor.rows[i].cursor_units=units
     let row=std.mem.take(mut b.editor.rows[i].lines)
     let width=bed_inner(b.editor.rows[i],b.editor.rows[i].width)
     bed_relayout_mode(mut row,b.editor.rows[i].text,delta.at,delta.deleted_len,delta.inserted_len,width,b.editor.rows[i].font,b.editor.rows[i].lang=="Markdown")
@@ -304,7 +353,7 @@ priv fn bed_settle(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64)->bool {
         && bed_commit(mut b,mut w,i,lo,hi,next[lo..end]) is .Some(_) && b.editor.rows[i].text==next {
         b.editor.rows[i].behind=false
         // Undo leaves the caret where the text changed.
-        if i==b.active { bed_place(mut b,i,end,end,false) }
+        if i==b.active { let _=bed_place(mut b,i,end,end,false) }
         return true
     }
     bed_rebuild(mut b,i)
@@ -391,7 +440,7 @@ priv fn bed_replace(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str,
     }
     b.active=i
     b.editor.block=b.editor.rows[i].key.clone()
-    bed_place(mut b,i,caret,caret,false)
+    let _=bed_place(mut b,i,caret,caret,false)
     b.editor.group=group
     b.editor.group_at=caret
     b.editor.group_block=i

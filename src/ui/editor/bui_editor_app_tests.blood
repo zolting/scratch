@@ -59,3 +59,111 @@ test "editor works inside the app shell, through tiles, undo and notes" {
         assert b.editor.focused && w.focused()==b.editor.rows[b.active].field
     }
 }
+
+priv fn bedt_history_rig()->BEdRig needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock,ui.desktop.Host} {
+    let b=Bui {base:"pad",name:"History",s:Session {path:"pad",doc:Document {blocks:[
+        Block {lang:"Text",text:"a😀!",uid:.Some("b_one")},
+        Block {lang:"Text",text:"two",uid:.Some("b_two"),folded:.Some(true)}
+    ]}}}
+    record_edit(mut b.s.history,0,"a","a😀")
+    record_edit(mut b.s.history,0,"a😀","a😀!")
+    let sh=ui.Window.headless(.Dark)
+    let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+    bedt_app_settle(mut b,mut sh,mut w)
+    assert b.editor.focused && b.editor.rows[1].field.is_none()
+    BEdRig {b:move b,w:move w,sh:move sh}
+}
+
+test "routed text history agrees with a full editor sync across repeated steps" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=bedt_history_rig()
+        let full=bedt_history_rig()
+        let field=r.w.focused()
+        let shortcuts=0u64
+        for redo in [false,false,true,true,false,true] {
+            let rendered=r.b.generation
+            r.w.input_with(mut r.b,.Key {key:.Char {ch:'z'},mods:ui.Mods {cmd:true,shift:redo}},bui_draw,bui_receive)
+            // A focus notification may share the first shortcut's batch.
+            if bui_text_history(r.b) { shortcuts+=1 }
+            assert bui_drain_event(mut r.b,mut r.sh,mut r.w,rendered)
+            bedt_app_event(mut full.b,mut full.sh,mut full.w,.Key {key:.Char {ch:'z'},mods:ui.Mods {cmd:true,shift:redo}})
+            assert r.b.editor.rows[0].behind && full.b.editor.rows[0].behind
+            bedt_app_settle(mut r.b,mut r.sh,mut r.w)
+            bedt_app_settle(mut full.b,mut full.sh,mut full.w)
+            assert r.w.focused()==field && r.b.editor.block==full.b.editor.block
+            assert r.b.store.cursor==full.b.store.cursor && r.b.s.history.undo.len()==full.b.s.history.undo.len()
+            for i in 0..2 {
+                let a=r.b.editor.rows[i]
+                let z=full.b.editor.rows[i]
+                assert a.key==z.key && a.serial==z.serial && a.lang==z.lang && !a.behind
+                assert a.text==z.text && a.text==r.b.s.doc.blocks[i].text
+                assert bed_sel(a).caret==bed_sel(z).caret && bed_revision(a)==bed_revision(z)
+            }
+        }
+        assert shortcuts>0
+    }
+}
+
+test "history falls back for pending resets, stale rows, changed identity and queued input" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        for why in ["reset","generation","behind","identity","language","note","compose","batch"] {
+            let r=bedt_history_rig()
+            let rendered=r.b.generation
+            r.b.pending=[BMsg {op:"editor-undo"}]
+            // Equal lengths make a missed refresh of the folded field observable.
+            r.b.s.doc.blocks[1].text="new"
+            match why {
+                "reset" => r.b.reset=true
+                "generation" => r.b.generation+=1
+                "behind" => r.b.editor.rows[1].behind=true
+                "identity" => r.b.s.doc.blocks[1].uid=.Some("b_other")
+                "language" => r.b.s.doc.blocks[1].lang="Markdown"
+                "note" => r.b.name="Other"
+                "compose" => r.b.editor.mark="に"
+                _ => r.b.pending.push(BMsg {op:"editor-text",text:"x"})
+            }
+            assert bui_drain_event(mut r.b,mut r.sh,mut r.w,rendered)
+            assert r.b.editor.rows[1].text=="new" && !r.b.editor.rows[1].behind
+            assert r.b.editor.rows[1].lang==r.b.s.doc.blocks[1].lang
+            assert r.b.s.doc.blocks[1].uid==.Some(r.b.editor.rows[1].key.clone())
+            assert r.b.editor.mark.is_empty() && r.b.pending.is_empty()
+            bedt_app_settle(mut r.b,mut r.sh,mut r.w)
+            assert r.b.editor.rows[0].text==if why=="batch" {"a😀x"} else {"a😀"}
+        }
+    }
+}
+
+test "history recovers a hidden target, a second step before drawing and a rejected edit" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=bedt_history_rig()
+        r.b.pending=[BMsg {op:"undo"}]
+        assert bui_drain_event(mut r.b,mut r.sh,mut r.w,0)
+        assert r.b.editor.rows[0].behind
+        r.b.pending=[BMsg {op:"redo"}]
+        let rendered=r.b.generation
+        assert bui_drain_event(mut r.b,mut r.sh,mut r.w,rendered)
+        assert !r.b.editor.rows[0].behind && r.b.editor.rows[0].text=="a😀!"
+
+        r.b.active=1
+        r.b.editor.block="b_two"
+        let serial=r.b.editor.rows[1].serial
+        record_edit(mut r.b.s.history,1,"one","two")
+        r.b.pending=[BMsg {op:"undo"}]
+        rendered=r.b.generation
+        assert bui_drain_event(mut r.b,mut r.sh,mut r.w,rendered)
+        assert r.b.editor.rows[1].text=="one" && r.b.editor.rows[1].serial!=serial
+        assert !r.b.editor.rows[1].behind && r.b.editor.want
+
+        record_edit(mut r.b.s.history,1,"one","wrong")
+        r.b.pending=[BMsg {op:"undo"}]
+        rendered=r.b.generation
+        assert !bui_drain_event(mut r.b,mut r.sh,mut r.w,rendered)
+        assert r.b.generation==rendered && r.b.editor.rows[1].text=="one"
+    }
+}
