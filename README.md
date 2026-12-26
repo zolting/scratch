@@ -332,10 +332,13 @@ blood test --release
 blood run --release -- --ui-stress
 blood run --release -- --ui-stress --drafts
 blood run --release -- --benchmark
+blood run --release -- --benchmark --palette
 blood run --release -- --stress
 ```
 
 The benchmark uses 10,000 synthetic blocks in a hidden native window. It measures JSON encoding and decoding, first layout, 100 single-row scrolls, 50 distant jumps, 200 insertions, undo/redo and full-buffer search misses. A separate 96 KB JavaScript block exercises mounting and an edit through highlighting. A 1 MB block exercises newline insertion near its start. Times exclude display presentation and disk writes. User notes stay untouched.
+
+The `--benchmark --palette` variant measures the classic palette with 10 to 20,000 synthetic buffers, with and without a project. It reports median times for the initial empty filter, the query after adding suggestions and the full model setup including both passes. It excludes window setup and painting.
 
 The stress suite also measures selection and replacement over 10,000 emoji lines, viewport movement and resizing over 100,000 blocks, dense searches, large blocks, undo, staging a 128-step transaction on 10,000 blocks and every theme preview. Its native windows remain hidden. [Performance results and feature coverage](docs/parity.md) distinguish text operations from native view work.
 
