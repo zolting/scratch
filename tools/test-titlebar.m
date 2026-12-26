@@ -47,6 +47,19 @@ static NSEvent *mouse(NSEventType type, CGFloat x, NSInteger clicks, NSEventModi
                          windowNumber:window.windowNumber context:nil eventNumber:11 clickCount:clicks pressure:1];
 }
 
+static void checkButtons(ScratchTitleBar *bar, NSRect original[3]) {
+    NSView *frame = window.contentView.superview;
+    for (int i = 0; i < 3; i++) {
+        NSButton *button = [window standardWindowButton:i];
+        NSRect r = [button convertRect:button.bounds toView:bar];
+        assert(NSMinX(r) == NSMinX(original[i]) && NSEqualSizes(r.size, original[i].size));
+        assert(fabs(NSMidY(r) - NSMidY(bar.bounds)) < 0.01);
+        assert(NSContainsRect(button.superview.bounds, button.frame));
+        NSPoint center = [bar convertPoint:NSMakePoint(NSMidX(r), NSMidY(r)) toView:nil];
+        assert([frame hitTest:center] == button);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -55,9 +68,21 @@ int main(void) {
                                               styleMask:style backing:NSBackingStoreBuffered defer:NO];
         window.titlebarAppearsTransparent = YES;
         window.titleVisibility = NSWindowTitleHidden;
-        [window.contentView addSubview:[[TestSurface alloc] initWithFrame:window.contentView.bounds]];
+        window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+        NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"blood.unified"];
+        toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+        window.toolbar = toolbar;
+        TestSurface *surface = [[TestSurface alloc] initWithFrame:window.contentView.bounds];
+        surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [window.contentView addSubview:surface];
+        NSRect original[3];
+        for (int i = 0; i < 3; i++) {
+            NSButton *button = [window standardWindowButton:i];
+            original[i] = [button convertRect:button.bounds toView:surface];
+        }
         void *handle = scratch_titlebar(1, 44);
         ScratchTitleBar *bar = (__bridge ScratchTitleBar *)handle;
+        checkButtons(bar, original);
         assert([window makeFirstResponder:bar.superview]);
         assert(NSEqualRects(bar.leftControls.frame, bar.bounds));
         scratch_titlebar_region((uint64_t)handle, 450, 0, 200, 44);
@@ -83,7 +108,22 @@ int main(void) {
 
         // The next tab must work even without an intervening release.
         window.alphaValue = 0;
+        window.tabbingMode = NSWindowTabbingModeDisallowed;
         [window orderBack:nil];
+        [window displayIfNeeded];
+        checkButtons(bar, original);
+        for (NSInteger i = 0; i < 16; i++) {
+            [window setFrame:NSMakeRect(100, 300, 480 + i * 60, 400 + i * 8) display:YES];
+            window.title = [NSString stringWithFormat:@"Note %ld", (long)i];
+            window.appearance = [NSAppearance appearanceNamed:i % 2 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+            [window.contentView.superview layoutSubtreeIfNeeded];
+            [window update];
+            [window displayIfNeeded];
+            checkButtons(bar, original);
+        }
+        [window setFrame:NSMakeRect(100, 300, 800, 500) display:YES];
+        scratch_titlebar_region((uint64_t)handle, 450, 0, 200, 44);
+        checkButtons(bar, original);
         [window sendEvent:mouse(NSEventTypeLeftMouseDown, 140, 1, 0)];
         [bar mouseDragged:queued];
         [bar mouseDown:mouse(NSEventTypeLeftMouseDown, 500, 1, NSEventModifierFlagControl)];
