@@ -15,7 +15,6 @@ Rules the code below keeps:
 import argparse
 import asyncio
 import fcntl
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -526,7 +525,7 @@ class Codex(Engine):
                 params["effort"] = level
                 turn["level"] = level
         number = await self.request("turn/start", params)
-        early, answer, current, stream, hidden = [], "", None, Reply(), set()
+        early, answer, current, hidden = [], "", None, set()
         while True:
             event = await self.read()
             if self.turn is None:
@@ -559,9 +558,8 @@ class Codex(Engine):
                 if params.get("turnId") != self.turn:
                     continue
                 if method == "item/agentMessage/delta" and params["itemId"] not in hidden:
-                    if params["itemId"] != current:
-                        current, stream = params["itemId"], Reply()
-                    live.text(params["delta"], stream)
+                    live.delta(params["delta"], reset=params["itemId"] != current)
+                    current = params["itemId"]
                 elif method in ("item/started", "item/completed"):
                     item = params["item"]
                     if item["type"] not in self.quiet:
@@ -571,7 +569,7 @@ class Codex(Engine):
                             hidden.add(item["id"])
                         elif method == "item/completed":
                             answer = item["text"]
-                            live.text(answer)
+                            live.delta(answer, reset=True)
 
     async def interrupt(self):
         # Before the turn has an ID, send() interrupts as soon as it learns it.
@@ -649,7 +647,8 @@ class Claude(Engine):
     async def send(self, turn, live):
         self.has_turn = True
         await self.write({"type": "user", "message": {"role": "user", "content": content(turn)}})
-        stream, problem = Reply(), ""
+        problem = ""
+        reset = True
         while True:
             event = await self.read()
             kind = event.get("type")
@@ -667,7 +666,7 @@ class Claude(Engine):
                 live.start()
                 part = event.get("event") or {}
                 if part.get("type") == "message_start":
-                    stream = Reply()
+                    reset = True
                     actual = brief((part.get("message") or {}).get("model"))
                     if actual:
                         turn["used"] = actual
@@ -677,7 +676,8 @@ class Claude(Engine):
                 elif part.get("type") == "content_block_delta":
                     delta = part.get("delta") or {}
                     if delta.get("type") == "text_delta":
-                        live.text(delta["text"], stream)
+                        live.delta(delta["text"], reset=reset)
+                        reset = False
             elif kind == "assistant" and not event.get("error"):
                 actual = brief((event.get("message") or {}).get("model"))
                 if actual:
@@ -806,7 +806,6 @@ class Acp(Engine):
         number = await self.request("session/prompt", {
             "sessionId": self.session,
             "prompt": [{"type": "text", "text": ROLE + "\n"}] + content(turn)})
-        stream, text = Reply(), StringIO()
         while True:
             event = await self.read()
             if event.get("id") == number and "method" not in event:
@@ -819,7 +818,10 @@ class Acp(Engine):
                     raise Failure(f"{self.label} declined this message.")
                 if reason != "end_turn":
                     raise Failure(f"{self.label}’s reply was cut short. Ask it to continue.")
-                return text.getvalue()
+                # After a stop the buffer may contain only a prefix.
+                if live.stopping:
+                    raise Interrupted
+                return live.buffer.decode()
             params = event.get("params") or {}
             if event.get("method") != "session/update" or params.get("sessionId") != self.session:
                 continue
@@ -829,11 +831,7 @@ class Acp(Engine):
             if kind == "agent_message_chunk":
                 live.start()
                 if (update.get("content") or {}).get("type") == "text":
-                    # A successful end_turn can race a stop. Keep the provider's
-                    # final result separate from the frozen partial reply.
-                    delta = update["content"]["text"]
-                    text.write(delta)
-                    live.text(delta, stream)
+                    live.delta(update["content"]["text"])
             elif kind in ("agent_thought_chunk", "plan"):
                 live.start()
             elif kind in ("tool_call", "tool_call_update"):
@@ -945,8 +943,10 @@ def save(path, value):
     """Replace a private file completely, or leave the old one as it was."""
     fd, temp = tempfile.mkstemp(prefix=".saving-", dir=path.parent)  # mode 0600
     try:
-        with os.fdopen(fd, "wb") as out:
-            out.write(json.dumps(value, ensure_ascii=False).encode())
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
+            # Stream fields to the private temp file. A single emoji can widen
+            # an entire in-memory JSON string to four bytes per character.
+            json.dump(value, out, ensure_ascii=False)
             out.flush()
             os.fsync(out.fileno())
         os.replace(temp, path)
@@ -1179,24 +1179,6 @@ class Store:
 
 # Conversation --------------------------------------------------------------
 
-class Reply:
-    """Accumulate one message as clean UTF-8 so its byte count is always known."""
-
-    def __init__(self):
-        self.data = bytearray()
-        self.high = ""
-
-    def append(self, text):
-        # clean() renders a trailing high surrogate as U+FFFD. Revisit it
-        # with the next delta in case the provider split a pair.
-        if self.high:
-            text = self.high + text
-            del self.data[-size("\ufffd"):]
-        last = text[-1:]
-        self.high = last if "\ud800" <= last <= "\udbff" else ""
-        self.data.extend(clean(text).encode())
-
-
 class Live:
     """The running turn as an engine sees it."""
 
@@ -1204,8 +1186,9 @@ class Live:
         self.conversation = conversation
         self.turn = turn
         self.ask = is_ask(turn)
-        self.reply = Reply()
-        self.fresh_text = False
+        self.buffer = bytearray()
+        self.high_surrogate = ""
+        self.fresh_text = asyncio.Event()
         self.started = False
         self.reason = ""        # why the turn was halted
         self.confirmed = True   # false when the process had to be closed
@@ -1223,26 +1206,33 @@ class Live:
 
     @property
     def answer(self):
-        return self.reply.data.decode("utf-8", "ignore")
+        # A partial Ask object must never reach the pane or saved history.
+        return "" if self.ask else self.buffer.decode()
 
-    def text(self, text, stream=None):
-        """A complete replacement, or a delta for the given message."""
+    def delta(self, text, reset=False):
+        """Accumulate only new bytes. Snapshot the reply at display cadence."""
         if self.reason:
             return
         self.start()
-        if stream is None:
-            stream = Reply()
-        stream.append(text)
-        if self.ask:
-            # Half a JSON object is never shown, saved or offered.
-            if len(stream.data) > ASK_REPLY:
-                self.halt("long")
+        if reset:
+            self.buffer.clear()
+            self.high_surrogate = ""
+        if not text:
             return
-        if len(stream.data) > ANSWER:
-            del stream.data[ANSWER:]
+        # clean() renders a dangling high surrogate as U+FFFD. Revisit just
+        # that character if the next JSON frame completes the pair.
+        if self.high_surrogate:
+            del self.buffer[-3:]
+            text = self.high_surrogate + text
+        self.high_surrogate = text[-1] if "\ud800" <= text[-1] <= "\udbff" else ""
+        room = (ASK_REPLY if self.ask else ANSWER) - len(self.buffer)
+        chunk = clean(text).encode()
+        if len(chunk) > room:
+            chunk = chunk[:room].decode("utf-8", "ignore").encode()
             self.halt("long")
-        self.reply = stream
-        self.fresh_text = True
+        self.buffer.extend(chunk)
+        if not self.ask:
+            self.fresh_text.set()
 
     def tool(self):
         self.halt("tool")
@@ -1770,9 +1760,10 @@ class Conversation:
     async def partials(self, live):
         """Send the newest text at a steady pace. Skip while Scratch is behind."""
         while True:
+            await live.fresh_text.wait()
             await asyncio.sleep(PARTIAL_SECONDS)
-            if live.fresh_text and not self.writer.transport.get_write_buffer_size():
-                live.fresh_text = False
+            if not self.writer.transport.get_write_buffer_size():
+                live.fresh_text.clear()
                 self.report("partial", live.turn["number"], live.answer)
 
     async def run(self, live):
