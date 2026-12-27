@@ -250,7 +250,9 @@ The macOS **Reduce Transparency** setting overrides glass, transparency and blur
 | ⌥ ⌘ T | Preview or choose a color theme |
 | ⌘ , | Change appearance, keyboard mode, spelling and the global shortcut |
 
-The **Block** menu also includes Duplicate and Delete. **File → Rename or Move Buffer** accepts folder paths up to eight folders deep. The permanent Scratchpad stays at the root. **File → Archive Scratchpad** copies its contents into a new buffer before clearing it. Deleted buffers can be recovered through **File → Restore Deleted Buffer**. Drag tabs to reorder them or right-click for tab actions. Drag the sidebar divider to resize it.
+The **Block** menu also includes Duplicate and Delete. **File → Rename or Move Buffer** accepts folder paths up to eight folders deep. The permanent Scratchpad stays at the root. **File → Archive Scratchpad** copies its contents into a new buffer before clearing it. Deleted buffers can be recovered through **File → Restore Deleted Buffer**. Drag tabs to reorder them. Drag the sidebar divider to resize it.
+
+Right-click a tab, note, folder, project, block header or text selection for its actions. On macOS you can also Control-click. From the keyboard, press **Shift+F10** on the focused item, use the arrow keys to navigate, then press **Enter** to choose or **Escape** to go back. **Move to Folder** stays within the current project. Right-click a block header and choose **Arrange** to move or split the block.
 
 Library search groups matching lines by buffer. Try `lang:JSON project:Work -draft`, `kind:image`, `has:todo`, `modified:today` or `app:Safari`. The optional local search index can accelerate repeated searches. It is stored alongside the notes and can reveal information about them. Use arrows to navigate or expand groups, Return to jump, and Escape to dismiss. Its previews include pending edits. The initial scan has limits of 512 buffers, 4 MiB of scanned text, 256 KiB per block, 8,000 lines, 100 groups and 400 matching lines. A limited scan is marked in the results. Use local Find for matches beyond these limits.
 

@@ -1,0 +1,246 @@
+namespace scratch
+
+/// One snapshot per window. A click always refers to the object that supplied
+/// the menu, even if a different note, tab or project is active.
+priv struct BContext {
+    kind:str = ""
+    target:str = ""
+    origin:ui.Id = ui.Id.none()
+    i:u64 = 0
+    generation:u64 = 0
+    note:str = ""
+    top:f32 = 0.0
+    x:f32 = 0.0
+    y:f32 = 0.0
+    rows:Vec<BBlockItem> = []
+    sub:Vec<BBlockItem> = []
+    row:u64 = std.u64.MAX
+    child:u64 = std.u64.MAX
+    expanded:bool = false
+    form:str = ""
+    input:str = ""
+    problem:str = ""
+    ask:BOrgAsk = BOrgAsk {}
+    folders:Vec<str> = []
+    pick:u64 = 0
+    scroll:f32 = 0.0
+}
+
+priv fn ctx_trigger(kind:str,target:str,i:u64,e:ui.InputEvent)->ui.Reply<BMsg> {
+    let point=match e.kind {
+        .Down {button,..} => {
+            if !(button is .Right || (button is .Left && e.mods.ctrl)) { return .Pass }
+            bui_blocks_pack(e.rect.x+e.x,e.rect.y+e.y)
+        }
+        .Key {key:.F {n:10},..} if e.mods.shift => 0
+        _ => return .Pass
+    }
+    .Send(BMsg {op:"ctx-open",text:kind.clone(),value:target.clone(),i,j:point})
+}
+
+priv fn ctx_bind(mut v:ui.View<BMsg>,kind:str,target:str,i:u64=0,list:str="",height:f32=0.0) {
+    // Blood dispatches a wheel event to the innermost raw input handler.
+    // Rows in virtual lists must forward it to the same scroll controller.
+    v.on_input(|move e| match e.kind {
+        .Wheel {dy,..} if list=="organize" => .Send(BMsg {op:"organize-scroll",i:bui_lib_pack(dy)})
+        .Wheel {dy,..} if !list.is_empty() => .Send(BMsg {op:"library-scroll",text:list.clone(),i:bui_lib_pack(dy),j:bui_lib_pack(height)})
+        _ => ctx_trigger(kind,target,i,e)
+    })
+}
+
+priv fn ctx_item(label:str,icon:str,move msg:BMsg,off:bool=false)->BBlockItem {
+    BBlockItem {label:label.clone(),icon:icon.clone(),off,msg:move msg}
+}
+
+priv fn ctx_edit(b:Bui,mut c:BContext) {
+    let i=c.i
+    let read=c.kind=="read"
+    let selected=if read {b.read.i==i && b.read.root==c.origin && b.read.caret!=b.read.anchor}
+        else {let s=bed_sel(b.editor.rows[i]); s.anchor!=s.caret}
+    let prefix=if read {"read"} else {"editor"}
+    for (op,label,icon,key) in [("cut","Cut","scissors","⌘X"),("copy","Copy","square.on.square","⌘C"),
+        ("paste","Paste","doc.on.clipboard","⌘V"),("all","Select All","selection.pin.in.out","⌘A")] {
+        if read && (op=="cut" || op=="paste") { continue }
+        c.rows.push(BBlockItem {label:label.clone(),icon:icon.clone(),keys:key.clone(),off:!selected && (op=="cut" || op=="copy"),
+            msg:BMsg {op:"$prefix-$op",i,j:c.origin.bits}})
+    }
+    c.rows.push(BBlockItem {})
+    c.rows.push(BBlockItem {label:"Find…",icon:"magnifyingglass",keys:bui_blocks_hint(b,"⌘F","f",MOD_CMD),msg:BMsg {op:"panel",text:"find"}})
+    if !read && selected {
+        c.rows.push(BBlockItem {label:"Select Next Occurrence",icon:"plus.magnifyingglass",
+            keys:if b.prefs.rex_layout {""} else {bui_blocks_hint(b,"⌘D","d",MOD_CMD)},msg:BMsg {op:"editor-occurrences",i,j:150}})
+    }
+    let length=if !selected {b.s.doc.blocks[i].text.len()}
+        else if read {std.num.max(b.read.caret,b.read.anchor)-std.num.min(b.read.caret,b.read.anchor)}
+        else {let sel=bed_sel(b.editor.rows[i]); bed_high(sel)-bed_low(sel)}
+    if length>0 && length<=32768 && b.s.doc.blocks[i].images.is_none() {
+        c.rows.push(BBlockItem {})
+        c.rows.push(BBlockItem {label:if selected {"Ask About Selection…"} else {"Ask About This Block…"},icon:"bubble.left",msg:ask_message(b,i)})
+    }
+}
+
+/// Share action eligibility and payloads with the ellipsis button. Keyboard
+/// bindings on the active block don't necessarily apply to this one.
+priv fn ctx_block(b:Bui,mut c:BContext) {
+    for item in move bui_blocks_items(b,c.i) {
+        if item.label.is_empty() { continue }
+        item.keys=""
+        let op=item.msg.op
+        if op=="move" || op=="split" || op=="stack" {
+            if c.sub.is_empty() {
+                c.rows.push(BBlockItem {})
+                c.rows.push(ctx_item("Arrange","rectangle.split.2x1",BMsg {op:"ctx-sub"}))
+            } else if c.sub[c.sub.len()-1].msg.op!=op { c.sub.push(BBlockItem {}) }
+            c.sub.push(move item)
+            continue
+        }
+        if op=="drop" || op=="drafts-ask" { c.rows.push(BBlockItem {}) }
+        if op=="blocks-language" || op.starts_with("drafts-") { item.label.push("…") }
+        c.rows.push(move item)
+    }
+}
+
+priv fn ctx_step(items:Vec<BBlockItem>,from:u64,down:bool)->u64 {
+    let n=items.len()
+    if n==0 { return std.u64.MAX }
+    let start=if from<n {from} else if down {n-1} else {0}
+    let k=bui_blocks_step(items,start,down)
+    if items[k].off || items[k].label.is_empty() {std.u64.MAX} else {k}
+}
+
+priv fn ctx_open(mut b:Bui,m:BMsg,scene:ui.Scene<BMsg>) needs {std.sys.Fs} {
+    if !b.context.kind.is_empty() || b.drafts.ask.active || b.confirm_capture ||
+        !b.blocks.menu.is_empty() || !b.library.strip.menu.is_empty() || !b.drafts.picker.mode.is_empty() ||
+        !(b.panel.is_empty() || b.panel=="projects" || b.panel=="organize") { return }
+    let c=BContext {kind:m.text.clone(),target:m.value.clone(),i:m.i,origin:scene.focused(),
+        note:b.name.clone(),generation:b.generation,x:(m.j/100000).to_f32(),y:(m.j%100000).to_f32()}
+    // The context layer spans the whole window. Preserve the space the
+    // underlying column gave to notices and window controls.
+    if !bui_floating(b) && !(b.panel.is_empty() && bpd_shown(b)) {
+        let content=if b.panel.is_empty() {"workspace"} else {"bui-${b.panel}"}
+        if scene.rect_of(ui.key("root").child(content)) is .Some(r) { c.top=r.y }
+    }
+    if m.j==0 && scene.rect_of(c.origin) is .Some(r) {
+        c.x=r.x+12.0
+        c.y=std.num.max(r.y+std.num.min(r.h,30.0),BLIB_BAR+12.0)
+    }
+    if c.kind=="edit" || c.kind=="read" || c.kind=="block" {
+        if m.i>=b.s.doc.blocks.len() || !b.editor.mark.is_empty() { return }
+        c.target=tile_ids(b.s.doc)[m.i].clone()
+        if c.kind=="block" { ctx_block(b,mut c) }
+        else {
+            if c.kind=="edit" {
+                if m.i>=b.editor.rows.len() { return }
+                c.origin=b.editor.rows[m.i].field
+                let sel=bed_sel(b.editor.rows[m.i])
+                let at=std.num.parse_u64(m.value) ?? sel.caret
+                if b.active!=m.i || at<bed_low(sel) || at>bed_high(sel) {
+                    bed_down(mut b,m.i,at,4)
+                    b.editor.drag=0
+                }
+            } else { c.origin=ui.Id {bits:std.num.parse_u64(m.value) ?? return} }
+            ctx_edit(b,mut c)
+        }
+    } else { ctx_library(b,mut c) }
+    if c.rows.is_empty() { return }
+    if m.j==0 { c.row=ctx_step(c.rows,std.u64.MAX,true) }
+    b.editor.want=false
+    b.context=move c
+}
+
+priv fn ctx_close(mut b:Bui) {
+    b.focus=b.context.origin
+    b.context=BContext {}
+}
+
+priv fn ctx_on(mut b:Bui,m:BMsg) needs {std.sys.Fs,Mac,std.sys.Clock} {
+    if b.context.kind.is_empty() { return }
+    if m.op=="ctx-close" { ctx_close(mut b); return }
+    if !b.context.form.is_empty() { ctx_form_on(mut b,m); return }
+    let sub=m.i==1
+    let k=m.j
+    if m.op=="ctx-back" {
+        if b.context.expanded { b.context.expanded=false; b.context.child=std.u64.MAX }
+        else { ctx_close(mut b) }
+        return
+    }
+    if m.op=="ctx-step" {
+        if sub { b.context.child=ctx_step(b.context.sub,b.context.child,k==1) }
+        else { b.context.row=ctx_step(b.context.rows,b.context.row,k==1) }
+        return
+    }
+    if sub && !b.context.expanded { return }
+    let item=if sub {b.context.sub.get_cloned(k)} else {b.context.rows.get_cloned(k)}
+    let .Some(it)=move item else { return }
+    if it.off || it.label.is_empty() { return }
+    if m.op=="ctx-hover" {
+        if sub { b.context.child=k }
+        else {
+            b.context.row=k
+            b.context.expanded=it.msg.op=="ctx-sub"
+            b.context.child=std.u64.MAX
+        }
+        return
+    }
+    if it.msg.op=="ctx-sub" {
+        b.context.row=k
+        b.context.expanded=true
+        b.context.child=ctx_step(b.context.sub,std.u64.MAX,true)
+        return
+    }
+    if m.op!="ctx-choose" { return }
+    let c=b.context
+    if c.kind=="block" || c.kind=="edit" || c.kind=="read" {
+        let ids=tile_ids(b.s.doc)
+        if c.generation!=b.generation || c.note!=b.name || c.i>=ids.len() || c.target!=ids[c.i] { ctx_close(mut b); return }
+    }
+    if it.msg.op=="panel" && it.msg.text=="find" {
+        if c.kind=="read" && b.read.root==c.origin {
+            let a=std.num.min(b.read.anchor,b.read.caret)
+            let z=std.num.max(b.read.anchor,b.read.caret)
+            if z-a<=4096 { b.search.seed=b.read.text[a..z].clone() }
+        } else if c.kind=="edit" && c.i<b.editor.rows.len() {
+            let row=b.editor.rows[c.i]
+            let sel=bed_sel(row)
+            if bed_high(sel)-bed_low(sel)<=4096 { b.search.seed=row.text[bed_low(sel)..bed_high(sel)].clone() }
+        }
+    }
+    if it.msg.op.starts_with("ctx-") { ctx_library_action(mut b,it.msg); return }
+    let block=c.kind=="block"
+    ctx_close(mut b)
+    if block { bui_blocks_dispatch(mut b,move it.msg) }
+    else { b.pending.push(move it.msg) }
+}
+
+/// The native event loop intercepts editor shortcuts before Blood UI dispatch.
+/// While a menu owns the keyboard, even an unhandled key must not edit a note.
+priv fn ctx_menu_key(b:Bui,key:ui.KeyIn)->BMsg {
+    if b.library.strip.menu.is_empty() { return ctx_key(b.context,key) }
+    match key {
+        .Escape | .Tab => BMsg {op:"library-menu-close"}
+        .Up => BMsg {op:"library-menu-step"}
+        .Down => BMsg {op:"library-menu-step",i:1}
+        .Enter | .Space => {
+            let rows=bui_lib_menu_items(b)
+            let i=b.library.strip.row
+            if i>=rows.len() || rows[i].off || rows[i].act.is_empty() { return BMsg {op:""} }
+            BMsg {op:"library-menu-do",text:rows[i].act.clone()}
+        }
+        _ => BMsg {op:""}
+    }
+}
+
+priv fn ctx_key(c:BContext,key:ui.KeyIn)->BMsg {
+    let i=if c.expanded {1u64} else {0}
+    let j=if c.expanded {c.child} else {c.row}
+    match key {
+        .Escape => BMsg {op:if c.form.is_empty() {"ctx-back"} else {"ctx-close"}}
+        .Left => BMsg {op:"ctx-back"}
+        .Tab => BMsg {op:"ctx-close"}
+        .Up => BMsg {op:"ctx-step",i}
+        .Down => BMsg {op:"ctx-step",i,j:1}
+        .Right => BMsg {op:"ctx-expand",i,j}
+        .Enter | .Space => BMsg {op:"ctx-choose",i,j}
+        _ => BMsg {op:""}
+    }
+}
