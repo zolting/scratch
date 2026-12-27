@@ -150,6 +150,14 @@ int main(void) {
         check(119, @3, 13);
         key = fixture();
         check(119, @3, 0);
+        NSMenuItem *drop = [[NSMenuItem alloc] initWithTitle:@"Delete Block" action:@selector(scratchBloodMenu:) keyEquivalent:@"w"];
+        drop.tag = 119;
+        setKey(drop, @"w", NSEventModifierFlagCommand);
+        assert(!panelInFront(drop));
+        keyPass = YES;
+        assert(panelInFront(drop) == key);
+        keyPass = NO;
+        assert(![menuTarget validateMenuItem:drop]);
         check(2001, @(kOwnKey), 13);
         modal = key;
         check(160, nil, 0);

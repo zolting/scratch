@@ -50,6 +50,7 @@ Every window has its own tabs, cursor and layout. All of them share one library,
 - Unsaved text, undo and the cursor move along with a tab. A tab stays where it is if its note can't be moved safely.
 - A note is open in one window at a time. Opening it again brings that window and tab to the front.
 - **⌘ `** goes to the next window, and **⇧ ⌘ [** and **⇧ ⌘ ]** to the tab beside this one.
+- **⌘ W** deletes the active block, even with Rex layout shortcuts enabled. **⌘ Z** restores it. **⌥ ⌘ W** closes the active tab.
 - **⇧ ⌘ W** or the red button closes a window. **⇧ ⌘ T** reopens a tab. **Window → Reopen Last Window** restores the group, skipping notes already open elsewhere. The last window only hides, and a click on the Dock icon shows it again. **⌘ Q** quits after every window has saved its notes.
 
 Windows return where they were the next time you open Scratch. There can be up to 12.

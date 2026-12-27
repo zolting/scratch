@@ -61,7 +61,12 @@ static BOOL yields(NSMenuItem *item) {
 // About and other panels that AppKit opens. ⌘W closes them, not a tab.
 static NSWindow *panelInFront(NSMenuItem *item) {
     NSWindow *key = NSApp.keyWindow;
-    return item.tag == 108 && key && key != pad && !hostFor(key) ? key : nil;
+    if (!key || key == pad || hostFor(key)) return nil;
+    // Only a keyboard match can redirect the document's ⌘W to the panel.
+    // Clicking Delete Block in the menu must remain disabled here.
+    BOOL closeKey = keyPass && item.keyEquivalentModifierMask == NSEventModifierFlagCommand
+        && [item.keyEquivalent isEqualToString:@"w"];
+    return item.tag == 108 || closeKey ? key : nil;
 }
 
 @interface ScratchMenuTarget : NSObject <NSMenuItemValidation>
