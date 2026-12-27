@@ -113,11 +113,11 @@ Open **Chat** to write alongside Codex, OpenCode, Claude or Gemini. Use the mode
 
 ### Connect an external agent on macOS
 
-Choose **Agents → Install Scratch CLI…** to link the bundled executable. **Enable Connections** starts a local listener for this library. It is off at launch. Even remembered agents need your approval each time they reconnect.
+Open **View → Agents** (⇧⌘A) and turn on **Allow connections**. If prompted, choose **Install Command…**. Copy the command, run it in Terminal and return to Scratch to approve the request. Connections start off each time you launch Scratch. Even remembered agents need your approval to reconnect.
 
-Open **Agent Activity…** to follow changes by agent and buffer, jump to a block or disconnect one agent. Click the status bar indicator or choose **Review Proposals…** to inspect a proposal. Accepting keeps unrelated edits and creates one undo step. If a change conflicts, the whole proposal stays pending.
+Choose **Review** under **Needs review** to compare edits. Accepting a proposal keeps unrelated edits and creates one undo step. A conflict leaves the whole proposal pending. **Recent changes** lets you open the affected note and undo or redo eligible changes.
 
-Pending reviews normally disappear when you quit. **Agents → Keep Reviews After Relaunch…** saves them for this library, including text from the affected blocks. The activity timeline lasts only for the current session.
+Pending reviews normally disappear when you quit. **Agents → Settings → Keep reviews after quitting** saves them for this library, including text from the affected blocks. The activity timeline lasts only for the current session.
 
 Press **⇧ ⌘ P** and search by menu or task, such as `tile columns` or `agent review`. The [agent guide](docs/control.md) covers the CLI, MCP stdio configuration, local skills, grants, transactions, events and Rex project commands.
 

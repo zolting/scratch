@@ -8,7 +8,7 @@ These checks follow the workflows from the original review below. Use a temporar
 2. Make a tile to the right and one below it. Pin a reference, save the workspace, then edit the note. Reopen the workspace and check that the arrangement returns with your latest edits. Move between tiles with **⌃ ⌘** and the arrow keys. Use **⌃ ⌘ M** to zoom and **Esc** to return. See [Workspaces](workspaces.md) and [Tile navigation](tile-navigation.md).
 3. Find a word shared by two blocks. Press **⌘ R** and compare the affected block count in Block and Buffer scopes. Replace all in Buffer scope and undo once. Both blocks should return to their original text. See [Find and Replace](find.md).
 4. Start a [Quick Capture](../README.md#capture-and-organize), cycle destinations with **⌘ D** and cancel. Your editor should stay in place. Repeat with Return and check that the new block appears once in the chosen buffer.
-5. Turn on **Keep Reviews After Relaunch** for the test library. Have an approved agent propose a change. Edit a different block, relaunch and accept the proposal. Your edit should survive. Review the activity and undo the agent change. See [Agent control](control.md).
+5. Turn on **Agents → Settings → Keep reviews after quitting** for the test library. Have an approved agent propose a change. Edit a different block, relaunch and accept the proposal. Your edit should survive. Review the activity and undo the agent change. See [Agent control](control.md).
 
 ## Original recommendation
 
