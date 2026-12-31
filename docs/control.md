@@ -6,9 +6,10 @@ These incoming connections are available in the macOS app. To message an agent d
 
 ## Start a session
 
-1. Open Scratch. Choose **Agents → Install Scratch CLI…** to create a link in `~/.local/bin`. Alternatively use the local build as `./scratch`. Keep the app in place if using the link.
-2. Choose **Agents → Enable Connections**. This is off at launch.
-3. In a terminal with the CLI on the path, request access. Approve the matching request in the app. The name is self-reported. Decline unexpected requests.
+1. In Scratch, open **View → Agents** (⇧⌘A) and turn on **Allow connections**. Connections are off at launch.
+2. If prompted, click **Install Command…** to link `~/.local/bin/scratch` to this app. Keep the app in place. You can also run a local build with `./scratch`.
+3. Click **Copy**, paste the command into Terminal and run it. The copied command uses the installed path. The example below also adds the command to the current shell’s search path.
+4. Return to Scratch and approve the matching request within 110 seconds. The app requesting access supplies its own name. Deny unexpected requests. By default the agent can read the open note and suggest edits for review.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -19,11 +20,11 @@ scratch block ls --json
 
 Use a separate grant per collaborator. The connection token is a bearer credential. Keep it in the calling process environment and out of messages, logs, notes and configuration files. Closing a terminal does not revoke an issued token. Access ends when you disconnect the agent, after an hour without a request, or when you quit. Time spent asleep counts toward the hour. An open `events` subscription does not count as use.
 
-**Agents → Agent Activity…** shows what each agent can do, when its access runs out, and what it last did. Disconnect or follow one agent there. **Disconnect All Agents** drops all grants and closes the local socket but keeps proposals. **Disconnect All and Discard Proposals** also clears proposals, including saved ones.
+The **Agents** sheet shows what each agent can do and when access expires. Use **Disconnect** to end one session. Turning off **Allow connections** ends all sessions and keeps proposals. **Settings → Disconnect and Discard Proposals…** also clears pending proposals, including saved ones.
 
 ### Remembered agents
 
-Select **Remember this choice for this library** when you approve an agent to keep its name, access and buffer. Next time, **Agents → Reconnect Agents…** lists them and offers to turn on connections. Nothing reconnects by itself: run `scratch connect` again and approve the request. **Propose** stays selected by default, and **Same as last time** is a separate choice that is offered only while the same document still exists. Every approval issues a new token. **Forget Remembered Agents…** deletes the list.
+Select **Remember this choice for this library** to save the agent’s name, access and note. In **Agents → Settings**, choose **Reconnect…** to see the command for that agent. Run it again and approve the request. Suggesting changes in the current note remains the default. **Same as last time** is a separate option, available for a remembered note while the same document still exists. Each approval issues a fresh token. Use **Forget** for one entry or **Forget All…** to clear the list.
 
 | Grant | Allowed access |
 | --- | --- |
@@ -218,17 +219,19 @@ To follow changes, use the existing `events` feed and call `folio.inspect` again
 
 ### Keep reviews after relaunch
 
-Proposals stay in memory until you decide or quit. To keep them, turn on **Agents → Keep Reviews After Relaunch…**. This applies to the current library and is off by default. The `saved` field returned by `proposal new` tells an agent whether its proposal was saved.
+Proposals stay in memory until you decide or quit. To keep them, turn on **Agents → Settings → Keep reviews after quitting**. This applies to the current library and is off by default. The `saved` field returned by `proposal new` tells an agent whether its proposal was saved.
 
 Reviews and remembered agents are stored in a private folder beside the library, named after the library file with `.agents` added. `reviews.json` contains the text of the blocks each proposal changes. Tokens are never saved. Turning the setting off deletes `reviews.json`. Scratch deletes only its own `setup.json`, `reviews.json` and interrupted writes. Anything else you put in the folder stays, and the folder is removed only when it is empty.
 
-Scratch checks each saved file before it writes or deletes it. If a file is damaged, or was changed or removed outside Scratch, even while the app is open, Scratch leaves it alone and stops saving. **Agent Activity…** then offers **Delete Saved Data…**, which deletes the two files and starts again. A link or folder using one of those names has to be removed by hand.
+Scratch checks each saved file before it writes or deletes it. If a file is damaged, or was changed or removed outside Scratch, even while the app is open, Scratch leaves it alone and stops saving. **Agents** then offers **Delete Saved Data…**, which deletes the two files and starts again. A link or folder using one of those names has to be removed by hand.
 
 If you accept a proposal and its saved copy cannot be updated, the change is still in your note. Scratch tells you that the proposal may appear again after relaunch. The check catches damage and accidental edits. It cannot tell you who wrote the file, so a loaded proposal still needs your review.
 
 ### Activity
 
-**Agent Activity…** groups changes by agent and buffer. Click a block to go to it, even if it has moved. A block that no longer exists is marked **Removed**. **Undo** appears only on the agent change that made the latest entry in the open buffer's undo history. An identical edit that you made yourself is never offered. Undo newer edits first to reach an older agent change. **Agents → Undo Latest Agent Change** does the same check.
+Open **Needs review** to compare a proposal with the note. When newer edits conflict, Scratch disables **Accept** and keeps your text. Ask the agent for a fresh proposal. **Discard** on the comparison screen takes effect immediately.
+
+**Recent changes** shows up to 40 entries, newest first. **Show** opens the affected note. **Undo** is available for the agent change at the top of the open note’s undo history. **Redo** brings it back while it is the next redo step. Scratch checks the document identity, history entry and text in both directions. An identical edit you made yourself does not qualify.
 
 Activity holds block positions, languages and counts, never note text, block names or proposal titles. It covers the latest 200 changes and is cleared when you quit.
 
@@ -329,6 +332,10 @@ scratch mcp setup
 ```
 
 The first command writes a local skill under `~/.agents/skills/scratch`. The second prints an MCP client configuration with the executable path and `mcp serve` arguments. It leaves host settings alone. Configure your host with that entry, then call the `connect` tool and approve the grant in Scratch. The MCP adapter retains the token internally for that process. A host can also inherit an existing grant through the environment. Use the same absolute `SCRATCH_FILE` for the app and client when running a custom library.
+
+By default, `tools/list` returns up to 32 tools per page. Pass each `nextCursor` back as `params.cursor` until the response omits it. To show only Folio tools plus `connect` and `whoami`, run `scratch mcp setup --tool-prefix folio.`. The generated configuration passes the same option to `mcp serve`. This filters discovery only. Clients can still call unlisted tools by name, and Scratch checks the grant on every call.
+
+Blood handles MCP over newline-delimited JSON on stdio. Handshake clients can negotiate `2025-06-18` or `2025-11-25`. Clients using `2026-07-28` send protocol metadata on each request and can use `server/discover` without a handshake. Scratch rejects input lines over 4 MiB and resumes at the next line. A cancellation read alongside a queued tool call can prevent dispatch. Once Scratch receives the call, cancellation cannot interrupt or undo it.
 
 ## Limits
 

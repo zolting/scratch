@@ -8,6 +8,7 @@ namespace scratch
 priv fn bag_settle(mut b:Bui,index:u64,decision:str)->bool needs { Mac,std.sys.Fs,std.sys.Clock } {
     let p=b.agent.a.pending[index].clone()
     ag_finish_proposal(mut b.agent.a,index,decision)
+    if b.agent.a.pending.is_empty() { bag_clear_prompt(mut b) }
     if decision=="reject" {
         ag_note(mut b.agent.a,AgAct {at:wall_seconds(),agent:p.agent.clone(),buffer:p.buffer.clone(),uid:p.uid.clone(),kind:"reject"})
     }
@@ -18,7 +19,7 @@ priv fn bag_settle(mut b:Bui,index:u64,decision:str)->bool needs { Mac,std.sys.F
 priv fn bag_reject(mut b:Bui,id:str) needs { Mac,std.sys.Fs,std.sys.Clock } {
     let .Some(i)=bag_pending(b.agent.a,id) else { return }
     let saved=bag_settle(mut b,i,"reject")
-    if saved { bag_say(mut b,"Proposal discarded") } else { bag_warn(mut b,"Proposal discarded. ${ag_unsaved_text(b.agent.a,false)}") }
+    if !saved { bag_warn(mut b,"Proposal discarded. ${ag_unsaved_text(b.agent.a,false)}") }
 }
 priv fn bag_open_review(mut b:Bui,id:str) needs { std.sys.Fs } {
     let .Some(i)=bag_pending(b.agent.a,id) else { return }
@@ -107,9 +108,9 @@ priv fn bag_target_unchanged(r:BAgReview,p:AgProposal,doc:Document)->bool {
     ag_equal(deck.before.blocks[i],doc.blocks[j])
 }
 
-priv fn bag_undo_action(b:Bui)->BMsg {
-    let h=b.s.history.undo
-    BMsg {op:"agent-undo",text:b.s.doc.uid.clone() ?? "",i:if h.is_empty() {0} else {h[h.len()-1].owner}}
+priv fn bag_undo_action(b:Bui,redo:bool=false)->BMsg {
+    let h=if redo { b.s.history.redo } else { b.s.history.undo }
+    BMsg {op:if redo {"agent-redo"} else {"agent-undo"},text:b.s.doc.uid.clone() ?? "",i:if h.is_empty() {0} else {h[h.len()-1].owner}}
 }
 
 /// Apply a reviewed proposal as one undo step. Empty when it was applied.
@@ -152,26 +153,27 @@ priv fn bag_accept(mut b:Bui,id:str)->str needs { Mac,std.sys.Fs,std.sys.Clock }
         ag_note_delta(mut b.agent.a,"accept",AgTarget {agent:p.agent,buffer:p.buffer,uid:p.uid},delta,before,after,wall_seconds(),owner)
     }
     if bag_settle(mut b,i,"accept") {
-        bag_say(mut b,if before==after { "The note already matches the proposal." } else { "Proposal applied. ⌘Z undoes it." })
+        if before==after { bag_say(mut b,"The note already matches the proposal.") }
     }
     else { bag_warn(mut b,"Proposal applied, but the saved copy is out of date. ${ag_store_why(b.agent.a)}, so it may appear again after relaunch.") }
     ""
 }
-priv fn bag_undo(mut b:Bui) needs { Mac, std.sys.Clock } {
+priv fn bag_undo(mut b:Bui,redo:bool=false) needs { Mac, std.sys.Clock } {
     if b.agent.busy || !b.s.loaded { return }
-    let .Some(hit)=ag_undo_step(b.agent.a,b.s) else { bag_say(mut b,"No agent change to undo. Newer edits come first."); return }
+    let verb=if redo {"redo"} else {"undo"}
+    let .Some(hit)=ag_history_step(b.agent.a,b.s,redo) else { bag_warn(mut b,"No agent change to $verb. The note changed."); return }
     let agent=b.agent.a.acts[hit.0].agent.clone()
     let old=bag_active_id(b)
-    if undo_change(mut b.s.history,mut b.s.doc,false).is_none() { bag_warn(mut b,"Could not undo the agent change"); return }
+    if undo_change(mut b.s.history,mut b.s.doc,redo).is_none() { bag_warn(mut b,"Could not $verb the agent change"); return }
     b.s.dirty=true
     bag_follow(mut b,old)
     b.generation+=1
     b.agent.rev+=1
-    if ag_revision(b.s.doc)!=hit.1.before { bag_warn(mut b,"Could not undo the agent change"); return }
-    ag_note(mut b.agent.a,AgAct {at:wall_seconds(),agent:agent.clone(),buffer:b.name.clone(),uid:b.s.doc.uid.clone() ?? "",kind:"undo"})
-    ag_emit(mut b.agent.a,"history.undo","You",b.name,b.s.doc,"")
+    if ag_revision(b.s.doc)!=(if redo {hit.1.after} else {hit.1.before}) { bag_warn(mut b,"Could not $verb the agent change"); return }
+    ag_note(mut b.agent.a,AgAct {at:wall_seconds(),agent,buffer:b.name.clone(),uid:b.s.doc.uid.clone() ?? "",kind:verb.clone()})
+    ag_emit(mut b.agent.a,"history.$verb","You",b.name,b.s.doc,"")
     b.agent.a.generation=b.s.history.generation
-    bag_say(mut b,"Undid the last change by $agent. ⇧⌘Z brings it back.")
+    bag_undo_tick(mut b)
 }
 
 // ---- Actions ---------------------------------------------------------------
@@ -202,23 +204,20 @@ priv fn bag_do(mut b:Bui,what:str,target:str) needs { Mac,std.sys.Fs,std.sys.Clo
             b.agent.review=.None
             let cleared=ag_store_reviews(mut b.agent.a,b.base)
             bag_close(mut b)
-            if cleared { bag_say(mut b,"Agents disconnected") } else { bag_warn(mut b,"Agents disconnected. ${ag_store_why(b.agent.a)}.") }
+            if !cleared { bag_warn(mut b,"Agents disconnected. ${ag_store_why(b.agent.a)}.") }
         }
-        "forget" => if ag_forget(mut b.agent.a,b.base,"") { bag_say(mut b,"Remembered agents forgotten") } else { bag_warn(mut b,"Could not update the remembered agents") }
+        "forget" => if !ag_forget(mut b.agent.a,b.base,"") { bag_warn(mut b,"Could not update the remembered agents") }
         "keep" => {
             let on=!b.agent.a.keep
-            if ag_store_keep(mut b.agent.a,b.base,on) { bag_say(mut b,if on { "Reviews are kept for this library" } else { "Reviews are kept until you quit" }) }
-            else { bag_warn(mut b,"${ag_store_why(b.agent.a)}.") }
+            if !ag_store_keep(mut b.agent.a,b.base,on) { bag_warn(mut b,"${ag_store_why(b.agent.a)}.") }
         }
         "reset" => if b.agent.a.trouble {
-            if ag_store_reset(mut b.agent.a,b.base) { bag_say(mut b,"Saved agent data deleted") } else { bag_warn(mut b,"Could not delete the saved data in ${ag_store_dir(b.base)}") }
+            if !ag_store_reset(mut b.agent.a,b.base) { bag_warn(mut b,"Could not delete the saved data in ${ag_store_dir(b.base)}") }
         }
         "install" => {
-            let env=get(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"environment")
-            let home=read_string(Mac.one(env,Mac.sel(c"objectForKey:"),ns("HOME")))
-            let exe=read_string(get(get(Mac.cls(c"NSBundle"),c"mainBundle"),c"executablePath"))
+            let (home,exe)=bag_paths()
             let issue=if home.is_empty() || exe.is_empty() { "Missing home directory or application path." } else { ag_install_link("$home/.local/bin",exe) }
-            if issue.is_empty() { bag_say(mut b,"Installed. Run ~/.local/bin/scratch --help in a terminal.") } else { bag_warn(mut b,issue) }
+            if issue.is_empty() { b.agent.installed=true } else { bag_warn(mut b,issue) }
         }
         _ => ()
     }
@@ -247,28 +246,43 @@ priv fn bui_agent_on(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs,std.sys.Clock
     b.agent.target=""
     match m.op {
         "agent-ask" => { b.agent.confirm=m.text.clone(); b.agent.target=m.value.clone() }
+        "agent-settings" => b.agent.settings=!b.agent.settings
+        "agent-copy" => bag_copy(mut b,m.text)
+        "agent-reconnect" => {
+            if !ag_label_ok(m.text) { return }
+            let known=for c in b.agent.a.clients { if c.label==m.text { break true } } else { false }
+            if !known { return }
+            let issue=bag_listen(mut b)
+            if !issue.is_empty() { bag_warn(mut b,issue); return }
+            b.agent.setup=m.text.clone()
+            b.agent.reconnecting=true
+            b.agent.expired=false
+            b.agent.copied=0.0
+            b.agent.settings=false
+        }
         "agent-enable" => {
+            b.agent.setup="Codex"
+            b.agent.reconnecting=false
+            b.agent.copied=0.0
             let issue=bag_listen(mut b)
             if !issue.is_empty() { bag_warn(mut b,issue) }
         }
         "agent-disable" => {
-            let n=b.agent.a.pending.len()
             bag_close(mut b)
-            bag_say(mut b,if n==0 { "Agents disconnected" } else { "Agents disconnected. $n ${agr_plural(n,"proposal","proposals")} kept." })
         }
         "agent-disconnect" => {
             for i in 0..b.agent.a.grants.len() {
                 if bag_key(b.agent.a.grants[i].token)!=m.i { continue }
-                let label=bag_disconnect(mut b,i)
-                bag_say(mut b,"$label disconnected")
+                let _=bag_disconnect(mut b,i)
                 break
             }
         }
         "agent-forget" => if !m.text.is_empty() && !ag_forget(mut b.agent.a,b.base,m.text) { bag_warn(mut b,"Could not update the remembered agents") }
-        "agent-undo" => {
-            let current=bag_undo_action(b)
-            if m.i==0 || m.i!=current.i || m.text!=current.text { bag_say(mut b,"The latest edit changed. Check Activity before undoing."); return }
-            bag_undo(mut b)
+        "agent-undo" | "agent-redo" => {
+            let redo=m.op=="agent-redo"
+            let current=bag_undo_action(b,redo)
+            if m.i==0 || m.i!=current.i || m.text!=current.text { bag_say(mut b,"The latest edit changed. Check Recent changes."); return }
+            bag_undo(mut b,redo)
         }
         "agent-beside" => bag_beside_open(mut b,m.text)
         "agent-review" => bag_open_review(mut b,m.text)
