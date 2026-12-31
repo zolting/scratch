@@ -1,0 +1,107 @@
+namespace scratch
+
+// Blood UI accepts UTF-8 runs. Use math.tex's fallback metrics, which place
+// Unicode scalars directly and don't require an OpenType glyph-ID renderer.
+priv fn bui_math_layout(source:str,size:f32,inline:bool=false)->Option<math.tex.MathBox> {
+    if source.len()>8192 || source.trim().is_empty() { return .None }
+    let limits=math.tex.Limits {max_input_bytes:8192,max_tokens:4096,max_nodes:2048,max_depth:48,max_items:1024,max_macro_expansions:0}
+    let options=if inline {math.tex.LayoutOptions.inline(size)} else {math.tex.LayoutOptions.display(size)}
+    let eq=math.tex.typeset(source.trim(),options,limits) ?? return .None
+    if eq.items.is_empty() || eq.width<=0.0 || eq.height+eq.depth>1024.0 || eq.tag.is_some() { return .None }
+    .Some(move eq)
+}
+
+priv fn bui_math_fence(marker:str)->bool {
+    let lang=std.text.ascii_lower_str(mer_first_word(marker))
+    lang=="tex" || lang=="latex" || lang=="math"
+}
+
+// A system face may lack the mathematical alphanumeric Unicode block.
+// Reuse ordinary letters and the matching UI face for variable glyphs.
+priv fn bui_math_letter(cp:u32)->(u32,u8) {
+    let italic=if std.os.linux() {ui.FACE_REGULAR} else {BM_ITALIC}
+    if cp==0x210E { return (104u32,italic) } // italic h lives outside the block
+    if cp>=0x1D400 && cp<=0x1D6A3 {
+        let family=(cp-0x1D400)/52
+        let offset=(cp-0x1D400)%52
+        let letter=if offset<26 {65+offset} else {97+offset-26}
+        let face=match family {
+            0 | 2 | 4 | 7 | 9 | 11 => ui.FACE_BOLD
+            1 | 10 => italic
+            12 => ui.FACE_MONO
+            _ => if std.os.linux() {ui.FACE_REGULAR} else {return (cp,ui.FACE_REGULAR)}
+        }
+        return (letter,face)
+    }
+    if cp>=0x1D7CE && cp<=0x1D7FF {
+        let face=if cp<0x1D7D8 {ui.FACE_BOLD} else if cp>=0x1D7F6 {ui.FACE_MONO} else {ui.FACE_REGULAR}
+        return (48+(cp-0x1D7CE)%10,face)
+    }
+    (cp,ui.FACE_REGULAR)
+}
+
+priv fn bui_math_run(mut v:ui.View<BMsg>,text:str,x:f32,baseline:f32,size:f32,w:f32,ink:ui.Color,face:u8=ui.FACE_REGULAR) {
+    let at=ui.Rect.new(x,baseline-size,w,size*1.25)
+    let _=v.paint_text(text,ui.PaintText {at,color:ink,font:ui.Font.sized(size,face)})
+}
+
+priv fn bui_math_paint(mut v:ui.View<BMsg>,eq:math.tex.MathBox,source:str,room:f32,scale:f32,pad:f32,ink:ui.Color) {
+    let high=(eq.height+eq.depth)*scale+2.0*pad
+    let left=(room-eq.width*scale)*0.5
+    let base=pad+eq.height*scale
+    v.stack("equation",ui.Box.fixed(room,high)) { mut v =>
+        v.describe(0,source)
+        // Paint marks must precede all canvas children of the group.
+        let lines=false
+        for i in 0..eq.items.len() {
+            let color=bui_math_ink(eq,i,ink)
+            match eq.items[i] {
+                .Glyph {x,y,size,codepoint,..} => {
+                    let scalar=""
+                    let (cp,face)=bui_math_letter(codepoint)
+                    std.text.push_scalar(mut scalar,cp)
+                    bui_math_run(mut v,scalar,left+x*scale,base-y*scale,size*scale,size*scale*2.0,color,face)
+                }
+                .Text {x,y,size,byte_off,byte_len} => {
+                    if eq.text_at(byte_off,byte_len) is .Some(run) {
+                        bui_math_run(mut v,run,left+x*scale,base-y*scale,size*scale,room,color)
+                    }
+                }
+                .Rule {x,y,width,height} => {
+                    let at=ui.Rect.new(left+x*scale,base-(y+height)*scale,width*scale,std.num.max(0.7f32,height*scale))
+                    let _=v.paint_rect(ui.PaintRect {at,fill:color})
+                }
+                .Line {..} => lines=true
+            }
+        }
+        if lines {
+            for i in 0..eq.items.len() {
+                if eq.items[i] is .Line {x0,y0,x1,y1,thickness} {
+                    let stroke=ui.canvas.StrokeStyle {width:thickness*scale,ink:bui_math_ink(eq,i,ink)}
+                    v.canvas_static("line-$i",ui.Size {w:room,h:high}) { mut c =>
+                        c.line(ui.canvas.Pt.new(left+x0*scale,base-y0*scale),ui.canvas.Pt.new(left+x1*scale,base-y1*scale),stroke)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bui_math_ink(eq:math.tex.MathBox,i:u64,ink:ui.Color)->ui.Color {
+    if eq.item_color(i) is .Some(c) { return ui.Color.srgb(c.r,c.g,c.b,c.a.to_f32()/255.0) }
+    ink
+}
+
+// Let callers show the original source when an equation cannot fit legibly.
+priv fn bui_math_display(mut v:ui.View<BMsg>,source:str,room:f32,size:f32,ink:ui.Color)->bool {
+    let .Some(eq)=bui_math_layout(source,size) else { return false }
+    let scale=std.num.min(1.0f32,(room-16.0)/eq.width)
+    if scale<0.6 { return false }
+    bui_math_paint(mut v,eq,source,room,scale,10.0,ink)
+    true
+}
+
+priv fn bui_math_inline(text:str,size:f32)->Option<math.tex.MathBox> {
+    if text.len()<=4 || !text.starts_with(r"\(") || !text.ends_with(r"\)") { return .None }
+    bui_math_layout(text[2..text.len()-2],size,true)
+}

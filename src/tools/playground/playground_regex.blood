@@ -1,7 +1,6 @@
 namespace scratch
 
-// Regex Playground uses Foundation's ICU NSRegularExpression through the
-// existing objc_msgSend bridge. Individual matches run synchronously.
+// The playground uses the same regex engine as Find on each platform.
 
 pub const PG_REGEX_MAX_TEXT: u64 = 131072
 pub const PG_REGEX_MAX_PATTERN: u64 = 1024
@@ -141,8 +140,6 @@ priv fn pg_regex_compute(pattern: str, replacement: str, source: str, options: u
         return PgRegexResult { error: "Replacement is longer than the 4 KB limit.", ..PgRegexResult {} }
     }
     let (text, source_truncated) = pg_prefix_bytes(source, PG_REGEX_MAX_TEXT)
-    let text_obj = ns(text)
-    let total = get(text_obj, c"length")
     if pattern.is_empty() {
         let source_chunks: Vec<PgRegexChunk> = []
         let result_chunks: Vec<PgRegexChunk> = []
@@ -155,6 +152,9 @@ priv fn pg_regex_compute(pattern: str, replacement: str, source: str, options: u
             result_text: text.clone(), source_truncated,
         }
     }
+    if std.os.linux() { return pg_regex_portable(pattern,replacement,text,options,source_truncated) }
+    let text_obj = ns(text)
+    let total = get(text_obj, c"length")
     let mask = pg_regex_ns_options(options)
     let regex_obj = Mac.three(
         Mac.cls(c"NSRegularExpression"),
@@ -162,12 +162,7 @@ priv fn pg_regex_compute(pattern: str, replacement: str, source: str, options: u
         ns(pattern), mask, 0
     )
     if regex_obj == 0 {
-        let hint = pg_regex_diagnose(pattern)
-        let message = if hint.is_empty() { "Invalid regular expression." }
-            else { "Invalid regular expression: ${hint}." }
-        let source_chunks: Vec<PgRegexChunk> = []
-        if !text.is_empty() { source_chunks.push(PgRegexChunk { text: text.clone(), hit: false }) }
-        return PgRegexResult { error: message, source_chunks, source_truncated, ..PgRegexResult {} }
+        return pg_regex_invalid(pattern,text,source_truncated)
     }
     let template = ns(replacement)
     let matches: Vec<PgRegexMatch> = []
@@ -261,4 +256,61 @@ priv fn pg_regex_compute(pattern: str, replacement: str, source: str, options: u
         ok: true, error: "", matches, source_chunks, result_chunks, result_text,
         count, limited, source_truncated, replacement_truncated, changed,
     }
+}
+
+priv fn pg_regex_invalid(pattern:str,text:str,source_truncated:bool)->PgRegexResult {
+    let hint = pg_regex_diagnose(pattern)
+    let message = if hint.is_empty() { "Invalid regular expression." }
+        else { "Invalid regular expression: ${hint}." }
+    let source_chunks: Vec<PgRegexChunk> = []
+    if !text.is_empty() { source_chunks.push(PgRegexChunk { text: text.clone(), hit: false }) }
+    return PgRegexResult { error: message, source_chunks, source_truncated, ..PgRegexResult {} }
+}
+
+priv fn pg_regex_portable(pattern:str,replacement:str,text:str,options:u64,source_truncated:bool)->PgRegexResult {
+    let flags=FindOptions {regex:true,match_case:(options & PG_REGEX_IGNORE_CASE)==0}
+    let q=portable_find(pattern,flags,options) ?? return pg_regex_invalid(pattern,text,source_truncated)
+    let r=PgRegexResult {ok:true,source_truncated}
+    let end=0u64
+    let unit=0u64
+    portable_each(q,text,true) { hit,caps =>
+        if r.count>=PG_REGEX_MAX_MATCHES {
+            r.limited=true
+            r.replacement_truncated=true
+            return false
+        }
+        let plain=text[end..hit.lo].clone()
+        let matched=text[hit.lo..hit.hi].clone()
+        pg_chunk_push(mut r.source_chunks,plain,false)
+        pg_chunk_push(mut r.source_chunks,matched,true)
+        unit+=utf16_width(plain)
+        let length=utf16_width(matched)
+        r.matches.push(PgRegexMatch {start:unit,length})
+        r.count+=1
+        end=hit.hi
+        unit+=length
+        let used=r.result_text.len()+plain.len()
+        if used>PG_REGEX_MAX_RESULT { r.replacement_truncated=true; return false }
+        let expanded=portable_expand(replacement,text,hit,caps,PG_REGEX_MAX_RESULT-used) ?? {
+            r.replacement_truncated=true
+            return false
+        }
+        pg_chunk_push(mut r.result_chunks,plain,false)
+        pg_chunk_push(mut r.result_chunks,expanded,true)
+        r.result_text.push(plain)
+        r.result_text.push(expanded)
+        true
+    }
+    let tail=text[end..].clone()
+    pg_chunk_push(mut r.source_chunks,tail,false)
+    if r.replacement_truncated || r.result_text.len()+tail.len()>PG_REGEX_MAX_RESULT {
+        r.replacement_truncated=true
+        r.result_chunks=[]
+        r.result_text=""
+    } else {
+        pg_chunk_push(mut r.result_chunks,tail,false)
+        r.result_text.push(tail)
+        r.changed=r.result_text!=text
+    }
+    r
 }
