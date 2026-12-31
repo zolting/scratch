@@ -326,12 +326,21 @@ Check `complete` on restore. A partial restore lists unavailable items in `missi
 
 ## MCP and skills
 
-```sh
-scratch skill setup
-scratch mcp setup
-```
+Run `scratch mcp setup` and add the printed configuration to your MCP host. The command prints the executable path and `mcp serve` arguments and leaves host settings alone. Use the same absolute `SCRATCH_FILE` for the app and client when running a custom library.
 
-The first command writes a local skill under `~/.agents/skills/scratch`. The second prints an MCP client configuration with the executable path and `mcp serve` arguments. It leaves host settings alone. Configure your host with that entry, then call the `connect` tool and approve the grant in Scratch. The MCP adapter retains the token internally for that process. A host can also inherit an existing grant through the environment. Use the same absolute `SCRATCH_FILE` for the app and client when running a custom library.
+### Discover the built-in skill
+
+Compatible clients can discover Scratch’s skill through the beta `io.modelcontextprotocol/skills` extension. The guide covers access, choosing a note, reading blocks, submitting changes for review and recovering from conflicts. It ships with the server. Discovery works with Scratch closed and gives no access to notes.
+
+1. Check the server capabilities for the skills extension. Use `skills/list` to find `scratch` or `skills/get` with `uri` set to `skill://scratch/SKILL.md` to fetch its manifest.
+2. Use `resources/read` with the same URI to read the instructions. Match each file’s byte length and SHA-256 digest to its manifest entry.
+3. Fetch `skill://scratch/references/edits.md` or `skill://scratch/references/folio.md` as needed. Clients can also browse `skill://scratch` with `resources/directory/read`.
+
+Hosts with standard MCP resource support can use `resources/list` and `resources/read` directly. For agents that use the CLI, `scratch skill setup` separately installs the CLI guide under `~/.agents/skills/scratch`. The MCP server never reads that directory.
+
+### Connect to the app
+
+Call `whoami` to check for an existing grant. If needed, call `connect` and approve the request in Scratch. The adapter retains the token internally for that process. A host can also inherit an existing grant through the environment.
 
 By default, `tools/list` returns up to 32 tools per page. Pass each `nextCursor` back as `params.cursor` until the response omits it. To show only Folio tools plus `connect` and `whoami`, run `scratch mcp setup --tool-prefix folio.`. The generated configuration passes the same option to `mcp serve`. This filters discovery only. Clients can still call unlisted tools by name, and Scratch checks the grant on every call.
 
