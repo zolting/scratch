@@ -1,3 +1,8 @@
+## Branches
+
+Before creating any new branch, including in a worktree, always run `git fetch origin dev` and confirm it succeeds.
+Start the branch from the freshly fetched `origin/dev` unless the user explicitly requests a different base.
+
 ## Blood
 
 Before working on Blood code, read the **blood** skill bundled with the toolchain pinned in `package.blood`, even if it is missing from the session's skill list.
