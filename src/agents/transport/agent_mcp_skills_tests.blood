@@ -1,0 +1,143 @@
+namespace scratch
+
+priv fn agmcp_skill_request(mut server: AgMcpServer, method: str, uri: str = "") -> std.json.Value needs { Mac, std.sys.Env } {
+    let params = std.json.object()
+    params.push("_meta", agmcp_t_parse(r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#))
+    if !uri.is_empty() { params.push("uri", ag_mcp_str(uri)) }
+    let line = agmcp_t_request(ag_mcp_str(method), method, .Some(params.finish()))
+    agmcp_t_parse(agmcp_t_exchange(mut server, line))
+}
+
+test "mcp discovers and verifies the complete Scratch skill offline with filtered tools" {
+    provide { Mac, std.sys.Env.Test, std.sys.MemFs } {
+        let server = ag_mcp_server("folio.")?
+        let discovery = ag_get(agmcp_skill_request(mut server, "server/discover"), "result")
+        let caps = mcp.JsonObject.from_value(ag_get(discovery, "capabilities"))?
+        assert mcp.skills.server_supports(caps) == .Some(mcp.skills.Capability { directory_read: true })
+        assert ag_str(discovery, "instructions").contains(AG_MCP_SKILL_URI)
+
+        let listed = agmcp_skill_request(mut server, "skills/list")
+        let page = mcp.skills.decode_list(mcp.JsonObject.from_value(ag_get(listed, "result"))?)?
+        assert page.skills.len() == 1 && page.skipped.is_empty() && page.next_cursor.is_none()
+        let skill = page.skills[0]
+        assert skill.uri == AG_MCP_SKILL_URI
+        let fetched = agmcp_skill_request(mut server, "skills/get", skill.uri)
+        assert mcp.skills.decode_get(mcp.JsonObject.from_value(ag_get(fetched, "result"))?)?.skill == skill
+        let .Manifest { items } = skill.resources else { assert false; return }
+        assert items.len() == 3
+        for item in items {
+            let read = agmcp_skill_request(mut server, "resources/read", item.uri)
+            let .List { items: contents } = ag_get(ag_get(read, "result"), "contents") else { assert false; return }
+            assert contents.len() == 1 && ag_str(contents[0], "uri") == item.uri
+            assert ag_str(contents[0], "mimeType") == "text/markdown"
+            let body = ag_str(contents[0], "text")
+            mcp.skills.verify_file(skill, item.uri, body)?
+            if item.uri == skill.uri {
+                assert body.contains("references/edits.md") && body.contains("references/folio.md")
+                assert (try mcp.skills.verify_file(skill, item.uri, body.replace("Scratch", "ScratcH"))).is_err()
+            }
+        }
+
+        let root = agmcp_skill_request(mut server, "resources/directory/read", "skill://scratch")
+        let dirs = mcp.skills.decode_directory(mcp.JsonObject.from_value(ag_get(root, "result"))?)?
+        assert dirs.resources.len() == 2 && dirs.resources[0].uri == skill.uri
+        assert mcp.skills.is_directory(dirs.resources[1])
+        let refs = agmcp_skill_request(mut server, "resources/directory/read", dirs.resources[1].uri)
+        let files = mcp.skills.decode_directory(mcp.JsonObject.from_value(ag_get(refs, "result"))?)?
+        assert files.resources.len() == 2
+        assert files.resources[0].uri == "skill://scratch/references/edits.md"
+        assert files.resources[1].uri == "skill://scratch/references/folio.md"
+    }
+}
+
+test "mcp rejects missing and unlisted skill files and still answers later requests" {
+    provide { Mac, std.sys.Env.Test, std.sys.MemFs } {
+        let server = ag_mcp_server()?
+        for method in ["resources/read", "skills/get", "resources/directory/read"] {
+            for uri in ["", "file:///etc/passwd", "skill://scratch/../SKILL.md", "skill://scratch/SKILL.md#fragment"] {
+                let response = agmcp_skill_request(mut server, method, uri)
+                assert agmcp_t_number_text(ag_get(ag_get(response, "error"), "code")) == "-32602"
+            }
+        }
+        let unknown = agmcp_skill_request(mut server, "skills/delete", AG_MCP_SKILL_URI)
+        assert agmcp_t_number_text(ag_get(ag_get(unknown, "error"), "code")) == "-32601"
+        assert ag_get(agmcp_skill_request(mut server, "skills/list"), "result").is_object()
+    }
+}
+
+// Exercise the native catalog without any application event handling.
+priv fn ag_mcp_session() -> mcp.Session fails { mcp.Error, mcp.skills.Error } {
+    let server = ag_mcp_server()?
+    move server.session
+}
+
+test "mcp handshake clients can list and read Markdown without a skills extension" {
+    provide { Mac, std.sys.Env.Test, std.sys.MemFs } {
+        let session = ag_mcp_session()?
+        let _ = session.feed(agmcp_t_init("2025-11-25"))
+        let init = session.take_outbound()
+        let hello = ag_get(agmcp_t_parse(init[0].bytes.to_str()?), "result")
+        assert ag_get(ag_get(hello, "capabilities"), "resources").is_object()
+        assert ag_str(hello, "instructions").contains(AG_MCP_SKILL_URI)
+        let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        let _ = session.feed(agmcp_t_request(ag_mcp_str("list"), "resources/list", .None))
+        let frames = session.take_outbound()
+        let listed = agmcp_t_parse(frames[0].bytes.to_str()?)
+        let .List { items } = ag_get(ag_get(listed, "result"), "resources") else { assert false; return }
+        assert items.len() == 3
+        for i in 0..items.len() {
+            let file = items[i]
+            let params = std.json.object()
+            params.push("uri", ag_get(file, "uri"))
+            let line = agmcp_t_request(ag_mcp_str("read"), "resources/read", .Some(params.finish()))
+            let result = ag_get(agmcp_t_parse(agmcp_t_line(line)), "result")
+            let .List { items: contents } = ag_get(result, "contents") else { assert false; return }
+            let body = ag_str(contents[0], "text")
+            assert ag_str(file, "mimeType") == "text/markdown"
+            assert agmcp_t_number_text(ag_get(file, "size")) == "${body.len()}"
+            if ag_str(file, "uri") == AG_MCP_SKILL_URI { assert body.starts_with("---\nname: scratch\n") }
+        }
+    }
+}
+
+test "Scratch MCP examples match tool schemas and execute against sample documents" {
+    provide { Mac, std.sys.Clock.Fixed } {
+        let methods = ag_methods()
+        let count: u64 = 0
+        for file in ag_mcp_files() {
+            for line in std.text.lines(file.text) {
+                if !line.starts_with("{") { continue }
+                let doc = agft_shop()
+                doc.blocks[1].text = "Café 12"
+                let example = line.replace("BLOCK_ID", "b_text").replace("PAGE_ID", "b_shop").replace("REV", ag_revision(doc))
+                let call = std.json.Value.parse(example)?
+                let name = ag_str(call, "name")
+                let args = ag_get(call, "arguments")
+                let .Some(method) = ag_lookup(methods, name) else { assert false; return }
+                assert ag_check_args(method, args, false).is_empty()
+                let props = ag_get(ag_mcp_schema(method), "properties")
+                let .Object { keys, .. } = args else { assert false; return }
+                for i in 0..keys.len() { assert props.get_view(keys[i]).is_some() }
+                count += 1
+                let target = ag_str(args, "target")
+                if ag_doc_reads(name) {
+                    let grant = AgGrant { token: "", label: "Codex", scope: "propose", buffer: target.clone(), uid: "d_shop" }
+                    let reply = ag_doc_read(Agents {}, doc, grant, target, name, args)
+                    assert ag_good(reply)
+                    if name.starts_with("folio.") {
+                        let result = ag_get(agmcp_t_parse(reply), "result")
+                        assert ag_get(result, "saved").as_bool() == .Some(false)
+                    }
+                } else if name == "transaction" {
+                    assert ag_stage(mut doc, name, args).ok
+                    assert doc.blocks[1].text == "Café 12\nReviewed." && doc.blocks[2].text == "Next steps"
+                } else if name == "proposal.new" || name == "block.patch" {
+                    assert ag_stage(mut doc, name, args).ok
+                    assert doc.blocks[1].text == "Café 14"
+                    assert !ag_stage(mut doc, name, args).ok
+                }
+            }
+        }
+        assert count >= 10
+    }
+}

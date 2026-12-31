@@ -121,7 +121,7 @@ Choose **Review** under **Needs review** to compare edits. Accepting a proposal 
 
 Pending reviews normally disappear when you quit. **Agents → Settings → Keep reviews after quitting** saves them for this library, including text from the affected blocks. The activity timeline lasts only for the current session.
 
-Press **⇧ ⌘ P** and search by menu or task, such as `tile columns` or `agent review`. The [agent guide](docs/control.md) covers the CLI, MCP stdio configuration, local skills, grants, transactions, events and Rex project commands.
+Press **⇧ ⌘ P** and search by menu or task, such as `tile columns` or `agent review`. Compatible MCP clients can [discover the built-in Scratch skill](docs/control.md#discover-the-built-in-skill) and load editing and Folio examples on demand. The [agent guide](docs/control.md) covers the CLI, MCP stdio configuration, local skills, grants, transactions, events and Rex project commands.
 
 ## Capture and organize
 

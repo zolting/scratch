@@ -107,7 +107,13 @@ priv fn ag_mcp_schema(method: AgentMethod) -> std.json.Value {
     input_schema.finish()
 }
 
-priv fn ag_mcp_session(prefix: str = "") -> mcp.Session fails { mcp.Error } {
+priv struct AgMcpServer {
+    session: mcp.Session
+    files: Vec<AgMcpFile>
+    skills: mcp.skills.Registry
+}
+
+priv fn ag_mcp_server(prefix: str = "") -> AgMcpServer fails { mcp.Error, mcp.skills.Error } {
     let tools: Vec<mcp.Tool> = []
     for method in ag_methods() {
         let schema = mcp.Schema.from_value(ag_mcp_schema(method))?
@@ -122,10 +128,25 @@ priv fn ag_mcp_session(prefix: str = "") -> mcp.Session fails { mcp.Error } {
         }
         tools.push(move tool)
     }
-    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools, tools_page_size: .Some(32) })?
+    let files = ag_mcp_files()
+    let skills = ag_mcp_registry(files)?
+    let resources: Vec<mcp.Resource> = []
+    for file in files {
+        resources.push(mcp.Resource {
+            uri: file.uri.clone(), name: file.name.clone(), description: .Some(file.description.clone()),
+            mime_type: .Some("text/markdown"), size: .Some(file.text.len()),
+        })
+    }
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools, tools_page_size: .Some(32), resources: .Static { items: move resources },
+    })?
     let config = mcp.Session.Config.new(AG_MCP_SERVER_NAME.clone(), AG_MCP_SERVER_VERSION.clone())
     config.max_message_bytes = AG_MAX
-    mcp.Session.new(move config, move catalog)?
+    config.extensions = .Some(skills.extensions()?)
+    config.unhandled_requests = .Forward
+    config.instructions = .Some("Read $AG_MCP_SKILL_URI for Scratch workflows. Check whoami before requesting access. A listed tool does not grant permission.")
+    let session = mcp.Session.new(move config, move catalog)?
+    AgMcpServer { session, files, skills }
 }
 
 // A refused operation is a tool result. A malformed reply from Scratch is a transport error.
@@ -158,19 +179,31 @@ priv fn ag_mcp_call(mut session: mcp.Session, call: mcp.Tool.Call) needs { Mac, 
     }
 }
 
-priv fn ag_mcp_feed(mut session: mcp.Session, line: [u8], mut pending: Vec<mcp.Tool.Call>) {
-    let event = session.feed(line)
-    if move event is .Some(.CallTool(call)) { pending.push(move call) }
+priv fn ag_mcp_feed(mut server: AgMcpServer, line: [u8], mut pending: Vec<mcp.Tool.Call>) {
+    let .Some(event) = server.session.feed(line) else { return }
+    match move event {
+        .CallTool { call } => pending.push(move call),
+        .ReadResource { request } => ag_mcp_read(mut server.session, server.files, request),
+        .Request { request } => {
+            match try mcp.skills.handle_request(mut server.session, server.skills, request) {
+                .Ok(true) => (),
+                .Ok(false) => { let _ = server.session.reply_error(request.id, jsonrpc.RpcError.method_not_found_name(request.method)) },
+                .Err(_) => { let _ = server.session.reply_error(request.id, jsonrpc.RpcError.internal_error("Could not serve Scratch skill")) },
+            }
+        },
+        _ => (),
+    }
 }
 
 // Feed all complete messages from one bounded read before dispatching tool calls.
 // This lets a queued cancellation stop a call without waiting for another stdin read.
 // Once sent to Scratch, a synchronous operation can't be interrupted or rolled back.
 priv fn ag_mcp(prefix: str = "") -> u8 needs { Mac, std.sys.Env, std.sys.Stdio } {
-    let session = ag_mcp_session(prefix) catch {
+    let server = ag_mcp_server(prefix) catch {
+        mcp.skills.Error { message, .. } => { std.sys.Stdio.eprintln(message); return 1 },
         mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); return 1 },
     }
-    let framer = mcp.LineFramer.new(session.max_message_bytes()) ?? return 1
+    let framer = mcp.LineFramer.new(server.session.max_message_bytes()) ?? return 1
     let runner = mcp.stdio.Runner.new()
     let chunk = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
@@ -183,23 +216,23 @@ priv fn ag_mcp(prefix: str = "") -> u8 needs { Mac, std.sys.Env, std.sys.Stdio }
             match framer.feed(chunk.view_range(at, n), mut line) {
                 .Line(consumed) => {
                     at += consumed
-                    ag_mcp_feed(mut session, line.view_of(), mut pending)
+                    ag_mcp_feed(mut server, line.view_of(), mut pending)
                 },
-                .TooLong(consumed) => { at += consumed; session.reject_oversized() },
+                .TooLong(consumed) => { at += consumed; server.session.reject_oversized() },
                 .NeedMore => break,
             }
         }
         if n == 0 {
             match framer.finish_into(mut line) {
-                .Line => ag_mcp_feed(mut session, line.view_of(), mut pending),
-                .TooLong => session.reject_oversized(),
+                .Line => ag_mcp_feed(mut server, line.view_of(), mut pending),
+                .TooLong => server.session.reject_oversized(),
                 .Empty => (),
             }
         }
-        if !(runner.flush(mut session) ?? return 1) { return 0 }
+        if !(runner.flush(mut server.session) ?? return 1) { return 0 }
         for call in pending {
-            ag_mcp_call(mut session, call)
-            if !(runner.flush(mut session) ?? return 1) { return 0 }
+            ag_mcp_call(mut server.session, call)
+            if !(runner.flush(mut server.session) ?? return 1) { return 0 }
         }
         if n == 0 { return 0 }
     }
