@@ -1,0 +1,132 @@
+namespace scratch
+
+// Linux search uses Blood's ordered Pike engine. Keep the literal fast path
+// independent of the pattern grammar and its compile limits.
+priv struct PortableFind {
+    pattern:Option<regex.Pike> = .None
+    needle:str = ""
+    options:FindOptions
+}
+
+priv fn portable_find(query:str,o:FindOptions,flags:u64=0)->PortableFind fails {regex.Refused} {
+    if !o.regex {
+        return PortableFind {options:o,needle:if o.match_case {query.clone()} else {std.text.ascii_lower_str(query)}}
+    }
+    let prefix=""
+    if !o.match_case { prefix.push("(?i)") }
+    if (flags & PG_REGEX_MULTILINE)!=0 { prefix.push("(?m)") }
+    if (flags & PG_REGEX_DOT_ALL)!=0 { prefix.push("(?s)") }
+    prefix.push(query)
+    PortableFind {options:o,pattern:.Some(regex.pike_unicode(prefix)?)}
+}
+
+priv fn portable_word(text:str,span:regex.Span)->bool {
+    (span.lo==0 || !word_byte(text.byte(span.lo-1))) && (span.hi==text.len() || !word_byte(text.byte(span.hi)))
+}
+
+// One traversal for counting, listing, replacing and highlighting. The
+// playground also shows empty matches. Find only selects nonempty ranges.
+priv fn portable_each(q:PortableFind,text:str,empty:bool,visit:|regex.Span,regex.Captures|->bool) {
+    let at=0u64
+    if q.pattern is .Some(pattern) {
+        let work=pattern.work()
+        while at<=text.len() {
+            let .Some(caps)=regex.captures_bytes(pattern,mut work,text,at) else { break }
+            let .Some(hit)=caps.get(0) else { break }
+            let valid=text.is_char_boundary(hit.lo) && text.is_char_boundary(hit.hi)
+            let accepted=valid && (!q.options.words || portable_word(text,hit))
+            if accepted && (empty || hit.hi>hit.lo) && !visit(hit,caps) { break }
+            if accepted && hit.hi>hit.lo { at=hit.hi }
+            else {
+                if hit.lo>=text.len() { break }
+                at=ui.doc.boundary(text,hit.lo+1,.After)
+            }
+        }
+        return
+    }
+    if q.needle.is_empty() { return }
+    let source=if q.options.match_case {text.clone()} else {std.text.ascii_lower_str(text)}
+    while at<source.len() {
+        let from=source.find_from(q.needle,at) ?? break
+        at=from+q.needle.len()
+        let hit=regex.Span {lo:from,hi:at}
+        if q.options.words && !portable_word(text,hit) { continue }
+        if !visit(hit,regex.Captures.span(from,at)) { break }
+    }
+}
+
+priv fn portable_scan(mut f:BSearchFind,index:u64,text:str,q:PortableFind) {
+    let w=BSearchWalk {}
+    portable_each(q,text,false) { hit,_ =>
+        f.total+=1
+        if f.hits.len()>=BSF_LISTED { return true }
+        let start=w.unit+utf16_width(text[w.byte..hit.lo])
+        bsr_walk(mut w,text,start)
+        let left=bsr_excerpt_start(mut w,text)
+        let (excerpt,a,z)=bsr_excerpt(text,left,hit.lo,hit.hi)
+        let length=utf16_width(text[hit.lo..hit.hi])
+        f.hits.push(BSearchHit {block:index,start,length,line:w.line,text:move excerpt,from:a,to:z})
+        true
+    }
+}
+
+// Pike captures lie inside the matched span. Bound even a template which
+// repeats a large group hundreds of times before allocating its expansion.
+priv fn portable_expand(template:str,text:str,hit:regex.Span,caps:regex.Captures,limit:u64)->Option<str> {
+    let refs=0u64
+    for i in 0..template.len() { if template.byte(i)=='$' { refs+=1 } }
+    if template.len()+refs*(hit.hi-hit.lo)>limit { return .None }
+    let expanded=regex.expand_template(template,text,caps)
+    .Some(expanded.to_str() ?? return .None)
+}
+
+priv fn portable_replace(mut h:History,mut doc:Document,active:u64,f:BSearchFind,selected:Option<u64>)->ReplaceSummary {
+    let bad=ReplaceSummary {ok:false,error:"Invalid regular expression.",count:0,changed:false,start:0,stop:0}
+    if active>=doc.blocks.len() || f.query.is_empty() { return bad }
+    let q=portable_find(f.query,f.options) ?? return bad
+    let plan=ReplacePlan {ok:true,error:"",count:0,changes:[]}
+    let cost=HISTORY_ENTRY_OVERHEAD
+    let length=0u64
+    for i in 0..doc.blocks.len() {
+        if (selected.is_some() || f.scope==BSF_BLOCK) && i!=active { continue }
+        let block=doc.blocks[i]
+        if block.lang=="Image" { continue }
+        let text=block.text
+        let target=if selected is .Some(pos) {ms_byte_at(text,pos,false)} else {0u64}
+        let base=cost+text.len()
+        let limit=HISTORY_MAX_BYTES-std.num.min(base,HISTORY_MAX_BYTES)
+        let out=""
+        let end=0u64
+        let count=0u64
+        let refused=false
+        portable_each(q,text,false) { hit,caps =>
+            if selected.is_some() && hit.lo!=target { return hit.lo<target }
+            let used=out.len()+hit.lo-end
+            if used>limit { refused=true; return false }
+            let replacement=if f.options.regex {
+                portable_expand(f.with.value,text,hit,caps,limit-used) ?? { refused=true; return false }
+            } else { f.with.value.clone() }
+            if replacement.len()>limit-used { refused=true; return false }
+            out.push(text[end..hit.lo])
+            out.push(replacement)
+            if selected.is_some() { length=utf16_width(replacement) }
+            end=hit.hi
+            count+=1
+            selected.is_none()
+        }
+        if refused || (count>0 && out.len()+text.len()-end>limit) {
+            bad.error="Replacement exceeds the undo history limit."
+            return bad
+        }
+        if count==0 { continue }
+        out.push(text[end..])
+        plan.count+=count
+        if out!=text {
+            cost=base+out.len()
+            plan.changes.push(BlockChange {index:i,text:move out,count})
+        }
+    }
+    let summary=commit_replace(mut h,mut doc,plan)
+    summary.new_length=length
+    summary
+}

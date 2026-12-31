@@ -57,9 +57,9 @@ From a Wayland desktop, run `python3 tools/linux/test-presentation.py ./scratch`
 
 With `xvfb`, `xauth` and `xdotool` installed, run `python3 tools/linux/test-windows.py ./scratch` to drag a tab between windows and verify the workspace after relaunch on a private X server. Run `./scratch --ui-stress --tabs` for offscreen timings. The input timing covers event handling. Total time includes rendering and excludes compositor scanout.
 
-Press **Ctrl+Enter** to add a block, **Ctrl+N** to create a note and **Ctrl+F** to search the current note or block. Find supports literal text with ASCII case folding. Notes autosave to `~/.scratch-blood.json` and adjacent files. Set `SCRATCH_FILE` to a separate path for testing. Daily notes use UTC.
+Press **Ctrl+Enter** to add a block, **Ctrl+N** to create a note and **Ctrl+F** to search the current note or block. Choose **Replace** or press **Ctrl+Alt+F** to edit one hit or all matches in a single undo step. **Ctrl+Alt+R** toggles regex. Literal search uses ASCII case folding. Linux Find and the Regex Playground use Blood’s Unicode Pike engine. In replacement text, use `$1` for a capture, `$name` for a named capture and `$$` for a dollar sign. Lookbehind, positive lookahead and pattern backreferences require the macOS ICU engine. Notes autosave to `~/.scratch-blood.json` and adjacent files. Set `SCRATCH_FILE` to a separate path for testing. Daily notes use UTC.
 
-This preview focuses on text editing. Classic mode, agent commands, the macOS menu bar, global hotkeys, image and diagram rendering, regex, replace and library-wide search remain macOS features. Some labels still show Mac shortcuts. For a focused test run, use `blood test --release src/editor/model_tests.blood src/ui/editor/bui_editor_app_tests.blood src/ui/search/bui_literal_tests.blood`. The full suite includes macOS-specific tests.
+This preview focuses on text editing. Classic mode, agent commands, the macOS menu bar, global hotkeys, image and diagram rendering and library-wide search remain macOS features. Some labels still show Mac shortcuts. For a focused test run, use `blood test --release src/editor/model_tests.blood src/ui/editor/bui_editor_app_tests.blood src/ui/search/bui_literal_tests.blood src/search/portable_regex_tests.blood src/ui/media/bui_math_tests.blood`. The full suite includes macOS-specific tests.
 
 ## Start writing in Blood UI
 
@@ -72,6 +72,8 @@ The remaining screenshots and detailed menu reference describe the classic inter
 ![Scratch using Abyssal Trench with the outline, tabs and three blocks](docs/images/abyssal-trench.png)
 
 Open **Scratch.app** on macOS 15 or later. Start typing in the first block. Press **⌘ Return** to add a block below or **⌥ ⌘ Return** to split at the cursor. Changes save automatically.
+
+Try `pythn` in the language picker or `skblg` in Theme Studio’s Funky gallery. Commands, languages and themes rank abbreviations when there are no literal hits. Commands and languages highlight the matching letters.
 
 Choose a language in each block header. Drag its language icon to move the whole block. The insertion line shows the drop position. One undo restores the original order. Use the sidebar heading to switch between **Outline**, **Buffers** and **Projects**. On narrow windows, the sidebar tucks away and the toolbar selector and **⌘ P** stay available.
 
@@ -154,6 +156,20 @@ Clipboard history is off by default. Enabling it keeps up to 32 recent text clip
 Choose **Workspace → Pin Reference Right** or **Pin Reference Below** to keep a read-only buffer in view. Switch tabs to work alongside it. **Focus Reference** moves keyboard focus between panes. **Edit Source** opens the block you were reading. Swapping in a reference from another project opens that project. Small references update automatically. Use **Refresh Reference** for large documents and detached snapshots.
 
 [Split view with linked blocks](docs/images/split.png) · [Quick Capture](docs/images/quick.png)
+
+## Write equations
+
+In Blood UI, choose **LaTeX** for a block, type an expression such as `\frac{1}{2}` and click the eye to preview it. **Math** blocks still run calculations.
+
+In Markdown and Folio, write `\(x^2 + y^2\)` inline or put `$$ E = mc^2 $$` on its own line. For multiline equations, use a fenced block marked `latex`, `tex` or `math`. Short agent replies also render display equations. Unsupported expressions stay visible as source.
+
+A Folio slider can supply a live value in a display equation. Fenced code stays literal.
+
+```text
+::let side = 4 from 1..10
+
+$$ A = {{side}}^2 $$
+```
 
 ## Work with data
 

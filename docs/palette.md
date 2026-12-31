@@ -55,6 +55,8 @@ Once you type, results are ranked only by how they match:
 
 Ties go to commands, then saved workspaces, buffers and blocks. The current block and recent use never change this order. A command appears once even if it is in two menus. Initials such as `tfm` find a command when nothing else matches.
 
+In Commands and the language picker, try typing a few letters in order, such as `pythn` for Python. When there are no literal matches, Scratch favors letters that are close together or start a word. The matching letters are highlighted. This fallback leaves note names and the Create Buffer action alone.
+
 Blocks are matched by title, language, name and number. To search their text, use the Find and Search All Buffers rows below the matches. Those rows, and Create Buffer, use what you typed.
 
 Go Back (Window menu) returns from a block jump.
