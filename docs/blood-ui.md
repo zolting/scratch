@@ -15,6 +15,8 @@ The full Scratchpad note is still available in the library for editing attachmen
 
 ### Work beside a note
 
+With an empty Scratchpad draft, press **↓** to browse captures. Press **⌘ C** on a text capture to copy it without opening the editor.
+
 Click between the note and the dock to switch where you type. Your unfinished draft stays in place. On Mac, calling Scratchpad from another app brings that same draft into a floating panel. Close the panel to return it to the dock.
 
 If the window gets too narrow, the pad floats on Mac. On Linux it opens over the note if you were typing in the pad. Otherwise it stays hidden so you can keep working in the note. Widen the window to dock it again on Linux, or choose **Dock** again on Mac. Scratch starts undocked after a relaunch.
@@ -107,6 +109,12 @@ The editor starts opaque. Toolbar and sidebar transparency can be adjusted indep
 
 Both interfaces use the same library and its exclusive file lock. Quit one before opening the other. The classic interface is available with `./scratch --classic`. Use it for features still tied to the native editor, including rectangular and cross-block selections, per-language fonts, spelling, annotation of pictures embedded in text, and direct manipulation of diagram nodes. The HTTP request pad and local model panels also remain in classic. The two interfaces have different command menus. The keyboard reference in the main README covers classic.
 
+### Working with selections
+
+Select a calculation such as `24 * 4` and open **Selection actions…**. Copy the result, or insert it after the expression in Text or Markdown. Select complete lines in a Text block to split them into a Math block. Undo restores the original block in one step.
+
+In JSON, place the caret on a field or value and choose **Path actions…**. Copy its path, copy the path together with its value, or select the enclosing object. **Check JSON and locate error** takes you to a parse error.
+
 ### Writing in Markdown
 
 The active Markdown header offers **Source**, **Live** and **Reading**. In a narrow block, click the current mode to cycle through them or choose one from the block menu. **Writing Focus** expands the active block, keeps the current theme and hides the sidebar while you write. Press **Esc** to return.
@@ -133,15 +141,21 @@ Start an empty line with `/` in Live to insert a heading, checklist, table, code
 
 Name another block to use it in a report. Choose **Live calculation** or type `{{@total}}` for a Math value or `{{@sales.amount}}` for a JSON field. Bare names such as `@total` work in prose too. Move the caret inside a value to edit its source. Code and link destinations stay literal.
 
+Command-click a rendered value or search the palette for **Trace**. In the Field Notes demo, trace `@picks` to see the formula and the rolls behind it. Choose a number, enter a new value and press **Return** to apply it. **Esc** cancels an edit or closes the sheet. Direct edits are available for simple JSON tables with matching columns, up to 64 rows and four columns. Use **Page Up** and **Page Down** to move between groups of eight rows.
+
 Put `{{table @sales}}` or `{{chart @sales}}` on a line by itself to preview a named CSV, JSON or Markdown table. The preview shows the first six rows and up to four table columns. The chart plots the last numeric column and leaves missing values blank. It uses the first column for labels when available. Edit the named block to update the report. For larger plots with a field selector, use **Chart** on an editable table.
 
 Use `==highlight==` for emphasis, `> [!NOTE]` or `> [!WARNING]` above quoted text for a callout, and `[^1]` with a matching `[^1]:` definition for a footnote. Put `<details>`, `<summary>Title</summary>` and `</details>` on their own lines to make a collapsible section. Reading shows the expanded contents.
+
+To practice recall, put each question in a summary and its answer inside the disclosure. Choose **Hide answers** in the command palette, then **Reveal next** in the footer. These folds belong to the current editor view.
 
 In Reading, drag to select rendered text, double-click a word or triple-click a paragraph. Shift-click extends the selection. **⌘ A** selects the preview, **⌘ C** copies plain text and **Esc** clears the selection. Tables copy as tab-separated text.
 
 Markdown shows local and embedded pictures in place while editing and reading. Click an image or move the caret into its line to edit the Markdown link. Pasting an image into Markdown inserts a local link at the selection. Remote pictures remain links and are never downloaded automatically. Choose the body font, size and column width under **Settings → Editor → Markdown**. Source and fenced code use your code font. Other source blocks show attachments below the text.
 
 ### Sharing Markdown
+
+Choose **Copy open tasks…** to review the unfinished tasks in the current Markdown block. The preview leaves out checked items, code examples and attachments. Confirm the list to copy it or press **Esc** to cancel.
 
 Choose **Copy or export…** in the block menu or search the command palette for **Share**. **Copy Markdown** preserves the original block source. The other commands take a static snapshot of the visible values, including the contents of folded sections. Opening the result needs no connection to Scratch.
 
@@ -161,6 +175,10 @@ SCRATCH_FILE="$demo/December.json" ./scratch --blood-ui --look "Glitter ’08"
 Change a `Keepers` value in the JSON block. The Math total and both reports in the Markdown block update together. Compare Live and Reading, then try copying the contact sheet as an image.
 
 ### Reference column
+
+Press **F6** to search the reference beside your note. **Return** and **Shift Return** cycle through matching lines. **Copy with source** copies the passage and citation. To insert it, place the caret in Text or Markdown and choose **Quote**, or press **⌘ Return** in the search field. Press **F6** again to return to writing. This search shows up to 256 matches and skips lines longer than 2 KiB and blocks larger than 64 KiB.
+
+Quotes are snapshots. While the reference stays open, Scratch can compare the latest quote with a changed line in the same source block. Choose **Review quote**, then **Keep original** or **Update quote**. Scratch leaves your note alone if it cannot identify the passage or if you edited the quoted wording.
 
 The reference column shows a read-only excerpt and has a Copy action. Its rendering is simpler than a full block. Some Folio typography, rotation and shadow effects differ. Search shows up to 1,000 results with the total match count. Agent operations that depend on unavailable views return an error.
 

@@ -1,0 +1,182 @@
+namespace scratch
+
+// The palette freezes an editor target, not an edit. Re-read it when the
+// command runs, since the document can change while the palette is up.
+priv fn selection_token(b:Bui,i:u64)->str {
+    if i!=b.active || i>=b.editor.rows.len() || i>=b.s.doc.blocks.len() || bui_many(b,i) || !b.editor.mark.is_empty() {return ""}
+    let row=b.editor.rows[i]
+    let block=b.s.doc.blocks[i]
+    if row.behind || row.lang!=block.lang || (block.preview ?? false) || (block.folded ?? false) {return ""}
+    let sel=bed_sel(row)
+    "${row.serial}/${bed_revision(row)}/${sel.anchor}/${sel.caret}/${b.generation}/${row.key}/${b.name}"
+}
+
+priv fn selection_math(text:str,rates:str)->str {
+    if text.is_empty() || text.len()>8192 || text.contains("\u{FFFC}") {return ""}
+    if ic_parse_num(text.trim()).is_some() {return ""}
+    let answer=""
+    for line in calculate_lines(text,rates) {
+        if bt_math_bad(line) {return ""}
+        if !line.is_empty() {answer=bt_math_plain(line)}
+    }
+    move answer
+}
+
+priv fn selection_split_ok(b:Bui,i:u64)->bool {
+    let block=b.s.doc.blocks[i]
+    let sel=bed_sel(b.editor.rows[i])
+    let lo=bed_low(sel)
+    let hi=bed_high(sel)
+    if lo>=hi || hi>block.text.len() || (lo>0 && block.text.byte(lo-1)!=10) ||
+        (hi<block.text.len() && block.text.byte(hi-1)!=10 && block.text.byte(hi)!=10 && block.text.byte(hi)!=13) {return false}
+    let extra=(if lo>0 {1u64} else {0})+(if hi<block.text.len() {1u64} else {0})
+    block.lang=="Text" && block.images.is_none() && block.assets.is_none() && !tile_enabled(b.s.doc) &&
+        b.s.doc.blocks.len()+extra<=TILE_MAX && !bui_blocks_full(b)
+}
+
+priv fn selection_commands(mut out:Vec<BSearchCommand>,b:Bui,i:u64) {
+    let token=selection_token(b,i)
+    if token.is_empty() {return}
+    let row=b.editor.rows[i]
+    let sel=bed_sel(row)
+    if row.lang=="JSON" {
+        for (name,action) in [("Copy path","path"),("Copy with context","context"),("Select object","object"),("Check JSON and locate error","check")] {
+            out.push(BSearchCommand {title:"JSON · $name",words:"json field path value at caret",icon:"tablecells",msg:BMsg {op:"editor-inspect",i,text:action.clone(),value:token.clone()}})
+        }
+    }
+    if sel.caret==sel.anchor {return}
+    out.push(BSearchCommand {title:"Copy selection",icon:"doc.on.doc",words:"selection",msg:BMsg {op:"editor-evaluate",i,text:"plain",value:token.clone()}})
+    if bed_high(sel)-bed_low(sel)>8192 {return}
+    let result=selection_math(row.text[bed_low(sel)..bed_high(sel)],b.prefs.rates)
+    if result.is_empty() {
+        let source=row.text[bed_low(sel)..bed_high(sel)]
+        if source.contains("\n") && source.len()<=8192 {
+            let ok=false
+            let why=""
+            for line in calculate_lines(source,b.prefs.rates) {
+                if bt_math_bad(line) {if why.is_empty() {why=line.clone()}}
+                else if !line.is_empty() {ok=true}
+            }
+            if ok && !why.is_empty() {out.push(BSearchCommand {title:"Math · $why",words:"selection calculate",icon:"function",msg:BMsg {op:"editor-evaluate",i,text:"reason",value:token.clone()}})}
+        }
+        return
+    }
+    for (name,action) in [("Copy result","copy"),("Insert result after selection","insert"),("Split selection into a Math block","split")] {
+        if action=="split" && !selection_split_ok(b,i) {continue}
+        if action=="insert" && row.lang!="Text" && row.lang!="Markdown" {continue}
+        let detail=if result.len()<=30 {result.clone()} else {"${result[..result.floor_char_boundary(27)]}…"}
+        out.push(BSearchCommand {title:name.clone(),keys:detail,words:"math calculate evaluate selection answer",icon:"function",msg:BMsg {op:"editor-evaluate",i,text:action.clone(),value:token.clone(),j:result.hash()}})
+    }
+}
+
+// An object member's name and colon address the same node as its value.
+// Search from the leaves so a primitive wins over its enclosing container.
+priv fn selection_json_node(tree:IjDoc,lo:u64,hi:u64)->Option<u64> {
+    if !tree.valid {return .None}
+    let k=tree.nodes.len()
+    while k>0 {
+        k-=1
+        let node=tree.nodes[k]
+        if node.member<=lo && hi<=node.end {return .Some(k)}
+    }
+    .None
+}
+
+priv fn selection_json(mut b:Bui,m:BMsg) needs {Mac,ui.WindowHost} {
+    let i=m.i
+    let row=b.editor.rows[i]
+    if row.lang!="JSON" {return}
+    if row.text.len()>IJ_MAX_BYTES {b.notice="JSON exceeds the 1 MiB inspector limit.";return}
+    let tree=ij_parse(row.text)
+    if !tree.valid {
+        if tree.error_line>0 {
+            b.notice="Line ${tree.error_line}, column ${tree.error_col} · ${tree.error}"
+            if m.text=="check" {bui_editor_select(mut b,i,tree.error_at,tree.error_at)}
+        } else {b.notice=tree.error.clone()}
+        return
+    }
+    if m.text=="check" {b.notice="Valid JSON";return}
+    let sel=bed_sel(row)
+    let .Some(k)=selection_json_node(tree,bed_low(sel),bed_high(sel)) else {b.notice="Place the caret on a JSON value.";return}
+    if m.text=="object" {
+        while k<tree.nodes.len() && tree.nodes[k].kind!=0 {k=tree.nodes[k].parent}
+        if k>=tree.nodes.len() {b.notice="No enclosing object";return}
+        bui_editor_select(mut b,i,tree.nodes[k].start,tree.nodes[k].end)
+        return
+    }
+    let node=tree.nodes[k]
+    if node.kind<2 && !(bed_low(sel)==node.start && bed_high(sel)==node.end) && !(bed_low(sel)>=node.member && bed_low(sel)<node.start) {
+        b.notice="Select the container or place the caret on a field."
+        return
+    }
+    if m.text=="context" && node.end-node.start>65536 {b.notice="Value exceeds 64 KiB. Copy the path or select the text.";return}
+    let path=tree.nodes[k].path
+    let parent=k
+    while parent!=tree.root {
+        let p=tree.nodes[parent].parent
+        if tree.nodes[p].kind==0 {
+            for child in tree.nodes[p].children {
+                if child!=parent && tree.nodes[child].key==tree.nodes[parent].key {b.notice="Duplicate key. This path is ambiguous.";return}
+            }
+        }
+        parent=p
+    }
+    let value=if m.text=="path" {path.clone()} else {"$path = ${ij_raw_value(tree,k)}"}
+    b.notice=if !bed_board_put(b,value) {"Copy failed. Try again."} else if m.text=="path" {"Copied path"} else {"Copied path and value"}
+}
+
+priv fn selection_run(mut b:Bui,mut w:ui.Scene<BMsg>,m:BMsg) needs {Mac,ui.WindowHost,std.sys.Clock} {
+    let i=m.i
+    if m.value.is_empty() || m.value!=selection_token(b,i) || b.editor.rows[i].text!=b.s.doc.blocks[i].text {
+        b.notice="The selection changed. Choose the action again."
+        return
+    }
+    if m.op=="editor-inspect" {selection_json(mut b,m);return}
+    let sel=bed_sel(b.editor.rows[i])
+    let lo=bed_low(sel)
+    let hi=bed_high(sel)
+    let text=b.editor.rows[i].text
+    if m.text=="plain" {b.notice=if bed_board_put(b,text[lo..hi].clone().replace("\u{FFFC}","")) {"Copied selection"} else {"Copy failed. Try again."};return}
+    if m.text=="reason" {
+        for line in calculate_lines(text[lo..hi],b.prefs.rates) {if bt_math_bad(line) {b.notice="Math · $line";return}}
+        return
+    }
+    let result=selection_math(text[lo..hi],b.prefs.rates)
+    if result.is_empty() || result.hash()!=m.j {b.notice="The result changed. Review it again.";return}
+    if m.text=="copy" {b.notice=if bed_board_put(b,result) {"Copied result"} else {"Copy failed. Try again."};return}
+    let end=hi
+    while end>lo && (text.byte(end-1)==10 || text.byte(end-1)==13) {end-=1}
+    if m.text=="insert" && (b.editor.rows[i].lang=="Text" || b.editor.rows[i].lang=="Markdown") {
+        if bed_replace(mut b,mut w,i,end,end," = $result",0,true) {bui_editor_focus(mut b)}
+    } else if m.text=="split" && selection_split_ok(b,i) {
+        let before=b.s.doc.blocks.slice(i,i+1)
+        let left=lo
+        if left>0 {left-=1;if left>0 && text.byte(left-1)==13 {left-=1}}
+        let right=hi
+        if text.byte(hi-1)!=10 {
+            if right<text.len() && text.byte(right)==13 {right+=1}
+            if right<text.len() && text.byte(right)==10 {right+=1}
+        }
+        let pieces:Vec<Block>=[]
+        if left>0 {pieces.push(Block {lang:"Text",text:text[..left].clone()})}
+        let math=pieces.len()
+        pieces.push(Block {lang:"Math",text:text[lo..end].clone(),automatic:.Some(false)})
+        if right<text.len() {pieces.push(Block {lang:"Text",text:text[right..].clone()})}
+        let pad=b.name=="Scratchpad"
+        let capture:Option<PadCapture>=if pad { .Some(before[0].capture.clone() ?? bpad_capture(before[0].uid ?? "b_${ag_uuid()}",before[0].created ?? "")) } else {.None}
+        for j in 0..pieces.len() {
+            if j==0 {
+                let part=pieces[j]
+                pieces[j]=Block {lang:part.lang.clone(),text:part.text.clone(),automatic:if j==math {.Some(false)} else {before[0].automatic},..before[0].clone()}
+            } else {
+                pieces[j].uid=.Some("b_${ag_uuid()}")
+                pieces[j].created=if pad {before[0].created.clone()} else {.Some(creation_time())}
+            }
+            if pad {pieces[j].capture=capture.clone()}
+        }
+        b.s.doc.blocks[i]=pieces[0].clone()
+        for j in 1..pieces.len() {b.s.doc.blocks.insert(i+j,pieces[j].clone()) ?? return}
+        record_owned_blocks(mut b.s.history,i,move before,move pieces)
+        bui_changed(mut b,i+math)
+    }
+}

@@ -1,0 +1,310 @@
+namespace scratch
+
+// The writing field stays mounted. The sheet owns a read-only snapshot of
+// the source and, while editing, a single draft number.
+priv struct ValueTrace {
+    note:str=""
+    owner:u64=0
+    formula:u64=0
+    source:u64=0
+    uid:str=""
+    generation:u64=0
+    ref:str=""
+    answer:str=""
+    expression:str=""
+    name:str=""
+    tree:IjDoc=IjDoc {}
+    columns:Vec<str>=[]
+    rows:Vec<u64>=[]
+    first:u64=0
+    edit:u64=std.u64.MAX
+    field:ui.TextField=ui.TextField {}
+    problem:str=""
+    undo:Option<u64>=.None
+}
+
+priv fn trace_ref(text:str)->str {
+    let value=if text.starts_with("{{") && text.ends_with("}}") {text[2..text.len()-2].trim().clone()} else {text.clone()}
+    if value.starts_with("chart @") || value.starts_with("table @") {return value[6..].clone()}
+    if linked_parse_pure_ref(value) is .Some(r) {return linked_ref_text(r)}
+    ""
+}
+
+priv fn trace_commands(mut out:Vec<BSearchCommand>,b:Bui,i:u64) {
+    if i>=b.editor.rows.len() || b.editor.rows[i].behind {return}
+    let seen:Set<str>=Set.new()
+    let row=b.editor.rows[i]
+    for line in row.markdown {
+        for val in line.values {
+            let name=trace_ref(row.text[line.at+val.start..line.at+val.end].clone())
+            if name.is_empty() || !seen.insert(name.clone()) {continue}
+            out.push(BSearchCommand {title:"Trace $name",icon:"link",words:"linked value source formula data",msg:BMsg {op:"trace-open",i,text:name.clone(),j:b.generation}})
+            if seen.len()>=48 {return}
+        }
+    }
+}
+
+// Only offer direct edits for a rectangular, unambiguous table. The full
+// source is always reachable for large, nested and irregular data.
+priv fn trace_grid(mut t:ValueTrace) {
+    t.columns=[]
+    t.rows=[]
+    let tree=t.tree
+    if !tree.valid {return}
+    let root=tree.nodes[tree.root]
+    if root.kind!=1 || root.children.is_empty() || root.children.len()>64 {return}
+    let keys:Vec<str>=[]
+    for id in root.children {
+        let row=tree.nodes[id]
+        if row.kind!=0 || row.children.is_empty() || row.children.len()>4 {return}
+        let head:Vec<str>=[]
+        for k in row.children {
+            let node=tree.nodes[k]
+            if node.kind<2 || node.key.is_empty() || head.contains(node.key) {return}
+            head.push(node.key.clone())
+        }
+        if keys.is_empty() {keys=move head} else if head!=keys {return}
+    }
+    t.columns=move keys
+    t.rows=root.children.clone()
+}
+
+// A multi-statement block can define unrelated values. Don't guess at
+// dependencies or let people edit a table for the wrong result.
+priv fn trace_formula(doc:Document,target:u64,name:str)->(str,u64) {
+    let block=doc.blocks[target]
+    if block.lang!="Math" {return (block.lang.clone(),target)}
+    if block.text.len()>8192 || block.text.contains(";") {return ("Math block",target)}
+    let expression=""
+    for line in block.text.split("\n") {
+        if line.trim().is_empty() || line.trim().starts_with("#") {continue}
+        if block.alias!=.Some(name.clone()) && !linked_statement_assigns(line,name) {continue}
+        if !expression.is_empty() {return ("Math block",target)}
+        expression=line.trim().clone()
+    }
+    if expression.is_empty() {return ("Math block",target)}
+    let single=Document {blocks:[Block {lang:"Math",text:expression.clone()}]}
+    let source=target
+    for raw in linked_references(single,0) {
+        let .Some(link)=linked_parse_pure_ref(raw) else {return (move expression,target)}
+        let .Some(i)=linked_block_by_alias(doc,link.name) else {return (move expression,target)}
+        if i==target || (source!=target && source!=i) {return ("Multiple sources · Open formula",target)}
+        source=i
+    }
+    (move expression,source)
+}
+
+priv fn trace_focus(t:ValueTrace,id:u64)->ui.Id {
+    let box=ui.key("root").child("trace").child("panel")
+    for j in t.first..std.num.min(t.first+8,t.rows.len()) {
+        let row=t.rows[j]
+        for k in t.tree.nodes[row].children {
+            if t.tree.nodes[k].kind==3 && (id==std.u64.MAX || id==k) {
+                return box.child("grid").index(row).child("cell-$k")
+            }
+        }
+    }
+    box.child("change").child("back")
+}
+
+priv fn trace_load(mut b:Bui,owner:u64,name:str) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if owner>=b.s.doc.blocks.len() || b.s.doc.blocks[owner].lang!="Markdown" {return}
+    let .Some(r)=linked_parse_pure_ref(name) else {return}
+    let doc=b.s.doc
+    let target=linked_block_by_alias(doc,r.name) ?? linked_math_variable_block(doc,r.name) ?? {
+        b.notice="This value has no source in the note.";return
+    }
+    let formula=doc.blocks[target]
+    let math=formula.lang=="Math"
+    let (expression,source)=trace_formula(doc,target,r.name)
+    let block=doc.blocks[source]
+    let budget=LinkedBudget {}
+    let answer=linked_md_resolve_text(doc,r,owner,b.prefs.rates,mut budget) catch {
+        LinkedError {message} => if math {message.clone()} else {block.lang.clone()}
+    }
+    let t=ValueTrace {owner,formula:target,source,note:b.name.clone(),ref:name.clone(),generation:b.generation,
+        uid:workspace_uid(doc,source),answer:mv_plain(answer),name:linked_block_name(doc,source),
+        expression:move expression}
+    if block.lang=="JSON" && block.text.len()<=LINKED_MAX_JSON_BYTES {
+        t.tree=ij_parse(block.text)
+        trace_grid(mut t)
+    }
+    if b.panel!="trace" {bui_panel(mut b,"trace")}
+    if b.panel=="trace" {
+        if b.trace.uid==t.uid && b.trace.first<t.rows.len() {t.first=b.trace.first}
+        b.focus=trace_focus(t,b.trace.edit)
+        b.trace=move t
+        b.active=owner
+    }
+}
+
+priv fn trace_current(b:Bui)->bool {
+    let t=b.trace
+    b.panel=="trace" && t.generation==b.generation && t.note==b.name &&
+        t.source<b.s.doc.blocks.len() && t.owner<b.s.doc.blocks.len() && t.formula<b.s.doc.blocks.len() &&
+        workspace_uid(b.s.doc,t.source)==t.uid
+}
+
+priv fn trace_on(mut b:Bui,m:BMsg) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if m.op=="trace-open" {
+        if m.j==b.generation && !bui_editor_busy(b) {trace_load(mut b,m.i,m.text)}
+        return
+    }
+    if b.panel!="trace" {return}
+    if m.op=="trace-cancel" {
+        if b.trace.edit!=std.u64.MAX {b.focus=trace_focus(b.trace,b.trace.edit);b.trace.edit=std.u64.MAX;b.trace.problem=""}
+        else {bui_panel(mut b,"")}
+        return
+    }
+    if !trace_current(b) {b.trace.problem="Source changed. Reopen this value.";return}
+    let t=b.trace
+    let i=t.source
+    if m.op=="trace-page" && t.edit==std.u64.MAX {
+        if m.i==1 && t.first+8<t.rows.len() {b.trace.first+=8}
+        if m.i==0 && b.trace.first>=8 {b.trace.first-=8}
+        b.focus=trace_focus(b.trace,std.u64.MAX)
+        return
+    }
+    if m.op=="trace-show" {
+        let target=if m.text=="formula" {t.formula} else {i}
+        bui_panel(mut b,"")
+        if b.s.doc.blocks[target].folded ?? false {b.s.doc.blocks[target].folded=.None;b.s.dirty=true;b.generation+=1;b.reset=true}
+        bui_editor_select(mut b,target,0,0)
+        return
+    }
+    if m.op=="trace-pin" && !t.uid.is_empty() {
+        let name=b.name.clone()
+        let id=t.uid.clone()
+        bui_panel(mut b,"")
+        bui_reference_on(mut b,BMsg {op:"reference-beside",text:move name,value:move id})
+        return
+    }
+    if m.op=="trace-field" {
+        if t.edit!=std.u64.MAX && bsr_change(mut b.trace.field,m) {b.trace.problem=""}
+        return
+    }
+    if m.op=="trace-cell" {
+        if m.j!=t.generation || m.i>=t.tree.nodes.len() || t.tree.nodes[m.i].kind!=3 || !t.rows.contains(t.tree.nodes[m.i].parent) {return}
+        let raw=ij_raw_value(t.tree,m.i)
+        b.trace.edit=m.i
+        b.trace.field.set(raw)
+        b.trace.field.select(0,raw.len())
+        b.trace.problem=""
+        b.focus=ui.key("root").child("trace").child("panel").child("change").child("field")
+        return
+    }
+    let owner=t.owner
+    let name=t.ref.clone()
+    if m.op=="trace-undo" {
+        if t.undo!=.Some(b.s.history.generation) || t.edit!=std.u64.MAX {return}
+        if undo_change(mut b.s.history,mut b.s.doc,false).is_none() {return}
+    } else if m.op=="trace-save" && t.edit<t.tree.nodes.len() {
+        if b.s.doc.blocks[i].text!=t.tree.source || b.s.doc.blocks[i].lang!="JSON" {b.trace.problem="The source changed.";return}
+        let raw=t.field.value.trim().clone()
+        if raw.len()>64 {b.trace.problem="Enter a shorter number.";return}
+        let check=ij_parse(raw)
+        if !check.valid || check.nodes[check.root].kind!=3 || !std.f64.is_finite(std.num.parse_f64(raw) ?? std.f64.INFINITY) {
+            b.trace.problem="Enter a finite JSON number."
+            return
+        }
+        let node=t.tree.nodes[t.edit]
+        let source=t.tree.source
+        if raw==source[node.start..node.end] {b.focus=trace_focus(t,t.edit);b.trace.edit=std.u64.MAX;b.trace.problem="";return}
+        let next="${source[..node.start]}$raw${source[node.end..]}"
+        if next.len()>LINKED_MAX_JSON_BYTES {b.trace.problem="This change exceeds the linked source limit.";return}
+        let patch=apply(mut b.s.doc,req("edit",i,next,"",""))
+        if !patch.ok {b.trace.problem=patch.error.clone();return}
+        record_edit(mut b.s.history,i,source,next)
+    } else {return}
+    b.generation+=1
+    b.s.dirty=true
+    b.reset=true
+    trace_load(mut b,owner,name)
+    if m.op=="trace-save" {b.trace.undo=.Some(b.s.history.generation)}
+}
+
+priv fn trace_keys(b:Bui,mut v:ui.View<BMsg>) {
+    v.key(.Escape,ui.Mods {},BMsg {op:"trace-cancel"})
+    if b.trace.edit!=std.u64.MAX {return}
+    v.key(.PageDown,ui.Mods {},BMsg {op:"trace-page",i:1})
+    v.key(.PageUp,ui.Mods {},BMsg {op:"trace-page"})
+    if b.trace.undo.is_some() {v.key(.Char {ch:122},ui.Mods {cmd:true},BMsg {op:"trace-undo"})}
+}
+
+priv fn trace_draw(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.trace
+    let ink=b.t
+    let ready=trace_current(b)
+    let editing=t.edit!=std.u64.MAX
+    let wide=std.num.min<f32>(b.width-48.0,406.0)
+    v.row("head",ui.Box {h:.Fixed(40.0),align:.Center,gap:6.0}) { mut v =>
+        bsr_icon(mut v,"symbol","link",ink.accent,15.0)
+        bsr_text(mut v,"ref",t.ref,ink.text,14.0,1,.Fill)
+        let answer=bpc_fit(mut v,t.answer,ui.Font.sized(15.0,1),wide*0.42)
+        bsr_text(mut v,"value",answer,ink.accent,15.0,1,.Hug)
+        v.describe(0,t.answer)
+        bui_lib_icon(mut v,"close","xmark","Back to writing",ink,BMsg {op:"panel"})
+    }
+    v.row("formula",ui.Box {h:.Fixed(30.0),align:.Center,gap:6.0}) { mut v =>
+        bsr_text(mut v,"expression",t.expression,ink.muted,12.0,ui.FACE_MONO,.Fill)
+        if ready && t.formula!=t.source {bui_lib_icon(mut v,"jump","square.and.pencil","Open formula",ink,BMsg {op:"trace-show",text:"formula"})}
+    }
+    bui_lib_rule(mut v,"line",ink)
+    v.row("source",ui.Box {h:.Fixed(36.0),align:.Center,gap:6.0}) { mut v =>
+        bsr_text(mut v,"name",t.name,ink.text,13.0,1,.Fill)
+        if ready {
+            if !t.uid.is_empty() && b.width>=BREF_LEAST {bsr_button(mut v,"pin","Pin","Pin source beside note",false,ink,BMsg {op:"trace-pin"})}
+            bsr_button(mut v,"open",if t.source==t.formula && b.s.doc.blocks[t.source].lang=="Math" {"Open formula"} else {"Open source"},"Open source in editor",false,ink,BMsg {op:"trace-show"})
+        }
+    }
+    if t.rows.len()>8 {
+        v.row("pages",ui.Box {h:.Fixed(30.0),align:.Center,gap:6.0}) {mut v =>
+            bsr_text(mut v,"range","Rows ${t.first+1}–${std.num.min(t.first+8,t.rows.len())} of ${t.rows.len()}",ink.muted,12.0,0,.Fill)
+            if !editing && t.first>0 {bui_lib_icon(mut v,"prev","chevron.left","Previous rows",ink,BMsg {op:"trace-page"})}
+            if !editing && t.first+8<t.rows.len() {bui_lib_icon(mut v,"next","chevron.right","Next rows",ink,BMsg {op:"trace-page",i:1})}
+        }
+    }
+    v.scroll("grid",ui.Box {h:.Fill}) { mut v =>
+        if !ready {bsr_text(mut v,"gone","Source changed. Reopen this value.",ink.text,13.0,1,.Fill)}
+        else if t.rows.is_empty() {bsr_text(mut v,"full","Open the source to see the full block.",ink.muted,12.0,0,.Fill)}
+        else {
+            let width=(wide-12.0)/t.columns.len().to_f32()
+            v.row("labels",ui.Box {h:.Fixed(26.0),align:.Center}) { mut v =>
+                for j in 0..t.columns.len() {
+                    bsr_text(mut v,"label-$j",bpc_fit(mut v,t.columns[j],ui.Font.sized(12.0,1),width-8.0),ink.muted,12.0,1,.Fixed(width))
+                }
+            }
+            for j in t.first..std.num.min(t.first+8,t.rows.len()) {
+                let k=t.rows[j]
+                let row=t.tree.nodes[k]
+                v.row_ix(k,ui.Box {h:.Fixed(31.0),align:.Center}) { mut v =>
+                    for id in row.children {
+                        let node=t.tree.nodes[id]
+                        let label=bpc_fit(mut v,node.text,ui.Font.sized(13.0,if node.kind==3 {1} else {0}),width-12.0)
+                        if node.kind==3 {
+                            let face=v.style(ui.Style {radius:bui_corner(ink,5.0),font:ui.Font.sized(13.0,1),color:.Some(ink.accent),
+                                bg:.Some(if id==t.edit {ink.accent.scale_alpha(0.14)} else {ui.Color.clear()}),hover_bg:.Some(ink.accent.scale_alpha(0.09))})
+                            v.button_box("cell-$id",label,.Fixed(width),.Fixed(27.0),face,BMsg {op:"trace-cell",i:id,j:t.generation})
+                            v.describe(0,"Row ${row.field_index+1}, ${node.key}, ${node.text}. Edit number")
+                        } else {bsr_text(mut v,"cell-$id",label,ink.text,13.0,0,.Fixed(width))}
+                    }
+                }
+                bui_lib_rule(mut v,"rule-$k",ink)
+            }
+        }
+    }
+    if !t.problem.is_empty() {bsr_text(mut v,"error",t.problem,ink.text,12.0,1,.Fill)}
+    v.row("change",ui.Box {h:.Fixed(43.0),align:.Center,gap:8.0}) { mut v =>
+        if ready && editing {
+            let node=t.tree.nodes[t.edit]
+            bsr_text(mut v,"label","Row ${t.tree.nodes[node.parent].field_index+1} · ${node.key}",ink.muted,12.0,1,.Fixed(wide*0.36))
+            bsr_field(mut v,"field","Number","trace-field",t.field,14.0,ink)
+            v.on_key(.Enter,ui.Mods {},BMsg {op:"trace-save"})
+            bsr_action(mut v,"save","Apply",true,true,ink,BMsg {op:"trace-save"})
+        } else {
+            if ready && t.undo.is_some() {bsr_button(mut v,"undo","Undo change","Undo source edit",false,ink,BMsg {op:"trace-undo"})}
+            v.space()
+            bsr_button(mut v,"back","Back to writing   Esc","Back to writing",false,ink,BMsg {op:"panel"})
+        }
+    }
+}
