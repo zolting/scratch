@@ -333,6 +333,10 @@ scratch mcp setup
 
 The first command writes a local skill under `~/.agents/skills/scratch`. The second prints an MCP client configuration with the executable path and `mcp serve` arguments. It leaves host settings alone. Configure your host with that entry, then call the `connect` tool and approve the grant in Scratch. The MCP adapter retains the token internally for that process. A host can also inherit an existing grant through the environment. Use the same absolute `SCRATCH_FILE` for the app and client when running a custom library.
 
+By default, `tools/list` returns up to 32 tools per page. Pass each `nextCursor` back as `params.cursor` until the response omits it. To show only Folio tools plus `connect` and `whoami`, run `scratch mcp setup --tool-prefix folio.`. The generated configuration passes the same option to `mcp serve`. This filters discovery only. Clients can still call unlisted tools by name, and Scratch checks the grant on every call.
+
+Blood handles MCP over newline-delimited JSON on stdio. Handshake clients can negotiate `2025-06-18` or `2025-11-25`. Clients using `2026-07-28` send protocol metadata on each request and can use `server/discover` without a handshake. Scratch rejects input lines over 4 MiB and resumes at the next line. A cancellation read alongside a queued tool call can prevent dispatch. Once Scratch receives the call, cancellation cannot interrupt or undo it.
+
 ## Limits
 
 Only local same-user Unix socket clients are accepted. No network listener is opened. The server limits concurrent connections to 24, including subscribers, and permits up to 16 grants. Up to 12 proposals can wait for review, with a combined 16 MiB of block text. Native modal dialogs may delay requests. Very large notes, expensive tools and image processing can still occupy the main thread. Large images use base64 PNG with a 2 MiB input limit. Agent access does not include running arbitrary shell commands, reading arbitrary file paths, sending HTTP requests, or accepting its own proposals.
