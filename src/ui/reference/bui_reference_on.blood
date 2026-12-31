@@ -36,8 +36,11 @@ priv fn bref_keep(mut b:Bui) needs {std.sys.Fs} {
 }
 
 priv fn bref_put(mut b:Bui,move found:BRefFound,whole:bool) {
+    if b.reference.reader.open {ref_search_close(mut b)}
+    if b.reference.mark.uid!=found.mark.uid {b.reference.quote=RefQuote {}}
     b.reference.open=true
-    b.reference.problem=if found.lost {""} else {found.problem.clone()}
+    b.reference.problem=if whole && found.lost {""} else {found.problem.clone()}
+    b.reference.updated=false
     b.reference.stale=false
     b.reference.whole=whole
     b.reference.at=found.index
@@ -47,7 +50,10 @@ priv fn bref_put(mut b:Bui,move found:BRefFound,whole:bool) {
 }
 
 priv fn bref_shut_column(mut b:Bui) {
+    if b.reference.reader.open {ref_search_close(mut b)}
+    b.reference.quote=RefQuote {}
     b.reference.open=false
+    b.reference.updated=false
     b.reference.mark=BRefMark {}
     b.reference.doc=Document {blocks:[]}
     b.reference.problem=""
@@ -70,7 +76,7 @@ priv fn bref_home(mut b:Bui) needs {std.sys.Fs} {
 }
 
 /// Read the source again and keep the reader's place.
-priv fn bref_reload(mut b:Bui,search:bool) needs {Mac,std.sys.Fs} {
+priv fn bref_reload(mut b:Bui,search:bool,background:bool=false) needs {Mac,std.sys.Fs} {
     let r=b.reference
     let mark=r.mark.clone()
     let place=r.at
@@ -80,7 +86,33 @@ priv fn bref_reload(mut b:Bui,search:bool) needs {Mac,std.sys.Fs} {
     let found=if search { bref_find(b,mark,!whole) } else { bref_read(b,mark) }
     if found.lost { found.index=place }
     if whole { found.mark.block=b.reference.mark.block.clone(); found.index=place }
+    // Ignore metadata-only writes and edits to other blocks. A missing
+    // pinned ID is a problem, never permission to substitute its neighbor.
+    let changed=false
+    if background && found.problem.is_empty() {
+        if r.updated || !r.problem.is_empty() {changed=true}
+        else if bref_whole(r,r.doc) || bref_whole(r,found.doc) {
+            changed=!same_blocks(r.doc.blocks,found.doc.blocks)
+        } else {
+            let old=bref_at(r,r.doc)
+            let next=bref_at(r,found.doc)
+            changed=old>=r.doc.blocks.len() || next>=found.doc.blocks.len() ||
+                !same_block(r.doc.blocks[old],found.doc.blocks[next])
+        }
+    }
+    // No implicit focus change on a filesystem tick. Rebuild the results
+    // against the new revision while retaining the query field's identity.
+    let previous=if background {std.mem.replace(mut b.reference.reader,RefSearch {})} else {RefSearch {}}
     bref_put(mut b,move found,whole)
+    if previous.open && !previous.compare && b.reference.problem.is_empty() {
+        previous.live=bref_live(b)
+        previous.generation=b.generation
+        if previous.live {ref_search(mut previous,b.reference,b.s.doc)}
+        else {ref_search(mut previous,b.reference,b.reference.doc)}
+        b.reference.reader=move previous
+    }
+    b.reference.quote.changed=ref_quote_changed(b).is_some()
+    b.reference.updated=changed || b.reference.quote.changed
 }
 
 /// A file that had no ID gets one in memory when it opens. Take it while the
@@ -116,7 +148,8 @@ priv fn bui_reference_tick(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
     let name=b.reference.mark.name.clone()
     bref_claim(mut b)
     if bref_live(b) {
-        let changed=!b.reference.problem.is_empty() || b.reference.stale || name!=b.reference.mark.name
+        let changed=!b.reference.problem.is_empty() || b.reference.stale || b.reference.updated || name!=b.reference.mark.name
+        b.reference.updated=false
         b.reference.problem=""
         b.reference.stale=false
         if !b.s.dirty { b.reference.mark.disk=b.s.disk }
@@ -131,13 +164,14 @@ priv fn bui_reference_tick(mut b:Bui)->bool needs {Mac,std.sys.Fs} {
         return fresh || turned
     }
     let problem=b.reference.problem.clone()
-    bref_reload(mut b,false)
+    bref_reload(mut b,false,true)
     b.reference.seen=now
     if !problem.is_empty() && problem==b.reference.problem { b.reference.rev=rev; return turned }
     true
 }
 
 priv fn bref_text_shown(b:Bui,doc:Document)->str {
+    if bref_missing_pin(b.reference,doc) {return ""}
     if bref_whole(b.reference,doc) { return std.text.join([block.text.clone() for block in doc.blocks if block.lang!="Image"],"\n\n") }
     let at=bref_at(b.reference,doc)
     if at<doc.blocks.len() && doc.blocks[at].lang!="Image" { doc.blocks[at].text.clone() } else { "" }
@@ -145,6 +179,7 @@ priv fn bref_text_shown(b:Bui,doc:Document)->str {
 
 priv fn bref_block_shown(b:Bui)->str {
     if b.reference.whole { return "" }
+    if !b.reference.mark.block.is_empty() {return b.reference.mark.block.clone()}
     if bref_live(b) { workspace_uid(b.s.doc,bref_at(b.reference,b.s.doc)) } else { workspace_uid(b.reference.doc,bref_at(b.reference,b.reference.doc)) }
 }
 
@@ -248,6 +283,14 @@ priv fn bui_reference_record(mut b:Bui,name:str,uid:str,block:str) needs {Mac,st
 priv fn bui_reference_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs} {
     bref_home(mut b)
     match m.op {
+        "reference-search-toggle" | "reference-filter" | "reference-match" | "reference-review" | "reference-keep" => ref_search_on(mut b,m)
+        "reference-excerpt" => {
+            let s=b.reference.reader
+            if !ref_search_current(b) || m.j!=b.reference.rev || m.i!=s.pick || m.i>=s.hits.len() {return}
+            let text=ref_snapshot(b.reference.mark.name,s.hits[m.i])
+            if std.os.linux() {b.pending.push(BMsg {op:"clipboard-write",text:move text})}
+            else {b.notice=if pg_clipboard_copy(text) {"Copied with source"} else {"Could not copy excerpt"}}
+        }
         "reference-open" => {
             if m.text.is_empty() {
                 if !b.reference.open { return }
@@ -263,6 +306,9 @@ priv fn bui_reference_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs} {
             bref_beside(mut b,bref_read(b,BRefMark {name:m.text.clone(),block:m.value.clone()}))
         }
         "reference-close" => { bref_shut_column(mut b); bref_keep(mut b) }
+        "reference-reviewed" => {
+            if b.reference.rev==m.i {b.reference.updated=false}
+        }
         "reference-refresh" => {
             if !b.reference.open { return }
             bref_reload(mut b,true)
@@ -270,19 +316,23 @@ priv fn bui_reference_on(mut b:Bui,move m:BMsg) needs {Mac,std.sys.Fs} {
             if b.reference.problem.is_empty() { bref_keep(mut b) } else { b.notice="The original was not found in this library." }
         }
         "reference-step" => {
+            if b.reference.reader.open {ref_search_close(mut b)}
             if !b.reference.open { return }
             let i=m.i
             let id=if bref_live(b) { workspace_uid(b.s.doc,i) } else { workspace_uid(b.reference.doc,i) }
+            b.reference.updated=false
             b.reference.whole=false
             b.reference.at=i
             b.reference.mark.block=move id
             bref_keep(mut b)
         }
-        "reference-whole" => { b.reference.whole=true; if b.reference.open { bref_keep(mut b) } }
+        "reference-whole" => { if b.reference.reader.open {ref_search_close(mut b)}; b.reference.updated=false; b.reference.whole=true; if b.reference.open { bref_keep(mut b) } }
         "reference-copy" => {
-            if !b.reference.open { return }
+            if !b.reference.open || !b.reference.problem.is_empty() { return }
+            if b.reference.stale { b.notice="Refresh the reference before copying."; return }
             let text=if bref_live(b) { bref_text_shown(b,b.s.doc) } else { bref_text_shown(b,b.reference.doc) }
             if text.is_empty() { b.notice="There is no text to copy." }
+            else if std.os.linux() { b.pending.push(BMsg {op:"clipboard-write",text:move text}) }
             else if !pg_clipboard_copy(text) { b.error="The text could not be copied." }
         }
         "reference-swap" => {

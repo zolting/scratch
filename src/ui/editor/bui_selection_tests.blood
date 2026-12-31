@@ -1,0 +1,136 @@
+namespace scratch
+
+priv fn sel_test_action(mut r:BEdRig,action:str) needs {Mac,ui.WindowHost,std.sys.Clock} {
+    for c in bsr_commands(r.b) {
+        if (c.msg.op=="editor-evaluate" || c.msg.op=="editor-inspect") && c.msg.text==action {
+            bui_editor_on(mut r.b,mut r.w,c.msg.clone())
+            return
+        }
+    }
+    assert false
+}
+
+test "selection math supports backwards multiline selections and one-step undo" {
+    provide {Mac,ui.WindowHost,std.sys.Clock.Fixed} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let expr="prints = 24 * 3.50\ndelivery = 12\nprints + delivery\n"
+        let r=bedt_rig([("Text","Café\n${expr}Next")],600.0,450.0,"scratch.selection.math")
+        let end=6+expr.len()
+        bui_editor_select(mut r.b,0,end,6)
+        assert selection_math("4918","").is_empty()
+        assert selection_math(expr,"")=="96"
+        assert selection_math("bad input\n2 + 2","").is_empty()
+        sel_test_action(mut r,"copy")
+        assert r.b.notice=="Copied result" && r.b.pending.is_empty()
+        if !std.os.linux() {assert bed_board_read(r.b)=="96"}
+        assert r.b.s.history.undo.is_empty()
+        sel_test_action(mut r,"insert")
+        assert bedt_text(r,0).ends_with("prints + delivery = 96\nNext")
+        assert undo_change(mut r.b.s.history,mut r.b.s.doc,false).is_some()
+        assert bedt_text(r,0)=="Café\n${expr}Next"
+    }
+}
+
+test "split math preserves the source and refuses stale commands" {
+    provide {Mac,ui.WindowHost,std.sys.Clock.Fixed} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let r=bedt_rig([("Text","A\n2+2\nB")],600.0,450.0,"scratch.selection.split")
+        bui_editor_select(mut r.b,0,2,6)
+        r.b.name="Scratchpad"
+        r.b.s.doc.blocks[0].created=.Some("2024-09-01T00:00:00Z")
+        let token=selection_token(r.b,0)
+        bui_editor_select(mut r.b,0,0,1)
+        selection_run(mut r.b,mut r.w,BMsg {op:"editor-evaluate",text:"split",value:token})
+        assert r.b.s.history.undo.is_empty() && !r.b.notice.is_empty()
+        bui_editor_select(mut r.b,0,2,6)
+        sel_test_action(mut r,"split")
+        assert r.b.s.doc.blocks[1].created==r.b.s.doc.blocks[0].created && r.b.s.doc.blocks[1].capture.is_some()
+        assert bedt_text(r,0)=="A" && bedt_text(r,2)=="B" && r.b.s.doc.blocks[1].lang=="Math" && bedt_text(r,1)=="2+2"
+        assert undo_change(mut r.b.s.history,mut r.b.s.doc,false).is_some()
+        assert r.b.s.doc.blocks.len()==1 && bedt_text(r,0)=="A\n2+2\nB"
+    }
+}
+
+test "JSON actions use exact source ranges for fields, preserve paths and reject duplicate keys" {
+    provide {Mac,ui.WindowHost,std.sys.Clock.Fixed} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let json="{\"orders\":[{\"city\":\"Montréal\",\"post.code\":null}]}"
+        let r=bedt_rig([("JSON",json.clone()),("JSON","{\"a\":1,\"a\":2}"),("JSON","{\n \"a\": 1\n \"b\": 2}")],600.0,450.0,"scratch.selection.json")
+        let at=json.find("post")?
+        bui_editor_select(mut r.b,0,at,at)
+        sel_test_action(mut r,"path")
+        if !std.os.linux() {assert bed_board_read(r.b)=="$.orders[0][\"post.code\"]"}
+        bui_editor_select(mut r.b,0,json.find("null")?,json.find("null")?+4)
+        sel_test_action(mut r,"context")
+        if !std.os.linux() {assert bed_board_read(r.b)=="$.orders[0][\"post.code\"] = null"}
+        sel_test_action(mut r,"object")
+        let sel=bed_sel(r.b.editor.rows[0])
+        assert json[bed_low(sel)..bed_high(sel)]=="{\"city\":\"Montréal\",\"post.code\":null}"
+        bui_editor_select(mut r.b,1,5,5)
+        sel_test_action(mut r,"path")
+        assert r.b.notice.contains("ambiguous")
+        bui_editor_select(mut r.b,2,0,0)
+        sel_test_action(mut r,"check")
+        assert r.b.notice.contains("Line 3") && bed_sel(r.b.editor.rows[2]).caret>6
+        assert r.b.s.history.undo.is_empty()
+    }
+}
+
+test "the last postal code in a 1284-order minified response resolves to its own record" {
+    let source="{\"orders\":["
+    for i in 0..1284 {
+        if i>0 {source.push(",")}
+        source.push("{\"id\":$i,\"shipping\":{\"postal_code\":")
+        source.push(if i==1283 {"null"} else {"\"H2X\""})
+        source.push("}}")
+    }
+    source.push("]}")
+    let tree=ij_parse(source)
+    let at=source.find("null")?
+    let .Some(node)=selection_json_node(tree,at,at+4) else {assert false;return}
+    assert tree.nodes[node].path=="$.orders[1283].shipping.postal_code"
+    assert ij_raw_value(tree,node)=="null"
+}
+
+test "a selection action travels through the palette back to the active text field" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let b=Bui {base:"pad",width:840.0,height:610.0}
+        assert bui_store_start(mut b)
+        bsrt_blocks(mut b,[("Text","Total 5 * 6")])
+        let sh=ui.Window.headless(.Dark)
+        let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+        w.prefer(.Instant)
+        bedt_app_settle(mut b,mut sh,mut w)
+        bui_editor_select(mut b,0,6,11)
+        b.pending.push(BMsg {op:"selection-actions"})
+        bui_drain(mut b,mut sh,mut w)
+        bedt_app_settle(mut b,mut sh,mut w)
+        assert b.panel=="commands" && bsrt_find(b,"Insert result after selection")
+        b.search.field.set("Insert result after selection")
+        bsr_filter(mut b)
+        bsr_choose(mut b,false)
+        bui_drain(mut b,mut sh,mut w)
+        bedt_app_settle(mut b,mut sh,mut w)
+        assert b.panel.is_empty() && b.s.doc.blocks[0].text=="Total 5 * 6 = 30"
+    }
+}
+
+test "splitting the first, last or only calculation leaves no empty blocks" {
+    provide {Mac,ui.WindowHost,std.sys.Clock.Fixed} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        for (text,lo,n) in [("2+2\nB",0u64,2u64),("A\n2+2",2,2),("2+2",0,1),("A\n2+2\nB",2,3)] {
+            let r=bedt_rig([("Text",text.clone())],600.0,450.0)
+            bui_editor_select(mut r.b,0,lo,lo+3)
+            sel_test_action(mut r,"split")
+            assert r.b.s.doc.blocks.len()==n && bedt_text(r,r.b.active)=="2+2"
+            assert undo_change(mut r.b.s.history,mut r.b.s.doc,false).is_some()
+            assert r.b.s.doc.blocks.len()==1 && bedt_text(r,0)==text
+        }
+    }
+}

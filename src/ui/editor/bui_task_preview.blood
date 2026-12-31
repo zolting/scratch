@@ -1,0 +1,145 @@
+namespace scratch
+
+/// Only the active Markdown block is shared. Freeze the exact lines shown
+/// here so a refresh cannot put unseen text on the clipboard.
+priv struct TaskPreview {
+    note:str=""
+    index:u64=0
+    uid:str=""
+    lines:Vec<str>=[]
+    omitted:u64=0
+    failed:bool=false
+    layout:DraftLayout=DraftLayout {}
+}
+
+priv fn task_preview_snapshot(b:Bui,i:u64)->TaskPreview {
+    let doc=b.s.doc
+    let result=TaskPreview {note:b.name.clone(),index:i,uid:workspace_uid(doc,i)}
+    let text=doc.blocks[i].text
+    let budget=MvBudget {}
+    // Recognize tasks in the original source, before substituting values.
+    // An embedded table or a value must never introduce a new task.
+    for row in md_source(text) {
+        if row.role!=.Task || row.checked {continue}
+        let start=row.at+row.body
+        let line=""
+        for value in mv_line(doc,i,b.prefs.rates,row,mut budget) {
+            line.push(text[start..row.at+value.start])
+            line.push(value.label)
+            start=row.at+value.end
+        }
+        line.push(text[start..row.end])
+        let body=mv_plain(line).trim()
+        if body.is_empty() {result.omitted+=1;continue}
+        result.lines.push("• $body")
+    }
+    move result
+}
+
+priv fn task_preview_open(mut b:Bui,i:u64) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    let preview=task_preview_snapshot(b,i)
+    if preview.lines.is_empty() { b.notice="No open text tasks in this block"; return }
+    bui_panel(mut b,"task-preview")
+    if b.panel!="task-preview" {return}
+    b.task_preview=move preview
+    b.focus=ui.key("root").child("tasks").child("preview").child("actions").child("cancel")
+}
+
+priv fn task_preview_payload(b:Bui)->Option<str> {
+    let t=b.task_preview
+    let i=t.index
+    if b.panel!="task-preview" || t.lines.is_empty() || b.name!=t.note || i>=b.s.doc.blocks.len() ||
+        b.s.doc.blocks[i].lang!="Markdown" || workspace_uid(b.s.doc,i)!=t.uid {return .None}
+    let current=task_preview_snapshot(b,i)
+    if current.lines!=t.lines || current.omitted!=t.omitted {return .None}
+    .Some(std.text.join(t.lines,"\n"))
+}
+
+priv fn task_preview_copy(mut b:Bui,mut sh:ui.Window) needs {Mac,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if b.panel!="task-preview" {return}
+    let .Some(text)=task_preview_payload(b) else {
+        bui_panel(mut b,"")
+        b.notice="Tasks changed. Review them again before copying."
+        return
+    }
+    let copied=if std.os.linux() {sh.clipboard_write(text)} else {pg_clipboard_copy(text)}
+    if !copied { b.task_preview.failed=true; return }
+    let n=b.task_preview.lines.len()
+    bui_panel(mut b,"")
+    b.notice=if n==1 {"Copied 1 task"} else {"Copied $n tasks"}
+}
+
+// Share the grapheme-aware 14 pt reply layout and the library's visible
+// row window. Scrolling never measures text or rebuilds the full list.
+priv fn task_preview_fit(mut b:Bui,sh:ui.Window) needs {ui.WindowHost} {
+    if b.panel!="task-preview" {return}
+    let width=std.num.max<f32>(std.num.min<f32>(b.width-48.0,560.0)-32.0,64.0)
+    if b.task_preview.layout.width==width {return}
+    let text=std.text.join(b.task_preview.lines,"\n")
+    drafts_flow(mut b.task_preview.layout,text,width,sh)
+}
+
+priv fn task_preview_view(b:Bui)->f32 {
+    let extra:f32=if b.task_preview.failed || b.task_preview.omitted>0 {22.0} else {0.0}
+    std.num.max<f32>(bui_sheet_height(b)-106.0-extra,22.0)
+}
+
+priv fn task_preview_scroll(mut b:Bui,m:BMsg) {
+    if b.panel!="task-preview" {return}
+    let view=task_preview_view(b)
+    let layout=b.task_preview.layout
+    let page=std.num.max<f32>(view-22.0,22.0)
+    let dy=match m.value {
+        "up" => -22.0
+        "down" => 22.0
+        "prev" => -page
+        "next" => page
+        _ => bui_lib_unpack(m.i)
+    }
+    let at=bui_lib_clamp(layout.scroll,layout.rows.len(),22.0,view)
+    b.task_preview.layout.scroll=bui_lib_clamp(at+dy,layout.rows.len(),22.0,view)
+}
+
+priv fn task_preview_draw(b:Bui,mut v:ui.View<BMsg>) {
+    let t=b.t
+    let n=b.task_preview.lines.len()
+    let label=if n==1 {"1 task"} else {"$n tasks"}
+    v.row("heading",ui.Box {h:.Fixed(44.0),align:.Center,gap:8.0,pad:ui.Insets.xy(10.0,0.0)}) { mut v =>
+        bsr_icon(mut v,"icon","task",t.muted,16.0)
+        bsr_text(mut v,"title","Copy open tasks",t.text,16.0,1,.Hug)
+        bsr_text(mut v,"source","Block ${b.task_preview.index+1}",t.muted,12.0,0,.Hug)
+    }
+    if b.task_preview.failed || b.task_preview.omitted>0 {
+        v.row("status",ui.Box {h:.Fixed(22.0),gap:10.0,pad:ui.Insets.xy(10.0,0.0)}) { mut v =>
+            if b.task_preview.failed {bsr_text(mut v,"failed","Copy failed. Try again.",t.text,12.0,1,.Hug)}
+            if b.task_preview.omitted>0 {bsr_text(mut v,"omitted","Skipped ${b.task_preview.omitted} without text",t.muted,12.0,0,.Fill)}
+        }
+    }
+    bui_lib_rule(mut v,"top",t)
+    let layout=b.task_preview.layout
+    let view=task_preview_view(b)
+    let count=layout.rows.len()
+    let at=bui_lib_clamp(layout.scroll,count,22.0,view)
+    let where=bui_lib_window(at,count,22.0,view)
+    v.stack("list",ui.Box {h:.Fill}) { mut v =>
+        v.list("rows",ui.Box {h:.Fill,style:v.style(ui.Style {clip_children:true})},where) { mut v =>
+            for i in where.first..where.end {
+                let row=layout.rows[i]
+                v.row_ix(i,ui.Box {h:.Fixed(22.0),align:.Center,pad:ui.Insets.xy(10.0,0.0)}) { mut v =>
+                    bsr_text(mut v,"line",layout.text[row.start..row.end],t.text,14.0,0,.Fill)
+                }
+            }
+        }
+        v.on_input(|move e| match e.kind {
+            .Wheel {dy,..} => .Send(BMsg {op:"task-scroll",i:bui_lib_pack(dy)})
+            _ => .Pass
+        })
+        bui_lib_scrollbar(mut v,t,view,count.to_f32()*22.0,at,false)
+    }
+    bui_lib_rule(mut v,"bottom",t)
+    v.row("actions",ui.Box {h:.Fixed(48.0),align:.Center,pad:ui.Insets.xy(6.0,0.0),gap:8.0}) { mut v =>
+        bsr_action(mut v,"cancel","Cancel",true,false,t,BMsg {op:"panel"})
+        v.space()
+        bsr_action(mut v,"copy",bui_menu_keys("Copy $label   ⌘C"),true,true,t,BMsg {op:"copy-open-tasks"})
+    }
+}

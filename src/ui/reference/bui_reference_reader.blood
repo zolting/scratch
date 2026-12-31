@@ -1,0 +1,267 @@
+namespace scratch
+
+// A line result always names the precise source that was searched. Discard
+// the results on reload rather than reusing byte offsets in a newer file.
+priv struct RefLine {
+    block:u64=0
+    number:u64=0
+    text:str=""
+    uid:str=""
+}
+
+priv struct RefSearch {
+    open:bool=false
+    query:ui.TextField=ui.TextField {}
+    hits:Vec<RefLine>=[]
+    pick:u64=0
+    limited:bool=false
+    generation:u64=0
+    revision:u64=0
+    live:bool=false
+    compare:bool=false
+}
+
+priv struct RefQuote {
+    source:str=""
+    owner:str=""
+    dest:str=""
+    at:u64=0
+    original:RefLine=RefLine {}
+    snapshot:str=""
+    changed:bool=false
+    previous:str=""
+}
+
+priv fn ref_search_id()->ui.Id {
+    ui.key("root").child("workspace").child("bui-reference").child("body").child("reader").child("query")
+}
+
+priv fn ref_search(mut s:RefSearch,r:BReference,doc:Document) {
+    s.revision=r.rev
+    s.hits=[]
+    s.pick=0
+    s.limited=false
+    let query=std.text.lower(s.query.value.trim())
+    let whole=bref_whole(r,doc)
+    let first=if whole {0u64} else {bref_at(r,doc)}
+    let stop=if whole {doc.blocks.len()} else {std.num.min(first+1,doc.blocks.len())}
+    for i in first..stop {
+        let block=doc.blocks[i]
+        if block.lang=="Image" {continue}
+        if block.text.len()>BREF_BYTES {s.limited=true;continue}
+        let n=0u64
+        for line in block.text.split("\n") {
+            n+=1
+            if line.trim().is_empty() || line.contains("\u{FFFC}") {continue}
+            if !query.is_empty() && !std.text.lower(line).contains(query) {continue}
+            if line.len()>2048 {s.limited=true;continue}
+            if s.hits.len()>=256 {s.limited=true;return}
+            s.hits.push(RefLine {block:i,number:n,text:line.trim().clone(),uid:workspace_uid(doc,i)})
+        }
+    }
+}
+
+priv fn ref_search_ready(b:Bui)->bool {
+    let r=b.reference
+    bui_reference_width(b)>0.0 && !r.stale && r.problem.is_empty() && b.panel.is_empty() &&
+        (!bref_live(b) || !bref_missing_pin(r,b.s.doc))
+}
+
+priv fn ref_search_current(b:Bui)->bool {
+    let s=b.reference.reader
+    s.open && s.revision==b.reference.rev && ref_search_ready(b) && s.live==bref_live(b) && (!s.live || s.generation==b.generation)
+}
+
+priv fn ref_quote_changed(b:Bui)->Option<RefLine> {
+    let r=b.reference
+    let q=r.quote
+    if q.snapshot.is_empty() || q.source.is_empty() || q.source!=r.mark.uid || q.owner!=b.name ||
+        q.original.uid.is_empty() || bref_live(b) || r.stale || !r.problem.is_empty() {return .None}
+    let i=ag_index(r.doc,q.original.uid) ?? return .None
+    let source=r.doc.blocks[i].text
+    if source.len()>BREF_BYTES {return .None}
+    let lines=source.split("\n")
+    if q.original.number==0 || q.original.number>lines.len() {return .None}
+    let line=lines[q.original.number-1].trim()
+    if line.is_empty() || line.len()>2048 || line.contains("\u{FFFC}") || line==q.original.text {return .None}
+    // An inserted line can shift the old passage. Never suggest replacing
+    // an excerpt still present elsewhere with its new neighbour.
+    for other in lines {if other.trim()==q.original.text {return .None}}
+    let prior=q.previous.split("\n")
+    if lines.len()!=prior.len() {return .None}
+    for old in prior {if old.trim()==line {return .None}}
+    .Some(RefLine {block:i,uid:q.original.uid.clone(),number:q.original.number,text:line.clone()})
+}
+
+priv fn ref_search_close(mut b:Bui) {
+    b.reference.reader=RefSearch {}
+    b.focus=ui.Id.none()
+    bui_editor_focus(mut b)
+}
+
+priv fn ref_search_on(mut b:Bui,m:BMsg) {
+    if m.op=="reference-search-toggle" && b.reference.reader.open {
+        ref_search_close(mut b)
+        return
+    }
+    if !ref_search_ready(b) || bui_editor_busy(b) {return}
+    if m.op=="reference-keep" {
+        if b.reference.reader.compare && m.j==b.reference.rev {
+            b.reference.quote=RefQuote {}
+            b.reference.updated=false
+            ref_search_close(mut b)
+        }
+        return
+    }
+    if m.op=="reference-match" {
+        let n=b.reference.reader.hits.len()
+        if n>0 {b.reference.reader.pick=(b.reference.reader.pick+if m.i==1 {1} else {n-1})%n}
+        return
+    }
+    let s=RefSearch {open:true,revision:b.reference.rev,live:bref_live(b),generation:b.generation}
+    if m.op=="reference-review" {
+        if m.j!=b.reference.rev {return}
+        let .Some(line)=ref_quote_changed(b) else {return}
+        let q=b.reference.quote
+        let .Some(i)=ag_index(b.s.doc,q.dest) else {b.notice="Original quote block missing.";return}
+        let .Some(at)=ref_unique(b.s.doc.blocks[i].text,q.snapshot) else {b.notice="Original quote edited, missing or duplicated.";return}
+        if i!=b.active {
+            if (b.s.doc.blocks[i].folded ?? false) || (b.s.doc.blocks[i].preview ?? false) {b.notice="Open the original writing block to review.";return}
+            bui_editor_select(mut b,i,at,at)
+        }
+        s.hits.push(line)
+        s.compare=true
+        b.focus=ui.key("root").child("workspace").child("bui-reference").child("body").child("reader").child("actions").child("keep")
+    } else {
+        if m.op=="reference-filter" {
+            if !b.reference.reader.open || b.reference.reader.compare {return}
+            s.query=b.reference.reader.query.clone()
+            if !bsr_change(mut s.query,m) {return}
+        } else {b.focus=ref_search_id()}
+        if s.live {ref_search(mut s,b.reference,b.s.doc)}
+        else {ref_search(mut s,b.reference,b.reference.doc)}
+    }
+    b.editor.want=false
+    b.reference.reader=move s
+}
+
+priv fn ref_snapshot(name:str,hit:RefLine,markdown:bool=false)->str {
+    let target=if hit.uid.is_empty() {name.clone()} else {"$name#${hit.uid}"}
+    let label="${leaf_name(name)} · line ${hit.number}"
+    let cite=if target.contains("|") || target.contains("[") || target.contains("]") || target.contains("\n") {
+        "$name · line ${hit.number}"
+    } else {"[[$target|$label]]"}
+    // A snapshot must never turn into a formula or live link in the destination.
+    let literal=if markdown {mv_escape(hit.text).replace("{{","\\{\\{").replace("@","\\@")} else {hit.text.clone()}
+    "> $literal\n\n$cite"
+}
+
+priv fn ref_unique(text:str,snapshot:str)->Option<u64> {
+    if snapshot.is_empty() {return .None}
+    let at=text.find(snapshot) ?? return .None
+    if text[at+snapshot.len()..].contains(snapshot) {return .None}
+    .Some(at)
+}
+
+priv fn ref_destination(b:Bui)->bool {
+    let i=b.active
+    if selection_token(b,i).is_empty() {return false}
+    let sel=bed_sel(b.editor.rows[i])
+    let lang=b.s.doc.blocks[i].lang
+    sel.anchor==sel.caret && (lang=="Text" || (lang=="Markdown" && (b.editor.rows[i].text.is_empty() || mw_prose(b.editor.rows[i],sel.caret))))
+}
+
+priv fn ref_message(b:Bui)->BMsg {
+    BMsg {op:"editor-quote",i:b.active,j:b.reference.rev,text:selection_token(b,b.active),value:"${b.reference.reader.compare}/${b.reference.reader.pick}/${b.reference.reader.query.rev}"}
+}
+
+priv fn ref_insert(mut b:Bui,mut w:ui.Scene<BMsg>,m:BMsg) needs {Mac,std.sys.Clock} {
+    let r=b.reference
+    let s=r.reader
+    if !ref_search_current(b) || s.pick>=s.hits.len() || !ref_destination(b) ||
+        m.j!=r.rev || m.text!=selection_token(b,m.i) || m.value!=ref_message(b).value {
+        b.notice="Check the source and place the caret in a writing block."
+        return
+    }
+    let hit=s.hits[s.pick].clone()
+    let snapshot=ref_snapshot(r.mark.name,hit,b.s.doc.blocks[m.i].lang=="Markdown")
+    let i=m.i
+    let text=b.editor.rows[i].text
+    let at=bed_sel(b.editor.rows[i]).caret
+    let end=at
+    let before=""
+    let after=""
+    if s.compare {
+        let q=r.quote
+        at=ref_unique(text,q.snapshot) ?? text.len()
+        end=at+q.snapshot.len()
+        if q.owner!=b.name || q.dest.is_empty() || q.dest!=workspace_uid(b.s.doc,i) || end>text.len() ||
+            ref_quote_changed(b).is_none() {
+            b.notice="The original quote moved or was edited. It was left unchanged."
+            return
+        }
+    } else {
+        if at>0 && text.byte(at-1)!=10 {before="\n\n"}
+        if at==text.len() || text.byte(at)!=10 {after="\n\n"}
+    }
+    let previous=if !s.live && hit.block<r.doc.blocks.len() {r.doc.blocks[hit.block].text.clone()} else {""}
+    let q=RefQuote {previous:move previous,source:r.mark.uid.clone(),owner:b.name.clone(),dest:workspace_uid(b.s.doc,i),
+        at:at+before.len(),original:move hit,snapshot:snapshot.clone()}
+    if !bed_replace(mut b,mut w,i,at,end,"$before$snapshot$after",0,true) {return}
+    b.reference.quote=move q
+    b.reference.updated=false
+    ref_search_close(mut b)
+}
+
+priv fn ref_passage(mut v:ui.View<BMsg>,key:str,label:str,text:str,width:f32,t:BTheme) {
+    let lines:Vec<str>=[]
+    bui_fo_wrap(mut v,text,ui.Font.sized(14.0,0),(width-32.0).to_f64(),mut lines)
+    v.col(key,ui.Box {gap:4.0,h:.Hug,pad:ui.Insets.xy(12.0,10.0)}) {mut v =>
+        bref_text(mut v,"where",label,t.muted,12.0,1)
+        for j in 0..lines.len() {bref_text(mut v,"line-$j",lines[j],t.text,14.0,0)}
+    }
+}
+
+priv fn ref_reader_draw(b:Bui,mut v:ui.View<BMsg>,width:f32) {
+    let r=b.reference
+    let s=r.reader
+    let t=b.t
+    let ready=ref_search_current(b) && s.pick<s.hits.len()
+    let face=v.style(ui.Style {bg:.Some(t.surface),radius:bui_corner(t,10.0)})
+    v.col("reader",ui.Box {h:.Fill,style:face,pad:ui.Insets.xy(8.0,4.0)}) {mut v =>
+        if s.compare && ready && ref_destination(b) {v.key(.Enter,ui.Mods {cmd:true},ref_message(b))}
+        if !s.compare {
+            bsr_field(mut v,"query","Find in reference","reference-filter",s.query,14.0,t)
+            v.on_key(.Enter,ui.Mods {},BMsg {op:"reference-match",i:1})
+            v.on_key(.Enter,ui.Mods {shift:true},BMsg {op:"reference-match"})
+            if ready && ref_destination(b) {v.on_key(.Enter,ui.Mods {cmd:true},ref_message(b))}
+            v.row("matches",ui.Box {h:.Fixed(30.0),align:.Center}) {mut v =>
+                let count=if !ref_search_current(b) {"Source changed · Search again"} else if !ready {"No matching lines"} else {"${s.pick+1} of ${s.hits.len()}"}
+                bsr_text(mut v,"count",count,t.muted,12.0,1,.Fill)
+                if ready && s.hits.len()>1 {
+                    bui_lib_icon(mut v,"prev","chevron.up","Previous match · Shift Return",t,BMsg {op:"reference-match"})
+                    bui_lib_icon(mut v,"next","chevron.down","Next match · Return",t,BMsg {op:"reference-match",i:1})
+                }
+            }
+            if s.limited {bref_text(mut v,"limit","Some lines omitted · Refine search",t.muted,12.0,0)}
+        }
+        bui_lib_rule(mut v,"rule",t)
+        v.scroll("results",ui.Box {h:.Fill}) {mut v =>
+            if ready {
+                let hit=s.hits[s.pick]
+                if s.compare {ref_passage(mut v,"old","Original quote",r.quote.original.text,width-16.0,t)}
+                ref_passage(mut v,"excerpt",if s.compare {"Source now · line ${hit.number}"} else {"Block ${hit.block+1} · line ${hit.number}"},hit.text,width-16.0,t)
+            }
+        }
+        if ready && !ref_destination(b) {bref_text(mut v,"hint","Place the caret in Markdown or Text",t.muted,12.0,0)}
+        v.row("actions",ui.Box {h:.Fixed(40.0),align:.Center,gap:4.0}) {mut v =>
+            if s.compare {bsr_button(mut v,"keep","Keep original","Leave the quote unchanged",false,t,BMsg {op:"reference-keep",j:r.rev})}
+            else if ready {bsr_button(mut v,"copy","Copy with source","Copy excerpt with citation",false,t,BMsg {op:"reference-excerpt",j:r.rev,i:s.pick})}
+            v.space()
+            if ready && ref_destination(b) {
+                bsr_action(mut v,"quote",if s.compare {"Update quote"} else {"Quote"},true,true,t,ref_message(b))
+                v.describe(0,if s.compare {"Update quote · Command Return"} else {"Insert with source · Command Return"})
+            }
+        }
+    }
+}
