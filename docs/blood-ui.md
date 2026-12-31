@@ -69,7 +69,15 @@ You can float one tile at a time. Floating and full view are temporary. Both use
 
 ## Theme studio
 
-Open **Settings → Appearance**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search and light or dark filters. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch** in Classic restores the default appearance.
+Open **Settings → Appearance**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search and light or dark filters. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch · Auto** in Classic restores the default appearance.
+
+The first three cards show Scratch’s core themes. All three use the [Caret icon set](../tools/caret/) for common actions. The short mark beside a selected note or command shows where you are. Each theme also has its own way to show which tools are on.
+
+- **Marker** pairs graphite type with a lime selection. Enabled tools use dark buttons with lime details.
+- **Nocturne** uses charcoal surfaces, warm text and amber accents. Enabled tools have a fine amber outline.
+- **Galley** uses navy type on ivory, an inset paper selection and blue rules beneath enabled tools. With the Markdown writing font set to **System**, prose and headings use a serif face. Pick **Sans**, **Serif** or **Mono** to keep a specific writing face across themes.
+
+Automatic starts with Marker for light appearance and Nocturne for dark appearance. Existing saved light and dark choices take precedence. On macOS, open windows follow changes to the system appearance. On Linux, Automatic uses the dark choice.
 
 [Browse the Web 2.0 collection](images/theme-studio.png) · [See Glitter ’08 in the editor](images/glitter-08.png)
 

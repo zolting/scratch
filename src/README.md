@@ -20,7 +20,7 @@
 | Chat | [Conversation state](ui/agent/bui_drafts.blood), [model picker and favorites](ui/agent/bui_models.blood), [composer](ui/agent/bui_composer.blood), [draft review](ui/agent/bui_drafts_review.blood), [external proposals](ui/agent/bui_agent_beside.blood), [launcher](agents/bridge.c), [providers and history](../tools/agent_drafts.py) |
 | Agent commands | [CLI](agents/transport/agent_cli.blood), [MCP](agents/transport/agent_mcp.blood), [dispatch](agents/agent_dispatch.blood), [Blood UI handlers](ui/agent/) |
 | Other block features | [Images and canvas](media/), [calculators, conversions and inspectors](tools/), [syntax highlighting](editor/syntax/) |
-| Platform and appearance | [macOS bindings](macos/), [themes](appearance/), [classic window](classic/), [bundle resources](../packaging/macos/) |
+| Platform and appearance | [macOS bindings](macos/), [themes](appearance/), [core control styles](ui/settings/bui_core.blood), [Caret icons](ui/blocks/caret.blood), [classic window](classic/), [bundle resources](../packaging/macos/) |
 | Cross-feature checks | [Integration tests](integration/), [benchmark workloads](benchmarks/), [Blood UI stress test](ui/bui_stress.blood) |
 
 ## Development
