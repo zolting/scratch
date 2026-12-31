@@ -192,11 +192,13 @@ $$ A = {{side}}^2 $$
 
 Open **Settings → [Appearance](docs/blood-ui.md#theme-studio)** in the Blood UI. **Classic** combines the built-in color themes with ten quieter studio designs. **Funky** has 50 designs with patterns, ornaments and distinctive finishes. Search by name, filter by light or dark, or try **Mix…** to combine one theme’s colors with another’s styling. [Browse the Web 2.0 collection](docs/images/theme-studio.png) or [see Glitter ’08](docs/images/glitter-08.png).
 
+**Marker**, **Nocturne** and **Galley** lead the Classic gallery. On a new Mac installation, Automatic pairs Marker with Nocturne and follows macOS as the day changes. Select **Scratch · Auto** to restore this pairing. Existing saved light and dark choices are preserved. The [Caret icons](tools/caret/) pick up the colors of whichever theme you use.
+
 ### Classic color themes
 
 **⌥ ⌘ T** opens **View → Color Theme**. Filter by name or type `light` or `dark`. Use arrows, Page Up, Page Down or the scroll wheel to preview a palette on the open document. Press Return or click a row to apply it. Escape restores the original appearance. The picker sits on the right to leave the start of each line visible.
 
-Scratch includes all 41 presets from the installed Rex 1.0.1 catalog, plus System, Light and Dark. The [compiled colors](src/appearance/schemes.blood) use Display P3. Syntax colors come from the theme’s ANSI palette, adjusted for at least 4.5:1 contrast against the editor background. Native search fields, standard buttons, menus and dialogs use the matching macOS appearance. The themes work without Rex.
+Scratch includes three core themes, all 41 presets from the Rex 1.0.1 catalog, and System, Light and Dark. The [compiled colors](src/appearance/schemes.blood) use Display P3. Syntax colors come from the theme’s ANSI palette, adjusted for at least 4.5:1 contrast against the editor background. Native search fields, standard buttons, menus and dialogs use the matching macOS appearance. The themes work without Rex.
 
 Use **View → Customize Theme** to change colors, import or export a palette, and **Font for This Language** for per-language typography.
 
