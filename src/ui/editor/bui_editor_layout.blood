@@ -4,6 +4,8 @@ namespace scratch
 /// until a window has measured the face it is an estimate.
 @derive(Copy,Eq)
 priv struct BEdFont {
+    writing:f32 = 0.0
+    writing_face:u8=0
     size:f32 = 15.0
     face:u8 = 4
     adv:f32 = 9.0
@@ -22,6 +24,14 @@ priv struct BEdLine {
     cut:bool = false
     object:bool = false
     hidden:bool = false
+    collapsed:bool=false
+    grid:Vec<MgCell>=[]
+    grid_row:u64=0
+    offset:f32=0.0
+    number:u64=0
+    extra:f32=0.0
+    paint:Vec<MdPaint> = []
+    equations:Vec<math.tex.MathBox> = []
     md:u8 = 0 // 1..6 headings, 7 prose, 0 source
     /// Widths are estimates until a window measures them.
     rough:bool = false
@@ -89,27 +99,27 @@ priv fn bed_tab(x:f32,f:BEdFont)->f32 {
     next-x
 }
 
-priv fn bed_wrap_wide(text:str,cs:Vec<u64>,ws:Vec<f32>,width:f32,f:BEdFont,rough:bool,whole:bool,mut out:Vec<BEdLine>) {
+priv fn bed_wrap_wide(text:str,cs:Vec<u64>,ws:Vec<f32>,width:f32,f:BEdFont,rough:bool,whole:bool,mut out:Vec<BEdLine>,hang:f32=0.0) {
     let n=ws.len()
     let from:u64=0
     loop {
         let capacity=std.num.min(n-from,if width<=0.0 {n} else {(width/f.adv).to_u64()+4})+1
         let line=BEdLine {at:cs[from],end:cs[n],rough,whole,cs:Vec.with_capacity(capacity),xs:Vec.with_capacity(capacity)}
-        let x:f32=0.0
+        let x:f32=if from>0 {hang} else {0.0}
         let brk:u64=from
         let k=from
         let cut=n
         while k<n {
             let c=text.byte(cs[k])
-            let space=c==32 || c==9
+            let space=(c==32 || c==9) && ws[k]!=0.0
             let w=if ws[k]<0.0 { bed_tab(x,f) } else { ws[k] }
-            if width>0.0 && x+w>width+0.01 && k>from && !space { cut=if brk>from { brk } else { k }; break }
+            if width>0.0 && x+w>width+0.01 && k>from && !space && w>0.0 { cut=if brk>from { brk } else { k }; break }
             line.cs.push((cs[k]-line.at).to_u32())
             line.xs.push(x)
             x+=w
             k+=1
             // Ideographs and kana may break after any character.
-            if space || (c>=0xE3 && c<=0xED) { brk=k }
+            if space || (ws[k-1]!=0.0 && c>=0xE3 && c<=0xED) { brk=k }
         }
         if cut<n {
             let end=if cut<k { line.xs[cut-from] } else { x }
@@ -151,13 +161,25 @@ priv fn bed_layout(text:str,a:u64,b:u64,width:f32,f:BEdFont,mut out:Vec<BEdLine>
 
 /// Bring `lines` up to date after `deleted` bytes at `at` became `inserted`.
 /// Only the paragraphs that were touched are laid out again.
-priv fn bed_relayout_mode(mut lines:Vec<BEdLine>,text:str,at:u64,deleted:u64,inserted:u64,width:f32,f:BEdFont,md:bool) {
+priv fn bed_relayout_mode(mut lines:Vec<BEdLine>,text:str,at:u64,deleted:u64,inserted:u64,width:f32,f:BEdFont,md:Vec<MdSourceLine>,raw:bool=false,snips:Vec<MsSnippet>=[]) {
     let old=std.mem.take(mut lines)
     if old.is_empty() { bed_layout(text,0,text.len(),width,f,mut lines); return }
     let first=bed_line_at(old,at,false)
     while first>0 && !old[first-1].hard { first-=1 }
     let last=bed_line_at(old,at+deleted,false)
     while last+1<old.len() && !old[last].hard { last+=1 }
+    // A changed separator or cell can resize every row in its table.
+    if !raw && !md.is_empty() {
+        let a=md_line_index(md,at)
+        let z=md_line_index(md,at+inserted)
+        if old[first].grid_row!=0 || old[last].grid_row!=0 || mg_pipe(text,md[a]) || mg_pipe(text,md[z]) ||
+            (a>0 && mg_pipe(text,md[a-1])) || (z+1<md.len() && mg_pipe(text,md[z+1])) {
+            while a>0 && mg_pipe(text,md[a-1]) {a-=1}
+            while z+1<md.len() && mg_pipe(text,md[z+1]) {z+=1}
+            first=bed_line_at(old,md[a].at,false)
+            last=bed_line_at(old,md[z].end-inserted+deleted,false)
+        }
+    }
     let start=old[first].at
     let end=old[last].end
     let k:u64=0
@@ -167,7 +189,7 @@ priv fn bed_relayout_mode(mut lines:Vec<BEdLine>,text:str,at:u64,deleted:u64,ins
         else if k<=last {
             if !laid {
                 laid=true
-                if md { bed_flow(text,start,end-deleted+inserted,width,f,[],mut lines) }
+                if !md.is_empty() { bed_flow(text,start,end-deleted+inserted,width,f,[],md,mut lines,raw,snips) }
                 else { bed_layout(text,start,end-deleted+inserted,width,f,mut lines) }
             }
         } else {
@@ -204,17 +226,19 @@ priv fn bed_cluster(line:BEdLine,at:u64)->u64 {
 }
 
 priv fn bed_x(line:BEdLine,at:u64,f:BEdFont)->f32 {
-    if line.cs.is_empty() { return (std.num.clamp(at,line.at,line.end)-line.at).to_f32()*f.adv }
-    line.xs[bed_cluster(line,at)]
+    if line.cs.is_empty() { return line.offset+(std.num.clamp(at,line.at,line.end)-line.at).to_f32()*f.adv }
+    line.offset+line.xs[bed_cluster(line,at)]
 }
 
 /// The caret position nearest to `x`.
-priv fn bed_at_x(line:BEdLine,x:f32,f:BEdFont)->u64 {
+priv fn bed_at_x(line:BEdLine,point:f32,f:BEdFont)->u64 {
+    let x=point-line.offset
     if !(x>0.0) && !line.whole { return line.at }
     if line.cs.is_empty() { return std.num.min(line.end,line.at+(x/f.adv+0.5).to_u64()) }
     let best:u64=0
     for k in 1..line.xs.len() {
-        if std.f32.abs(line.xs[k]-x)<std.f32.abs(line.xs[best]-x) { best=k }
+        if std.f32.abs(line.xs[k]-x)<std.f32.abs(line.xs[best]-x) ||
+            (!line.paint.is_empty() && line.xs[k]==line.xs[best] && x>line.xs[k]) { best=k }
     }
     line.at+line.cs[best].to_u64()
 }
@@ -265,7 +289,7 @@ priv fn bed_offsets(host:u64,text:str,cs:Vec<u64>,k:u64,j:u64,f:BEdFont,mut out:
 
 /// Replace the estimated lines of the paragraph holding line `i` with measured
 /// ones. Returns how many lines it has now.
-priv fn bed_refine(host:u64,mut lines:Vec<BEdLine>,text:str,i:u64,width:f32,f:BEdFont)->u64 needs {ui.WindowHost} {
+priv fn bed_refine(host:u64,mut lines:Vec<BEdLine>,text:str,i:u64,width:f32,f:BEdFont,source:Vec<MdSourceLine>,reveal:u64)->u64 needs {ui.WindowHost} {
     let first=i
     while first>0 && !lines[first-1].hard && !lines[first-1].cut { first-=1 }
     let last=i
@@ -274,9 +298,15 @@ priv fn bed_refine(host:u64,mut lines:Vec<BEdLine>,text:str,i:u64,width:f32,f:BE
     let ws:Vec<f32> = []
     bed_clusters(text,lines[first].at,lines[last].end,f,mut cs,mut ws)
     let fresh:Vec<BEdLine> = []
-    let measured=bed_measure(host,text,cs,mut ws,f)
-    bed_wrap_wide(text,cs,ws,width,f,false,measured ?? false,mut fresh)
-    for line in mut fresh { line.md=lines[first].md; line.hidden=lines[first].hidden }
+    let live=lines[first].md!=0 && !source.is_empty()
+    let measured:Option<bool>=.None
+    if !live || !ml_wrap(host,text,cs,mut ws,width,f,source[md_line_index(source,lines[first].at)],reveal,mut fresh) {
+        if live { bed_clusters(text,lines[first].at,lines[last].end,f,mut cs,mut ws) }
+        if host!=0 { measured=bed_measure(host,text,cs,mut ws,f) }
+        bed_wrap_wide(text,cs,ws,width,f,false,measured ?? false,mut fresh)
+    }
+    for line in mut fresh { line.md=lines[first].md; line.hidden=lines[first].hidden;line.collapsed=lines[first].collapsed;line.offset=lines[first].offset }
+    fresh[0].number=lines[first].number
     fresh[fresh.len()-1].cut=lines[last].cut
     fresh[fresh.len()-1].hard=lines[last].hard
     if measured==.Some(true) {
@@ -311,11 +341,14 @@ priv fn bed_refine(host:u64,mut lines:Vec<BEdLine>,text:str,i:u64,width:f32,f:BE
 /// measured advances. Reuse them across spring frames. Bidirectional text
 /// needs per-line shaping, and inline images have their own flow rules.
 priv fn bed_rewrap(mut row:BEdRow)->bool {
-    let width=bed_inner(row,row.width)
+    row.follow=ML_NONE
+    let room=bed_inner(row,row.width)
+    let until=0u64
+    let tables=!row.raw && !row.markdown.is_empty() && row.text.contains("|")
     let out:Vec<BEdLine>=Vec.with_capacity(row.lines.len())
     let cs:Vec<u64>=[]
     let ws:Vec<f32>=[]
-    let changed=false
+    let changed=!row.snips.is_empty()
     let start=0u64
     for end in 0..row.lines.len() {
         if !row.lines[end].hard { continue }
@@ -324,6 +357,25 @@ priv fn bed_rewrap(mut row:BEdRow)->bool {
         let md=row.lines[start].md
         let f=bed_md_font(row.font,md)
         let before=out.len()
+        let width=msc_width(row.snips,a,room,f)
+        if a<until {start=end+1;continue}
+        if tables && row.text[a..z].contains("|") {
+            let index=md_line_index(row.markdown,a)
+            let count=mg_layout(row.text,row.markdown,index,width,row.font,mut out)
+            if count>0 {
+                changed=true
+                until=row.markdown[index+count-1].end+1
+                start=end+1
+                continue
+            }
+        }
+        if row.lines[start].grid_row!=0 {
+            changed=true
+            bed_wrap(row.text,a,z,width,bed_md_font(row.font,7),mut out)
+            for k in before..out.len() {out[k].md=7}
+            start=end+1
+            continue
+        }
         if row.lines[start].cs.is_empty() {
             bed_wrap_plain(row.text,a,z,width,f,mut out)
         } else if row.lines[start].whole {
@@ -337,11 +389,33 @@ priv fn bed_rewrap(mut row:BEdRow)->bool {
                 for j in 0..line.cs.len()-1 {
                     let at=line.at+line.cs[j].to_u64()
                     cs.push(at)
-                    ws.push(if row.text.byte(at)==9 { -1.0 } else { line.xs[j+1]-line.xs[j] })
+                    ws.push(if row.text.byte(at)==9 && line.xs[j+1]>line.xs[j] { -1.0 } else { line.xs[j+1]-line.xs[j] })
                 }
             }
             cs.push(z)
-            bed_wrap_wide(row.text,cs,ws,width,f,row.lines[start].rough,false,mut out)
+            let refresh=false
+            if md!=0 {
+                if !row.markdown[md_line_index(row.markdown,a)].values.is_empty() {refresh=true}
+                for span in row.markdown[md_line_index(row.markdown,a)].spans {
+                    if span.kind==PG_MD_MATH {refresh=true;break}
+                }
+                for i in start..end+1 {
+                    if row.lines[i].rough {refresh=true;break}
+                    for run in row.lines[i].paint {
+                        if run.kind==ML_RULE || run.kind==PG_MD_MATH {refresh=true;break}
+                    }
+                }
+            }
+            if md!=0 && !refresh && !row.lines[start].paint.is_empty() {
+                let part=row.markdown[md_line_index(row.markdown,a)]
+                let kinds=ml_kinds(part,cs,row.reveal)
+                let fresh:Vec<BEdLine>=[]
+                ml_breaks(row.text,cs,ws,width,f,part,kinds,mut fresh)
+                for line in move fresh {out.push(move line)}
+            } else if refresh {
+                changed=true
+                bed_wrap(row.text,a,z,width,f,mut out)
+            } else { bed_wrap_wide(row.text,cs,ws,width,f,row.lines[start].rough,false,mut out) }
         }
         if md!=0 { for k in before..out.len() { out[k].md=md } }
         start=end+1

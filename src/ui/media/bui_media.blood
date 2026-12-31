@@ -94,7 +94,8 @@ priv fn bm_block_width(b:Bui,window:ui.Size,i:u64)->f32 {
 /// its size before layout, so it cannot simply fill.
 priv fn bm_room(b:Bui,window:ui.Size,i:u64)->f32 {
     let inset=BM_GAP+studio_border_extra(b)
-    std.num.max(80.0f32,std.f32.floor(bm_block_width(b,window,i)-inset))
+    let room=std.num.max(80.0f32,std.f32.floor(bm_block_width(b,window,i)-inset))
+    if i<b.s.doc.blocks.len() && b.s.doc.blocks[i].lang=="Markdown" {std.num.min(room,ml_width(b.prefs))} else {room}
 }
 /// A Folio page may set its own width and has a widest one.
 priv fn bm_diagram_room(b:Bui,window:ui.Size,i:u64)->f32 {
@@ -365,10 +366,12 @@ priv fn bui_media_ask(mut b:Bui,source:str,width:f32) {
 
 /// Prepare the current previews. Keep a bounded set of file textures
 /// for other open tabs and validate each one before bringing it back.
-priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.WindowHost } {
+priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window,settled:bool=false) needs { Mac,std.sys.Fs,ui.WindowHost } {
     if !sh.is_open() { return }
     if !b.media.faces {
         if !sh.font(BM_ITALIC,".AppleSystemUIFontItalic",0) { let _=sh.font(BM_ITALIC,"HelveticaNeue-Italic",0) }
+        let _=sh.font(42,if std.os.linux() {"DejaVu Sans Bold Oblique"} else {"HelveticaNeue-BoldItalic"},0)
+        let _=sh.font(41,if std.os.linux() {"DejaVu Serif"} else {"Georgia"},0)
         b.media.faces=true
     }
     let m=std.mem.replace(mut b.media,BMedia {})
@@ -382,12 +385,35 @@ priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.Win
     for i in 0..b.s.doc.blocks.len() {
         let block=b.s.doc.blocks[i]
         if (block.folded ?? false) && (block.lang!="Image" || b.folio.pages.is_empty()) { continue }
+        if block.lang=="Markdown" && i<b.editor.rows.len() {
+            let _=mv_refresh(mut b.editor.rows[i],b.s.doc,i,b.prefs.rates,b.generation)
+        }
         if !(block.preview ?? false) && i<b.editor.rows.len() {
             bed_sync_pics(mut b.editor.rows[i],block)
-            for pic in b.editor.rows[i].pics {
-                bm_want_picture(mut m,mut sh,b.base,pic.word.image,pic.word.href)
+            let open=bed_open_pic(b.editor.rows[i],i==b.active)
+            let room=if b.editor.rows[i].pics.is_empty() {0.0} else {bm_room(b,window,i)}
+            for k in 0..b.editor.rows[i].pics.len() {
+                let pic=b.editor.rows[i].pics[k]
+                if pic.diagram {
+                    // Leave the latest texture in place during a typing burst.
+                    // Recompile once the window's existing settle timer fires.
+                    if !settled && open==.Some(k) && !pic.previous.is_empty() && bm_shot(m,pic.previous) is .Some(old) {
+                        m.shots[old].used=true
+                        if bm_scene(m,pic.previous) is .Some(scene) {m.scenes[scene].used=true}
+                        b.editor.rows[i].pics[k].word.image=pic.previous.clone()
+                        b.editor.diagram_pending=true
+                    } else {
+                        bm_want_diagram(mut m,mut diagrams,pic.word.text,room)
+                        if !pic.previous.is_empty() {
+                            b.editor.rows[i].pics[k].word.image=bm_diagram_key(pic.word.text)
+                            b.editor.rows[i].pics[k].previous=""
+                        }
+                    }
+                }
+                else if !pic.math { bm_want_picture(mut m,mut sh,b.base,pic.word.image,pic.word.href) }
             }
             if !b.editor.rows[i].behind {
+                if b.editor.drag==0 { ml_refresh(mut b.editor.rows[i],b.active==i) }
                 if b.active==i { bed_prepare_caret(mut b.editor.rows[i],sh.host_handle()) }
                 bed_position_pics(mut b.editor.rows[i],m,b.active==i)
             }
@@ -402,11 +428,13 @@ priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.Win
         if !(block.preview ?? false) { continue }
         if block.lang=="Mermaid" { bm_want_diagram(mut m,mut diagrams,block.text,bm_room(b,window,i)); continue }
         if block.lang!="Markdown" { continue }
-        let key=bm_key(block,size)
+        let key=mv_key(b,i,size)
         let at=m.pages.len()
-        for k in 0..m.pages.len() { if m.pages[k].key==key { at=k; break } }
+        for k in 0..m.pages.len() { if m.pages[k].key==key && m.pages[k].face==ml_face(b.prefs) { at=k; break } }
         if at==m.pages.len() {
-            let page=bm_page(block,size)
+            let page=mv_page(b,i,size)
+            page.key=key
+            page.face=ml_face(b.prefs)
             let known:Map<str,f32> = Map.new()
             bm_measure(mut page,|text,font| {
                 let id="${font.face} ${font.size_pt} $text"
@@ -460,6 +488,13 @@ priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.Win
     let asks=std.mem.replace(mut m.asks,[])
     for ask in asks { bm_want_diagram(mut m,mut diagrams,ask.source,ask.width) }
     for d in diagrams { bm_sync_diagram(mut m,mut sh,b.t,d) }
+    if !diagrams.is_empty() {
+        for i in 0..b.editor.rows.len() {
+            for pic in b.editor.rows[i].pics {
+                if pic.diagram { bed_position_pics(mut b.editor.rows[i],m,b.active==i); break }
+            }
+        }
+    }
     bm_keep_folded(mut m,b)
     bm_sweep(mut m,mut sh)
     bm_trim_spare(mut m,mut sh,b.tabs)
@@ -467,7 +502,7 @@ priv fn bui_media_sync(mut b:Bui,mut sh:ui.Window) needs { Mac,std.sys.Fs,ui.Win
     if !b.read.root.is_none() {
         let i=b.read.i
         if i>=b.s.doc.blocks.len() || b.s.doc.blocks[i].lang!="Markdown" || !(b.s.doc.blocks[i].preview ?? false)
-            || (b.s.doc.blocks[i].folded ?? false) || bm_key(b.s.doc.blocks[i],size)!=b.read.key {
+            || (b.s.doc.blocks[i].folded ?? false) || mv_key(b,i,size)!=b.read.key {
             b.read=BRead {}
         }
     }
@@ -527,13 +562,20 @@ priv fn bm_open_note(mut b:Bui,target:str) needs { Mac,std.sys.Fs } {
     let block=""
     if !key.is_empty() {
         let uid:Option<str> = .None
+        let heading:Option<(u64,u64)>=.None
         if name==b.name {
-            if proj_wiki_block(b.s.doc,key) is .Some(at) { uid=b.s.doc.blocks[at].uid.clone() }
+            if proj_wiki_block(b.s.doc,key) is .Some(at) { uid=b.s.doc.blocks[at].uid.clone() } else {heading=mn_target(b.s.doc,key)}
         } else {
             let probe=Session {path:buffer_path(b.base,name),doc:blank()}
             if read_snapshot(mut probe).ok {
-                if proj_wiki_block(probe.doc,key) is .Some(at) { uid=probe.doc.blocks[at].uid.clone() }
+                if proj_wiki_block(probe.doc,key) is .Some(at) { uid=probe.doc.blocks[at].uid.clone() } else {heading=mn_target(probe.doc,key)}
             }
+        }
+        if heading is .Some(hit) {
+            let (i,j)=hit
+            if name!=b.name {b.pending.push(BMsg {op:"open",text:name.clone()})}
+            b.pending.push(BMsg {op:"editor-section",i,j,text:"Jump",value:name})
+            return
         }
         if uid is .Some(id) { block=id.clone() } else { b.pending.push(BMsg {op:"notice",text:"Block $key is not in $name"}) }
     }
@@ -596,14 +638,61 @@ priv fn bm_pack(v:f32)->u64 { ((std.num.clamp(v,-60000.0,60000.0)+65536.0)*16.0)
 priv fn bm_point(n:u64)->f32 { n.to_f32()/16.0-65536.0 }
 
 priv fn bui_media_on(mut b:Bui,move m:BMsg) needs { Mac,std.sys.Fs } {
+    if m.op=="media-headings" && m.i==b.active && m.i<b.editor.rows.len() && b.names.contains(m.text) && safe_name(m.text) {
+        if m.j!=b.editor.menu.rev || b.editor.menu.id!=b.editor.rows[m.i].serial || b.editor.menu.rev!=bed_revision(b.editor.rows[m.i]) {return}
+        let path=buffer_path(b.base,m.text)
+        let disk=std.sys.Fs.lstat(path) ?? return
+        if b.editor.catalog.path!=path || b.editor.catalog.disk!=.Some(disk) {
+            let probe=Session {path:path.clone(),doc:blank()}
+            if !read_snapshot(mut probe).ok {return}
+            b.editor.catalog=mn_catalog(probe.doc,m.text,[])
+            b.editor.catalog.path=path
+            b.editor.catalog.disk=.Some(disk)
+        }
+        mn_filter(mut b.editor.menu,b.editor.catalog,m.value)
+        return
+    }
+    if m.op=="media-peek" {
+        b.editor.peek_key=m.text.clone()
+        b.editor.peek=""
+        b.editor.peek_at=m.j
+        if m.text.is_empty() {return}
+        let key=m.text.find("#") ?? m.text.len()
+        let name=if key==0 {b.name.clone()} else {bm_note(b,m.text[..key])}
+        if name.is_empty() {return}
+        let label=if key<m.text.len() {m.text[key+1..].clone()} else {""}
+        if name==b.name {b.editor.peek=mn_preview(b.s.doc,label)}
+        else {
+            let probe=Session {path:buffer_path(b.base,name),doc:blank()}
+            if read_snapshot(mut probe).ok {b.editor.peek=mn_preview(probe.doc,label)}
+        }
+        return
+    }
     if m.op=="media-link" { bm_open_link(mut b,m.text); return }
-    if m.op=="media-wiki" { bm_open_note(mut b,m.text); return }
+    if m.op=="media-wiki" {
+        if m.text.starts_with("#[^") && m.i<b.editor.rows.len() {
+            let row=b.editor.rows[m.i]
+            for p in row.markdown {
+                if p.role==.Prose && row.text[p.at..p.end].starts_with("${m.text[1..]}:") {
+                    b.pending.push(BMsg {op:"editor-section",i:m.i,j:p.at,text:"Jump"})
+                    return
+                }
+            }
+        }
+        bm_open_note(mut b,m.text)
+        return
+    }
     if m.op=="media-copy" { let _=pg_clipboard_copy(m.text); return }
     if m.op=="media-pan" || m.op=="media-zoom" || m.op=="media-reset" { bm_camera(mut b,m); return }
     if m.i>=b.s.doc.blocks.len() { return }
     match m.op {
         "media-task" => {
-            let text=bm_task_toggle(b.s.doc.blocks[m.i].text,m.j)
+            let row=m.j
+            if m.i<b.editor.rows.len() && !b.editor.rows[m.i].shifts.is_empty() {
+                if b.editor.rows[m.i].value_gen!=b.generation {return}
+                row=mv_source_row(b.editor.rows[m.i].shifts,m.j)
+            }
+            let text=bm_task_toggle(b.s.doc.blocks[m.i].text,row)
             if !text.is_empty() { b.pending.push(BMsg {op:"replace",i:m.i,text}) }
         }
         "media-copy-image" => {

@@ -1,0 +1,310 @@
+namespace scratch
+
+// Section bounds are logical line numbers, independent of wrapping. A
+// folded section is a view preference, never part of the undo history.
+@derive(Copy)
+priv struct MnSection {
+    start:u64
+    first:u64
+    stop:u64
+    level:u8
+    parent:u64=ML_NONE
+    details:bool=false
+    summary:bool=false
+    folded:bool=false
+}
+
+priv fn mn_sections(text:str,md:Vec<MdSourceLine>)->Vec<MnSection> {
+    let sections:Vec<MnSection>=[]
+    if !text.contains("#") && !text.contains("<details>") {return sections}
+    let stack:Vec<u64>=[]
+    for j in 0..md.len() {
+        let p=md[j]
+        if p.role==.Code || p.role==.Fence {continue}
+        if p.role!=.Heading && (p.role!=.Prose || p.end-p.at<9 || p.indent>=p.end-p.at || text.byte(p.at+p.indent)!=60) {continue}
+        let details=p.role==.Prose && text[p.at..p.end].trim()=="<details>"
+        let close=p.role==.Prose && text[p.at..p.end].trim()=="</details>"
+        if p.role!=.Heading && !details && !close {continue}
+        if close {
+            let count=stack.len()
+            while count>0 && !sections[stack[count-1]].details {count-=1}
+            if count==0 {continue}
+            while stack.len()>=count {
+                let k=stack.pop() ?? break
+                sections[k].stop=if sections[k].details {j+1} else {j}
+            }
+            continue
+        }
+        if !details {
+            while !stack.is_empty() {
+                let k=stack[stack.len()-1]
+                if sections[k].details || sections[k].level<p.level {break}
+                sections[k].stop=j
+                let _=stack.pop() ?? break
+            }
+        }
+        let summary=false
+        if details && j+1<md.len() {
+            let label=text[md[j+1].at..md[j+1].end]
+            summary=label.starts_with("<summary>") && label.ends_with("</summary>") && label.len()>19
+        }
+        let parent=if stack.is_empty() {ML_NONE} else {stack[stack.len()-1]}
+        stack.push(sections.len())
+        sections.push(MnSection {start:p.at,parent,first:j,stop:md.len(),level:if details {7} else {p.level},details,summary})
+    }
+    sections
+}
+
+priv fn mn_scan(mut row:BEdRow,at:u64=0,del:u64=0,add:u64=0) {
+    let old=std.mem.take(mut row.sections)
+    row.sections=mn_sections(row.text,row.markdown)
+    row.folds=false
+    let k=0u64
+    for prior in old {
+        if !prior.folded || (prior.start>=at && prior.start<at+del) {continue}
+        let start=if prior.start>=at {prior.start-del+add} else {prior.start}
+        while k<row.sections.len() && row.sections[k].start<start {k+=1}
+        if k<row.sections.len() && row.sections[k].start==start && row.sections[k].level==prior.level {
+            row.sections[k].folded=true
+            row.folds=true
+        }
+    }
+}
+
+priv fn mn_title(text:str,p:MdSourceLine)->str {
+    if p.role!=.Heading {return text[p.at..p.end].trim().clone()}
+    let label=""
+    for run in pg_md_inline(text[p.at+p.body..p.at+p.stop]) {label.push(run.text)}
+    label.trim().clone()
+}
+
+priv fn mn_label(row:BEdRow,k:u64)->str {
+    let s=row.sections[k]
+    if s.details {
+        if s.first+1<s.stop {
+            let p=row.markdown[s.first+1]
+            let raw=row.text[p.at..p.end].trim()
+            if raw.starts_with("<summary>") && raw.ends_with("</summary>") {return raw[9..raw.len()-10].clone()}
+        }
+        return "Details"
+    }
+    mn_title(row.text,row.markdown[s.first])
+}
+
+priv fn mn_end(row:BEdRow,k:u64)->u64 {
+    let stop=row.sections[k].stop
+    if stop<row.markdown.len() {row.markdown[stop].at} else {row.text.len()}
+}
+
+priv fn mn_here(row:BEdRow,at:u64)->Option<u64> {
+    let lo=0u64
+    let hi=row.sections.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if row.sections[mid].start<=at {lo=mid+1} else {hi=mid}
+    }
+    while lo>0 {
+        lo-=1
+        if row.sections[lo].stop==row.markdown.len() || at<mn_end(row,lo) {return .Some(lo)}
+        if row.sections[lo].parent==ML_NONE {break}
+        lo=row.sections[lo].parent+1
+    }
+    .None
+}
+
+priv fn mn_unfold(mut row:BEdRow)->bool {
+    if !row.folds || row.raw {return false}
+    let caret=bed_sel(row).caret
+    let changed=false
+    let count=0u64
+    for k in 0..row.sections.len() {
+        let s=row.sections[k]
+        if !s.folded {continue}
+        if caret>row.markdown[s.first+if s.summary {1} else {0}].end && (s.stop==row.markdown.len() || caret<mn_end(row,k)) {
+            row.sections[k].folded=false
+            changed=true
+        } else {count+=1}
+    }
+    row.folds=count!=0
+    changed
+}
+
+priv fn mn_collapse(mut row:BEdRow) {
+    if row.raw || !row.folds {return}
+    let removed=0.0f32
+    let l=0u64
+    let pic=0u64
+    for s in row.sections {
+        if !s.folded || s.first+1>=s.stop {continue}
+        let keep=s.first+if s.summary {2} else {1}
+        if keep>=s.stop {continue}
+        let start=bed_line_at(row.lines,row.markdown[keep].at,false)
+        if start<l {continue}
+        let end=if s.stop==row.markdown.len() {row.lines.len()} else {bed_line_at(row.lines,row.markdown[s.stop].at,false)}
+        let y=row.tops[start]-removed
+        let cut=row.tops[end]-row.tops[start]
+        while pic<row.pics.len() && row.pics[pic].line<end {
+            if row.pics[pic].line<start {row.pics[pic].y-=removed}
+            else {row.pics[pic].size=ui.Size {w:0.0,h:0.0}}
+            pic+=1
+        }
+        while l<start {row.tops[l]-=removed;l+=1}
+        while l<end {row.lines[l].hidden=true;row.lines[l].collapsed=true;row.tops[l]=y;l+=1}
+        removed+=cut
+    }
+    while pic<row.pics.len() {row.pics[pic].y-=removed;pic+=1}
+    while l<row.tops.len() {row.tops[l]-=removed;l+=1}
+    if removed>0.0 && !row.lines.is_empty() && row.lines[row.lines.len()-1].collapsed {row.tops[row.lines.len()]+=5.0}
+}
+
+priv fn mn_jump(mut b:Bui,i:u64,at:u64) {
+    if i>=b.s.doc.blocks.len() || i>=b.editor.rows.len() || b.s.doc.blocks[i].lang!="Markdown" {return}
+    b.active=i
+    if (b.s.doc.blocks[i].preview ?? false) || (b.s.doc.blocks[i].folded ?? false) {
+        b.s.doc.blocks[i].preview=.Some(false)
+        b.s.doc.blocks[i].folded=.None
+        b.reset=true
+        b.generation+=1
+    }
+    if bui_blocks_full(b) {b.blocks.zoom=b.editor.rows[i].key.clone()}
+    b.editor.block=b.editor.rows[i].key.clone()
+    let pos=ui.doc.boundary(b.editor.rows[i].text,std.num.min(at,b.editor.rows[i].text.len()),.Before)
+    let _=bed_place(mut b,i,pos,pos,false)
+    bui_editor_focus(mut b)
+}
+
+priv fn mn_move(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,src:u64,dst:u64) needs {Mac,std.sys.Clock} {
+    let row=b.editor.rows[i]
+    if src==dst || src>=row.sections.len() || dst>=row.sections.len() {return}
+    let a=row.sections[src]
+    let z=row.sections[dst]
+    if a.parent!=z.parent || a.level!=z.level || a.details || z.details {b.notice="Move a section beside a heading of the same level";return}
+    for j in std.num.min(src,dst)..std.num.max(src,dst) {
+        if row.sections[j].level<a.level {b.notice="Choose another heading in this section";return}
+    }
+    let down=src<dst
+    let lo=if down {a.start} else {z.start}
+    let hi=if down {mn_end(row,dst)} else {mn_end(row,src)}
+    let cut=if down {mn_end(row,src)} else {a.start}
+    if cut<=lo || cut>=hi {return}
+    if row.text[lo..hi].contains("\u{FFFC}") {b.notice="Sections with embedded attachments can’t be moved";return}
+    let left=row.text[lo..cut].clone()
+    let right=row.text[cut..hi].clone()
+    if !right.ends_with("\n") {
+        right.push("\n")
+        if left.ends_with("\n") {left=left[0..left.len()-1].clone()}
+    }
+    let at=if down {lo+right.len()} else {lo}
+    let flags:Vec<bool>=[]
+    let middle=if down {a.stop} else {a.first}
+    for part in row.sections {if part.first>=middle && part.start<hi {flags.push(part.folded)}}
+    for part in row.sections {if part.start>=lo && part.first<middle {flags.push(part.folded)}}
+    if bed_replace(mut b,mut w,i,lo,hi,"$right$left",0) {
+        let base=std.num.min(src,dst)
+        for j in 0..flags.len() {
+            if base+j>=b.editor.rows[i].sections.len() {break}
+            b.editor.rows[i].sections[base+j].folded=flags[j]
+            if flags[j] {b.editor.rows[i].folds=true}
+        }
+        mn_jump(mut b,i,at)
+    }
+}
+
+priv fn mn_drop(row:BEdRow,k:u64,over:u64)->u64 {
+    if k>=row.sections.len() || over>=row.sections.len() {return k}
+    let src=row.sections[k]
+    let dst=over
+    while row.sections[dst].parent!=src.parent {
+        let parent=row.sections[dst].parent
+        if parent==ML_NONE {return k}
+        dst=parent
+    }
+    if row.sections[dst].level!=src.level || row.sections[dst].details {k} else {dst}
+}
+
+priv fn mn_action(mut b:Bui,mut w:ui.Scene<BMsg>,m:BMsg) needs {Mac,ui.WindowHost,std.sys.Clock} {
+    let i=m.i
+    b.editor.drop_outline=ML_NONE
+    if m.text=="Drop hint" {
+        b.editor.drop_outline=std.num.parse_u64(m.value) ?? ML_NONE
+        b.editor.drop_below=m.j>0
+        return
+    }
+    if m.text=="Jump" {if m.value.is_empty() || b.name==m.value {mn_jump(mut b,i,m.j)};return}
+    let k=m.j
+    if k>=b.editor.rows[i].sections.len() {return}
+    let s=b.editor.rows[i].sections[k]
+    if m.text=="Copy" {
+        let name=mn_label(b.editor.rows[i],k)
+        if s.details || proj_wiki_block(b.s.doc,name).is_some() || mn_target(b.s.doc,name)!=.Some((i,s.start)) ||
+            name.contains("#") || name.contains("[") || name.contains("]") || name.contains("|") {
+            b.notice="Give the heading a unique name before copying its link"
+            return
+        }
+        bed_board_write(b,"[[${b.name}#$name]]")
+        return
+    }
+    if m.text=="Fold" {
+        b.editor.rows[i].sections[k].folded=!s.folded
+        b.editor.rows[i].folds=true
+        b.editor.rows[i].tops=[]
+        if i==b.active && !s.folded {
+            let caret=bed_sel(b.editor.rows[i]).caret
+            if caret>b.editor.rows[i].markdown[s.first].end && (s.stop==b.editor.rows[i].markdown.len() || caret<mn_end(b.editor.rows[i],k)) {
+                let at=b.editor.rows[i].markdown[s.first+if s.summary {1} else {0}].end
+                let _=bed_place(mut b,i,at,at,false)
+            }
+        }
+        return
+    }
+    if !mw_writing(b,i) {return}
+    if m.text=="Move" {mn_move(mut b,mut w,i,k,std.num.parse_u64(m.value) ?? return);return}
+    let j=k
+    while (m.text=="Up" && j>0) || (m.text=="Down" && j+1<b.editor.rows[i].sections.len()) {
+        j=if m.text=="Up" {j-1} else {j+1}
+        if b.editor.rows[i].sections[j].parent==s.parent && b.editor.rows[i].sections[j].level==s.level {mn_move(mut b,mut w,i,k,j);return}
+    }
+}
+
+priv fn mn_commands(mut out:Vec<BSearchCommand>,b:Bui,i:u64) {
+    if i>=b.editor.rows.len() {return}
+    let row=b.editor.rows[i]
+    for j in 0..row.sections.len() {
+        let section=row.sections[j]
+        let title=mn_label(row,j)
+        out.push(BSearchCommand {title:"Jump to · $title",words:"heading markdown section",icon:"textformat",msg:BMsg {op:"editor-section",i,j:section.start,text:"Jump"}})
+    }
+    let k=mn_here(row,bed_sel(row).caret) ?? return
+    for action in ["Fold","Copy","Up","Down"] {
+        let title=match action {
+            "Fold"=>if row.sections[k].folded {"Expand section"} else {"Fold section"}
+            "Copy"=>"Copy heading link"
+            "Up"=>"Move section up"
+            _=>"Move section down"
+        }
+        out.push(BSearchCommand {title,words:"heading markdown section",icon:"textformat",msg:BMsg {op:"editor-section",i,j:k,text:action.clone()}})
+    }
+}
+
+priv fn mn_tag(row:BEdRow,active:bool)->u64 {
+    if !active || row.raw || row.sections.is_empty() || row.markdown.is_empty() {return ML_NONE}
+    let p=row.markdown[md_line_index(row.markdown,bed_sel(row).caret)]
+    if p.role==.Prose && p.end>p.at && row.text.byte(p.at)==60 {
+        let line=row.text[p.at..p.end]
+        if line.starts_with("<summary>") || line=="</details>" || line=="<details>" {return p.at}
+    }
+    ML_NONE
+}
+
+priv fn mn_tags(row:BEdRow)->Vec<u64> {
+    let tags:Vec<u64>=[]
+    if row.raw {return tags}
+    for s in row.sections {
+        if !s.details || s.first+1>=s.stop {continue}
+        if s.summary && row.details_at!=s.start {tags.push(s.start)}
+        let last=row.markdown[s.stop-1]
+        if row.details_at!=last.at && row.text[last.at..last.end]=="</details>" {tags.push(last.at)}
+    }
+    tags.sort()
+    tags
+}

@@ -272,7 +272,11 @@ Right-click a tab, note, folder, project, block header or text selection for its
 
 Library search groups matching lines by buffer. Try `lang:JSON project:Work -draft`, `kind:image`, `has:todo`, `modified:today` or `app:Safari`. The optional local search index can accelerate repeated searches. It is stored alongside the notes and can reveal information about them. Use arrows to navigate or expand groups, Return to jump, and Escape to dismiss. Its previews include pending edits. The initial scan has limits of 512 buffers, 4 MiB of scanned text, 256 KiB per block, 8,000 lines, 100 groups and 400 matching lines. A limited scan is marked in the results. Use local Find for matches beyond these limits.
 
-Use the eye in a Markdown block’s header or **⇧⌘M** to read it in place. Click a checkbox to update the source. Double-click the preview, press Escape or click the code icon to resume editing. Find reveals the source of a match. Each block remembers its preview setting when reopened. [Try the Umbra demo](Demos/README.md).
+Use the Markdown header or command palette to switch between **Source**, **Live** and **Reading**. Live is the default for editing. It shows headings, emphasis, links, tasks and figures in place. Move the caret into styled text to edit its punctuation, or choose Source to see all the Markdown. Reading remembers its state per block. The choice between Live and Source lasts while the editor is open. **⇧⌘M** toggles Reading.
+
+Type `/` on an empty line for inserts, live values, charts, tasks, and note links. Open **Outline** to navigate or reorganize sections. Choose **Copy or export…** in the block menu to share a snapshot. See the [Markdown guide](docs/blood-ui.md#writing-in-markdown) or try the [Field Notes demo](Demos/Field%20Notes/December.json).
+
+Choose **Writing Focus** in the block menu to give the current block the whole window. Escape restores the layout. In **Settings → Editor → Markdown**, choose the writing font, size and column width independently of code. [Try the Umbra demo](Demos/README.md).
 
 Preview shows pasted images, library images and embedded PNG, JPEG, GIF and WebP data URLs. To bring in a file with relative links such as `![Cover](art/cover.png)`, choose **File → Import Heynote or Text…** and select the original `.md` or `.markdown` file. Scratch copies supported images from the document’s folder and its subfolders into the library. The original text stays intact. If you imported the file with an older build, import it again into a new buffer to bring those images along.
 

@@ -99,7 +99,60 @@ The editor starts opaque. Toolbar and sidebar transparency can be adjusted indep
 
 Both interfaces use the same library and its exclusive file lock. Quit one before opening the other. The classic interface is available with `./scratch --classic`. Use it for features still tied to the native editor, including rectangular and cross-block selections, per-language fonts, spelling, annotation of pictures embedded in text, and direct manipulation of diagram nodes. The HTTP request pad and local model panels also remain in classic. The two interfaces have different command menus. The keyboard reference in the main README covers classic.
 
-In Markdown preview, drag to select rendered text, double-click a word or triple-click a paragraph. Shift-click extends the selection. **⌘ A** selects the preview, **⌘ C** copies plain text and **Esc** clears the selection. Tables copy as tab-separated text.\n\nMarkdown shows local and embedded pictures in place while editing and reading. Click an image or move the caret into its line to edit the Markdown link. Pasting an image into Markdown inserts a local link at the selection. Remote pictures remain links and are never downloaded automatically. The default editor uses the reader’s heading and prose fonts outside fenced code. A custom editor font still takes precedence. Other source blocks show attachments below the text.
+### Writing in Markdown
+
+The active Markdown header offers **Source**, **Live** and **Reading**. In a narrow block, click the current mode to cycle through them or choose one from the block menu. **Writing Focus** expands the active block, keeps the current theme and hides the sidebar while you write. Press **Esc** to return.
+
+Live and Source share the same document, selection and undo history. Live keeps punctuation in the text and gives it zero width until you edit the corresponding span. Select part of a URL and the destination stays visible. Command-click a link to follow it. Click a task box to toggle it without moving your caret. For exact punctuation, including in a long link or a code sample, use Source.
+
+Select text to show the formatting toolbar. Use **Esc** to hide it, or turn off **Selection toolbar** in Markdown settings. The command palette also offers each format. Hold **Control + Command** with **B** for bold, **I** for italic, **S** for strikethrough, **E** for inline code, **K** for a link, or **1** and **2** for headings. Type `*` around a selection for emphasis or paste a web address over a selection to use it as the link label.
+
+Return continues a list or quote, clears the next task box and updates the numbers of following items. Return on an empty item ends it. Tab and Shift-Tab change list indentation.
+
+Pasting spreadsheet rows offers **Convert to table**. On macOS, compatible rich text also offers **Keep formatting** for bold and italic. Choose the conversion or press **Control + Return** to accept. **Esc** keeps the plain text. Undo once to go back to the pasted text and a second time to remove the paste.
+
+In Live, click a table cell to edit it. **Tab** and **Shift-Tab** select adjacent cells. **Return** moves down or adds a row. Press it again on an empty final row to leave the table. Paste a tab-separated range into a cell to grow the table. The table toolbar and command palette let you insert, delete, move, widen, narrow and align columns. Widening a column adds dashes to its Markdown separator. If a table doesn't fit, its source stays editable. Use **Source** for literal changes to pipes and alignment markers.
+
+Choose **CSV block** or **Open in Folio** to create an editable copy beside the original. **Chart** makes a linked Folio chart. Use a single table in the block with a named numeric column. Undo removes the chart and restores the original block name.
+
+In a closed code fence, click the language to change it. The numbered list icon toggles line numbers. The return arrow switches between wrapping and horizontal scrolling. The overlapping pages copy the code inside the fence. **Extract** copies it into a new block in the matching language. In prose, search for **Insert snippet** in the command palette to bring another block into the note. Fold and display controls affect only the current editor.
+
+Open **Outline** to jump to headings or fold a section. Drag a heading beside a sibling to move its contents, including its subheadings. In Live, the move-line shortcuts **Option-Up** and **Option-Down** move a whole section when the caret is on its heading. The command palette also offers **Move section up**, **Move section down** and **Copy heading link**. A jump to hidden text reopens its parent sections.
+
+Type `[[` for note suggestions, `[[#` for this note’s headings or `[[Note#` to choose a heading or named block in another note. Accept with Tab or Return. Command-click a link to follow it. Block names take priority over headings. Use unique headings for links.
+
+Start an empty line with `/` in Live to insert a heading, checklist, table, code snippet, picture, callout, equation or Mermaid diagram. Type to filter, use the arrows to move, and press **Return** or **Tab** to accept. **Esc** leaves the text alone. **Collect tasks** copies open tasks from the current note. **Ask an agent** opens the composer for review.
+
+Name another block to use it in a report. Choose **Live calculation** or type `{{@total}}` for a Math value or `{{@sales.amount}}` for a JSON field. Bare names such as `@total` work in prose too. Move the caret inside a value to edit its source. Code and link destinations stay literal.
+
+Put `{{table @sales}}` or `{{chart @sales}}` on a line by itself to preview a named CSV, JSON or Markdown table. The preview shows the first six rows and up to four table columns. The chart plots the last numeric column and leaves missing values blank. It uses the first column for labels when available. Edit the named block to update the report. For larger plots with a field selector, use **Chart** on an editable table.
+
+Use `==highlight==` for emphasis, `> [!NOTE]` or `> [!WARNING]` above quoted text for a callout, and `[^1]` with a matching `[^1]:` definition for a footnote. Put `<details>`, `<summary>Title</summary>` and `</details>` on their own lines to make a collapsible section. Reading shows the expanded contents.
+
+In Reading, drag to select rendered text, double-click a word or triple-click a paragraph. Shift-click extends the selection. **⌘ A** selects the preview, **⌘ C** copies plain text and **Esc** clears the selection. Tables copy as tab-separated text.
+
+Markdown shows local and embedded pictures in place while editing and reading. Click an image or move the caret into its line to edit the Markdown link. Pasting an image into Markdown inserts a local link at the selection. Remote pictures remain links and are never downloaded automatically. Choose the body font, size and column width under **Settings → Editor → Markdown**. Source and fenced code use your code font. Other source blocks show attachments below the text.
+
+### Sharing Markdown
+
+Choose **Copy or export…** in the block menu or search the command palette for **Share**. **Copy Markdown** preserves the original block source. The other commands take a static snapshot of the visible values, including the contents of folded sections. Opening the result needs no connection to Scratch.
+
+- **Export resolved Markdown** saves a `.md` file with current values, compact table previews and a text representation of charts.
+- **Export self-contained HTML** includes styles, chart bars and embedded pictures. Remote images stay links. Mermaid and math are preserved as code. macOS can embed pictures from the local library. On Linux, HTML uses placeholders for these pictures, and resolved Markdown reports missing assets before writing.
+- On macOS, **Copy rich text** supplies HTML, RTF and plain text. **Copy section as image** copies a Retina PNG of the section at the editor caret, including its subsections. Introductory prose ends at the first heading. A block without sections copies as one image. For long sections, use **Export PDF** to get a paginated document with selectable text.
+- On macOS, pasting compatible web content offers **Keep formatting** for headings, links, emphasis, lists, quotes and code. The pasted plain text stays available through Undo. Conversion reads the clipboard without loading the web page.
+
+Open the [Field Notes demo](../Demos/Field%20Notes/December.json) in an isolated demo library from the repository root. This command opens a writable copy in a temporary folder.
+
+```sh
+demo=$(mktemp -d)
+cp "Demos/Field Notes/December.json" "$demo/December.json"
+SCRATCH_FILE="$demo/December.json" ./scratch --blood-ui --look "Glitter ’08"
+```
+
+Change a `Keepers` value in the JSON block. The Math total and both reports in the Markdown block update together. Compare Live and Reading, then try copying the contact sheet as an image.
+
+### Reference column
 
 The reference column shows a read-only excerpt and has a Copy action. Its rendering is simpler than a full block. Some Folio typography, rotation and shadow effects differ. Search shows up to 1,000 results with the total match count. Agent operations that depend on unavailable views return an error.
 

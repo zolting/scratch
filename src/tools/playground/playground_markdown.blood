@@ -9,6 +9,11 @@ pub const PG_MD_MAX_BLOCKS: u64 = 2000
 pub const PG_MD_MAX_RUNS: u64 = 256
 
 const PG_MD_MATH:u8 = 10
+const MD_HIGHLIGHT:u8=25
+const MD_CALLOUT:u8=26
+const MD_WARNING:u8=27
+const MD_DISCLOSURE:u8=28
+const MD_DEFINITION:u8=29
 
 pub struct PgMdRun {
     pub start:u64 = 0 // byte offset of an image within the input run
@@ -39,6 +44,8 @@ pub struct PgMdItem {
     pub marker: str = ""
     pub checked: bool = false
     pub rest: str = ""
+    pub body:u64 = 0
+    pub check_at:u64 = 0
 }
 
 priv fn pg_utf8_len(b: u8) -> u64 {
@@ -60,6 +67,29 @@ priv fn pg_md_flush(mut buf: str, mut runs: Vec<PgMdRun>) {
     let piece = buf.clone()
     buf = ""
     runs.push(PgMdRun { kind: 0, text: piece, href: "" })
+}
+
+priv fn pg_md_label_end(text:str,at:u64)->u64 {
+    let pos=at
+    while pos+1<text.len() {
+        if text.byte(pos)==92 {pos+=2;continue}
+        if text.byte(pos)==93 && text.byte(pos+1)==40 {return pos}
+        pos+=1
+    }
+    std.u64.MAX
+}
+
+priv fn pg_md_label(label:str)->str {
+    let out=""
+    let i=0u64
+    while i<label.len() {
+        if label.byte(i)==92 && i+1<label.len() &&
+            (label.byte(i+1)==91 || label.byte(i+1)==93 || label.byte(i+1)==92) {i+=1}
+        let end=i+md_char_bytes(label.byte(i))
+        out.push(label[i..end])
+        i=end
+    }
+    out
 }
 
 priv fn pg_md_find_from(text: str, needle: str, from: u64) -> u64 {
@@ -104,44 +134,87 @@ priv fn md_wiki_span(text: str, from: u64) -> Option<(u64, str, str)> {
     .Some((i + 2, target, label))
 }
 
-/// Emphasis keeps its text as written unless it wraps a note link.
-priv fn pg_md_styled(mut runs: Vec<PgMdRun>, kind: u8, inner: str) {
-    if inner.contains("[[") {
-        let parts = pg_md_inline(inner)
+// Compose nested emphasis and strike while leaving code and links atomic.
+priv fn md_compose(outer:u8,inner:u8)->u8 {
+    if inner==0 {return outer}
+    if (outer==2 && inner==3) || (outer==3 && inner==2) {return 4}
+    if outer==5 && inner>=2 && inner<=4 {return inner+20}
+    if inner==5 && outer>=2 && outer<=4 {return outer+20}
+    inner
+}
+priv fn md_struck(style:u8)->bool {style==5 || (style>=22 && style<=24)}
+
+priv fn pg_md_styled(mut runs: Vec<PgMdRun>, kind: u8, inner: str,mut spans:Vec<MdSpan>,track:bool,base:u64,depth:u64) {
+    if depth<6 && (inner.contains("[") || inner.contains("*") || inner.contains("_") || inner.contains("~~") || inner.contains("==") || inner.contains("`")) {
+        let nested:Vec<MdSpan>=[]
+        let parts=pg_md_scan(inner,mut nested,track,depth+1)
         let linked = false
-        for run in parts { if run.kind == 8 { linked = true } }
+        for span in nested { if span.kind!=0 { linked=true } }
+        for run in parts { if run.kind!=0 { linked=true } }
         if linked {
-            for run in parts { pg_md_push(mut runs, if run.kind == 0 { kind } else { run.kind }, run.text, run.href) }
+            for span in nested {
+                spans.push(MdSpan {kind:span.kind,start:base+span.start,body:base+span.body,stop:base+span.stop,end:base+span.end})
+            }
+            for run in parts { pg_md_push(mut runs, md_compose(kind,run.kind), run.text, run.href) }
             return
         }
     }
-    pg_md_push(mut runs, kind, inner, "")
+    if !track { pg_md_push(mut runs, kind, inner, "") }
 }
 
 priv fn pg_md_inline(text: str) -> Vec<PgMdRun> {
+    let spans:Vec<MdSpan>=[]
+    pg_md_scan(text,mut spans,false)
+}
+
+/// Both the reader and live editor use these delimiter decisions. Never
+/// reconstruct ranges by searching for rendered words in the source.
+priv fn pg_md_scan(text:str,mut spans:Vec<MdSpan>,track:bool,depth:u64=0,quote:bool=false)->Vec<PgMdRun> {
     let runs: Vec<PgMdRun> = []
     let buf = ""
     let n = text.len()
     let i: u64 = 0
+    let bad_links=0u64
+    let no_math=false
+    if quote && text.starts_with("[!") {
+        for tag in ["NOTE","TIP","WARNING","CAUTION","IMPORTANT"] {
+            let marker="[!$tag]"
+            if !text.starts_with(marker) {continue}
+            let kind=if tag=="CAUTION" || tag=="WARNING" {MD_WARNING} else {MD_CALLOUT}
+            i=marker.len()
+            if track {spans.push(MdSpan {kind,start:0,body:2,stop:i-1,end:i})}
+            else {pg_md_push(mut runs,kind,tag,"")}
+            break
+        }
+    }
+    if depth==0 && text.starts_with("<summary>") && text.ends_with("</summary>") {
+        if track {spans.push(MdSpan {kind:MD_DISCLOSURE,start:0,body:9,stop:n-10,end:n})}
+        else {pg_md_push(mut runs,MD_DISCLOSURE,text[9..n-10].clone(),"")}
+        return runs
+    }
+    let no_angle=false
     while i < n {
-        if runs.len() >= PG_MD_MAX_RUNS {
-            buf.push(text[i..])
+        if runs.len() >= PG_MD_MAX_RUNS || spans.len()>=PG_MD_MAX_RUNS {
+            if !track { buf.push(text[i..]) }
             break
         }
         let b = text.byte(i)
         if b == 92 && i + 1 < n {
-            if text.byte(i+1)=='(' {
+            if !no_math && text.byte(i+1)=='(' {
                 let close=pg_md_find_from(text,r"\)",i+2)
+                no_math=close==std.u64.MAX
                 if close!=std.u64.MAX && close>i+2 && !text[i+2..close].contains("\n") {
-                    pg_md_flush(mut buf,mut runs)
-                    pg_md_push(mut runs,PG_MD_MATH,text[i..close+2].clone(),"")
+                    if !track { pg_md_flush(mut buf,mut runs) }
+                    if track { spans.push(MdSpan {kind:PG_MD_MATH,start:i,body:i+2,stop:close,end:close+2}) }
+                    if !track { pg_md_push(mut runs,PG_MD_MATH,text[i..close+2].clone(),"") }
                     i=close+2
                     continue
                 }
             }
             let step = pg_utf8_len(text.byte(i + 1))
             let end = std.num.min(n, i + 1 + step)
-            buf.push(text[i + 1..end])
+            if track { spans.push(MdSpan {kind:MD_ESCAPE,start:i,body:i+1,stop:end,end}) }
+            if !track { buf.push(text[i + 1..end]) }
             i = end
             continue
         }
@@ -152,21 +225,31 @@ priv fn pg_md_inline(text: str) -> Vec<PgMdRun> {
             let close = pg_md_find_from(text, delim, i + ticks)
             if close != std.u64.MAX {
                 let inner = text[i + ticks..close].trim()
-                pg_md_flush(mut buf, mut runs)
-                pg_md_push(mut runs, 1, inner, "")
+                if !track { pg_md_flush(mut buf, mut runs) }
+                if track && !inner.is_empty() {
+                    let body=text.find_from(inner,i+ticks) ?? i+ticks
+                    spans.push(MdSpan {kind:1,start:i,body,stop:body+inner.len(),end:close+ticks})
+                }
+                if !track { pg_md_push(mut runs, 1, inner, "") }
                 i = close + ticks
-                continue
+            } else {
+                if !track { buf.push(delim) }
+                i+=ticks
             }
+            continue
         }
-        if b == 33 && i + 1 < n && text.byte(i + 1) == 91 {
-            let close = pg_md_find_from(text, "](", i + 2)
+        if bad_links<4 && b == 33 && i + 1 < n && text.byte(i + 1) == 91 {
+            let close = pg_md_label_end(text,i+2)
+            if close==std.u64.MAX { bad_links=4 }
             if close != std.u64.MAX {
                 let end = md_image_end(text,close+2)
+                if end==std.u64.MAX { bad_links+=1 }
                 if end != std.u64.MAX {
                     let alt = text[i + 2..close].clone()
                     let url = text[close + 2..end].clone()
-                    pg_md_flush(mut buf, mut runs)
-                    runs.push(PgMdRun {kind:7,text:alt,href:url,start:i})
+                    if !track { pg_md_flush(mut buf, mut runs) }
+                    if track { spans.push(MdSpan {kind:7,start:i,body:i+2,stop:close,end:end+1}) }
+                    if !track { runs.push(PgMdRun {kind:7,text:alt,href:url,start:i}) }
                     i = end + 1
                     continue
                 }
@@ -174,45 +257,78 @@ priv fn pg_md_inline(text: str) -> Vec<PgMdRun> {
         }
         if md_wiki_span(text, i) is .Some(link) {
             let (end, target, label) = link
-            pg_md_flush(mut buf, mut runs)
-            pg_md_push(mut runs, 8, label, target)
+            if !track { pg_md_flush(mut buf, mut runs) }
+            if track {
+                let inner=text[i+2..end-2]
+                let bar=inner.find("|") ?? inner.len()
+                let from=if bar<inner.len() && !inner[bar+1..].trim().is_empty() { bar+1 } else { 0 }
+                let body=i+2+(inner.find_from(label,from) ?? 0)
+                spans.push(MdSpan {kind:8,start:i,body,stop:body+label.len(),end})
+            }
+            if !track { pg_md_push(mut runs, 8, label, target) }
             i = end
             continue
         }
-        if b == 91 {
-            let close = pg_md_find_from(text, "](", i + 1)
+        if b==91 && i+3<n && text.byte(i+1)==94 {
+            let end=i+2
+            while end<n && end-i<=66 && text.byte(end)>32 && text.byte(end)!=93 && text.byte(end)!=91 {end+=1}
+            if i==0 && end>2 && end+1<n && text.byte(end)==93 && text.byte(end+1)==58 {
+                if track {spans.push(MdSpan {kind:MD_DEFINITION,start:0,body:2,stop:end,end:end+2})}
+                else {pg_md_push(mut runs,MD_DEFINITION,text[2..end].clone(),"")}
+                i=end+2
+                continue
+            }
+            if end>i+2 && end<n && text.byte(end)==93 && (end+1==n || (text.byte(end+1)!=58 && text.byte(end+1)!=40)) {
+                if track {spans.push(MdSpan {kind:8,start:i,body:i+2,stop:end,end:end+1})}
+                else {
+                    pg_md_flush(mut buf,mut runs)
+                    pg_md_push(mut runs,8,text[i..end+1].clone(),"#${text[i..end+1]}")
+                }
+                i=end+1
+                continue
+            }
+        }
+        if b == 91 && bad_links<4 {
+            let close = pg_md_label_end(text,i+1)
+            if close==std.u64.MAX { bad_links=4 }
             if close != std.u64.MAX {
-                let end = pg_md_find_from(text, ")", close + 2)
+                let end = md_image_end(text, close + 2)
+                if end==std.u64.MAX { bad_links+=1 }
                 if end != std.u64.MAX {
                     let label = text[i + 1..close].clone()
                     let url = text[close + 2..end].clone()
-                    pg_md_flush(mut buf, mut runs)
-                    pg_md_push(mut runs, 6, label, url)
+                    if !track { pg_md_flush(mut buf, mut runs) }
+                    if track && !label.is_empty() { spans.push(MdSpan {kind:6,start:i,body:i+1,stop:close,end:end+1}) }
+                    if !track { pg_md_push(mut runs, 6, pg_md_label(label), url) }
                     i = end + 1
                     continue
                 }
             }
         }
-        if b == 60 {
+        if b == 60 && !no_angle {
             let close = pg_md_find_from(text, ">", i + 1)
-            if close != std.u64.MAX {
+            no_angle=close==std.u64.MAX
+            if !no_angle && close-i<=2049 {
                 let inner = text[i + 1..close].clone()
                 let lower = std.text.ascii_lower_str(inner)
                 let ok = (lower.starts_with("http://") || lower.starts_with("https://") || (inner.contains("@") && !inner.contains(" ")))
                 if ok && inner.len() <= 2048 {
-                    pg_md_flush(mut buf, mut runs)
-                    pg_md_push(mut runs, 6, inner, inner)
+                    if !track { pg_md_flush(mut buf, mut runs) }
+                    if track { spans.push(MdSpan {kind:6,start:i,body:i+1,stop:close,end:close+1}) }
+                    if !track { pg_md_push(mut runs, 6, inner, inner) }
                     i = close + 1
                     continue
                 }
             }
         }
-        if b == 126 && i + 1 < n && text.byte(i + 1) == 126 {
-            let close = pg_md_find_from(text, "~~", i + 2)
+        if (b==126 || b==61) && i+1<n && text.byte(i+1)==b {
+            let kind=if b==61 {MD_HIGHLIGHT} else {5u8}
+            let close=pg_md_find_from(text,if b==61 {"=="} else {"~~"},i+2)
             if close != std.u64.MAX && close > i + 2 {
                 let inner = text[i + 2..close].clone()
-                pg_md_flush(mut buf, mut runs)
-                pg_md_styled(mut runs, 5, inner)
+                if !track { pg_md_flush(mut buf, mut runs) }
+                if track { spans.push(MdSpan {kind,start:i,body:i+2,stop:close,end:close+2}) }
+                pg_md_styled(mut runs,kind,inner,mut spans,track,i+2,depth)
                 i = close + 2
                 continue
             }
@@ -220,13 +336,26 @@ priv fn pg_md_inline(text: str) -> Vec<PgMdRun> {
         if b == 42 || b == 95 {
             let doubled = i + 1 < n && text.byte(i + 1) == b
             let good_open = b != 95 || (i == 0 || !pg_md_alnum(text.byte(i - 1)))
+            if doubled && good_open && i+2<n && text.byte(i+2)==b {
+                let close=pg_md_find_from(text,if b==42 {"***"} else {"___"},i+3)
+                if close!=std.u64.MAX && close>i+3 {
+                    if track {
+                        spans.push(MdSpan {kind:2,start:i,body:i+2,stop:close+1,end:close+3})
+                        spans.push(MdSpan {kind:3,start:i+2,body:i+3,stop:close,end:close+1})
+                    } else {pg_md_flush(mut buf,mut runs)}
+                    pg_md_styled(mut runs,4,text[i+3..close].clone(),mut spans,track,i+3,depth)
+                    i=close+3
+                    continue
+                }
+            }
             if doubled && good_open {
                 let delim = if b == 42 { "**" } else { "__" }
                 let close = pg_md_find_from(text, delim, i + 2)
                 if close != std.u64.MAX && close > i + 2 {
                     let inner = text[i + 2..close].clone()
-                    pg_md_flush(mut buf, mut runs)
-                    pg_md_styled(mut runs, 2, inner)
+                    if !track { pg_md_flush(mut buf, mut runs) }
+                    if track { spans.push(MdSpan {kind:2,start:i,body:i+2,stop:close,end:close+2}) }
+                    pg_md_styled(mut runs, 2, inner,mut spans,track,i+2,depth)
                     i = close + 2
                     continue
                 }
@@ -238,8 +367,9 @@ priv fn pg_md_inline(text: str) -> Vec<PgMdRun> {
                     let close_ok = b != 95 || close + 1 >= n || !pg_md_alnum(text.byte(close + 1))
                     if close_ok {
                         let inner = text[i + 1..close].clone()
-                        pg_md_flush(mut buf, mut runs)
-                        pg_md_styled(mut runs, 3, inner)
+                        if !track { pg_md_flush(mut buf, mut runs) }
+                        if track { spans.push(MdSpan {kind:3,start:i,body:i+1,stop:close,end:close+1}) }
+                        pg_md_styled(mut runs, 3, inner,mut spans,track,i+1,depth)
                         i = close + 1
                         continue
                     }
@@ -248,10 +378,10 @@ priv fn pg_md_inline(text: str) -> Vec<PgMdRun> {
         }
         let step = pg_utf8_len(b)
         let end = std.num.min(n, i + step)
-        buf.push(text[i..end])
+        if !track { buf.push(text[i..end]) }
         i = end
     }
-    pg_md_flush(mut buf, mut runs)
+    if !track { pg_md_flush(mut buf, mut runs) }
     runs
 }
 
@@ -317,6 +447,7 @@ priv fn pg_md_fence(line: str) -> (bool, u8, u64, str) {
     let count = i - start
     if count < 3 { return (false, 0, 0, "") }
     let info = line[i..].trim()
+    if ch=='`' && info.contains("`") { return (false,0,0,"") }
     (true, ch, count, info.clone())
 }
 
@@ -330,7 +461,8 @@ priv fn pg_md_quote(line: str) -> (bool, str) {
 
 priv fn pg_md_item(line: str) -> PgMdItem {
     let n = line.len()
-    let indent = pg_md_leading(line, 24)
+    let indent = 0u64
+    while indent<n && indent<24 && md_space(line.byte(indent)) { indent+=1 }
     if indent >= n { return PgMdItem {} }
     let level = std.num.min(8u64, indent / 2).to_u8()
     let b = line.byte(indent)
@@ -340,18 +472,18 @@ priv fn pg_md_item(line: str) -> PgMdItem {
         if gap != 32 && gap != 9 { return PgMdItem {} }
         let k = indent + 1
         while k < n && (line.byte(k) == 32 || line.byte(k) == 9) { k += 1 }
-        if k + 3 < n && line.byte(k) == 91 && (line.byte(k + 2) == 93) && line.byte(k + 3) == 32 {
+        if k + 3 < n && line.byte(k) == 91 && (line.byte(k + 2) == 93) && md_space(line.byte(k + 3)) {
             let mark = line.byte(k + 1)
             if mark == 32 || mark == 120 || mark == 88 {
                 let checked = mark != 32
                 return PgMdItem {
-                    ok: true, kind: 6, level,
+                    ok: true, kind: 6, level, body:k+4, check_at:k+1,
                     marker: if checked { "☑" } else { "☐" }, checked,
                     rest: line[k + 4..].trim().clone(),
                 }
             }
         }
-        return PgMdItem { ok: true, kind: 4, level, marker: "•", checked: false, rest: line[k..].trim().clone() }
+        return PgMdItem { ok: true, kind: 4, level, body:k, marker: "•", checked: false, rest: line[k..].trim().clone() }
     }
     if b >= 48 && b <= 57 {
         let k = indent
@@ -369,7 +501,7 @@ priv fn pg_md_item(line: str) -> PgMdItem {
         if k >= n || (line.byte(k) != 32 && line.byte(k) != 9) { return PgMdItem {} }
         while k < n && (line.byte(k) == 32 || line.byte(k) == 9) { k += 1 }
         return PgMdItem {
-            ok: true, kind: 5, level, marker: "${num}.",
+            ok: true, kind: 5, level, body:k, marker: "${num}.",
             checked: false, rest: line[k..].trim().clone(),
         }
     }
@@ -408,7 +540,21 @@ priv fn pg_md_code_block(text: str, lang: str) -> PgMdBlock {
 }
 
 priv fn pg_md_text_block(kind: u8, level: u8, marker: str, checked: bool, text: str) -> PgMdBlock {
-    PgMdBlock { kind, level, marker: marker.clone(), checked, runs: pg_md_inline(text) }
+    let spans:Vec<MdSpan>=[]
+    PgMdBlock { kind, level, marker: marker.clone(), checked, runs:pg_md_scan(text,mut spans,false,0,kind==3) }
+}
+
+// Keep soft breaks but never match delimiters across unrelated lines.
+priv fn pg_md_continue(mut part:PgMdBlock,separator:str,line:str) {
+    let n=part.runs.len()
+    if n>0 && part.runs[n-1].kind==0 { part.runs[n-1].text.push(separator) }
+    else { pg_md_push(mut part.runs,0,separator,"") }
+    if part.runs.len()>=PG_MD_MAX_RUNS { let last=part.runs.len()-1; part.runs[last].text.push(line); return }
+    for run in move pg_md_inline(line) {
+        let j=part.runs.len()-1
+        if run.kind==0 && part.runs[j].kind==0 { part.runs[j].text.push(run.text) }
+        else { part.runs.push(move run) }
+    }
 }
 
 priv fn pg_md_push_block(mut blocks: Vec<PgMdBlock>, first: u64, last: u64, move block: PgMdBlock) {
@@ -436,6 +582,7 @@ priv fn pg_md_parse(source: str) -> PgMdDoc {
         }
         let first = i + 1
         let line = lines[i]
+        if line.trim()=="<details>" || line.trim()=="</details>" {i+=1;continue}
         if pg_md_blank(line) {
             i += 1
             continue
@@ -477,16 +624,15 @@ priv fn pg_md_parse(source: str) -> PgMdDoc {
         }
         let (quoted, qtext) = pg_md_quote(line)
         if quoted {
-            let joined = qtext.clone()
+            let joined = pg_md_text_block(3,0,"",false,qtext)
             i += 1
             while i < n {
                 let (more, text2) = pg_md_quote(lines[i])
                 if !more { break }
-                joined.push("\n")
-                joined.push(text2)
+                pg_md_continue(mut joined,"\n",text2)
                 i += 1
             }
-            pg_md_push_block(mut blocks, first, i, pg_md_text_block(3, 0, "", false, joined))
+            pg_md_push_block(mut blocks, first, i, move joined)
             continue
         }
         let item = pg_md_item(line)
@@ -496,14 +642,13 @@ priv fn pg_md_parse(source: str) -> PgMdDoc {
             pg_md_push_block(mut blocks, first, i, move part)
             continue
         }
-        let para = line.trim().clone()
+        let para=pg_md_text_block(1,0,"",false,line.trim())
         i += 1
-        while i < n && !pg_md_block_start(lines[i]) {
-            para.push(" ")
-            para.push(lines[i].trim())
+        while i < n && !pg_md_block_start(lines[i]) && lines[i].trim()!="<details>" && lines[i].trim()!="</details>" && !lines[i].starts_with("<summary>") {
+            pg_md_continue(mut para," ",lines[i].trim())
             i += 1
         }
-        pg_md_push_block(mut blocks, first, i, pg_md_text_block(1, 0, "", false, para))
+        pg_md_push_block(mut blocks, first, i, move para)
     }
     PgMdDoc { blocks: move blocks, truncated }
 }

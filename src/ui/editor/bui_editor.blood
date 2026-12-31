@@ -28,7 +28,22 @@ priv struct BEdRow {
     pics:Vec<BEdPic> = []
     pic_key:Option<u64> = .None
     pic_pending:bool=false
-    fenced:bool=false
+    markdown:Vec<MdSourceLine> = []
+    value_gen:u64=ML_NONE
+    value_rates:u64=0
+    value_inputs:Option<u64>=.None
+    reading:Option<Block>=.None
+    charts:Vec<(u64,MdValue)>=[]
+    shifts:Vec<(u64,u64)>=[]
+    value_cache:Vec<MvCached>=[]
+    sections:Vec<MnSection>=[]
+    folds:bool=false
+    details_at:u64=ML_NONE
+    snips:Vec<MsSnippet>=[]
+    marker:u64=ML_NONE
+    follow:u64=ML_NONE
+    raw:bool=false
+    reveal:u64=ML_NONE
     tops:Vec<f32> = []
     expanded:Option<u64> = .None
     /// Lines to paint, with a screen to spare on either side.
@@ -45,6 +60,20 @@ priv struct BEdRow {
 }
 
 priv struct BEditor {
+    drop_outline:u64=ML_NONE
+    drop_below:bool=false
+    catalog:MnCatalog=MnCatalog {}
+    menu:MnMenu=MnMenu {}
+    peek:str=""
+    peek_key:str=""
+    peek_at:u64=0
+    offer:MdOffer=MdOffer {}
+    tools_serial:u64=0
+    tools_clip:ui.Rect=ui.Rect.zero()
+    tools_home:ui.Rect=ui.Rect.zero()
+    tools_view:ui.Rect=ui.Rect.zero()
+    tools_dismissed:bool=false
+    diagram_pending:bool=false
     many:BOccurrences = BOccurrences {}
     rows:Vec<BEdRow> = []
     /// The note the rows belong to, and its block with the caret.
@@ -103,7 +132,7 @@ priv fn bed_font(b:Bui)->BEdFont {
     let tab=std.num.clamp(b.prefs.tab_width,1,16)
     let old=b.editor.font
     let kept=old.size==size && old.face==face
-    BEdFont {size,face,tab,adv:if kept { old.adv } else { size*0.6 },mono:!kept || old.mono,line:std.f32.round(size*1.5)}
+    BEdFont {size,face,tab,writing:bm_size(b.prefs),writing_face:ml_face(b.prefs),adv:if kept { old.adv } else { size*0.6 },mono:!kept || old.mono,line:std.f32.round(size*1.5)}
 }
 
 priv fn bed_row(serial:u64,key:str,block:Block,f:BEdFont,width:f32)->Option<BEdRow> {
@@ -140,6 +169,10 @@ priv fn bed_rebuild(mut b:Bui,i:u64)->bool {
     let caret=std.num.min(bed_sel(b.editor.rows[i]).caret,b.s.doc.blocks[i].text.len())
     b.editor.serial+=1
     let .Some(row)=bed_row(b.editor.serial,key,b.s.doc.blocks[i],b.editor.font,b.editor.rows[i].width) else { return false }
+    if row.lang=="Markdown" && b.editor.rows[i].raw {
+        row.raw=true
+        bed_reflow(mut row)
+    }
     let _=row.book.position(row.pane,0,ui.doc.Selection {anchor:caret,caret},0.0)
     b.editor.rows[i]=move row
     if i==b.active { b.editor.want=true; b.editor.tries=0 }
@@ -165,6 +198,24 @@ priv fn bui_editor_history(mut b:Bui)->bool {
     true
 }
 
+/// Auto-detection can change the language between two input events,
+/// before the next frame has any chance to rebuild the field.
+priv fn bed_language(mut row:BEdRow,lang:str) {
+    row.lang=lang.clone()
+    row.raw=false
+    row.reveal=ML_NONE
+    row.value_gen=ML_NONE
+    row.value_inputs=.None
+    row.reading=.None
+    row.markdown=[]
+    row.pics=[]
+    row.pic_key=.None
+    row.pic_pending=lang!="Markdown"
+    row.toks=[]
+    row.stale=true
+    bed_reflow(mut row)
+}
+
 /// Match the editors to the open note. Rows follow their block's identity, so
 /// a caret survives reordering, undo and edits made elsewhere.
 priv fn bui_editor_sync(mut b:Bui) {
@@ -172,6 +223,9 @@ priv fn bui_editor_sync(mut b:Bui) {
     let fresh=note!=b.editor.note
     if fresh {
         b.editor.rows=[]
+        b.editor.menu=MnMenu {}
+        b.editor.peek=""
+        b.editor.peek_key=""
         b.editor.held=[]
         bed_unmark(mut b)
         b.editor.drag=0
@@ -201,10 +255,7 @@ priv fn bui_editor_sync(mut b:Bui) {
     }
     for i in 0..keys.len() {
         if b.editor.rows[i].lang!=b.s.doc.blocks[i].lang {
-            b.editor.rows[i].lang=b.s.doc.blocks[i].lang.clone()
-            b.editor.rows[i].pic_pending=true
-            b.editor.rows[i].toks=[]
-            b.editor.rows[i].stale=true
+            bed_language(mut b.editor.rows[i],b.s.doc.blocks[i].lang)
         }
         b.editor.rows[i].behind=b.editor.rows[i].text!=b.s.doc.blocks[i].text
         // Nothing on screen to keep, so start over with the new text.
@@ -264,6 +315,11 @@ priv fn bed_place(mut b:Bui,i:u64,anchor:u64,caret:u64,trail:bool)->bool {
     let pane=b.editor.rows[i].pane
     let to=ui.doc.Selection {anchor:std.num.min(anchor,n),caret:std.num.min(caret,n)}
     if !b.editor.rows[i].book.position(pane,rev,to,0.0) { return false }
+    b.editor.menu=MnMenu {}
+    b.editor.peek=""
+    b.editor.peek_key=""
+    b.editor.offer=MdOffer {}
+    b.editor.tools_dismissed=false
     b.editor.rows[i].trail=trail
     b.editor.group=0
     b.editor.reveal=true
@@ -327,11 +383,7 @@ priv fn bed_commit(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str)-
     b.editor.rows[i].text="${old[..delta.at]}$text${old[end..]}"
     b.editor.rows[i].cursor_byte=byte
     b.editor.rows[i].cursor_units=units
-    let row=std.mem.take(mut b.editor.rows[i].lines)
-    let width=bed_inner(b.editor.rows[i],b.editor.rows[i].width)
-    bed_relayout_mode(mut row,b.editor.rows[i].text,delta.at,delta.deleted_len,delta.inserted_len,width,b.editor.rows[i].font,b.editor.rows[i].lang=="Markdown")
-    b.editor.rows[i].tops=[]
-    b.editor.rows[i].lines=move row
+    bed_update_layout(mut b.editor.rows[i],delta)
     bed_shift(mut b.editor.rows[i].toks,delta.at,delta.deleted_len,delta.inserted_len)
     b.editor.rows[i].stale=true
     b.editor.rows[i].seen=0
@@ -399,8 +451,7 @@ priv fn bed_replace(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,lo:u64,hi:u64,text:str,
         if switched {
             b.s.doc.blocks[i].lang=found.clone()
             b.s.doc.blocks[i].automatic=.Some(true)
-            b.editor.rows[i].lang=move found
-            b.editor.rows[i].toks=[]
+            bed_language(mut b.editor.rows[i],found)
         }
         if stamp { b.s.doc.blocks[i].created=.Some(creation_time()) }
         b.s.doc.blocks[i].text=move next

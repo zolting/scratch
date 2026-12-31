@@ -1,0 +1,442 @@
+namespace scratch
+
+// Styles 1–10 match the Markdown reader. All positions remain source bytes,
+// including the zero-width delimiter clusters. No shadow editing document.
+const ML_HIDDEN:u8=12
+const ML_MARK:u8=13
+const ML_TASK:u8=14
+const ML_DOT:u8=15
+const ML_BAR:u8=16
+const ML_RULE:u8=17
+const ML_DONE:u8=18
+const ML_NUMBER:u8=19
+const ML_DISCLOSURE:u8=20
+const ML_NONE:u64=std.u64.MAX
+
+@derive(Copy,Eq)
+priv struct MdPaint { start:u64, end:u64, kind:u8 }
+
+priv fn ml_reveal(row:BEdRow,active:bool)->u64 {
+    if !active || row.raw || row.markdown.is_empty() { return ML_NONE }
+    let sel=bed_sel(row)
+    if sel.anchor!=sel.caret {
+        let lo=bed_low(sel)
+        let hi=bed_high(sel)
+        for edge in [lo,hi] {
+            let line=row.markdown[md_line_index(row.markdown,edge)]
+            let p=edge-line.at
+            if (p>line.indent && p<line.body) || (p>line.stop && edge<line.end) { return line.at }
+            for value in line.values {if p>value.start && p<value.end {return line.at+value.start}}
+            for span in line.spans {
+                if span.kind==7 {continue}
+                let inside=lo>=line.at+span.start && hi<=line.at+span.end
+                if (p>span.start && p<span.body) || (p>span.stop && p<span.end) ||
+                    (inside && (ml_open(span,line,row.reveal) || lo>=line.at+span.stop || hi<=line.at+span.body)) {
+                    return line.at+span.start
+                }
+            }
+        }
+        return ML_NONE
+    }
+    let part=row.markdown[md_line_index(row.markdown,sel.caret)]
+    let p=sel.caret-part.at
+    if part.end-part.at==9 && row.text[part.at..part.end]=="<details>" {return part.at}
+    if p<part.body || (part.stop<part.end-part.at && p>=part.stop) || part.role==.Rule ||
+        part.role==.Equation { return part.at }
+    for value in part.values {if p>=value.start && p<=value.end {return part.at+value.start}}
+    let open=ML_NONE
+    for span in part.spans {
+        if span.kind==MD_DISCLOSURE && p==span.end {continue}
+        if p>=span.start && p<=span.end { open=part.at+span.start }
+    }
+    open
+}
+
+priv fn ml_refresh(mut row:BEdRow,active:bool) {
+    let next=ml_reveal(row,active)
+    if next==row.reveal { return }
+    for at in [row.reveal,next] {
+        if at>row.text.len() { continue }
+        let i=bed_line_at(row.lines,at,false)
+        if row.lines[i].md!=0 && !row.lines[i].object { row.lines[i].rough=true }
+    }
+    row.reveal=next
+}
+
+priv fn ml_font(f:BEdFont,kind:u8)->BEdFont {
+    let face=f
+    if kind==ML_VALUE {face.face=ui.FACE_SEMIBOLD}
+    if kind==2 || kind==22 || kind==MD_CALLOUT || kind==MD_WARNING || kind==MD_DISCLOSURE { face.face=ui.FACE_BOLD }
+    if kind==4 || kind==24 {face.face=42}
+    if kind==3 || kind==23 { face.face=BM_ITALIC }
+    if kind==1 { face.face=ui.FACE_MONO; face.size=f.size*0.91 }
+    face
+}
+
+priv fn ml_open(span:MdSpan,part:MdSourceLine,reveal:u64)->bool {
+    if reveal==ML_NONE { return false }
+    reveal>=part.at+span.start && reveal<part.at+span.end
+}
+
+/// Compute style and visibility once per grapheme. A nested link may
+/// override its enclosing emphasis. Pictures are laid out independently.
+priv fn ml_kinds(part:MdSourceLine,cs:Vec<u64>,reveal:u64)->Vec<u8> {
+    let kinds=Vec.filled(cs.len()-1,if part.checked { ML_DONE } else { 0u8 })
+    let open=reveal==part.at
+    for k in 0..kinds.len() {
+        let p=cs[k]-part.at
+        if part.role==.Rule { kinds[k]=if open { ML_MARK } else if p==0 { ML_RULE } else { ML_HIDDEN }; continue }
+        if p>=part.stop { kinds[k]=if open { ML_MARK } else { ML_HIDDEN }; continue }
+        if p>=part.body || p<part.indent { continue }
+        if open { kinds[k]=ML_MARK; continue }
+        if part.role==.Ordered { kinds[k]=ML_NUMBER; continue }
+        kinds[k]=if p!=part.indent { ML_HIDDEN } else { match part.role {
+            .Task=>ML_TASK, .Bullet=>ML_DOT, .Quote=>ML_BAR, _=>ML_HIDDEN
+        } }
+    }
+    for span in part.spans {
+        if span.kind==7 { continue }
+        let lo=0u64
+        let hi=kinds.len()
+        while lo<hi {
+            let mid=lo+(hi-lo)/2
+            if cs[mid]<part.at+span.start { lo=mid+1 } else { hi=mid }
+        }
+        while lo<kinds.len() && cs[lo]<part.at+span.end {
+            let p=cs[lo]-part.at
+            if span.kind==MD_DISCLOSURE && p==0 && !ml_open(span,part,reveal) {kinds[lo]=ML_DISCLOSURE}
+            else if span.kind==PG_MD_MATH { kinds[lo]=if ml_open(span,part,reveal) { ML_MARK } else { PG_MD_MATH } }
+            else if p<span.body || p>=span.stop { kinds[lo]=if ml_open(span,part,reveal) { ML_MARK } else { ML_HIDDEN } }
+            else { kinds[lo]=if span.kind==MD_ESCAPE { 0 } else { md_compose(kinds[lo],span.kind) } }
+            lo+=1
+        }
+    }
+    let cursor=0u64
+    for value in part.values {
+        if reveal==part.at+value.start {continue}
+        while cursor<kinds.len() && cs[cursor]<part.at+value.start {cursor+=1}
+        if cursor>=kinds.len() || cs[cursor]!=part.at+value.start {continue}
+        let end=cursor
+        while end<kinds.len() && cs[end]<part.at+value.end {end+=1}
+        if cs[end]!=part.at+value.end {continue}
+        for k in cursor..end {kinds[k]=if k==cursor {ML_VALUE} else {ML_HIDDEN}}
+        cursor=end
+    }
+    move kinds
+}
+
+// Inline editor marks cannot mount nested canvas children. Display
+// formulas requiring line primitives as source instead of losing strokes.
+priv fn ml_inline(text:str,size:f32)->Option<math.tex.MathBox> {
+    let eq=bui_math_inline(text,size) ?? return .None
+    for item in eq.items { if item is .Line {..} {return .None} }
+    .Some(move eq)
+}
+
+priv fn ml_measure(host:u64,text:str,cs:Vec<u64>,mut ws:Vec<f32>,f:BEdFont,mut kinds:Vec<u8>,width:f32,mut equations:Vec<math.tex.MathBox>,part:MdSourceLine)->bool needs {ui.WindowHost} {
+    let k=0u64
+    let stops:Vec<f32>=[]
+    let index=0u64
+    while k<ws.len() {
+        let kind=kinds[k]
+        if kind==ML_VALUE {
+            while index<part.values.len() && part.at+part.values[index].start<cs[k] {index+=1}
+            if index==part.values.len() {return false}
+            let val=part.values[index]
+            let w=mv_width(host,val,f,width)
+            if w<=width && (val.cells.is_empty() || width>=180.0) {ws[k]=w;k+=1;continue}
+            let j=k
+            while j<ws.len() && cs[j]<part.at+val.end {kinds[j]=0;j+=1}
+            continue
+        }
+        if kind==ML_HIDDEN { ws[k]=0.0; k+=1; continue }
+        if kind==ML_TASK || kind==ML_DISCLOSURE || kind==ML_DOT || kind==ML_BAR || kind==ML_RULE {
+            ws[k]=if kind==ML_RULE { std.num.max(1.0,width-1.0) } else if kind==ML_TASK || kind==ML_DISCLOSURE { f.size*1.65 } else { f.size*1.2 }
+            k+=1
+            continue
+        }
+        if ws[k]<0.0 { if kind==PG_MD_MATH {kinds[k]=0}; k+=1; continue }
+        let j=k+1
+        while j<ws.len() && kinds[j]==kind && ws[j]>=0.0 {
+            if kind==PG_MD_MATH && text.byte(cs[j])==92 && text.byte(cs[j]-1)==41 { break }
+            j+=1
+        }
+        if kind==PG_MD_MATH && ml_inline(text[cs[k]..cs[j]],f.size) is .Some(eq) &&
+            eq.width+6.0<width && eq.height+eq.depth<=f.line {
+            ws[k]=eq.width+6.0
+            equations.push(move eq)
+            for p in k+1..j { ws[p]=0.0 }
+        } else {
+            if kind==PG_MD_MATH { for p in k..j { kinds[p]=0 } }
+            if host!=0 && bed_offsets(host,text,cs,k,j,ml_font(f,kind),mut stops) {
+                for p in k..j {
+                    let w=stops[p-k+1]-stops[p-k]
+                    if w< -0.5 { return false }
+                    ws[p]=std.num.max(0.0,w)
+                }
+            }
+        }
+        k=j
+    }
+    true
+}
+
+priv fn ml_wrap(host:u64,text:str,cs:Vec<u64>,mut ws:Vec<f32>,width:f32,f:BEdFont,part:MdSourceLine,reveal:u64,mut fresh:Vec<BEdLine>)->bool needs {ui.WindowHost} {
+    if cs.len()<2 { return false }
+    let kinds=ml_kinds(part,cs,reveal)
+    let equations:Vec<math.tex.MathBox>=[]
+    if !ml_measure(host,text,cs,mut ws,f,mut kinds,width,mut equations,part) { return false }
+    ml_breaks(text,cs,ws,width,f,part,kinds,mut fresh)
+    if !part.values.is_empty() && !part.values[0].cells.is_empty() && !fresh.is_empty() &&
+        !fresh[0].paint.is_empty() && fresh[0].paint[0].kind==ML_VALUE {
+        fresh[0].extra=mv_height(part.values[0],f)-f.line
+    }
+    if !equations.is_empty() {
+        equations.reverse()
+        for line in mut fresh {
+            for run in line.paint {
+                if run.kind==PG_MD_MATH {line.equations.push(equations.pop() ?? continue)}
+            }
+        }
+    }
+    true
+}
+
+// Reused on width changes, with the already shaped grapheme advances.
+priv fn ml_breaks(text:str,cs:Vec<u64>,ws:Vec<f32>,width:f32,f:BEdFont,part:MdSourceLine,kinds:Vec<u8>,mut fresh:Vec<BEdLine>) {
+    let hang=if !kinds.is_empty() && kinds[0]==ML_DISCLOSURE {f.size*1.65} else {0.0f32}
+    if part.role==.Ordered || part.role==.Bullet || part.role==.Task || part.role==.Quote {
+        for k in 0..ws.len() {
+            if cs[k]>=part.at+part.body { break }
+            hang+=std.num.max(0.0,ws[k])
+        }
+        hang=std.num.min(hang,width*0.45)
+    }
+    bed_wrap_wide(text,cs,ws,width,f,false,false,mut fresh,hang)
+    let k=0u64
+    for line in mut fresh {
+        while k<kinds.len() && cs[k]<line.end {
+            let start=cs[k]-line.at
+            let kind=kinds[k]
+            k+=1
+            while k<kinds.len() && cs[k]<line.end && kinds[k]==kind && (kind!=PG_MD_MATH || ws[k]==0.0) { k+=1 }
+            line.paint.push(MdPaint {start,end:cs[k]-line.at,kind})
+        }
+    }
+}
+
+priv fn ml_rect(mut v:ui.View<BMsg>,x:f32,y:f32,w:f32,h:f32,ink:ui.Color,radius:f32) {
+    let _=v.paint_rect(ui.PaintRect {at:ui.Rect.new(x,y,w,h),fill:ink,radius})
+}
+
+priv fn ml_paint(b:Bui,mut v:ui.View<BMsg>,row:BEdRow,line:BEdLine,a:u64,e:u64,dx:f32,y:f32,f:BEdFont) {
+    let part=row.markdown[md_line_index(row.markdown,line.at)]
+    let next=0u64
+    for run in line.paint {
+        let index=next
+        if run.kind==PG_MD_MATH {next+=1}
+        let lo=std.num.max(a,line.at+run.start)
+        let hi=std.num.min(e,line.at+run.end)
+        let kind=run.kind
+        if hi<=lo || kind==ML_HIDDEN { continue }
+        let x=dx+bed_x(line,lo,f)
+        let w=bed_x(line,hi,f)+dx-x
+        let mid=y+f.line*0.5
+        if kind==ML_VALUE {
+            for value in part.values {
+                if part.at+value.start==lo {mv_draw(b,mut v,value,x,y,w,f);break}
+            }
+            continue
+        }
+        if kind==ML_DISCLOSURE {
+            let folded=if mn_here(row,part.at) is .Some(k) {row.sections[k].folded} else {false}
+            let label=if folded {"›"} else {"⌄"}
+            let face=ui.Font.aligned(f.size,ui.FACE_SEMIBOLD,.Center)
+            let top=if folded {y} else {y-f.size*0.22}
+            let _=v.paint_text(label,ui.PaintText {at:ui.Rect.new(x,top,f.size,f.line),font:face,color:b.inks.link})
+            continue
+        }
+        if kind==ML_TASK {
+            let size=std.f32.round(f.size)
+            let top=std.f32.round(mid-size*0.5)
+            ml_rect(mut v,x,top,size,size,if part.checked {b.t.accent} else {b.t.muted},bui_corner(b.t,4.0))
+            if part.checked { bed_ink(mut v,"✓",x+size*0.1,y,size,f,bui_ink(b.t.accent)) }
+            else { ml_rect(mut v,x+1.5,top+1.5,size-3.0,size-3.0,b.t.surface,bui_corner(b.t,3.0)) }
+            continue
+        }
+        if kind==ML_DOT { ml_rect(mut v,x+4.0,mid-2.5,5.0,5.0,b.t.accent,2.5); continue }
+        if kind==ML_BAR { continue }
+        if kind==ML_RULE { ml_rule(b,mut v,x,mid,w); continue }
+        let ink=if kind==6 || kind==8 || kind==MD_CALLOUT {b.inks.link} else if kind==MD_WARNING {bui_lift(b.t.accent,b.t.surface,b.inks.wash,4.5)} else if kind==ML_MARK || kind==ML_DONE || kind==ML_NUMBER {b.t.muted}
+            else if part.role==.Quote {b.inks.quote} else { b.t.text }
+        if kind==MD_DEFINITION || (kind==8 && lo>=part.at+2 && row.text.byte(lo-2)==91 && row.text.byte(lo-1)==94) {
+            let ref=f
+            ref.size=f.size*0.76
+            ref.face=ui.FACE_SEMIBOLD
+            bed_ink(mut v,row.text[lo..hi],x,y,w,ref,b.inks.link)
+            continue
+        }
+        if kind==MD_HIGHLIGHT {ml_rect(mut v,x-1.0,y+2.0,w+2.0,f.line-4.0,b.t.accent.scale_alpha(0.23),bui_corner(b.t,3.0))}
+        if kind==1 { ml_rect(mut v,x-1.0,y+1.5,w+2.0,f.line-3.0,if ml_decorated(b) {b.inks.wash} else {b.t.text.scale_alpha(0.07)},bui_corner(b.t,4.0)) }
+        if md_struck(kind) { ml_rect(mut v,x,mid,w,1.2,ink,0.0) }
+        if kind==6 || kind==8 { ml_rect(mut v,x,y+f.line*0.86,w,1.0,ink.scale_alpha(0.72),0.0) }
+        if kind==PG_MD_MATH && index<line.equations.len() {
+            let eq=line.equations[index]
+            let _=bui_math_marks(mut v,eq,x+3.0,mid+(eq.height-eq.depth)*0.5,1.0,w,ink)
+            continue
+        }
+        let start=lo
+        while start<hi {
+            let end=start
+            while end<hi && row.text.byte(end)!=9 { end+=1 }
+            bed_ink(mut v,row.text[start..end],dx+bed_x(line,start,f),y,bed_x(line,end,f)-bed_x(line,start,f),ml_font(f,kind),ink)
+            start=end+1
+        }
+    }
+}
+
+priv fn ml_face(p:Settings)->u8 {
+    match p.markdown_face { "Serif"=>41, "Mono"=>ui.FACE_MONO, _=>ui.FACE_REGULAR }
+}
+
+priv fn ml_width(p:Settings)->f32 {
+    let w=match p.markdown_width { "Narrow"=>500.0f32, "Wide"=>760.0f32, _=>608.0f32 }
+    std.num.min(760.0f32,std.f32.round(w*bm_size(p)/17.0))
+}
+
+priv fn ml_focus(b:Bui)->bool {
+    bui_blocks_full(b) && b.s.doc.blocks[b.active].lang=="Markdown" && !b.drafts.open && !bag_beside(b) && !bpd_shown(b)
+}
+
+priv fn ml_mode(b:Bui,i:u64)->str {
+    if b.s.doc.blocks[i].preview ?? false {return "Reading"}
+    if i<b.editor.rows.len() && b.editor.rows[i].raw {"Source"} else {"Live"}
+}
+
+priv fn ml_modes(b:Bui,mut v:ui.View<BMsg>,i:u64,wide:bool) {
+    let mode=ml_mode(b,i)
+    let bg=v.style(ui.Style {bg:.Some(b.t.text.scale_alpha(0.055)),radius:7.0})
+    v.row("preview",ui.Box {style:bg,pad:ui.Insets.all(2.0),w:.Hug,h:.Fixed(26.0)}) { mut v =>
+        for item in ["Source","Live","Reading"] {
+            let selected=mode==item
+            if !wide && !selected {continue}
+            let dest=if wide {item.clone()} else {match item { "Live"=>"Reading","Reading"=>"Source",_=>"Live" }}
+            let face=v.style(ui.Style {font:ui.Font.sized(12.0,if selected {1} else {0}),color:.Some(if selected {b.t.accent} else {ui.Color.mix_srgb(b.t.text,b.t.muted,0.65)}),
+                bg:.Some(if selected {ui.Color.mix_srgb(b.t.surface,b.t.accent,0.10)} else {ui.Color.clear()}),hover_bg:.Some(b.t.accent.scale_alpha(0.1)),radius:5.0})
+            v.button_box(item,item,.Fixed(if wide && item=="Live" {44.0} else {64.0}),.Fill,face,BMsg {op:"md-mode",i,text:dest.clone()})
+            v.describe(if selected {ui.SELECTABLE | ui.SELECTED} else {ui.SELECTABLE},"Switch to $dest")
+        }
+    }
+}
+
+priv fn ml_mode_set(mut b:Bui,i:u64,mode:str) needs {Mac,std.sys.Fs,std.sys.Clock} {
+    if i>=b.s.doc.blocks.len() || b.s.doc.blocks[i].lang!="Markdown" {return}
+    if b.reset || b.editor.rows.len()!=b.s.doc.blocks.len() {bui_editor_sync(mut b)}
+    b.editor.menu=MnMenu {}
+    b.editor.peek=""
+    if mode!="Reading" && b.editor.rows[i].raw!=(mode=="Source") {
+        b.editor.rows[i].raw=mode=="Source"
+        b.editor.rows[i].reveal=ML_NONE
+        b.reset=true
+        b.editor.rows[i].pic_key=.None
+        b.editor.rows[i].pics=[]
+        bed_reflow(mut b.editor.rows[i])
+    }
+    if (b.s.doc.blocks[i].preview ?? false)!=(mode=="Reading") {
+        bui_edit_action(mut b,BMsg {op:"preview",i})
+    } else { b.pending.push(BMsg {op:"block",i,value:"keep-view"}) }
+}
+
+priv fn ml_click(row:BEdRow,i:u64,x:f32,y:f32,follow:bool)->Option<BMsg> {
+    if row.raw || row.markdown.is_empty() || y>=bed_y(row,row.lines.len()) {return .None}
+    let l=bed_line_y(row,y)
+    let line=row.lines[l]
+    if line.hidden || line.paint.is_empty() {return .None}
+    let part=row.markdown[md_line_index(row.markdown,line.at)]
+    for run in line.paint {
+        let a=line.at+run.start
+        let left=row.gutter+bed_x(line,a,row.font)
+        if x<left || x>=row.gutter+bed_x(line,line.at+run.end,row.font) { continue }
+        if run.kind==ML_DISCLOSURE && mn_here(row,line.at) is .Some(k) && row.sections[k].details {
+            return .Some(BMsg {op:"editor-section",i,j:k,text:"Fold"})
+        }
+        if run.kind==ML_TASK && x-left<bed_md_font(row.font,line.md).size+3.0 {
+            return .Some(BMsg {op:"editor-task",i,j:part.at+part.marker})
+        }
+        if !follow || (run.kind!=6 && run.kind!=8) {break}
+        for span in part.spans {
+            if span.kind!=run.kind || a<part.at+span.body || a>=part.at+span.stop {continue}
+            let start=part.at+span.start
+            if span.kind==8 && row.text[start..].starts_with("[^") {
+                return .Some(BMsg {op:"media-wiki",i,text:"#${row.text[start..part.at+span.end]}"})
+            }
+            if span.kind==8 && md_wiki_span(row.text,start) is .Some(link) {
+                let (_,target,_)=link
+                return .Some(BMsg {op:"media-wiki",i,text:target.clone()})
+            }
+            if span.kind==6 {
+                let href=if row.text.byte(start)==60 {row.text[start+1..part.at+span.stop].clone()}
+                    else {row.text[part.at+span.stop+2..part.at+span.end-1].clone()}
+                return .Some(BMsg {op:"media-link",i,text:move href})
+            }
+        }
+    }
+    .None
+}
+
+// A pointer can land on either side of zero-width punctuation. When it
+// selects the entire label include both sides. Keep partial selections
+// inside the label, even when the user drags backwards.
+priv fn ml_selection(row:BEdRow,a:u64,z:u64)->(u64,u64) {
+    if row.raw || row.markdown.is_empty() || a==z {return (a,z)}
+    let lo=std.num.min(a,z)
+    let hi=std.num.max(a,z)
+    let left=row.markdown[md_line_index(row.markdown,lo)]
+    let right=row.markdown[md_line_index(row.markdown,hi)]
+    for span in left.spans {
+        if span.kind==7 || ml_open(span,left,row.reveal) {continue}
+        if lo>=left.at+span.start && lo<=left.at+span.body && hi>left.at+span.body {
+            lo=left.at+if hi>=left.at+span.stop {span.start} else {span.body}
+        }
+    }
+    for span in right.spans {
+        if span.kind==7 || ml_open(span,right,row.reveal) {continue}
+        if hi>=right.at+span.stop && hi<=right.at+span.end && lo<right.at+span.stop {
+            hi=right.at+if lo<=right.at+span.body {span.end} else {span.stop}
+        }
+    }
+    if a<z {(lo,hi)} else {(hi,lo)}
+}
+
+// Let Studio supply the color and shape language. Never allocate document
+// space for an ornament or move a caret to accommodate it.
+priv fn ml_decorated(b:Bui)->bool {
+    !b.prefs.minimal && studio_funky(b.prefs.finish) && b.prefs.finish.ornaments!="Off"
+}
+
+priv fn ml_spark(b:Bui,mut v:ui.View<BMsg>,x:f32,mid:f32,size:f32) {
+    let ink=b.t.accent
+    let second=b.inks.link
+    let pixel=b.prefs.finish.tabs=="Square"
+    if pixel {
+        for n in 0..3 {
+            let s=size*(0.26+n.to_f32()*0.1)
+            ml_rect(mut v,x+n.to_f32()*size*0.64,mid-s*0.5,s,s,if n==1 {second} else {ink},0.0)
+        }
+    } else {
+        let f=BEdFont {size,face:ui.FACE_REGULAR,line:size*1.3}
+        let glyph=match b.prefs.finish.ornaments {"Hearts"=>"♡","Confetti"=>"◇","Stars"=>"✩",_=>"✧"}
+        bed_ink(mut v,glyph,x,mid-f.line*0.5,size,f,ink)
+        let small=BEdFont {size:size*0.60,face:ui.FACE_REGULAR,line:size}
+        bed_ink(mut v,"✦",x+size,mid-small.line*0.53,size,small,second)
+    }
+}
+
+priv fn ml_rule(b:Bui,mut v:ui.View<BMsg>,x:f32,mid:f32,w:f32) {
+    if !ml_decorated(b) || w<100.0 {ml_rect(mut v,x,mid,w,1.0,b.t.border,0.0);return}
+    let half=w*0.5-24.0
+    let ink=b.t.accent.scale_alpha(0.45)
+    ml_rect(mut v,x,mid,half,1.0,ink,0.0)
+    ml_rect(mut v,x+w-half,mid,half,1.0,ink,0.0)
+    ml_spark(b,mut v,x+w*0.5-15.0,mid,17.0)
+}

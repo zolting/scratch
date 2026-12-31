@@ -1,0 +1,233 @@
+namespace scratch
+
+// Relative byte offsets survive edits above a paragraph. A value is a
+// projection of other blocks, never a replacement in the shared document.
+@derive(Eq)
+priv struct MdValue {
+    start:u64
+    end:u64
+    label:str
+    cells:Vec<Vec<str>>=[]
+    bars:Vec<u64>=[]
+    total:u64=0
+    numeric:Vec<bool>=[]
+    signed:bool=false
+}
+
+priv struct MvCached {
+    key:str
+    chart:bool
+    revision:u64
+    value:MdValue
+}
+
+priv struct MvBudget {
+    charts:Vec<(u64,MdValue)>=[]
+    cache:Vec<MvCached>=[]
+    used:Vec<MvCached>=[]
+    links:LinkedBudget=LinkedBudget {}
+    refs:u64=0
+    tables:u64=0
+    bytes:u64=0
+}
+
+priv fn mv_plain(s:str)->str {
+    s.replace("\r"," ").replace("\n"," ").replace("\t"," ").replace("\u{FFFC}","")
+}
+
+priv fn mv_cell(s:str)->str {
+    if s.len()<=96 {return mv_plain(s)}
+    "${mv_plain(s[..s.floor_char_boundary(93)].clone())}…"
+}
+
+// Bounded preview of a named data source. Use Folio's typed cells so
+// quoted CSV, numeric JSON fields and escaped pipes have one interpretation.
+priv fn mv_numeric(column:Vec<FeCell>)->bool {
+    let found=false
+    for c in column {
+        if c is .Num {found=true} else if !(c is .Bad) {return false}
+    }
+    found
+}
+
+priv fn mv_embed(doc:Document,i:u64,key:str,chart:bool,n:u64)->MdValue {
+    let v=MdValue {start:0,end:n,label:"@$key"}
+    let t=fe_load_table(doc,i,key,"") catch {FeFail {text,..}=>{v.label=text.clone();return v}}
+    if t.fields.is_empty() || t.columns.is_empty() {v.label="@$key · No columns";return v}
+    v.total=t.columns[0].len()
+    if v.total==0 {v.label="@$key · No rows";return v}
+    let count=std.num.min(v.total,6u64)
+    if chart {
+        let field=t.fields.len()
+        for k in 0..t.fields.len() {
+            if mv_numeric(t.columns[k]) {field=k}
+        }
+        if field==t.fields.len() {v.label="@$key · Needs a numeric column";return v}
+        let peak=0.0f64
+        let values:Vec<f64>=[]
+        for r in 0..count {
+            let num=fe_cell_text(t.columns[field][r])
+            let value=std.num.parse_f64(num) ?? 0.0
+            peak=std.num.max(peak,std.f64.abs(value))
+            if value<0.0 {v.signed=true}
+            values.push(value)
+            let title=if field==0 {"${r+1}"} else {mv_cell(fe_cell_text(t.columns[0][r]))}
+            v.cells.push([title,if num.is_empty() {"—"} else {num.clone()}])
+        }
+        for x in values {
+            let length=if peak>0.0 {(1000.0*std.f64.abs(x)/peak).to_u64()} else {0u64}
+            v.bars.push(length)
+        }
+        v.label="${mv_cell(t.fields[field])}  ·  @$key"
+    } else {
+        let columns=std.num.min(t.fields.len(),4u64)
+        let head:Vec<str>=[]
+        for k in 0..columns {
+            head.push(mv_cell(t.fields[k]))
+            v.numeric.push(mv_numeric(t.columns[k]))
+        }
+        v.cells.push(move head)
+        for r in 0..count {
+            let cells:Vec<str>=[]
+            for k in 0..columns {cells.push(mv_cell(fe_cell_text(t.columns[k][r])))}
+            v.cells.push(move cells)
+        }
+        if columns<t.fields.len() {v.label.push("  ·  $columns of ${t.fields.len()} columns")}
+    }
+    if count<v.total {v.label.push("  ·  $count of ${v.total} rows")}
+    move v
+}
+
+priv fn mv_line(doc:Document,i:u64,rates:str,p:MdSourceLine,mut budget:MvBudget)->Vec<MdValue> {
+    let out:Vec<MdValue>=[]
+    if p.role==.Code || p.role==.Fence || p.role==.Equation || budget.refs>=LINKED_MAX_MARKDOWN_REFS {return out}
+    let line=doc.blocks[i].text[p.at..p.end]
+    if !linked_markdown_needs(line) {return out}
+    if (line.starts_with("{{table @") || line.starts_with("{{chart @")) && line.ends_with("}}") && line.len()>11 && budget.tables<8 {
+        let key=line[9..line.len()-2]
+        if linked_valid_alias(key) {
+            budget.tables+=1
+            let chart=line.starts_with("{{chart")
+            if linked_block_by_alias(doc,key) is .Some(j) {
+                let block=doc.blocks[j]
+                let revision=std.hash.mix64(block.text.hash()) ^ block.lang.hash()
+                for hit in budget.used {
+                    if hit.key==key && hit.chart==chart {out.push(hit.value.clone());return out}
+                }
+                for hit in budget.cache {
+                    if hit.key==key && hit.chart==chart && hit.revision==revision {
+                        out.push(hit.value.clone())
+                        budget.used.push(hit.clone())
+                        return out
+                    }
+                }
+                let value=mv_embed(doc,i,key,chart,line.len())
+                budget.used.push(MvCached {key:key.clone(),chart,revision,value:value.clone()})
+                out.push(move value)
+            } else {out.push(MdValue {start:0,end:line.len(),label:"Missing table @$key"})}
+            return out
+        }
+    }
+    let a=p.body
+    let span=0u64
+    while a<p.stop && budget.refs<LINKED_MAX_MARKDOWN_REFS && budget.bytes<LINKED_MAX_RENDER_BYTES {
+        while span<p.spans.len() && p.spans[span].end<=a {span+=1}
+        if span<p.spans.len() && p.spans[span].start<=a {
+            let s=p.spans[span]
+            if s.kind==1 || s.kind==6 || s.kind==7 || s.kind==8 || s.kind==PG_MD_MATH || s.kind==MD_ESCAPE {a=s.end;continue}
+            span+=1
+            continue
+        }
+        let braced=line.byte(a)==123 && a+1<p.stop && line.byte(a+1)==123
+        let end=a
+        let ref:Option<LinkedRef>=.None
+        if braced {
+            let z=line.find_from("}}",a+2) ?? break
+            if z+2>p.stop {break}
+            end=z+2
+            ref=linked_parse_pure_ref(line[a+2..z])
+        } else if line.byte(a)==64 && (a==0 || (!ascii_ident_part(line.byte(a-1)) && line.byte(a-1)!=64)) {
+            ref=linked_parse_ref_at(line,a)
+        } else {a+=1;continue}
+        let .Some(r)=ref else {a=std.num.max(end,a+1);continue}
+        if !braced {end=r.end}
+        if end>p.stop {break}
+        budget.refs+=1
+        let value=linked_md_resolve_text(doc,r,i,rates,mut budget.links) catch {
+            LinkedError {message}=>{
+                if !braced && message.starts_with("unknown reference") {a=end;continue}
+                "[$message]"
+            }
+        }
+        budget.bytes+=value.len()
+        if budget.bytes>LINKED_MAX_RENDER_BYTES {break}
+        out.push(MdValue {start:a,end,label:mv_plain(value)})
+        a=end
+    }
+    move out
+}
+
+// Keep fields inert when reading or exporting a snapshot.
+priv fn mv_escape(s:str)->str {
+    let out=s.replace("\\","\\\\")
+    for ch in ["`","*","_","[","]","<",">","|","~","=","#","!"] {out=out.replace(ch,"\\$ch")}
+    move out
+}
+
+priv fn mv_markdown(v:MdValue)->str {
+    let out=mv_escape(v.label)
+    if v.cells.is_empty() {return out}
+    out.push("\n\n")
+    if !v.bars.is_empty() {out.push("| Item | Magnitude | Value |\n| --- | --- | ---: |\n")}
+    for r in 0..v.cells.len() {
+        if r!=0 {out.push("\n")}
+        out.push("|")
+        for c in 0..v.cells[r].len() {
+            if c==1 && !v.bars.is_empty() {
+                out.push(" ")
+                for _ in 0..(v.bars[r]+50)/100 {out.push("▰")}
+                out.push(" |")
+            }
+            out.push(" ${mv_escape(v.cells[r][c])} |")
+        }
+        if r==0 && v.bars.is_empty() {
+            out.push("\n|")
+            for k in 0..v.cells[r].len() {out.push(if k>0 && v.numeric[k] {" ---: |"} else {" --- |"})}
+        }
+    }
+    out.push("\n")
+    move out
+}
+
+priv fn mv_snapshot(doc:Document,i:u64,rates:str)->str {
+    let budget=MvBudget {}
+    let shifts:Vec<(u64,u64)>=[]
+    mv_project(doc,i,rates,mut budget,mut shifts)
+}
+
+// Record the additional rendered lines after each embed. Other replacements
+// are single-line, so even a long note only needs a handful of offsets.
+priv fn mv_project(doc:Document,i:u64,rates:str,mut budget:MvBudget,mut shifts:Vec<(u64,u64)>)->str {
+    let text=doc.blocks[i].text
+    if !linked_markdown_needs(text) {return text.clone()}
+    let pos=0u64
+    let out=""
+    let row=0u64
+    let added=0u64
+    for p in md_source(text) {
+        row+=1
+        for v in mv_line(doc,i,rates,p,mut budget) {
+            out.push(text[pos..p.at+v.start])
+            let rendered=mv_markdown(v)
+            if !v.cells.is_empty() {
+                if !v.bars.is_empty() {budget.charts.push((row+added+2,v.clone()))}
+                for j in 0..rendered.len() {if rendered.byte(j)==10 {added+=1}}
+                shifts.push((row+added,added))
+            }
+            out.push(rendered)
+            pos=p.at+v.end
+        }
+    }
+    out.push(text[pos..])
+    move out
+}
