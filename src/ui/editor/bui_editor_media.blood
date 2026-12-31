@@ -6,6 +6,12 @@ priv struct BEdPic {
     start:u64
     end:u64
     word:BmWord
+    math:bool=false
+    diagram:bool=false
+    previous:str=""
+    equation:Option<math.tex.MathBox>=.None
+    math_size:f32=0.0
+    math_bounds:ui.Size=ui.Size {w:0.0,h:0.0}
     object:bool=false
     line:u64=0
     y:f32=0.0
@@ -13,34 +19,55 @@ priv struct BEdPic {
 }
 
 priv fn bed_pictures(block:Block)->Vec<BEdPic> {
+    bed_source_pics(block,md_source(block.text))
+}
+
+priv fn bed_source_pics(block:Block,source:Vec<MdSourceLine>)->Vec<BEdPic> {
     let pics:Vec<BEdPic> = []
     let text=block.text
-    if block.lang!="Markdown" || (!text.contains("![") && block.images.is_none()) { return pics }
-    let at:u64=0
-    let fence:u8=0
-    let length:u64=0
+    if block.lang!="Markdown" { return pics }
+    if block.images.is_none() && !text.contains("![") && !text.contains("```") && !text.contains("~~~") &&
+        !text.contains(r"$$") && !text.contains(r"\[") { return pics }
+    let fence=0u64
+    let body=0u64
+    let diagram=false
+    let math=false
     let slot:u64=0
-    while at<text.len() {
-        let e=text.find_from("\n",at) ?? text.len()
-        let line=text[at..e]
-        let (mark,ch,n,info)=pg_md_fence(line)
-        if fence!=0 || mark {
-            // Attachments in a code example still consume their place in
-            // the document's leaf list, even though it shows literal source.
+    for part in source {
+        let at=part.at
+        let line=text[at..part.end]
+        if part.role==.Equation && pg_md_equation(line) is .Some(eq) {
+            pics.push(BEdPic {start:at,end:part.end,math:true,word:BmWord {text:move eq}})
+        }
+        if part.role==.Fence {
+            if part.after.ch!=0 {
+                fence=at
+                body=std.num.min(text.len(),part.end+1)
+                let marker=line.trim()[part.after.count..].trim()
+                diagram=std.text.ascii_lower_str(mer_first_word(marker))=="mermaid"
+                math=bui_math_fence(marker)
+            } else if (diagram || math) && at>body && at-body<=65536 {
+                let code=text[body..at].trim()
+                if !code.is_empty() {
+                    let word=BmWord {text:code.clone(),image:if diagram {bm_diagram_key(code)} else {""}}
+                    pics.push(BEdPic {start:fence,end:part.end,math,diagram,word:move word})
+                }
+            }
+        }
+        if part.role==.Fence || part.role==.Code {
             if block.images.is_some() { slot+=image_slots(line) }
-            if fence==0 { fence=ch; length=n }
-            else if mark && ch==fence && n>=length && info.is_empty() { fence=0 }
         } else {
             if line.contains("![") {
-                for run in pg_md_inline(line) {
-                    if run.kind!=7 { continue }
-                    let key=bm_image_key(block,run.href)
+                // Long data URLs bypass inline styling but still render.
+                let extra:Vec<MdSpan>=[]
+                if line.len()>BED_MEASURE_MAX { let _=pg_md_scan(line,mut extra,true) }
+                for span in if extra.is_empty() { part.spans } else { extra } {
+                    if span.kind!=7 { continue }
+                    let href=line[span.stop+2..span.end-1]
+                    let key=bm_image_key(block,href)
                     if key.is_empty() { continue }
-                    let start=at+run.start
-                    let end=start+run.text.len()+run.href.len()+5
-                    if end>e || text.byte(start)!=33 || text.byte(end-1)!=41 { continue }
-                    let word=BmWord {style:7,text:run.text.clone(),image:key,href:if run.href.starts_with("data:") { run.href.clone() } else { "" }}
-                    pics.push(BEdPic {start,end,word:move word})
+                    let word=BmWord {style:7,text:line[span.body..span.stop].clone(),image:key,href:if href.starts_with("data:") { href.clone() } else { "" }}
+                    pics.push(BEdPic {start:at+span.start,end:at+span.end,word:move word})
                 }
             }
             if block.images is .Some(files) {
@@ -56,7 +83,6 @@ priv fn bed_pictures(block:Block)->Vec<BEdPic> {
                 }
             }
         }
-        at=e+1
     }
     pics.sort_by(|a,b| std.Ord.cmp(a.start,b.start))
     move pics
@@ -64,27 +90,32 @@ priv fn bed_pictures(block:Block)->Vec<BEdPic> {
 
 /// Shape the runs on either side independently. A soft boundary here
 /// survives font measurement, but deleting a reference rejoins its line.
-priv fn bed_flow(text:str,a:u64,b:u64,width:f32,f:BEdFont,pics:Vec<BEdPic>,mut out:Vec<BEdLine>) {
+priv fn bed_flow(text:str,a:u64,b:u64,width:f32,f:BEdFont,pics:Vec<BEdPic>,source:Vec<MdSourceLine>,mut out:Vec<BEdLine>,raw:bool,snips:Vec<MsSnippet>=[]) {
     let at=a
-    let fence:u8=0
-    let length:u64=0
+    let index=md_line_index(source,a)
     let k:u64=0
     while k<pics.len() && pics[k].start<a { k+=1 }
     loop {
+        if !raw && index+1<source.len() && source[index+1].end<=b && mg_pipe(text,source[index]) {
+            let count=mg_layout(text,source,index,width,f,mut out)
+            if count>0 {
+                index+=count
+                if index>=source.len() || source[index].at>b {return}
+                at=source[index].at
+                continue
+            }
+        }
         let e=at
         while e<b && text.byte(e)!=10 { e+=1 }
         let end=if e<b && e>at && text.byte(e-1)==13 { e-1 } else { e }
         let pos=at
         let before=out.len()
         let md:u8=0
-        let (mark,ch,n,info)=pg_md_fence(text[at..end])
-        if fence!=0 {
-            if mark && ch==fence && n>=length && info.is_empty() { fence=0 }
-        } else if mark { fence=ch; length=n }
-        else if f.face!=16 && end-at<=BED_MEASURE_MAX {
-            let (level,_)=pg_md_heading(text[at..end])
-            md=if level>0 { level } else { 7 }
+        let part=source[index]
+        if !raw && part.role!=.Code && part.role!=.Fence && end-at<=BED_MEASURE_MAX {
+            md=if part.level>0 { part.level } else { 7 }
         }
+        index+=1
         let font=bed_md_font(f,md)
         while k<pics.len() && pics[k].start<end {
             let pic=pics[k]
@@ -102,7 +133,7 @@ priv fn bed_flow(text:str,a:u64,b:u64,width:f32,f:BEdFont,pics:Vec<BEdPic>,mut o
             if pic.object { out[out.len()-1].object=true; out[out.len()-1].rough=false }
             pos=pic.end
         }
-        if pos<end || at==end { bed_wrap(text,pos,end,width,font,mut out) }
+        if pos<end || at==end { bed_wrap(text,pos,end,msc_width(snips,pos,width,f),font,mut out) }
         for j in before..out.len() { out[j].md=md }
         if e>=b { return }
         at=e+1
@@ -110,10 +141,14 @@ priv fn bed_flow(text:str,a:u64,b:u64,width:f32,f:BEdFont,pics:Vec<BEdPic>,mut o
 }
 
 priv fn bed_reflow(mut row:BEdRow) {
+    row.follow=ML_NONE
     let lines:Vec<BEdLine> = []
     if row.lang=="Markdown" {
-        bed_flow(row.text,0,row.text.len(),bed_inner(row,row.width),row.font,row.pics,mut lines)
-    } else { bed_layout(row.text,0,row.text.len(),bed_inner(row,row.width),row.font,mut lines) }
+        if row.markdown.is_empty() { row.markdown=md_source(row.text) }
+        mn_scan(mut row)
+        msc_scan(mut row)
+        bed_flow(row.text,0,row.text.len(),bed_inner(row,row.width),row.font,row.pics,row.markdown,mut lines,row.raw,row.snips)
+    } else { row.snips=[]; row.sections=[]; row.folds=false; bed_layout(row.text,0,row.text.len(),bed_inner(row,row.width),row.font,mut lines) }
     row.tops=[]
     row.lines=move lines
 }
@@ -121,17 +156,37 @@ priv fn bed_reflow(mut row:BEdRow) {
 priv fn bed_sync_pics(mut row:BEdRow,block:Block) {
     let key:Option<u64>=if block.lang=="Markdown" { .Some(bm_key(block,0.0)) } else { .None }
     if key==row.pic_key { return }
-    let fenced=row.fenced
-    row.fenced=block.lang=="Markdown" && (block.text.contains("```") || block.text.contains("~~~"))
     let old=row.pics.len()
+    let measured:Map<str,u64>=Map.new()
+    for i in 0..old {
+        if row.pics[i].math && row.pics[i].math_size>0.0 { measured.insert(row.pics[i].word.text.clone(),i) }
+    }
+    let prior=std.mem.take(mut row.pics)
     row.pic_key=key
-    row.pics=bed_pictures(block)
+    row.pics=if row.behind { bed_pictures(block) } else { bed_source_pics(block,row.markdown) }
+    for j in 0..std.num.min(prior.len(),row.pics.len()) {
+        if !prior[j].diagram || !row.pics[j].diagram || prior[j].start!=row.pics[j].start {continue}
+        if prior[j].word.image!=row.pics[j].word.image {row.pics[j].previous=prior[j].word.image.clone()}
+    }
+    for pic in mut row.pics {
+        if pic.math && measured.lookup(pic.word.text) is .Some(i) {
+            pic.math_size=prior[i].math_size
+            pic.math_bounds=prior[i].math_bounds
+            pic.equation=prior[i].equation.clone()
+        }
+    }
+    if row.raw {
+        let attachments:Vec<BEdPic>=[]
+        for pic in move std.mem.take(mut row.pics) { if pic.object { attachments.push(move pic) } }
+        row.pics=move attachments
+    }
     if row.behind { row.pic_pending=true; return }
     // A text edit already rewrapped its own paragraphs. Reuse all the
     // measured runs when the picture boundaries survived that edit.
-    let rebuild=fenced || row.fenced || old!=row.pics.len()
+    let rebuild=old!=row.pics.len()
     if !rebuild {
         for pic in row.pics {
+            if pic.math || pic.diagram { continue }
             let a=bed_line_at(row.lines,pic.start,false)
             let z=bed_line_at(row.lines,pic.end-1,false)
             if row.lines[a].at!=pic.start || row.lines[z].end!=pic.end || !row.lines[z].cut || row.lines[z].object!=pic.object {
@@ -149,7 +204,8 @@ priv fn bed_md_font(base:BEdFont,md:u8)->BEdFont {
     if md==0 { return base }
     let f=base
     f.mono=false
-    f.face=if md==7 { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD }
+    if base.writing>0.0 { f.size=base.writing }
+    f.face=if md==7 { base.writing_face } else { ui.FACE_SEMIBOLD }
     if md!=7 { f.size=bm_head(f.size,md) }
     f.adv=f.size*0.54
     f.line=if md==7 { bm_line_h(f.size) } else { std.f32.round(f.size*1.32) }
@@ -174,7 +230,25 @@ priv fn bed_open_pic(row:BEdRow,active:bool)->Option<u64> {
 priv fn bed_position_pics(mut row:BEdRow,media:BMedia,active:bool) {
     if row.lang!="Markdown" { row.tops=[]; return }
     row.expanded=bed_open_pic(row,active)
+    row.marker=msc_marker(row,active)
+    row.details_at=mn_tag(row,active)
+    let tags=mn_tags(row)
+    let tag=0u64
+    let tag_end=0u64
+    let snippet=0u64
+    let number=0u64
+    for s in mut row.snips {s.limit=0.0}
     let room=bed_inner(row,row.width)
+    let size=bed_md_font(row.font,7).size
+    for pic in mut row.pics {
+        if !pic.math || pic.math_size==size { continue }
+        pic.math_size=size
+        pic.math_bounds=ui.Size {w:0.0,h:0.0}
+        pic.equation=bui_math_layout(pic.word.text,size)
+        if pic.equation is .Some(eq) {
+            pic.math_bounds=ui.Size {w:eq.width,h:eq.height+eq.depth}
+        }
+    }
     let y:f32=2.0
     let tops:Vec<f32> = []
     let k:u64=0
@@ -182,13 +256,66 @@ priv fn bed_position_pics(mut row:BEdRow,media:BMedia,active:bool) {
         let end=row.lines[l].end
         // Empty source lines need the same caret and hit area as prose.
         // Paragraph gaps belong to the Markdown preview.
-        let h=bed_md_font(row.font,row.lines[l].md).line
+        let base=bed_md_font(row.font,row.lines[l].md).line
+        let h=base+row.lines[l].extra
+        if !row.raw && l>0 && row.lines[l-1].hard {
+            let level=row.lines[l].md
+            if level>0 && level<7 { y+=base*0.34 }
+            else if row.lines[l-1].md>0 && row.lines[l-1].md<7 { y+=base*0.22 }
+        }
+        if !row.raw && !row.sections.is_empty() && row.lines[l].hard && end>=10 && row.text.byte(end-1)==62 &&
+            row.text[row.lines[l].at..end].ends_with("</summary>") {h+=5.0}
+        if row.lines[l].grid_row>0 {
+            if row.lines[l].grid_row!=2 {y+=4.0;h+=4.0} else {h=2.0}
+        }
         tops.push(y)
         row.lines[l].hidden=false
+        row.lines[l].collapsed=false
+        row.lines[l].offset=0.0
+        row.lines[l].number=0
+        let a=row.lines[l].at
+        while tag<tags.len() && tags[tag]<a {tag+=1}
+        if tag<tags.len() && tags[tag]==a {tag_end=row.markdown[md_line_index(row.markdown,a)].end}
+        if a<tag_end {
+            row.lines[l].hidden=true
+            continue
+        }
+        while snippet<row.snips.len() && row.snips[snippet].end<a {snippet+=1}
+        if snippet<row.snips.len() && row.snips[snippet].start<=a {
+            let s=row.snips[snippet]
+            if a<s.body {
+                number=0
+                if row.marker==s.start && a==s.start {
+                    y+=MS_HEAD+MS_PAD
+                    tops[l]=y
+                }
+                if row.marker!=s.start {
+                    row.lines[l].hidden=true
+                    if a==s.start {y+=MS_HEAD+if s.folded {0.0} else {MS_PAD}}
+                    continue
+                }
+            } else if s.folded || (a>=s.close && row.marker!=s.close) {
+                row.lines[l].hidden=true
+                if end==s.end {y+=5.0+if s.folded {0.0} else {MS_PAD}}
+                continue
+            } else if a>=s.close {
+                if end==s.end {h+=MS_PAD}
+            } else if a<s.close {
+                let inset=msc_inset(s,row.font,room)
+                let span=bed_x(row.lines[l],end,row.font)
+                let left=s.left
+                let limit=std.num.max(s.limit,span+inset+12.0-room)
+                if l>0 && row.lines[l-1].hard {number+=1;row.lines[l].number=number}
+                row.lines[l].offset=inset-left
+                row.snips[snippet].limit=limit
+            }
+        }
         if k>=row.pics.len() || end<=row.pics[k].start { y+=h; continue }
         let object=row.pics[k].object
         let shot=bm_shot(media,row.pics[k].word.image)
-        let ready=shot is .Some(j) && !media.shots[j].image.is_none() && room>0.0
+        let bounds=row.pics[k].math_bounds
+        let scale=if bounds.w>0.0 {std.num.min(1.0f32,(room-16.0)/bounds.w)} else {0.0}
+        let ready=scale>=0.6 || (shot is .Some(j) && !media.shots[j].image.is_none() && !media.shots[j].held && room>0.0)
         let hide=ready && (object || (row.expanded!=.Some(k)))
         row.lines[l].hidden=hide
         if !hide { y+=h }
@@ -196,7 +323,10 @@ priv fn bed_position_pics(mut row:BEdRow,media:BMedia,active:bool) {
         row.pics[k].line=l
         row.pics[k].y=y+4.0
         row.pics[k].size=ui.Size {w:0.0,h:0.0}
-        if ready && shot is .Some(idx) {
+        if ready && row.pics[k].math {
+            row.pics[k].size=ui.Size {w:room,h:bounds.h*scale+20.0}
+            y+=row.pics[k].size.h+8.0
+        } else if ready && shot is .Some(idx) {
             let size=bm_picture_size(media.shots[idx],row.pics[k].word.wide,room)
             row.pics[k].size=size
             y+=size.h+8.0
@@ -207,8 +337,16 @@ priv fn bed_position_pics(mut row:BEdRow,media:BMedia,active:bool) {
         }
         k+=1
     }
+    for s in mut row.snips {
+        if s.left>s.limit {
+            let delta=s.left-s.limit
+            s.left=s.limit
+            for j in bed_line_at(row.lines,s.body,false)..bed_line_at(row.lines,s.close,false) {row.lines[j].offset+=delta}
+        }
+    }
     tops.push(y+6.0)
     row.tops=move tops
+    mn_collapse(mut row)
 }
 
 priv fn bed_pic_index(row:BEdRow,line:u64)->u64 {
@@ -234,6 +372,7 @@ priv fn bed_line_y(row:BEdRow,y:f32)->u64 {
         let mid=lo+(hi-lo)/2
         if bed_y(row,mid)<=y { lo=mid } else { hi=mid }
     }
+    while lo>0 && row.lines[lo].collapsed {lo-=1}
     lo
 }
 
@@ -247,8 +386,53 @@ priv fn bed_draw_pics(b:Bui,mut v:ui.View<BMsg>,row:BEdRow,first:u64,last:u64) {
             let pic=row.pics[k]
             if pic.size.h<=0.0 { continue }
             v.spacer("gap-$k",.Fill,.Fixed {pt:std.num.max(0.0,pic.y-y)})
-            bm_picture(b,mut v,"photo-$k",pic.word,pic.size.w)
+            if pic.math {
+                v.col("math-$k",ui.Box {h:.Hug}) { mut v =>
+                    if pic.equation is .Some(eq) {
+                        bui_math_paint(mut v,eq,pic.word.text,pic.size.w,std.num.min(1.0f32,(pic.size.w-16.0)/eq.width),10.0,b.t.text)
+                    }
+                }
+            } else { bm_picture(b,mut v,"photo-$k",pic.word,pic.size.w) }
             y=pic.y+pic.size.h
         }
     }
+}
+
+priv fn bed_update_layout(mut row:BEdRow,delta:ui.doc.EditDelta) {
+    let at=delta.at
+    let del=delta.deleted_len
+    let add=delta.inserted_len
+    if row.lang=="Markdown" {
+        if row.reveal!=ML_NONE && row.reveal>=at {
+            row.reveal=if row.reveal<at+del {ML_NONE} else {row.reveal-del+add}
+        }
+        row.value_inputs=.None
+        row.value_gen=ML_NONE
+        let first=md_line_index(row.markdown,at)
+        let scanned=md_source_edit(mut row.markdown,row.text,at,del,add)
+        mn_scan(mut row,at,del,add)
+        let prior=row.snips.len()
+        msc_scan(mut row,at,del,add)
+        row.follow=ML_NONE
+        // An earlier body can switch between wrapped prose and a scrolling
+        // snippet even when only a closing marker changed.
+        if prior!=row.snips.len() || (prior>0 && row.markdown[first].role==.Fence) {
+            bed_reflow(mut row)
+            if row.behind && !row.pics.is_empty() {row.pic_pending=true}
+            return
+        }
+        let end=row.markdown[first+scanned-1].end
+        // A changed fence can affect unedited paragraphs. Extend the
+        // relayout through convergence, keeping measured runs beyond it.
+        if end>at+add {
+            del+=end-(at+add)
+            add=end-at
+        }
+        // Media sync may have already loaded the destination revision
+        // before Undo settled the editor. Keep that cache and reflow once.
+        if row.behind && !row.pics.is_empty() { row.pic_pending=true }
+    }
+    let width=bed_inner(row,row.width)
+    bed_relayout_mode(mut row.lines,row.text,at,del,add,width,row.font,row.markdown,row.raw,row.snips)
+    row.tops=[]
 }

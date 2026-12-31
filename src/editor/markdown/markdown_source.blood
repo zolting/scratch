@@ -1,0 +1,161 @@
+namespace scratch
+
+const MD_ESCAPE:u8 = 11
+
+/// Source ranges are half-open UTF-8 bytes. Inline positions are relative
+/// to the line, so moving a paragraph never invalidates its spans. Gaps
+/// between spans are literal source.
+@derive(Copy,Eq)
+priv struct MdSpan {
+    kind:u8
+    start:u64
+    body:u64
+    stop:u64
+    end:u64
+}
+
+@derive(Copy,Eq)
+priv enum MdRole { Prose, Heading, Quote, Bullet, Ordered, Task, Rule, Fence, Code, Equation }
+
+@derive(Eq)
+priv struct MdSourceLine {
+    at:u64
+    end:u64
+    role:MdRole = .Prose
+    level:u8 = 0
+    indent:u64 = 0
+    body:u64 = 0
+    stop:u64 = 0
+    marker:u64 = 0
+    checked:bool = false
+    after:MdFence = MdFence {}
+    spans:Vec<MdSpan> = []
+    values:Vec<MdValue>=[]
+}
+
+priv fn md_source_line(text:str,at:u64,prior:MdFence)->MdSourceLine {
+    let nl=text.find_from("\n",at) ?? text.len()
+    let end=if nl<text.len() && nl>at && text.byte(nl-1)==13 { nl-1 } else { nl }
+    let line=text[at..end]
+    let row=MdSourceLine {at,end,after:prior,stop:end-at}
+    if md_fence_line(line,mut row.after) { row.role=.Fence; return row }
+    if prior.ch!=0 { row.role=.Code; return row }
+    // Keep very long lines editable as literal text. Bound the inline
+    // delimiter searches, including for pasted data URLs and log dumps.
+    if line.is_empty() || line.len()>8192 { return row }
+    while row.indent<line.len() && md_ws(line.byte(row.indent)) { row.indent+=1 }
+    if pg_md_hr(line) { row.role=.Rule; return row }
+    if pg_md_equation(line).is_some() { row.role=.Equation; return row }
+    let (level,heading)=pg_md_heading(line)
+    if level>0 {
+        row.role=.Heading
+        row.level=level
+        row.body=row.indent+level.to_u64()
+        while row.body<line.len() && md_ws(line.byte(row.body)) { row.body+=1 }
+        if !heading.is_empty() {
+            row.body=line.find_from(heading,row.body) ?? row.body
+            row.stop=row.body+heading.len()
+        }
+    } else {
+        let (quoted,quote)=pg_md_quote(line)
+        if quoted { row.role=.Quote; row.body=line.len()-quote.len() }
+        else {
+            let item=pg_md_item(line)
+            if item.ok {
+                row.body=item.body
+                row.marker=item.check_at
+                row.checked=item.checked
+                row.role=match item.kind { 6=>.Task, 5=>.Ordered, _=>.Bullet }
+            }
+        }
+    }
+    let rest=line[row.body..row.stop]
+    if rest.contains("*") || rest.contains("_") || rest.contains("`") || rest.contains("[") ||
+        rest.contains("~~") || rest.contains("==") || rest.contains("<") || rest.contains("\\") {
+        let _=pg_md_scan(rest,mut row.spans,true,0,row.role==.Quote)
+        // Pipe tables stay editable as source. Never pair a delimiter
+        // in one cell with a delimiter in the next cell.
+        if rest.trim().starts_with("|") {
+            let kept:Vec<MdSpan>=[]
+            for span in row.spans {
+                if span.kind==8 || span.kind==1 || !rest[span.start..span.end].contains("|") { kept.push(span) }
+            }
+            row.spans=move kept
+        }
+        for span in mut row.spans {
+            span.start+=row.body
+            span.body+=row.body
+            span.stop+=row.body
+            span.end+=row.body
+        }
+    }
+    move row
+}
+
+priv fn md_source(text:str)->Vec<MdSourceLine> {
+    let rows:Vec<MdSourceLine>=[]
+    let at=0u64
+    let fence=MdFence {}
+    loop {
+        let row=md_source_line(text,at,fence)
+        fence=row.after
+        let end=row.end
+        rows.push(move row)
+        if end==text.len() { break }
+        at=end+if text.byte(end)==13 { 2 } else { 1 }
+    }
+    move rows
+}
+
+priv fn md_line_index(rows:Vec<MdSourceLine>,at:u64)->u64 {
+    let lo=0u64
+    let hi=rows.len()
+    while lo+1<hi {
+        let mid=lo+(hi-lo)/2
+        if rows[mid].at<=at { lo=mid } else { hi=mid }
+    }
+    lo
+}
+
+/// Reparse from the edited line through the first unchanged fence state.
+/// Return the number scanned so callers can invalidate just that layout.
+priv fn md_source_edit(mut rows:Vec<MdSourceLine>,text:str,at:u64,deleted:u64,inserted:u64)->u64 {
+    if rows.is_empty() { rows=md_source(text); return rows.len() }
+    let first=md_line_index(rows,at)
+    let tail=md_line_index(rows,at+deleted)+1
+    let pos=rows[first].at
+    let fence=if first==0 { MdFence {} } else { rows[first-1].after }
+    let fresh:Vec<MdSourceLine>=[]
+    loop {
+        let row=md_source_line(text,pos,fence)
+        fence=row.after
+        let end=row.end
+        fresh.push(move row)
+        if end==text.len() { tail=rows.len(); break }
+        pos=end+if text.byte(end)==13 { 2 } else { 1 }
+        if pos<=at+inserted { continue }
+        while tail<rows.len() && rows[tail].at-deleted+inserted<pos { tail+=1 }
+        if tail<rows.len() && rows[tail].at-deleted+inserted==pos && rows[tail-1].after==fence { break }
+    }
+    let count=fresh.len()
+    if tail-first==count {
+        let j=first
+        for item in move fresh { rows[j]=move item; j+=1 }
+    } else {
+        let old=std.mem.take(mut rows)
+        rows=Vec.with_capacity(old.len()-(tail-first)+count)
+        let j=0u64
+        for row in move old {
+            if j==first { for item in move fresh { rows.push(move item) }; fresh=[] }
+            if j<first || j>=tail { rows.push(move row) }
+            j+=1
+        }
+    }
+    if deleted!=inserted {
+        for j in first+count..rows.len() {
+            rows[j].at=rows[j].at-deleted+inserted
+            rows[j].end=rows[j].end-deleted+inserted
+        }
+    }
+    count
+}

@@ -1,0 +1,362 @@
+namespace scratch
+
+priv fn mg_pipe(text:str,p:MdSourceLine)->bool {
+    p.role==.Prose && p.end-p.at<=BED_MEASURE_MAX && text[p.at..p.end].contains("|")
+}
+
+priv struct MgGrid {
+    first:u64
+    rows:Vec<Vec<MgCell>>=[]
+    align:Vec<u8>=[]
+    r:u64=0
+    c:u64=0
+}
+
+priv fn mg_read(text:str,md:Vec<MdSourceLine>,first:u64)->Option<MgGrid> {
+    if first+1>=md.len() || !mg_pipe(text,md[first]) || !mg_pipe(text,md[first+1]) {return .None}
+    let rule=md[first+1]
+    let align=bm_rule_row(text[rule.at..rule.end])
+    let n=align.len()
+    if n==0 || n>32 {return .None}
+    let grid=MgGrid {first,align:move align}
+    for j in first..md.len() {
+        let p=md[j]
+        if !mg_pipe(text,p) {break}
+        let line=text[p.at..p.end]
+        if line.contains("\u{FFFC}") || line.contains("![") || line.contains("\t") {return .None}
+        let cells=mg_split(line)
+        if cells.len()!=n {break}
+        if j-first>1000 || p.end-md[first].at>262144 {return .None}
+        grid.rows.push(move cells)
+    }
+    if grid.rows.len()<2 {return .None}
+    .Some(move grid)
+}
+
+priv fn mg_current(row:BEdRow)->Option<MgGrid> {
+    if row.raw || row.markdown.is_empty() {return .None}
+    let sel=bed_sel(row)
+    let index=md_line_index(row.markdown,sel.caret)
+    let p=row.markdown[index]
+    if !mg_pipe(row.text,p) || bed_low(sel)<p.at {return .None}
+    let first=index
+    while first>0 && index-first<=1000 && mg_pipe(row.text,row.markdown[first-1]) {
+        if !bm_rule_row(row.text[row.markdown[first].at..row.markdown[first].end]).is_empty() {first-=1;break}
+        first-=1
+    }
+    let g=mg_read(row.text,row.markdown,first)?
+    g.r=index-first
+    if g.r>=g.rows.len() {return .None}
+    let cells=g.rows[g.r]
+    while g.c+1<cells.len() && sel.caret>p.at+cells[g.c].z && sel.caret>=p.at+cells[g.c+1].a-1 {g.c+=1}
+    .Some(move g)
+}
+
+// Fit complete cells or leave the whole table in editable source. Never
+// truncate the value under the caret. Extra separator dashes act as weights.
+priv fn mg_layout(text:str,md:Vec<MdSourceLine>,first:u64,width:f32,f:BEdFont,mut out:Vec<BEdLine>)->u64 {
+    if !f.mono {return 0}
+    let g=mg_read(text,md,first) ?? return 0
+    let n=g.align.len()
+    let widths:Vec<f32>=Vec.filled(n,36.0f32)
+    let weight=0.0f32
+    let cs:Vec<u64>=[]
+    let ws:Vec<f32>=[]
+    for r in 0..g.rows.len() {
+        let p=md[first+r]
+        for c in 0..n {
+            let cell=g.rows[r][c]
+            if r==1 {weight+=(cell.z-cell.a).to_f32();continue}
+            bed_clusters(text,p.at+cell.a,p.at+cell.z,f,mut cs,mut ws)
+            let size=0.0f32
+            for w in ws {size+=w}
+            widths[c]=std.num.max(widths[c],size+24.0)
+            g.rows[r][c].size=size
+        }
+    }
+    let room=width
+    for w in widths {room-=w}
+    if room<0.0 || weight<=0.0 {return 0}
+    for c in 0..n {
+        let rule=g.rows[1][c]
+        widths[c]+=room*(rule.z-rule.a).to_f32()/weight
+    }
+    for r in 0..g.rows.len() {
+        let p=md[first+r]
+        let line=BEdLine {at:p.at,end:p.end,grid:std.mem.take(mut g.rows[r]),grid_row:r+1}
+        let x=0.0f32
+        for c in 0..n {
+            let cell=line.grid[c]
+            line.grid[c].x=x
+            line.grid[c].w=widths[c]
+            let ink=x+10.0+(widths[c]-cell.size-20.0)*g.align[c].to_f32()*0.5
+            if r==1 {
+                line.cs.push(cell.a.to_u32())
+                line.xs.push(x+10.0)
+            } else {
+                bed_clusters(text,p.at+cell.a,p.at+cell.z,f,mut cs,mut ws)
+                for j in 0..cs.len() {
+                    line.cs.push((cs[j]-p.at).to_u32())
+                    line.xs.push(ink)
+                    if j<ws.len() {ink+=ws[j]}
+                }
+            }
+            x+=widths[c]
+        }
+        out.push(move line)
+    }
+    g.rows.len()
+}
+
+priv fn mg_paint(b:Bui,mut v:ui.View<BMsg>,row:BEdRow,line:BEdLine,y:f32,active:bool) {
+    let f=row.font
+    let caret=bed_sel(row).caret
+    let width=bed_inner(row,row.width)
+    let header=line.grid_row==1
+    if line.grid_row==2 {
+        ml_rect(mut v,row.gutter,y,width,1.0,b.t.accent.scale_alpha(0.46),0.0)
+        return
+    }
+    if !header {ml_rect(mut v,row.gutter,y+f.line+3.0,width,1.0,b.t.border,0.0)}
+    for cell in line.grid {
+        let a=line.at+cell.a
+        let z=line.at+cell.z
+        if active && caret>=a && caret<=z {
+            let x=row.gutter+cell.x
+            let accent=b.t.accent
+            ml_rect(mut v,x,y-3.0,cell.w,f.line+6.0,accent.scale_alpha(0.10),bui_corner(b.t,4.0))
+            ml_rect(mut v,x,y+f.line+2.0,cell.w,2.0,accent,1.0)
+        }
+        bed_ink(mut v,row.text[a..z],row.gutter+bed_x(line,a,f),y,cell.size,f,if header {b.inks.link} else {b.t.text})
+    }
+}
+
+priv fn mg_place(mut b:Bui,i:u64,first:u64,r:u64,c:u64) {
+    let row=b.editor.rows[i]
+    if first+r>=row.markdown.len() {return}
+    let p=row.markdown[first+r]
+    let cells=mg_split(row.text[p.at..p.end])
+    if c>=cells.len() {return}
+    let a=p.at+cells[c].a
+    let z=p.at+cells[c].z
+    let _=bed_place(mut b,i,a,z,false)
+}
+
+priv fn mg_values(row:BEdRow,g:MgGrid)->Vec<Vec<str>> {
+    let values:Vec<Vec<str>>=[]
+    for r in 0..g.rows.len() {
+        let at=row.markdown[g.first+r].at
+        let fields:Vec<str>=[]
+        for cell in g.rows[r] {fields.push(row.text[at+cell.a..at+cell.z].clone())}
+        values.push(move fields)
+    }
+    values
+}
+
+priv fn mg_save(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,g:MgGrid,values:Vec<Vec<str>>,r:u64,c:u64) needs {Mac,std.sys.Clock} {
+    let md=b.editor.rows[i].markdown
+    let first=md[g.first]
+    let end=md[g.first+g.rows.len()-1].end
+    let br=if md[g.first+1].at-first.end==2 {"\r\n"} else {"\n"}
+    let result=""
+    for j in 0..values.len() {
+        if j!=0 {result.push(br)}
+        result.push("|")
+        for cell in values[j] {result.push(" $cell |")}
+    }
+    let check=md_source(result)
+    if mg_read(result,check,0) is .Some(next) && next.rows.len()==values.len() && next.align.len()==values[0].len() {
+        if bed_replace(mut b,mut w,i,first.at,end,result,0) {mg_place(mut b,i,g.first,r,c)}
+    } else {b.error="These cells can’t be represented in a Markdown table"}
+}
+
+priv fn mg_escape(s:str)->str {
+    s.replace("\\","\\\\").replace("|","\\|").replace("\r\n","<br>").replace("\n","<br>").replace("\r","<br>").replace("\t","&#9;")
+}
+
+priv fn mg_paste(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,text:str)->bool needs {Mac,std.sys.Clock} {
+    let g=mg_current(b.editor.rows[i]) ?? return false
+    if g.r==1 {return false}
+    let sel=bed_sel(b.editor.rows[i])
+    let cell=g.rows[g.r][g.c]
+    let at=b.editor.rows[i].markdown[g.first+g.r].at
+    if bed_low(sel)<at+cell.a || bed_high(sel)>at+cell.z {return false}
+    if !text.contains("\t") {
+        if !text.contains("|") && !text.contains("\n") {return false}
+        return bed_replace(mut b,mut w,i,bed_low(sel),bed_high(sel),mg_escape(text),0)
+    }
+    if text.len()>262144 {b.error="Paste up to 256 KB into a table";return true}
+    let pasted=ic_parse(text,9)
+    let n=std.num.max(g.align.len(),g.c+pasted.table.max_cols)
+    let count=g.r+pasted.table.rows.len()+if g.r==0 {1} else {0}
+    if !pasted.ok || pasted.table.delimiter!=9 || n>32 || count>1001 {
+        b.error="Paste a tab-separated range of up to 32 columns and 1,000 rows"
+        return true
+    }
+    let values=mg_values(b.editor.rows[i],g)
+    for j in 0..values.len() {
+        while values[j].len()<n {values[j].push(if j==1 {"---"} else {""})}
+    }
+    let r=g.r
+    for fields in pasted.table.rows {
+        if r==1 {r+=1}
+        if r==values.len() {values.push(Vec.filled(n,""))}
+        for j in 0..fields.len() {values[r][g.c+j]=mg_escape(fields[j])}
+        r+=1
+    }
+    mg_save(mut b,mut w,i,g,values,g.r,g.c)
+    true
+}
+
+priv fn mg_action(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,action:str)->bool needs {Mac,std.sys.Clock} {
+    let g=mg_current(b.editor.rows[i]) ?? return false
+    if action=="Down" && mg_exit(mut b,mut w,i,g) {return true}
+    let n=g.align.len()
+    let r=if g.r==1 {0u64} else {g.r}
+    let c=g.c
+    if action=="Next" || action=="Back" || action=="Down" {
+        if action=="Back" {
+            if c>0 {c-=1} else if r>0 {r=if r==2 {0} else {r-1};c=n-1}
+        } else if action=="Next" && c+1<n {c+=1}
+        else {if action=="Next" {c=0};r=if r==0 {2} else {r+1}}
+        if r<g.rows.len() {mg_place(mut b,i,g.first,r,c);return true}
+    }
+    let rows=mg_values(b.editor.rows[i],g)
+    match action {
+        "Next" | "Down" | "Add row" => {
+            if action=="Add row" {r=if r==0 {2} else {r+1}}
+            rows.insert(r,Vec.filled(n,"")) ?? return true
+        }
+        "Delete row" => {
+            if r==0 {b.error="The first row holds the column names";return true}
+            let _=rows.remove(r) ?? return true
+            if r==rows.len() {r=if r==2 {0} else {r-1}}
+        }
+        "Add column" => {
+            c+=1
+            for j in 0..rows.len() {rows[j].insert(c,if j==1 {"---"} else {""}) ?? return true}
+        }
+        "Delete column" => {
+            if n==1 {b.error="Keep at least one column";return true}
+            for row in mut rows {let _=row.remove(c) ?? return true}
+            c=std.num.min(n-2,c)
+        }
+        "Move left" | "Move right" => {
+            let left=action=="Move left"
+            if (left && c==0) || (!left && c+1==n) {return true}
+            let to=if left {c-1} else {c+1}
+            for row in mut rows {
+                let value=row.remove(c) ?? return true
+                row.insert(to,move value) ?? return true
+            }
+            c=to
+        }
+        "Align" | "Widen" | "Narrow" => {
+            let align=if action=="Align" {(g.align[c]+1)%3} else {g.align[c]}
+            let dashes=rows[1][c].replace(":","").len()
+            if action=="Widen" {dashes+=2}
+            if action=="Narrow" && dashes>2 {dashes-=2}
+            let mark="-".repeat(std.num.max(3u64,dashes))
+            rows[1][c]=if align==1 {":$mark:"} else if align==2 {"$mark:"} else {mark.clone()}
+        }
+        "CSV block" | "Open in Folio" | "Chart" => {
+            let start=b.editor.rows[i].markdown[g.first].at
+            let end=b.editor.rows[i].markdown[g.first+g.rows.len()-1].end
+            if action=="Chart" {
+                let err=folio_chart_insert(mut b.s,i,rows[0][c],"b_${ag_uuid()}",creation_time())
+                if err.is_empty() {bui_changed(mut b,i+1)} else {b.error=move err}
+                return true
+            }
+            let csv=action=="CSV block"
+            let _=rows.remove(1) ?? return true
+            for row in mut rows {
+                for field in mut row {field=field.replace("\\|","|").replace("\\\\","\\")}
+            }
+            let value=if csv {ic_serialize(IcTable {rows:move rows,max_cols:n})} else {b.editor.rows[i].text[start..end].clone()}
+            b.pending.push(BMsg {op:"add",i:i+1,text:if csv {"CSV"} else {"Folio"},value})
+            return true
+        }
+        _ => return false
+    }
+    mg_save(mut b,mut w,i,g,rows,r,c)
+    true
+}
+
+priv fn mg_tools(row:BEdRow)->bool {
+    if row.raw || row.lines.is_empty() {return false}
+    let sel=bed_sel(row)
+    let line=row.lines[bed_line_at(row.lines,sel.caret,false)]
+    line.grid_row>0 && bed_low(sel)>=line.at
+}
+
+// Keystrokes at the right edge can still be completing a hand-typed row.
+priv fn mg_literal_pipe(row:BEdRow)->bool {
+    let g=mg_current(row) ?? return false
+    if g.r==1 {return false}
+    let p=row.markdown[g.first+g.r]
+    let sel=bed_sel(row)
+    let cell=g.rows[g.r][g.c]
+    if bed_low(sel)<p.at+cell.a || bed_high(sel)>p.at+cell.z {return false}
+    !row.text[bed_high(sel)..p.end].trim().is_empty()
+}
+
+priv fn mg_exit(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,g:MgGrid)->bool needs {Mac,std.sys.Clock} {
+    if g.r+1!=g.rows.len() {return false}
+    let row=b.editor.rows[i]
+    let p=row.markdown[g.first+g.r]
+    let sel=bed_sel(row)
+    let empty=g.r>1
+    for cell in g.rows[g.r] {if cell.a!=cell.z {empty=false;break}}
+    let outside=sel.caret==p.end && sel.anchor==p.end && row.text[p.at..p.end].trim().ends_with("|")
+    if !empty && !outside {return false}
+    let start=if empty {p.at} else {p.end}
+    let value=if empty {""} else {"\n"}
+    let _=bed_replace(mut b,mut w,i,start,p.end,value,0)
+    true
+}
+
+// A drag between visible cells doesn't select their invisible separators.
+// Keep those bytes, including a delimiter row crossed by a vertical drag.
+priv fn mg_range(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,value:str)->bool needs {Mac,std.sys.Clock} {
+    let row=b.editor.rows[i]
+    if row.raw || row.markdown.is_empty() {return false}
+    let sel=bed_sel(row)
+    if sel.anchor==sel.caret {return false}
+    let a=bed_low(sel)
+    let z=bed_high(sel)
+    let first=bed_line_at(row.lines,a,false)
+    let last=bed_line_at(row.lines,z,false)
+    let left=row.lines[first]
+    let right=row.lines[last]
+    if left.grid_row==0 || left.grid_row==2 || right.grid_row==2 || right.grid_row!=left.grid_row+last-first {return false}
+    let head=false
+    let tail=false
+    for cell in left.grid {
+        if a>=left.at+cell.a && a<=left.at+cell.z {
+            if z<=left.at+cell.z {return false}
+            head=true
+        }
+    }
+    for cell in right.grid {if z>=right.at+cell.a && z<=right.at+cell.z {tail=true}}
+    if !head || !tail {return false}
+    let safe=mg_escape(value)
+    let text=safe.clone()
+    let pos=a
+    for l in first..last+1 {
+        let line=row.lines[l]
+        if line.grid_row==2 {continue}
+        for cell in line.grid {
+            let begin=std.num.max(a,line.at+cell.a)
+            let end=std.num.min(z,line.at+cell.z)
+            if begin>=end {continue}
+            text.push(row.text[pos..begin])
+            pos=end
+        }
+    }
+    text.push(row.text[pos..z])
+    if bed_replace(mut b,mut w,i,a,z,text,0) {
+        let at=a+safe.len()
+        let _=bed_place(mut b,i,at,at,false)
+    }
+    true
+}

@@ -1,0 +1,250 @@
+namespace scratch
+
+// Render an immutable projection, never editor chrome or the user's current
+// folding state. Only this generated subset goes to the native print bridge.
+priv struct MxOutput {
+    body:str=""
+    bytes:u64=0
+    omitted:bool=false
+    failed:bool=false
+}
+
+priv fn mx_escape(text:str)->str {
+    // Preserve newlines and tabs, dropping control characters that XML
+    // cannot represent (e.g. ESC from a pasted terminal transcript).
+    for c in text.chars() {
+        if (c<32 && c!=9 && c!=10 && c!=13) || c==65534 || c==65535 {
+            let clean=""
+            for ch in text.chars() {
+                if (ch>=32 || ch==9 || ch==10 || ch==13) && ch!=65534 && ch!=65535 {std.text.push_scalar(mut clean,ch)}
+            }
+            return mx_entities(clean)
+        }
+    }
+    mx_entities(text)
+}
+
+priv fn mx_entities(text:str)->str {
+    text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
+}
+
+priv fn mx_image(base:str,w:BmWord,mut out:MxOutput)->str needs {Mac} {
+    let src=""
+    if w.image.starts_with("file:") && !std.os.linux() {
+        let leaf=w.image[5..]
+        if attach_safe_leaf(leaf) && flat_image(base,leaf,true) is .Some(md) {
+            src=md[9..md.len()-1].clone()
+        }
+    } else if w.href.len()<=35000000 {
+        for prefix in ["data:image/png;base64,","data:image/jpeg;base64,","data:image/webp;base64,","data:image/gif;base64,"] {
+            if w.href.starts_with(prefix) {src=w.href.clone();break}
+        }
+    }
+    let alt=mx_escape(if w.text.is_empty() {"Image"} else {w.text.clone()})
+    if src.is_empty() {out.omitted=true;return "[$alt]"}
+    out.bytes+=src.len()
+    if out.bytes>48000000 {out.failed=true;return ""}
+    "<img src=\"${mx_entities(src)}\" alt=\"$alt\" />"
+}
+
+priv fn mx_span(w:BmWord)->str {
+    let text=mx_escape(w.text)
+    let style=w.style
+    if style==1 || style==PG_MD_MATH {return "<code>$text</code>"}
+    if style==6 || style==8 || style==BM_CHIP {
+        let url=md_destination(w.href)
+        if markdown_url_safe(url) || url.starts_with("#") {
+            return "<a href=\"${mx_escape(url)}\">$text</a>"
+        }
+        return text
+    }
+    if style==MD_HIGHLIGHT {return "<mark>$text</mark>"}
+    if style==3 || style==4 || style==23 || style==24 {text="<em>$text</em>"}
+    if style==2 || style==4 || style==22 || style==24 || style==MD_DISCLOSURE || style==MD_CALLOUT || style==MD_WARNING {
+        text="<strong>$text</strong>"
+    }
+    if md_struck(style) {text="<s>$text</s>"}
+    move text
+}
+
+priv fn mx_words(base:str,words:Vec<BmWord>,mut out:MxOutput) needs {Mac} {
+    let k=0u64
+    while k<words.len() {
+        if out.failed {return}
+        let w=words[k].clone()
+        k+=1
+        while k<words.len() && w.style!=7 && !words[k].fresh && words[k].run==w.run &&
+            words[k].style==w.style && words[k].href==w.href {
+            if words[k].gap {w.text.push(" ")}
+            w.text.push(words[k].text)
+            k+=1
+        }
+        if w.fresh {out.body.push("<br />")} else if w.gap {out.body.push(" ")}
+        if w.style==7 {
+            let tag=mx_image(base,w,mut out)
+            out.body.push(tag)
+        } else {out.body.push(mx_span(w))}
+    }
+}
+
+priv fn mx_table(base:str,p:BmPart,mut out:MxOutput) needs {Mac} {
+    if p.columns==0 {return}
+    out.body.push("<table>")
+    for r in 0..p.cells.len()/p.columns {
+        let tag=if r==0 {"th"} else {"td"}
+        out.body.push("<tr>")
+        for c in 0..p.columns {
+            let align=match p.aligns[c] {1=>"center",2=>"right",_=>"left"}
+            out.body.push("<$tag style=\"text-align:$align\">")
+            if c==1 && r>0 && p.chart is .Some(chart) {
+                let length=chart.bars[r-1]/if chart.signed {20u64} else {10u64}
+                let neg=chart.cells[r-1][1].starts_with("-")
+                let left=if !chart.signed {0u64} else if neg {50-length} else {50}
+                let color=if neg {"#126970"} else {"#A41D65"}
+                out.body.push("<span class=\"track\"><span class=\"bar\" style=\"margin-left:$left%;width:$length%;background:$color\"></span></span>")
+            } else {mx_words(base,p.cells[r*p.columns+c],mut out)}
+            out.body.push("</$tag>")
+        }
+        out.body.push("</tr>")
+    }
+    out.body.push("</table>")
+}
+
+priv fn mx_render(base:str,page:BmPage,shifts:Vec<(u64,u64)>,first:u64,stop:u64)->MxOutput needs {Mac} {
+    let out=MxOutput {}
+    if page.truncated {out.failed=true;return out}
+    for p in page.parts {
+        let row=mv_source_row(shifts,p.row)
+        if row<first || row>=stop {continue}
+        if out.failed || out.body.len()>50000000 {out.failed=true;break}
+        if p.kind==.Table {mx_table(base,p,mut out);continue}
+        if p.kind==.Rule {out.body.push("<hr />");continue}
+        if p.kind==.Code || p.kind==.Diagram {
+            let lang=if p.kind==.Diagram {"Mermaid"} else {p.marker.clone()}
+            out.body.push("<pre title=\"${mx_escape(lang)}\">${mx_escape(p.source)}</pre>")
+            continue
+        }
+        let tag=match p.kind {.Heading=>"h${p.level}",.Quote=>"blockquote",_=>"p"}
+        let attr=""
+        if p.kind==.Heading {
+            let slug=std.text.lower(bm_plain(p.words)).replace(" ","-")
+            attr=" id=\"${mx_escape(slug)}\""
+        }
+        if p.kind==.Task || p.kind==.Item {attr=" data-level=\"${p.level}\" style=\"margin:4px 0 4px ${p.level.to_u64()*18}px;padding-left:1.4em;text-indent:-1.4em\""}
+        out.body.push("<$tag$attr>")
+        if p.kind==.Item {out.body.push("${mx_escape(p.marker)} ")}
+        if p.kind==.Task {out.body.push(if p.checked {"☑ "} else {"☐ "})}
+        mx_words(base,p.words,mut out)
+        out.body.push("</$tag>")
+    }
+    move out
+}
+
+priv fn mx_html(title:str,body:str)->str {
+    let css=r##"body{margin:0;background:#fffcf8;color:#28142d;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}main{max-width:608px;padding:5vw 7vw 7vw;margin:auto}header{color:#a41d65;font-size:13px;font-weight:600;letter-spacing:.04em;padding-bottom:12px;border-bottom:1px solid #e1cbd7}h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.4em 0 .45em;overflow-wrap:anywhere}h1{font-size:30px;margin-top:22px}h2{font-size:21px}p{margin:.6em 0;overflow-wrap:anywhere}a,th,blockquote{color:#126970}blockquote{border-left:3px solid;margin:1.4em 0;padding:6px 18px}mark,code,pre,.track{background:#f8e8ef}code,pre{font:14px/1.55 Menlo,monospace;border-radius:5px;padding:2px 4px}pre{padding:14px;white-space:pre-wrap;overflow-wrap:anywhere}hr{border:0;border-top:1px solid #e1cbd7;margin:2em 0}table{width:100%;border-collapse:collapse;margin:12px 0 24px;font-variant-numeric:tabular-nums}th,td{padding:6px 8px;border-bottom:1px solid #e1cbd7;overflow-wrap:anywhere}td:first-child,th:first-child{padding-left:0}td:last-child,th:last-child{padding-right:0}.track,.bar{display:block;height:10px;border-radius:5px}.track{min-width:min(24vw,280px)}img{display:block;max-width:100%;height:auto;margin:12px auto}@media print{body{background:white}main{padding:0}h1,h2,h3,header{break-after:avoid}tr,img,blockquote{break-inside:avoid}.track{min-width:150px}*{print-color-adjust:exact}}@page{margin:20mm}"##
+    let name=mx_escape(title)
+    "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'\"><title>$name</title><style>$css</style></head><body><main><header>$name</header>$body</main></body></html>"
+}
+
+priv fn mx_commands(mut out:Vec<BSearchCommand>,i:u64) {
+    for (title,icon,kind) in [
+        ("Copy Markdown","doc.on.doc","source"),("Copy rich text","textformat","rich"),
+        ("Copy section as image","photo","image"),("Export PDF…","doc.richtext","pdf"),
+        ("Export self-contained HTML…","globe","html"),("Export resolved Markdown…","doc.text","md")
+    ] {
+        if std.os.linux() && (kind=="rich" || kind=="image" || kind=="pdf") {continue}
+        out.push(BSearchCommand {title:"Share · $title",icon:icon.clone(),words:"markdown export share snapshot",msg:BMsg {op:"md-share",i,text:kind.clone()}})
+    }
+}
+
+// Use the source slots in document order. Existing data URLs and remote
+// links can travel as written. Never open an arbitrary Markdown path.
+priv fn mx_portable(base:str,block:Block)->Option<str> needs {Mac} {
+    if !block.text.contains("![") && !block.text.contains("\u{FFFC}") {return .Some(block.text.clone())}
+    let pics=bed_pictures(block)
+    let out=""
+    let cursor=0u64
+    for pic in pics {
+        if !pic.word.image.starts_with("file:") || pic.start<cursor {continue}
+        let pool=host_pool()
+        defer host_drain(pool)
+        let leaf=pic.word.image[5..]
+        if std.os.linux() || !attach_safe_leaf(leaf) {return .None}
+        let image=flat_image(base,leaf,true) ?? return .None
+        if out.len()+pic.start-cursor+image.len()>50000000 {return .None}
+        out.push(block.text[cursor..pic.start])
+        if pic.object {out.push(image)}
+        else {
+            let alt=pic.word.text
+            out.push("![$alt](")
+            out.push(image[9..])
+        }
+        cursor=pic.end
+    }
+    out.push(block.text[cursor..])
+    if out.contains("\u{FFFC}") || out.len()>50000000 {return .None}
+    .Some(move out)
+}
+
+priv fn mx_section(row:BEdRow)->(u64,u64) {
+    if mn_here(row,bed_sel(row).caret) is .Some(k) {return (row.sections[k].first+1,row.sections[k].stop+1)}
+    let at=bed_sel(row).caret
+    let first=1u64
+    for s in row.sections {
+        if s.start>at {return (first,s.first+1)}
+        if s.stop<row.markdown.len() && row.markdown[s.stop].at<=at {first=std.num.max(first,s.stop+1)}
+    }
+    (first,ML_NONE)
+}
+
+priv fn mx_share(mut b:Bui,i:u64,kind:str) needs {Mac,std.sys.Fs,ui.desktop.Host} {
+    if i>=b.s.doc.blocks.len() || b.s.doc.blocks[i].lang!="Markdown" {return}
+    if kind=="menu" {b.active=i;b.search.seed="Share · ";b.pending.push(BMsg {op:"panel",text:"commands"});return}
+    let block=b.s.doc.blocks[i].clone()
+    if kind=="source" {
+        b.pending.push(BMsg {op:"media-copy",text:block.text.clone()})
+        return
+    }
+    let title=leaf_name(b.name)
+    let file=kind=="pdf" || kind=="html" || kind=="md"
+    let path=""
+    if file {
+        let choice=ui.desktop.save_file(ui.desktop.SaveFileOptions {title:.Some("Export Markdown"),default_name:.Some("$title.$kind")}) ?? {b.error="Could not open the save dialog";return}
+        path=choice ?? return
+        if folio_export_inside(b.base,path) || path==b.s.path {b.error="Export outside the Scratch library";return}
+    }
+    let first=1u64
+    let stop=std.u64.MAX
+    if kind=="image" {
+        if i>=b.editor.rows.len() || b.editor.rows[i].behind || b.editor.rows[i].text!=block.text || b.editor.rows[i].lang!="Markdown" {
+            b.error="Return to the section before copying it"
+            return
+        }
+        let (a,z)=mx_section(b.editor.rows[i])
+        first=a
+        stop=z
+    }
+    let budget=MvBudget {}
+    let shifts:Vec<(u64,u64)>=[]
+    block.text=mv_project(b.s.doc,i,b.prefs.rates,mut budget,mut shifts)
+    if kind=="md" {
+        let portable=mx_portable(b.base,block) ?? {b.error="Could not embed a picture. Check the attachments and export size.";return}
+        std.sys.Fs.write_atomic(path,portable) ?? {b.error="Could not write Markdown";return}
+        b.notice="Exported ${leaf_name(path)}"
+        return
+    }
+    let page=bm_page(block,16.0)
+    mv_charts(mut page,budget.charts)
+    let out=mx_render(b.base,page,shifts,first,stop)
+    if out.failed || out.body.is_empty() {b.error="Choose a nonempty, shorter Markdown block to share";return}
+    let html=if kind=="html" || kind=="rich" {mx_html(title,out.body)} else {""}
+    if kind=="html" {
+        std.sys.Fs.write_atomic(path,html) ?? {b.error="Could not write HTML";return}
+    } else {
+        if std.os.linux() || Mac.markdown_share(ns(kind),ns(title),ns(out.body),ns(html),ns(path),bed_board(b))==0 {
+            b.error="Could not share this Markdown. Try a smaller section or export HTML."
+            return
+        }
+    }
+    b.notice=if out.omitted {"Shared with placeholders for unavailable pictures"} else if file {"Exported ${leaf_name(path)}"} else if kind=="image" {"Copied section as image"} else {"Copied rich text"}
+}

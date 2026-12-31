@@ -1,0 +1,342 @@
+namespace scratch
+
+priv struct MdOffer {
+    serial:u64=0
+    rev:u64=0
+    start:u64=0
+    end:u64=0
+    label:str=""
+    result:str=""
+}
+
+priv fn mw_writing(b:Bui,i:u64)->bool {
+    i<b.editor.rows.len() && i<b.s.doc.blocks.len() && b.editor.rows[i].lang=="Markdown" &&
+        !(b.s.doc.blocks[i].preview ?? false) && !(b.s.doc.blocks[i].folded ?? false) && !b.editor.rows[i].behind
+}
+
+priv fn mw_prose(row:BEdRow,at:u64)->bool {
+    if row.markdown.is_empty() { return false }
+    let line=row.markdown[md_line_index(row.markdown,at)]
+    if line.role==.Code || line.role==.Fence {return false}
+    for span in line.spans {
+        if span.kind==1 && at>line.at+span.start && at<line.at+span.end {return false}
+    }
+    true
+}
+
+priv fn mw_code_selection(row:BEdRow,lo:u64,hi:u64)->bool {
+    if lo==hi || row.markdown.is_empty() {return false}
+    let line=row.markdown[md_line_index(row.markdown,lo)]
+    for span in line.spans {
+        if span.kind==1 && line.at+span.body==lo && line.at+span.stop==hi {return true}
+    }
+    false
+}
+
+priv fn mw_list(line:MdSourceLine)->bool {
+    line.role==.Task || line.role==.Ordered || line.role==.Bullet
+}
+
+// Include consecutive siblings in the same replacement. Leave nested
+// items unchanged, and stop at prose or a different list delimiter.
+priv fn mw_enter(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,at:u64)->bool needs {Mac,std.sys.Clock} {
+    let row=b.editor.rows[i]
+    if row.markdown.is_empty() {return false}
+    let n=md_line_index(row.markdown,at)
+    let line=row.markdown[n]
+    if (!mw_list(line) && line.role!=.Quote) || at<line.at+line.body {return false}
+    let parsed=md_parse_markup(row.text[line.at..line.end])
+    if parsed.kind==0 || at<line.at+parsed.markup_end {return false}
+    if parsed.kind==2 {
+        return bed_replace(mut b,mut w,i,line.at,line.end,"",0)
+    }
+    let from=at
+    while from>line.at+parsed.markup_end && md_ws(row.text.byte(from-1)) {from-=1}
+    let end=at
+    let text="\n${parsed.prefix}"
+    let caret=from+text.len()
+    if line.role==.Ordered {
+        let p=line.at+line.indent
+        let digit=p
+        while digit<line.end && std.text.is_ascii_digit(row.text.byte(digit)) {digit+=1}
+        let number=std.num.parse_u64(row.text[p..digit]) ?? return false
+        let delim=row.text.byte(digit)
+        number+=1
+        for j in n+1..row.markdown.len() {
+            let next=row.markdown[j]
+            if next.indent>line.indent && next.end>next.at+next.indent {continue}
+            if next.role!=.Ordered || next.indent!=line.indent {break}
+            let a=next.at+next.indent
+            let z=a
+            while z<next.end && std.text.is_ascii_digit(row.text.byte(z)) {z+=1}
+            if z==next.end || row.text.byte(z)!=delim || number>=999999999 || z-at>262144 {break}
+            if row.text[end..a].contains("\u{FFFC}") {break}
+            number+=1
+            text.push(row.text[end..a])
+            text.push("$number")
+            end=z
+        }
+    }
+    if bed_replace(mut b,mut w,i,from,end,text,0) {let _=bed_place(mut b,i,caret,caret,false)}
+    true
+}
+
+priv fn mw_marks(s:str)->bool {
+    for c in s.chars() {if c!=42 && c!=95 && c!=126 {return false}}
+    true
+}
+
+priv fn mw_wrap(action:str)->str {
+    match action { "Bold"=>"**", "Italic"=>"*", "Strikethrough"=>"~~", "Inline code"=>"`", _=>"" }
+}
+
+priv fn mw_format(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,action:str,url:str="",typed:bool=false) needs {Mac,std.sys.Clock} {
+    if !mw_writing(b,i) || !b.editor.mark.is_empty() {return}
+    let row=b.editor.rows[i]
+    let sel=bed_sel(row)
+    let lo=bed_low(sel)
+    let hi=bed_high(sel)
+    if row.markdown.is_empty() || row.text[lo..hi].contains("\u{FFFC}") {return}
+    if !mw_prose(row,lo) && action!="Inline code" {return}
+    let part=row.markdown[md_line_index(row.markdown,lo)]
+    if part.role==.Code || part.role==.Fence {return}
+    let a=lo
+    let z=hi
+    let value=row.text[lo..hi].clone()
+    let start=lo
+    let stop=hi
+    if action.starts_with("Heading ") || action=="Quote" || action=="Checklist" {
+        let first=md_line_index(row.markdown,lo)
+        let last=md_line_index(row.markdown,if hi>lo && row.text.byte(hi-1)==10 {hi-1} else {hi})
+        let mark=match action {"Heading 1"=>"# ","Heading 2"=>"## ","Quote"=>"> ",_=>"- [ ] "}
+        a=row.markdown[first].at
+        z=row.markdown[last].end
+        if row.text[a..z].contains("\u{FFFC}") {return}
+        value=""
+        for j in first..last+1 {
+            let line=row.markdown[j]
+            if j!=first {value.push("\n")}
+            if line.role==.Fence || line.role==.Code || (first!=last && line.at==line.end) {
+                value.push(row.text[line.at..line.end])
+                continue
+            }
+            let p=line.at+line.indent
+            let remove=if action=="Checklist" {line.role==.Task} else if action=="Quote" {line.role==.Quote}
+                else {line.role==.Heading && line.level==if action=="Heading 1" {1} else {2}}
+            let q=if remove || (line.role==.Heading && action.starts_with("Heading ")) ||
+                (action=="Checklist" && mw_list(line)) {line.at+line.body} else {p}
+            value.push(row.text[line.at..p])
+            if !remove {value.push(mark)}
+            if j==first {start=a+value.len()+lo-std.num.min(lo,q)}
+            if j==last {stop=a+value.len()+hi-std.num.min(hi,q)}
+            value.push(row.text[q..line.end])
+        }
+        if first!=last {start=a;stop=a+value.len()}
+    } else if action=="Link" {
+        if value.contains("\n") {return}
+        let body=if value.is_empty() {"link"} else {value.replace("\\","\\\\").replace("[","\\[").replace("]","\\]")}
+        let dest=if url.is_empty() {"https://"} else {url.replace("(","%28").replace(")","%29")}
+        value="[$body]($dest)"
+        start=if url.is_empty() {lo+body.len()+3} else {lo+value.len()}
+        stop=lo+value.len()-if url.is_empty() {1} else {0}
+    } else {
+        let mark=mw_wrap(action)
+        if mark.is_empty() || value.contains("\n") {return}
+        let unwrap=false
+        let line=row.markdown[md_line_index(row.markdown,lo)]
+        for span in line.spans {
+            if typed {break}
+            if span.kind!=1 && span.kind!=2 && span.kind!=3 && span.kind!=5 {continue}
+            let left=line.at+span.start
+            let right=line.at+span.end
+            if !(span.kind==1 && action=="Inline code") && row.text[left..line.at+span.body]!=mark {continue}
+            let nested=lo>=line.at+span.body && hi<=line.at+span.stop && hi>lo &&
+                mw_marks(row.text[line.at+span.body..lo]) && mw_marks(row.text[hi..line.at+span.stop])
+            if (lo==left && hi==right) || nested {
+                a=left
+                z=right
+                value=row.text[line.at+span.body..line.at+span.stop].clone()
+                start=if nested {a+lo-(line.at+span.body)} else {a}
+                stop=if nested {start+(hi-lo)} else {a+value.len()}
+                unwrap=true
+                break
+            }
+        }
+        if !unwrap {
+            if action=="Inline code" {
+                let run=0u64
+                for pos in 0..value.len() {
+                    run=if value.byte(pos)==96 {run+1} else {0}
+                    if run>=mark.len() {mark.push("`")}
+                }
+            }
+            let pad=if action=="Inline code" && (value.starts_with("`") || value.ends_with("`")) {" "} else {""}
+            value="$mark$pad$value$pad$mark"
+            start=lo+mark.len()+pad.len()
+            stop=hi+mark.len()+pad.len()
+        }
+    }
+    let back=sel.anchor>sel.caret && action!="Link"
+    if bed_replace(mut b,mut w,i,a,z,value,0) {
+        let _=bed_place(mut b,i,if back {stop} else {start},if back {start} else {stop},false)
+        bui_editor_focus(mut b)
+    }
+}
+
+priv fn mw_table(text:str)->Option<str> {
+    if !text.contains("\t") || !text.contains("\n") || text.len()>262144 {return .None}
+    let grid=ic_parse(text,9)
+    if !grid.ok || grid.table.delimiter!=9 || grid.table.rows.len()<2 || grid.table.rows.len()>1000 ||
+        grid.table.max_cols<2 || grid.table.max_cols>32 {return .None}
+    let out=""
+    for j in 0..grid.table.rows.len() {
+        let row=grid.table.rows[j]
+        if row.len()!=grid.table.max_cols {return .None}
+        if j!=0 {out.push("\n")}
+        out.push("|")
+        for cell in row {
+            let safe=mg_escape(cell)
+            out.push(" $safe |")
+        }
+        if j==0 {
+            out.push("\n|")
+            for _ in row {out.push(" --- |")}
+        }
+    }
+    if text.ends_with("\n") {out.push("\n")}
+    .Some(move out)
+}
+
+priv fn mw_offer(b:Bui,i:u64)->bool {
+    let offer=b.editor.offer
+    if offer.serial==0 || i!=b.active || !mw_writing(b,i) {return false}
+    let row=b.editor.rows[i]
+    let sel=bed_sel(row)
+    offer.serial==row.serial && offer.rev==bed_revision(row) && sel.anchor==offer.end && sel.caret==offer.end
+}
+
+priv fn mw_paste(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,text:str) needs {Mac,std.sys.Clock} {
+    if mg_range(mut b,mut w,i,text) || mg_paste(mut b,mut w,i,text) {return}
+    let row=b.editor.rows[i]
+    let sel=bed_sel(row)
+    let lo=bed_low(sel)
+    let hi=bed_high(sel)
+    let smart=mw_prose(row,lo)
+    if smart {
+        let part=row.markdown[md_line_index(row.markdown,lo)]
+        for span in part.spans {
+            if (span.kind==6 || span.kind==7 || span.kind==8) && lo>=part.at+span.start && hi<=part.at+span.end {smart=false;break}
+        }
+    }
+    if smart && lo!=hi && !markdown_url_safe(row.text[lo..hi]) && markdown_url_safe(text) && !row.text[lo..hi].contains("\n") && !row.text[lo..hi].contains("\u{FFFC}") {
+        mw_format(mut b,mut w,i,"Link",text)
+        return
+    }
+    let before=lo>0 && row.text.byte(lo-1)!=10
+    let after=if hi>=row.text.len() {2u64} else if row.text.byte(hi)!=10 {0} else if hi+1==row.text.len() || row.text.byte(hi+1)==10 {2} else {1}
+    if !bed_replace(mut b,mut w,i,lo,hi,text,0) || !smart || !mw_writing(b,i) {return}
+    let label="Convert to table"
+    let grid=mw_table(text)
+    let result=grid ?? {
+        label="Keep formatting"
+        mw_rich(b,text) ?? return
+    }
+    if result==text || result.is_empty() {return}
+    if label=="Convert to table" {
+        // A table must start on its own line and cannot absorb adjacent prose.
+        if before { result="\n\n$result" }
+        let breaks=after+if result.ends_with("\n") {1} else {0}
+        if breaks<2 {result.push("\n".repeat(2-breaks))}
+    }
+    let last=bed_sel(b.editor.rows[i]).caret
+    b.editor.offer=MdOffer {serial:b.editor.rows[i].serial,rev:bed_revision(b.editor.rows[i]),start:last-text.len(),end:last,label,result}
+}
+
+// Read only the RTF representation the user pasted. The plain text must
+// agree, so an attachment or an unrelated clipboard flavor never replaces it.
+priv fn mw_rich(b:Bui,text:str)->Option<str> needs {Mac} {
+    if std.os.linux() || text.len()>32768 {return .None}
+    let board=bed_board(b)
+    if mx_paste(board,text) is .Some(web) {return .Some(move web)}
+    let data=Mac.one(board,Mac.sel(c"dataForType:"),ns("public.rtf"))
+    if data==0 || get(data,c"length")>262144 {return .None}
+    let rt=Mac.pair(get(Mac.cls(c"NSAttributedString"),c"alloc"),Mac.sel(c"initWithRTF:documentAttributes:"),data,0)
+    if rt==0 {return .None}
+    defer call(rt,c"release")
+    if read_string(get(rt,c"string"))!=text {return .None}
+    let manager=get(Mac.cls(c"NSFontManager"),c"sharedFontManager")
+    let key=ns("NSFont")
+    let pos=0u64
+    let last=""
+    let out=""
+    for c in text.chars() {
+        let font=Mac.three(rt,Mac.sel(c"attribute:atIndex:effectiveRange:"),key,pos,0)
+        let traits=if font==0 {0u64} else {Mac.one(manager,Mac.sel(c"traitsOfFont:"),font)}
+        let mark=if c==10 {""} else if (traits&2)!=0 {"**"} else if (traits&1)!=0 {"*"} else {""}
+        if mark!=last {out.push(last); out.push(mark); last=mark.clone()}
+        std.text.push_scalar(mut out,c)
+        pos+=if c>65535 {2} else {1}
+    }
+    out.push(last)
+    .Some(move out)
+}
+
+// Renumber the two levels affected by a single ordered-list indent. Track
+// the nearest preceding sibling and stop at the next parent or paragraph.
+priv fn mw_indent_ordered(mut b:Bui,mut w:ui.Scene<BMsg>,i:u64,at:u64,back:bool)->bool needs {Mac,std.sys.Clock} {
+    let row=b.editor.rows[i]
+    if row.markdown.is_empty() {return false}
+    let n=md_line_index(row.markdown,at)
+    let item=row.markdown[n]
+    if item.role!=.Ordered {return false}
+    let step=bed_tab_text(b)
+    let before=row.text[item.at..item.at+item.indent]
+    let indent=if back {before[..before.len()-std.num.min(before.len(),step.len())].clone()} else {"$before$step"}
+    if indent.len()==item.indent || indent.len()>=24 {return true}
+    let low=std.num.min(indent.len(),item.indent)
+    let high=std.num.max(indent.len(),item.indent)
+    let outer=0u64
+    let inner=0u64
+    let j=n
+    while j>0 && n-j<2048 {
+        j-=1
+        let prev=row.markdown[j]
+        if prev.indent<low || prev.at+prev.indent==prev.end {break}
+        if prev.role!=.Ordered {
+            if prev.indent==low {break}
+            continue
+        }
+        let p=prev.at+prev.indent
+        let z=p
+        while z<prev.end && std.text.is_ascii_digit(row.text.byte(z)) {z+=1}
+        let number=std.num.parse_u64(row.text[p..z]) ?? return false
+        if prev.indent==low {outer=number; break}
+        if prev.indent==high && inner==0 {inner=number}
+    }
+    let end=item.at
+    let value=""
+    let caret=0u64
+    for k in n..row.markdown.len() {
+        let line=row.markdown[k]
+        let level=if k==n {indent.len()} else {line.indent}
+        if level<low || line.at+line.indent==line.end || line.at-item.at>262144 {break}
+        if line.role!=.Ordered {
+            if level>low {continue}
+            break
+        }
+        if level!=low && level!=high {continue}
+        if k>n && level==high && low==indent.len() {continue}
+        let p=line.at+line.indent
+        let z=p
+        while z<line.end && std.text.is_ascii_digit(row.text.byte(z)) {z+=1}
+        if row.text[end..line.at].contains("\u{FFFC}") {break}
+        value.push(row.text[end..line.at])
+        if level==low {outer+=1;inner=0} else {inner+=1}
+        if k==n {value.push(indent)} else {value.push(row.text[line.at..p])}
+        value.push(if level==low {"$outer"} else {"$inner"})
+        if k==n {caret=item.at+value.len()+at-std.num.min(z,at)}
+        end=z
+    }
+    if end>item.at && bed_replace(mut b,mut w,i,item.at,end,value,0) {let _=bed_place(mut b,i,caret,caret,false)}
+    true
+}

@@ -40,6 +40,12 @@ static GSList *frames;
 static gboolean posted, continuous_pending;
 static uint64_t revision;
 
+// AppKit clipboard and print actions are only offered on macOS.
+uint64_t scratch_markdown_share(uint64_t kind, uint64_t title, uint64_t body, uint64_t html, uint64_t path, uint64_t board) {
+    (void)kind; (void)title; (void)body; (void)html; (void)path; (void)board;
+    return 0;
+}
+
 static Frame *lookup(uint64_t host) {
     for (GSList *it = frames; it; it = it->next) {
         Frame *f = it->data;
