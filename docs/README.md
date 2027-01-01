@@ -22,6 +22,8 @@ The [Folio guide](folio/guide.md) covers supported syntax and interactions. The 
 
 ## Development and design history
 
+[Theme primitives](theme-primitives.md) describes how custom themes can style different kinds of blocks, selection marks and controls. See the [visual acceptance plan](theme-acceptance.md) for the core themes, Junction and Darkroom.
+
 [Reading books in Scratch](epub/README.md) covers the [macOS reader pilot](epub/pilot.md), passage-linked notes and optional book questions, with implementation checkpoints and acceptance tests.
 
 [Scratchpad first](scratchpad-first.md) proposes the capture, editing, recovery and note organization flow, with Paper boards and acceptance tests.
