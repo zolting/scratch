@@ -1,0 +1,118 @@
+namespace scratch
+
+// Transport only a fixed reading vocabulary. No publisher URLs, styles,
+// event handlers, document names or IDs become live browser attributes.
+@derive(std.Json)
+priv struct BookSection {
+    path:str
+    body:str
+    linear:bool=true
+}
+
+@derive(std.Json)
+priv struct BookArt {
+    path:str
+    data:str
+}
+
+@derive(std.Json)
+priv struct BookDocument {
+    art:Vec<BookArt>=[]
+    extras:Vec<BookSection>=[]
+    edition:str=""
+    title:str=""
+    author:str=""
+    language:str=""
+    rtl:bool=false
+    sections:Vec<BookSection>=[]
+}
+
+priv fn book_hidden(tree:html.Tree,id:u64)->bool {
+    if tree.has_attr(id,"hidden") || tree.attr(id,"aria-hidden")==.Some("true") {return true}
+    if tree.attr(id,"style") is .Some(raw) {
+        let style=std.text.lower(raw).replace(" ","").replace("\t","").replace("\n","")
+        if style.contains("display:none") || style.contains("visibility:hidden") {return true}
+    }
+    false
+}
+
+priv fn book_element(tag:str)->str {
+    match tag {
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "em" | "strong" | "b" | "i" |
+        "sub" | "sup" | "s" | "u" | "small" | "pre" | "code" | "blockquote" | "section" |
+        "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "br" | "hr" | "ruby" | "rt" | "rp" |
+        "figure" | "figcaption" | "table" | "thead" | "tbody" | "tfoot" | "caption" | "tr" |
+        "th" | "td" | "div" | "aside" | "span" | "a" | "nav" | "article"=>tag.clone()
+        "img" | "image"=>"img"
+        "navpoint" | "navlabel" | "content"=>"span"
+        "main" | "header" | "footer" | "cite"=>"div"
+        _=>""
+    }
+}
+
+priv fn book_markup(data:[u8])->(str,u64,bool) fails {html.ParseError} {
+    let tree=html.parse(data,html.ParseOptions {max_input_bytes:BOOK_MARKUP,max_depth:96,max_nodes:100000,max_attrs:150000})?
+    let nodes=tree.nodes()
+    let out=""
+    let count=0u64
+    let image=false
+    let pending:Vec<(u64,bool)>=[(0,false)]
+    while !pending.is_empty() {
+        let (id,closing)=pending.pop() ?? break
+        let node=nodes[id]
+        if out.len()>BOOK_MARKUP*3 {fail html.ParseError.InputTooLarge {limit:BOOK_MARKUP*3}}
+        if node.kind is .Text {
+            count+=node.text.trim().len()
+            out.push(html.escape_text(node.text));continue}
+        let tag=node.tag
+        if tag=="head" || tag=="title" || tag=="style" || tag=="script" || tag=="template" ||
+            tag=="iframe" || tag=="object" || tag=="noscript" || tag=="audio" || tag=="video" ||
+            tag=="select" || tag=="button" || tag=="form" || tag=="canvas" || book_hidden(tree,id) {continue}
+        let name=if tag=="body" || tag=="html" {"div"} else {book_element(tag)}
+        if name=="img" {image=true}
+        if closing {out.push("</$name>");continue}
+        if !name.is_empty() {
+            out.push("<$name")
+            if tag=="content" || tag=="navlabel" || tag=="navpoint" {out.push(" data-ncx=\"$tag\"")}
+            let link=if name=="img" || tag=="content" {if tree.has_attr(id,"src") {"src"} else {"xlink:href"}} else {"href"}
+            let language=if tree.has_attr(id,"lang") {"lang"} else {"xml:lang"}
+            for key in ["id",link,"alt",language,"dir","epub:type","scope","colspan","rowspan"] {
+                if tree.attr(id,key) is .Some(raw) && raw.len()<=4096 {
+                    if key=="dir" && raw!="ltr" && raw!="rtl" && raw!="auto" {continue}
+                    if (key=="colspan" || key=="rowspan") && raw.len()>2 {continue}
+                    let attr=match key {
+                        "xml:lang"=>"lang"
+                        "href" | "src" | "xlink:href"=>"data-ref"
+                        "epub:type"=>"data-type"
+                        "id"=>"data-anchor"
+                        _=>key.clone()
+                    }
+                    out.push(" $attr=\"${html.escape_attr(raw.to_owned())}\"")
+                }
+            }
+            out.push(">")
+            if name=="img" || name=="br" || name=="hr" {continue}
+            pending.push((id,true))
+        }
+        let children=tree.children(id)
+        let k=children.len
+        while k>0 {k-=1;pending.push((children[k],false))}
+    }
+    if out.len()>BOOK_MARKUP*3 {fail html.ParseError.InputTooLarge {limit:BOOK_MARKUP*3}}
+    (move out,count,image)
+}
+
+priv fn book_worker(path:str)->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,BOOK_INPUT) ?? {
+        std.sys.Stdio.eprintln(if book_oversize(path) {"archive-limit"} else {"unreadable"})
+        return 1
+    }
+    let doc=BookDocument {edition:std.enc.hex_32(std.crypto.sha256(data.view_of()))}
+    let report=BookInspection {}
+    let status=inspect_archive(move data,std.sys.Clock.now(),mut report,mut doc)
+    if status!="ok" {std.sys.Stdio.eprintln(status);return 1}
+    let wire=std.json.encode(doc)
+    if wire.len()>67108864 {std.sys.Stdio.eprintln("document-limit");return 1}
+    std.sys.Stdio.write_out(wire) ?? return 2
+    0
+}

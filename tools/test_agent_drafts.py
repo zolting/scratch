@@ -61,6 +61,14 @@ class Turn:
         if prompt.startswith("Earlier messages in this Scratch"):
             prompt = texts[texts.index(prompt) + 1]
         self.begin()
+        if prompt.startswith("Answer a reading question"):
+            data = json.loads(prompt.splitlines()[-1])
+            if data["question"] == "invoke":
+                self.tool()
+            excerpt = data["excerpts"][0]
+            self.say(json.dumps(dict(answer="By the bank.", sources=[
+                dict(id=excerpt["id"], quote=excerpt["text"])])))
+            return self.end("", "done")
         word = prompt.split()[0]
         if word == "crash":
             os._exit(9)
@@ -346,6 +354,39 @@ class BridgeTests(unittest.TestCase):
             path = self.bin / command
             path.write_text(f"#!{sys.executable}\n{FAKE}")
             path.chmod(0o755)
+
+    def test_book_bridge(self):
+        def run(**request):
+            result = subprocess.run(
+                [sys.executable, "-IB", str(TOOLS / "agent_drafts.py"), "--book"],
+                input=json.dumps(request), text=True, capture_output=True, check=True, timeout=15,
+                env=dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8"))
+            self.assertEqual(result.stderr, "")
+            return json.loads(result.stdout)
+
+        groups = run(op="models")["catalogs"]
+        self.assertEqual({row["provider"] for row in groups}, set(NAMES))
+        payload = dict(question="Where?", history=[], excerpts=[dict(id="a1", text="The river bank.")])
+        for row in groups:
+            name = row["provider"]
+            with self.subTest(provider=name):
+                self.assertTrue(row["models"], row)
+                self.assertFalse(self.log(name, "prompt"))
+                route = dict(op="ask", provider=name, model=row["models"][0]["id"])
+                for question in ("First?", "Second?"):
+                    wire = dict(payload, question=question)
+                    reply = run(**route, wire=json.dumps(wire))
+                    self.assertEqual(reply, dict(response=dict(answer="By the bank.", sources=[
+                        dict(id="a1", quote="The river bank.")])))
+                    texts = self.log(name, "prompt")[-1]
+                    self.assertEqual(json.loads(next(t for t in texts if t.startswith(
+                        "Answer a reading question")).splitlines()[-1]), wire)
+                    self.assertNotIn("First?" if question == "Second?" else "Second?", str(texts))
+                self.assertFalse(self.folder(name).exists())
+                self.assertEqual(run(**route, wire=json.dumps(dict(payload, notes="private"))),
+                                 {"error": "invalid"})
+                self.assertEqual(len(self.log(name, "prompt")), 2)
+                self.assertIn("error", run(**route, wire=json.dumps(dict(payload, question="invoke"))))
 
     def start(self, names=NAMES, send_buffer=None, **constants):
         """Run a bridge. Returns the process and one client per provider."""

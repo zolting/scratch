@@ -1,0 +1,741 @@
+#import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <sys/stat.h>
+#import <dirent.h>
+#import <ImageIO/ImageIO.h>
+#import <fcntl.h>
+#import <unistd.h>
+
+static BOOL transfer(int fd, void *bytes, size_t size, BOOL writing) {
+    while (size) {
+        ssize_t n=writing ? write(fd,bytes,size) : read(fd,bytes,size);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return NO;
+        bytes=(char *)bytes+n;
+        size-=n;
+    }
+    return YES;
+}
+
+static NSData *drainPipe(NSPipe *pipe, NSUInteger limit) {
+    NSMutableData *bytes=[NSMutableData data];
+    int fd=pipe.fileHandleForReading.fileDescriptor;
+    char buffer[32768];
+    for (;;) {
+        ssize_t n=read(fd,buffer,sizeof buffer);
+        if (!n) return bytes;
+        if (n<0 && errno==EINTR) continue;
+        if (n<0 || bytes.length+n>limit) { [pipe.fileHandleForReading closeFile];return nil; }
+        [bytes appendBytes:buffer length:n];
+    }
+}
+
+// Decode dimensions before WebKit sees an image. Never expose a publisher MIME type.
+static NSArray *safeArt(NSArray *items) {
+    NSMutableArray *out=[NSMutableArray array];
+    NSInteger budget=48000000;
+    for (NSDictionary *item in items) @autoreleasepool {
+        NSData *data=[[NSData alloc] initWithBase64EncodedString:item[@"data"] options:0];
+        if (!data.length) continue;
+        CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)data,NULL);
+        if (!src) continue;
+        NSString *type=(__bridge NSString *)CGImageSourceGetType(src);
+        BOOL png=[type isEqual:@"public.png"];
+        BOOL supported=(png || [type isEqual:@"public.jpeg"]) && CGImageSourceGetCount(src)==1;
+        NSDictionary *props=supported ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL)) : nil;
+        CFRelease(src);
+        NSInteger w=[props[(__bridge NSString *)kCGImagePropertyPixelWidth] integerValue];
+        NSInteger h=[props[(__bridge NSString *)kCGImagePropertyPixelHeight] integerValue];
+        if (w<=0 || h<=0 || w>8192 || h>8192 || w*h>MIN(budget,16000000)) continue;
+        budget-=w*h;
+        [out addObject:@{@"path":item[@"path"],@"width":@(w),@"height":@(h),
+            @"src":[(png ? @"data:image/png;base64," : @"data:image/jpeg;base64,") stringByAppendingString:item[@"data"]]}];
+    }
+    return out;
+}
+
+extern int scratch_book_command(const char *,char *,char *,char **);
+extern void *blood_mac_nswindow(uint64_t host);
+
+#pragma clang diagnostic ignored "-Wc23-extensions"
+static const unsigned char shell[] = {
+#embed "reader.html"
+};
+
+static const unsigned char navigationScript[] = {
+#embed "navigation.js"
+};
+
+static const unsigned char writingScript[] = {
+#embed "writing.js"
+};
+
+static const unsigned char questionsScript[] = {
+#embed "questions.js"
+};
+
+static NSString *workerPath(void) {
+#ifdef SCRATCH_BOOK_TEST
+    return NSProcessInfo.processInfo.arguments[1];
+#else
+    return NSBundle.mainBundle.executablePath;
+#endif
+}
+
+static BOOL editionID(NSString *s) {
+    return [s isKindOfClass:NSString.class] && s.length==64 &&
+        [s rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location==NSNotFound;
+}
+
+// Per-edition atomic records form the catalog. Keep the directory descriptor
+// pinned so a replacing link cannot redirect a save or recovery.
+@interface SBStore : NSObject
+@property int fd;
+@property(copy) NSString *path;
+@end
+
+@implementation SBStore
+- (instancetype)initWithBase:(NSString *)base {
+    if ((self=[super init])) {
+        _fd=-1;
+        _path=[base stringByAppendingString:@".books"];
+        const char *dir=_path.fileSystemRepresentation;
+        if (mkdir(dir,0700) && errno!=EEXIST) return nil;
+        _fd=open(dir,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (_fd<0) return nil;
+    }
+    return self;
+}
+- (void)dealloc { if (_fd>=0) close(_fd); }
+- (NSDictionary *)load:(NSString *)key {
+    if (!editionID(key)) return nil;
+    int f=openat(_fd,key.UTF8String,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    if (f<0) return errno==ENOENT ? @{} : nil;
+    struct stat st;
+    BOOL valid=!fstat(f,&st) && S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<=8388608;
+    NSMutableData *bytes=valid ? [NSMutableData dataWithLength:st.st_size] : nil;
+    if (valid) valid=transfer(f,bytes.mutableBytes,bytes.length,NO);
+    close(f);
+    if (!valid) return nil;
+    NSDictionary *row=[NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+    if (![row isKindOfClass:NSDictionary.class] || ![row[@"version"] isEqual:@1] ||
+        ![row[@"edition"] isEqual:key] || ![row[@"path"] isKindOfClass:NSString.class] ||
+        ![row[@"title"] isKindOfClass:NSString.class] || ![row[@"author"] isKindOfClass:NSString.class] ||
+        ![row[@"updated"] isKindOfClass:NSNumber.class] || ![row[@"state"] isKindOfClass:NSDictionary.class]) return nil;
+    return row;
+}
+- (BOOL)save:(NSDictionary *)row {
+    NSString *key=row[@"edition"];
+    if (!editionID(key) || ![NSJSONSerialization isValidJSONObject:row]) return NO;
+    NSData *data=[NSJSONSerialization dataWithJSONObject:row options:0 error:nil];
+    if (!data.length || data.length>8388608) return NO;
+    // One writer per edition. A deterministic staging name also lets Forget
+    // remove any interrupted write without touching another edition.
+    NSString *tmp=[@"." stringByAppendingString:key];
+    unlinkat(_fd,tmp.UTF8String,0);
+    int f=openat(_fd,tmp.UTF8String,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW|O_CLOEXEC,0600);
+    if (f<0) return NO;
+    BOOL ok=transfer(f,(void *)data.bytes,data.length,YES) && !fsync(f);
+    if (close(f)) ok=NO;
+    if (!ok || renameat(_fd,tmp.UTF8String,_fd,key.UTF8String)) {
+        unlinkat(_fd,tmp.UTF8String,0);
+        return NO;
+    }
+    return !fsync(_fd);
+}
+- (NSArray *)recent {
+    NSMutableArray *rows=[NSMutableArray array];
+    int fd=openat(_fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (fd<0) return rows;
+    DIR *dir=fdopendir(fd);
+    if (!dir) {close(fd);return rows;}
+    struct dirent *entry;
+    while ((entry=readdir(dir))) @autoreleasepool {
+        NSString *key=[NSString stringWithUTF8String:entry->d_name];
+        if (!editionID(key)) continue;
+        NSDictionary *r=[self load:key];
+        if (!r.count) {
+            [rows addObject:@{@"title":@"Unreadable book record", @"edition":key, @"updated":@0, @"damaged":@YES}];
+            continue;
+        }
+        if ([r[@"hidden"] isEqual:@YES]) continue;
+        [rows addObject:@{@"edition":key,@"title":r[@"title"],@"author":r[@"author"],@"updated":r[@"updated"],
+            @"progress":r[@"state"][@"progress"] ?: @0, @"chapter":r[@"state"][@"chapter"] ?: @""}];
+    }
+    closedir(dir);
+    [rows sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"updated" ascending:NO]]];
+    return rows;
+}
+@end
+
+extern BOOL scratch_book_event(NSWindow *,int64_t,int64_t);
+static NSInteger nextTicket;
+@class SBReader;
+static NSMutableSet<SBReader *> *readers;
+@interface SBReader : NSObject <NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler>
+@property(strong) NSWindow *window;
+@property(weak) NSWindow *origin;
+@property(strong) WKWebView *web;
+@property(strong) NSTask *job,*answerJob,*catalogJob;
+@property(copy) NSDictionary *model;
+@property(copy) NSArray *catalogs;
+@property(copy) NSString *request;
+#ifdef SCRATCH_BOOK_TEST
+@property(copy) NSString *captured;
+#endif
+@property(strong) SBStore *store;
+@property(copy) NSString *base, *file, *edition, *wanted;
+@property(copy) NSDictionary *record;
+@property NSInteger theme;
+@property(strong) dispatch_queue_t io;
+@property BOOL returning, paired;
+@property NSRect formerOrigin,formerReader;
+@property(strong) id keyMonitor;
+@property NSInteger ticket;
+@property(copy) NSString *quote, *citation;
+@property(copy) NSDictionary *target;
+@property BOOL closed, ready, closing, locked;
+@property NSUInteger generation;
+- (void)open:(NSString *)path expected:(NSString *)expected;
+- (void)show:(NSString *)path picker:(BOOL)picker;
+@end
+
+@implementation SBReader
+- (void)emit:(NSString *)event value:(id)value {
+    if (_closed) return;
+    [_web callAsyncJavaScript:@"return receive(eventName, payload)" arguments:@{@"eventName":event,@"payload":value ?: NSNull.null}
+        inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:^(id result,NSError *error){
+            if (error && [event isEqual:@"read"] && !self.closed) [self presentationFailed];
+        }];
+}
+- (void)presentationFailed {
+    if (_closed || _window.attachedSheet) return;
+    _locked=YES;
+    [self cancel];
+    [self stopQuestion];
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=@"The reading view stopped.";
+    alert.informativeText=@"Reopen the book from Books to return to your last saved place.";
+    [alert addButtonWithTitle:@"Close"];
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response){[self.window close];}];
+}
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)web { [self presentationFailed]; }
+- (void)problem:(NSString *)message {
+#ifndef SCRATCH_BOOK_TEST
+    [_window makeKeyAndOrderFront:nil];
+#endif
+    [self emit:@"problem" value:@{@"message":message,@"locate":@(editionID(_wanted)),@"canOpen":@(_store!=nil)}];
+}
+- (void)unpair {
+    if (!_paired) return;
+    _paired=NO;
+    if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
+    _keyMonitor=nil;
+    if (_origin.isVisible) [_origin setFrame:_formerOrigin display:YES];
+    if (!_closed) [_window setFrame:_formerReader display:YES];
+    [self emit:@"paired" value:@NO];
+}
+- (void)pair {
+    if (_paired) {[self unpair];return;}
+    NSRect screen=_window.screen.visibleFrame;
+    CGFloat left=MAX(_origin.minSize.width,floor(screen.size.width*.49));
+    if (!_origin.isVisible || screen.size.width-left<490 ||
+        ((_window.styleMask|_origin.styleMask)&NSWindowStyleMaskFullScreen)) {
+        [self emit:@"warning" value:@"Leave full screen and open the note in a wider workspace to read alongside it."];
+        return;
+    }
+    _formerOrigin=_origin.frame;_formerReader=_window.frame;
+    [_origin setFrame:NSMakeRect(screen.origin.x,screen.origin.y,left,screen.size.height) display:YES];
+    [_window setFrame:NSMakeRect(screen.origin.x+left+8,screen.origin.y,screen.size.width-left-8,screen.size.height) display:YES];
+    [_origin orderFront:nil];[_window makeKeyAndOrderFront:nil];
+    _paired=YES;
+    __weak SBReader *weakSelf=self;
+    _keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *ev){
+        SBReader *reader=weakSelf;
+        if (reader && ev.keyCode==97 && ev.window==reader.origin && !reader.origin.attachedSheet) {
+            [reader.window makeKeyAndOrderFront:nil];
+            return nil;
+        }
+        return ev;
+    }];
+    [self emit:@"paired" value:@YES];
+}
+- (void)stopTask:(NSTask *)task {
+    if (!task.running) return;
+    [task terminate];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if (task.running) kill(task.processIdentifier,SIGKILL);
+    });
+}
+- (void)cancel {
+    ++_generation;
+    [self stopTask:_job];
+    _job=nil;
+}
+- (void)choose:(NSString *)expected {
+    NSOpenPanel *picker=NSOpenPanel.openPanel;
+    picker.allowedContentTypes=@[[UTType typeWithFilenameExtension:@"epub"]];
+    picker.prompt=expected.length ? @"Locate" : @"Open";
+    [picker beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+        if (result==NSModalResponseOK && !self.closed) [self open:picker.URL.path expected:expected];
+    }];
+}
+- (void)show:(NSString *)path picker:(BOOL)picker {
+    _ticket=++nextTicket;
+    self.io=dispatch_queue_create("scratch.books.io",DISPATCH_QUEUE_SERIAL);
+    self.store=[[SBStore alloc] initWithBase:_base];
+    NSWindowStyleMask style=NSWindowStyleMaskTitled|NSWindowStyleMaskResizable|NSWindowStyleMaskClosable|
+        NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskFullSizeContentView;
+    self.window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1060,800) styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    _window.releasedWhenClosed=NO;
+    _window.delegate=self;
+    _window.title=@"Books";
+    _window.titleVisibility=NSWindowTitleHidden;
+    _window.titlebarAppearsTransparent=YES;
+    _window.minSize=NSMakeSize(480,360);
+    [_window center];
+    WKWebViewConfiguration *config=[WKWebViewConfiguration new];
+    config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
+    [config.userContentController addScriptMessageHandler:self name:@"reader"];
+    self.web=[[WKWebView alloc] initWithFrame:_window.contentView.bounds configuration:config];
+    _web.navigationDelegate=self;
+    _web.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
+    _window.contentView=_web;
+    _file=path;
+    _wanted=picker ? @"pick" : @"";
+    NSString *html=[[NSString alloc] initWithBytes:shell length:sizeof(shell) encoding:NSUTF8StringEncoding];
+    html=[html stringByReplacingOccurrencesOfString:@"/* navigation */" withString:[[NSString alloc] initWithBytes:navigationScript length:sizeof(navigationScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* writing */" withString:[[NSString alloc] initWithBytes:writingScript length:sizeof(writingScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];
+    [_web loadHTMLString:html baseURL:nil];
+#ifndef SCRATCH_BOOK_TEST
+    [_window makeKeyAndOrderFront:nil];
+#endif
+}
+- (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))done {
+    done(!_ready && [action.request.URL.absoluteString isEqual:@"about:blank"] ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+- (void)home {
+    NSUInteger ticket=_generation;
+    dispatch_async(_io,^{
+        NSArray *items=self.store.recent ?: @[];
+        dispatch_async(dispatch_get_main_queue(),^{
+            if (ticket==self.generation && !self.edition)
+                [self emit:@"home" value:@{@"theme":@(self.theme),@"items":items}];
+        });
+    });
+}
+- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    _ready=YES;
+    [self home];
+    if (!_store) {[self problem:@"Cannot open the reading library. Check its permissions."];return;}
+    if (_citation.length) {
+        _wanted=[_citation componentsSeparatedByString:@"/"][1];
+        NSDictionary *row=[_store load:_wanted];
+        if (row.count) [self open:row[@"path"] expected:_wanted];
+        else [self problem:@"Locate the original book to open this citation."];
+    } else if ([_wanted isEqual:@"pick"]) {_wanted=nil;[self choose:nil];}
+    else if (_file.length) [self open:_file expected:nil];
+}
+- (void)open:(NSString *)path expected:(NSString *)expected {
+    if (_closed || !_store || _edition.length) return;
+    [self cancel];
+    _wanted=expected;
+    NSUInteger ticket=_generation;
+    _file=path;
+    [self emit:@"loading" value:path.lastPathComponent];
+    NSTask *task=[NSTask new];
+    task.executableURL=[NSURL fileURLWithPath:workerPath()];
+    task.arguments=@[@"--epub-read",path];
+    task.environment=@{};
+    task.standardInput=NSFileHandle.fileHandleWithNullDevice;
+    NSPipe *out=NSPipe.pipe, *err=NSPipe.pipe;
+    task.standardOutput=out;
+    task.standardError=err;
+    if (![task launchAndReturnError:nil]) {[self problem:@"The book worker could not start."];return;}
+    _job=task;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if (self.job==task && task.running) { [self cancel]; [self problem:@"Opening timed out. Try again with a smaller book."]; }
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        @autoreleasepool {
+            __block NSData *failure;
+            dispatch_group_t group=dispatch_group_create();
+            dispatch_group_async(group,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{failure=drainPipe(err,65536);});
+            NSData *data=drainPipe(out,67108864);
+            dispatch_group_wait(group,DISPATCH_TIME_FOREVER);
+            [task waitUntilExit];
+            NSMutableDictionary *doc=task.terminationStatus==0 && data.length ?
+                [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil] : nil;
+            if (![doc isKindOfClass:NSMutableDictionary.class]) doc=nil;
+            doc[@"art"]=safeArt(doc[@"art"]);
+            NSString *code=[[[NSString alloc] initWithData:failure encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            dispatch_async(dispatch_get_main_queue(),^{
+                if (self.closed || self.generation!=ticket) return;
+                self.job=nil;
+                if (!doc) {
+                    NSDictionary *errors=@{@"unreadable":@"File unavailable. Locate the original EPUB to continue.",
+                        @"protected":@"This book has protected content.",@"fixed-layout":@"Fixed-layout books aren’t supported yet.",
+                        @"enhanced-deflate":@"This book uses an unsupported ZIP compression flag.",
+                        @"archive-limit":@"Choose an EPUB of 64 MiB or less.",
+                        @"document-limit":@"The expanded book is too large to display safely.",
+                        @"markup-limit":@"One section is too large to display safely.",
+                        @"spine-bytes-limit":@"The expanded book text exceeds the 32 MiB limit.",@"incomplete-text":@"Some sections have no readable content.",
+                        @"empty-text":@"This book has no readable text."};
+                    [self problem:errors[code ?: @""] ?: @"This book is damaged or uses an unsupported format."];
+                    return;
+                }
+                NSString *key=doc[@"edition"];
+                if (!editionID(key)) {[self problem:@"Could not identify this edition."];return;}
+                if (expected.length && ![key isEqual:expected]) {
+                    [self problem:@"This is a different edition. Open it separately or locate the original file."];return;
+                }
+                for (SBReader *other in readers.allObjects) {
+                    if (other!=self && [other.edition isEqual:key] && [other.base isEqual:self.base]) {
+                        if (!other.quote) {
+                            [other unpair];
+                            other.origin=self.origin;other.ticket=++nextTicket;other.target=nil;
+                            scratch_book_event(other.origin,322,other.ticket);
+                        }
+                        if (self.citation) [other emit:@"citation" value:self.citation];
+                        [other.window makeKeyAndOrderFront:nil];[self.window close];return;
+                    }
+                }
+                NSDictionary *prior=[self.store load:key];
+                self.locked=!prior;
+                self.edition=key;
+                self.model=[self preferredModel];
+                NSString *title=[doc[@"title"] length] ? doc[@"title"] : path.lastPathComponent.stringByDeletingPathExtension;
+                self.window.title=title;
+                self.record=@{@"version":@1,@"title":title,@"author":doc[@"author"],@"edition":key,@"path":path,
+                    @"state":prior[@"state"] ?: @{},@"updated":@(NSDate.date.timeIntervalSince1970)};
+                [self emit:@"read" value:@{@"doc":doc,@"model":self.model,@"disabled":@([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]),@"theme":@(self.theme),@"citation":self.citation ?: @"",@"defaults":[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderDefaults"] ?: @{},@"title":title,@"state":self.record[@"state"],@"locked":@(self.locked)}];
+            });
+        }
+    });
+}
+- (BOOL)save:(NSDictionary *)state {
+    if (!_edition || _locked || ![state isKindOfClass:NSDictionary.class] || !state[@"anchor"]) return NO;
+    NSMutableDictionary *record=[_record mutableCopy];
+    record[@"state"]=state;
+    record[@"updated"]=@(NSDate.date.timeIntervalSince1970);
+    __block BOOL ok;
+    dispatch_sync(_io,^{ok=[self.store save:record];});
+    if (!ok) { [self emit:@"warning" value:@"Couldn’t save your place. Check available space and try again."];return NO; }
+    _record=record;
+    return YES;
+}
+- (NSDictionary *)preferredModel {
+#ifdef SCRATCH_BOOK_TEST
+    return @{@"provider":@"fixture",@"label":@"Offline",@"model":@"fixture",@"name":@"Fixture"};
+#else
+    NSDictionary *m=[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderModelChoice"];
+    for (NSString *key in @[@"provider",@"model",@"label",@"name"])
+        if (![m[key] isKindOfClass:NSString.class] || ![m[key] length]) return @{};
+    return m;
+#endif
+}
+
+// Catalog requests have no book data. A send has only the chosen route and
+// the exact question, history and excerpts already frozen in the reader.
+- (void)bridge:(NSDictionary *)request catalog:(BOOL)catalog {
+    char helper[PATH_MAX],python[PATH_MAX],*search=NULL;
+    NSTask *task=[NSTask new];
+    NSString *ticket=_request;
+    void (^finish)(NSDictionary *)=^(NSDictionary *reply){
+        if (self.closed) return;
+        if (catalog) {
+            if (self.catalogJob!=task) return;
+            self.catalogJob=nil;
+            self.catalogs=reply[@"catalogs"] ?: @[];
+            [self emit:@"models" value:self.catalogs];
+        } else {
+            if (self.answerJob!=task || ![ticket isEqual:self.request]) return;
+            if (reply[@"error"]) {
+                [self stopQuestion];
+                [self emit:@"answer" value:@{@"id":ticket,@"error":reply[@"error"]}];
+            } else [self answer:ticket result:reply[@"response"]];
+        }
+    };
+    if (catalog) _catalogJob=task;
+    else _answerJob=task;
+    if (!scratch_book_command(workerPath().fileSystemRepresentation,helper,python,&search)) {finish(nil);return;}
+    NSString *path=[NSString stringWithUTF8String:helper];
+    task.executableURL=[NSURL fileURLWithPath:*python ? [NSString stringWithUTF8String:python] : path];
+    task.arguments=*python ? @[@"-I",@"-B",path,@"--book"] : @[@"--book"];
+    NSMutableDictionary *env=[NSProcessInfo.processInfo.environment mutableCopy];
+    for (NSString *key in env.allKeys)
+        if ([key hasPrefix:@"SCRATCH_"] || [key hasPrefix:@"PYTHON"] || [key hasPrefix:@"DYLD_"]) [env removeObjectForKey:key];
+    env[@"PATH"]=[NSString stringWithUTF8String:search];
+    free(search);
+#ifdef SCRATCH_BOOK_TEST
+    NSString *fixtures=NSProcessInfo.processInfo.arguments[2];
+    env=[@{@"HOME":fixtures,@"PATH":[fixtures stringByAppendingPathComponent:@"bin"]} mutableCopy];
+#endif
+    task.environment=env;
+    task.currentDirectoryURL=[NSURL fileURLWithPath:@"/"];
+    NSPipe *in=NSPipe.pipe,*out=NSPipe.pipe;
+    task.standardInput=in; task.standardOutput=out; task.standardError=NSFileHandle.fileHandleWithNullDevice;
+    fcntl(in.fileHandleForWriting.fileDescriptor,F_SETNOSIGPIPE,1);
+    NSData *input=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    if (!input || ![task launchAndReturnError:nil]) {finish(nil);return;}
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        [in.fileHandleForWriting writeData:input error:nil];
+        [in.fileHandleForWriting closeFile];
+        NSData *data=drainPipe(out,catalog ? 4*1024*1024 : 262144);
+        [task waitUntilExit];
+        id reply=!task.terminationStatus && data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        dispatch_async(dispatch_get_main_queue(),^{finish([reply isKindOfClass:NSDictionary.class] ? reply : nil);});
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(catalog ? 25 : 160)*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if (self.catalogJob==task || self.answerJob==task) {[self stopTask:task];finish(nil);}
+    });
+}
+- (void)loadModels {
+    if (_catalogJob || _locked || !_edition || [NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]) return;
+    [self bridge:@{@"op":@"models"} catalog:YES];
+}
+- (void)selectModel:(NSDictionary *)choice {
+    if (![choice isKindOfClass:NSDictionary.class] || _locked || _request) return;
+    for (NSDictionary *group in _catalogs) {
+        if (![choice[@"provider"] isEqual:group[@"provider"]]) continue;
+        for (NSDictionary *row in group[@"models"]) {
+            if (![choice[@"model"] isEqual:row[@"id"]]) continue;
+            _model=@{@"provider":group[@"provider"],@"label":group[@"label"],@"model":row[@"id"],@"name":row[@"name"]};
+#ifndef SCRATCH_BOOK_TEST
+            [NSUserDefaults.standardUserDefaults setObject:_model forKey:@"ScratchReaderModelChoice"];
+#endif
+            [self emit:@"model" value:_model];
+            return;
+        }
+    }
+}
+- (void)stopQuestion {
+    _request=nil;
+    [self stopTask:_answerJob];
+    _answerJob=nil;
+}
+- (void)answer:(NSString *)ticket result:(id)result {
+    if (_closed || ![ticket isEqual:_request]) return;
+    [self stopQuestion];
+    [self emit:@"answer" value:@{@"id":ticket,@"response":result ?: NSNull.null}];
+}
+- (void)ask:(NSDictionary *)value {
+    if (![value isKindOfClass:NSDictionary.class]) return;
+    NSString *ticket=value[@"id"], *wire=value[@"wire"];
+    if (![ticket isKindOfClass:NSString.class] || ![wire isKindOfClass:NSString.class]) return;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"] || !_model.count ||
+        ![value[@"model"] isEqual:_model] || _locked || !_edition || _request || !ticket.length ||
+        !wire.length || [wire lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>65536) {
+        [self emit:@"answer" value:@{@"id":ticket,@"error":@"unavailable"}];return;
+    }
+    _request=ticket;
+    if (![self save:value[@"state"]]) {
+        _request=nil;[self emit:@"answer" value:@{@"id":ticket,@"error":@"save"}];return;
+    }
+#ifdef SCRATCH_BOOK_TEST
+    self.captured=wire;
+#else
+    [self bridge:@{@"op":@"ask",@"provider":_model[@"provider"],@"model":_model[@"model"],@"wire":wire} catalog:NO];
+#endif
+}
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)msg {
+    if (_closed || !msg.frameInfo.mainFrame || ![msg.body isKindOfClass:NSDictionary.class]) return;
+    NSString *op=msg.body[@"op"];
+    id value=msg.body[@"value"];
+    if ([op isEqual:@"models"]) [self loadModels];
+    else if ([op isEqual:@"selectModel"]) [self selectModel:value];
+    else if ([op isEqual:@"disable"]) {
+        [NSUserDefaults.standardUserDefaults setBool:[value boolValue] forKey:@"ScratchReaderAskDisabled"];
+        for (SBReader *r in readers) {
+            if ([value boolValue]) {[r stopQuestion];[r stopTask:r.catalogJob];r.catalogJob=nil;}
+            [r emit:@"disabled" value:value];
+        }
+    } else if ([op isEqual:@"forget"] && !_locked && _edition) {
+        [self stopQuestion];
+        __block BOOL ok;
+        dispatch_sync(_io,^{
+            NSString *tmp=[@"." stringByAppendingString:self.edition];
+            ok=unlinkat(self.store.fd,tmp.UTF8String,0)==0 || errno==ENOENT;
+            if (ok) ok=unlinkat(self.store.fd,self.edition.UTF8String,0)==0 || errno==ENOENT;
+            if (ok) fsync(self.store.fd);
+        });
+        if (ok) {_locked=YES;[_window close];}
+        else [self emit:@"warning" value:@"Couldn’t remove the book data."];
+    } else if ([op isEqual:@"ask"]) [self ask:value];
+    else if ([op isEqual:@"stop"]) [self stopQuestion];
+    else if ([op isEqual:@"target"]) {
+        if (!_quote) scratch_book_event(_origin,322,_ticket);
+    } else if ([op isEqual:@"pair"]) [self pair];
+    else if ([op isEqual:@"switch"]) [_origin makeKeyAndOrderFront:nil];
+    else if ([op isEqual:@"copy"] && [value isKindOfClass:NSString.class]) {
+        [NSPasteboard.generalPasteboard clearContents];
+        [NSPasteboard.generalPasteboard setString:value forType:NSPasteboardTypeString];
+    } else if ([op isEqual:@"quote"] && !_quote && _target && !_locked && _edition) {
+        if (![self save:value[@"state"]]) {
+            [self emit:@"target" value:@{@"name":_target[@"name"] ?: @"",@"status":@9}];return;
+        }
+        NSDictionary *q=@{@"token":_target[@"token"],@"text":value[@"text"],@"label":value[@"label"],
+            @"link":[NSString stringWithFormat:@"book/%@/%@",_edition,value[@"id"]]};
+        _quote=[[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:q options:0 error:nil] encoding:NSUTF8StringEncoding];
+        if (!scratch_book_event(_origin,323,_ticket)) {
+            [self emit:@"target" value:@{@"name":@"",@"status":@9}];
+            _quote=nil;[self emit:@"warning" value:@"The destination closed. Copy with source instead."];
+        }
+    } else if ([op isEqual:@"defaults"] && [value isKindOfClass:NSDictionary.class])
+        [NSUserDefaults.standardUserDefaults setObject:value forKey:@"ScratchReaderDefaults"];
+    else if ([op isEqual:@"pick"]) [self choose:nil];
+    else if ([op isEqual:@"recent"] && editionID(value)) {
+        NSDictionary *r=[_store load:value];
+        if (r.count) [self open:r[@"path"] expected:value];
+        else [self problem:@"This record is damaged or from a newer Scratch. Its data has been preserved."];
+    } else if ([op isEqual:@"locate"]) [self choose:_wanted];
+    else if ([op isEqual:@"cancel"]) {[self cancel];[self home];}
+    else if ([op isEqual:@"lock"]) _locked=YES;
+    else if ([op isEqual:@"save"] && _edition && !_locked && [value isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *row=[_record mutableCopy];
+        row[@"state"]=value;
+        row[@"updated"]=@(NSDate.date.timeIntervalSince1970);
+        dispatch_async(_io,^{
+            BOOL ok=[self.store save:row];
+            dispatch_async(dispatch_get_main_queue(),^{
+                if (self.closed) return;
+                if (ok) self.record=row;
+                [self emit:@"saved" value:@(ok)];
+            });
+        });
+    }
+    else if ([op isEqual:@"close"]) {_returning=YES;[_window performClose:nil];}
+    else if ([op isEqual:@"drag"] && NSApp.currentEvent.type==NSEventTypeLeftMouseDown) [_window performWindowDragWithEvent:NSApp.currentEvent];
+}
+- (BOOL)windowShouldClose:(NSWindow *)window {
+    if (_closing) return NO;
+    if (!_edition || _locked) return YES;
+    _closing=YES;
+    [_web evaluateJavaScript:@"flush()" completionHandler:^(id value,NSError *error){
+        self.closing=NO;
+        if (!error && (value==NSNull.null||[self save:value])) [self.window close];
+        else {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=@"Your latest changes could not be saved.";
+            [alert addButtonWithTitle:@"Keep Reading"];
+            [alert addButtonWithTitle:@"Close Without Saving"];
+            [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
+                if (response==NSAlertSecondButtonReturn) [self.window close];
+            }];
+        }
+    }];
+    return NO;
+}
+- (void)windowWillClose:(NSNotification *)note {
+    [self stopQuestion];
+    [self stopTask:_catalogJob];_catalogJob=nil;
+    _closed=YES;
+    [self unpair];
+    if (_returning && _origin.isVisible) [_origin makeKeyAndOrderFront:nil];
+    [self cancel];
+    [_web.configuration.userContentController removeScriptMessageHandlerForName:@"reader"];
+    _web.navigationDelegate=nil;
+    [readers removeObject:self];
+}
+@end
+
+@interface SBBookDrop : NSView
+@property(copy) NSString *base;
+@property NSInteger theme;
+@end
+@implementation SBBookDrop
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (NSURL *)book:(id<NSDraggingInfo>)info {
+    NSArray *files=[info.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    NSURL *url=files.count==1 ? files.firstObject : nil;
+    return url.isFileURL && !url.host.length && [url.pathExtension.lowercaseString isEqual:@"epub"] ? url : nil;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+    return [self book:info] ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    NSURL *url=[self book:info];
+    if (!url) return NO;
+    SBReader *reader=[SBReader new];
+    reader.base=_base;reader.origin=self.window;reader.theme=_theme;
+    [readers addObject:reader];
+    [reader show:url.path picker:NO];
+    return YES;
+}
+@end
+
+uint64_t scratch_books(uint64_t host,uint64_t base,uint64_t action,uint64_t arg,uint64_t theme) {
+    if (![NSProcessInfo.processInfo.environment[@"SCRATCH_EPUB"] isEqual:@"1"]) return 0;
+    if (action==4) {
+        for (SBReader *r in readers.allObjects) {
+            if (r.edition && !r.locked) {
+                __block BOOL done=NO;
+                [r.web evaluateJavaScript:@"flush()" completionHandler:^(id state, NSError *err){
+                    if (!err && !r.closed) [r save:state];
+                    done=YES;
+                }];
+                NSDate *end=[NSDate dateWithTimeIntervalSinceNow:1];
+                while (!done && end.timeIntervalSinceNow>0)
+                    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+            }
+            [r.window close];
+        }
+        return 1;
+    }
+    if (!host || !base) return 0;
+    if (action>=5 && action!=8) {
+        for (SBReader *r in readers) {
+            if (r.ticket!=theme || r.origin!=(__bridge NSWindow *)blood_mac_nswindow(host)) continue;
+            if (action==6) return (uint64_t)(__bridge void *)r.quote;
+            if (action!=5) r.quote=nil;
+            NSString *json=(__bridge NSString *)(void *)arg;
+            r.target=[NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            [r emit:@"target" value:@{@"name":r.target[@"name"] ?: @"",@"status":@(action)}];
+            return 1;
+        }
+        return 0;
+    }
+    if (!readers) readers=[NSMutableSet set];
+    if (!action) {
+        NSWindow *window=(__bridge NSWindow *)blood_mac_nswindow(host);
+        SBBookDrop *drop=[[SBBookDrop alloc] initWithFrame:window.contentView.bounds];
+        drop.base=(__bridge NSString *)(void *)base;
+        drop.theme=theme;
+        drop.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
+        [drop registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+        [window.contentView addSubview:drop];
+        NSArray *args=NSProcessInfo.processInfo.arguments;
+        static BOOL launched;
+        if (!launched && args.count==4 && [args[1] isEqual:@"--blood-ui"] && [args[2] isEqual:@"--book"]) {
+            launched=YES;
+            NSString *path=args[3];
+            if (![path isAbsolutePath]) path=[NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:path];
+            dispatch_async(dispatch_get_main_queue(),^{
+                if (!window.isVisible) return;
+                SBReader *r=[SBReader new];
+                r.origin=window;r.base=drop.base;r.theme=theme;
+                [readers addObject:r];[r show:path picker:NO];
+            });
+        }
+        return 1;
+    }
+    SBReader *r=[SBReader new];
+    r.base=(__bridge NSString *)(void *)base;
+    r.theme=theme;
+    if (action==8) {
+        r.citation=(__bridge NSString *)(void *)arg;
+        NSString *edition=[r.citation componentsSeparatedByString:@"/"][1];
+        for (SBReader *open in readers) if ([open.edition isEqual:edition] && [open.base isEqual:r.base]) {
+            [open.window makeKeyAndOrderFront:nil];
+            [open emit:@"citation" value:r.citation];
+            return 1;
+        }
+    }
+    r.origin=(__bridge NSWindow *)blood_mac_nswindow(host);
+    [readers addObject:r];
+    [r show:action==3 ? (__bridge NSString *)(void *)arg : nil picker:action==1];
+    return 1;
+}

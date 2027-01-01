@@ -228,8 +228,7 @@ static char *absolute(const uint8_t *text, size_t len) {
     return out;
 }
 
-static int32_t start(const char *exe, char *library, int32_t *ui) {
-    char dir[PATH_MAX], helper[PATH_MAX], python[PATH_MAX], found[PATH_MAX];
+static int find_helper(const char *exe, char dir[PATH_MAX], char helper[PATH_MAX]) {
     struct stat app;
     if (!realpath(exe, dir) || stat(dir, &app)) return NO_HELPER;
     char *slash = strrchr(dir, '/');
@@ -246,6 +245,29 @@ static int32_t start(const char *exe, char *library, int32_t *ui) {
         script = 1;
     }
 
+    return script;
+}
+
+#ifdef __APPLE__
+// Share Chat's trusted helper resolution and CLI search order. Books have
+// neither a library path nor access to the ongoing conversation sockets.
+int scratch_book_command(const char *exe, char helper[PATH_MAX], char python[PATH_MAX], char **search) {
+    char dir[PATH_MAX];
+    int script = find_helper(exe, dir, helper);
+    if (script < 0) return 0;
+    List path = {0};
+    search_path(&path);
+    python[0] = 0;
+    if (script && !which(&path, "python3", python)) return 0;
+    *search = strdup(path.text);
+    return *search != NULL;
+}
+#endif
+
+static int32_t start(const char *exe, char *library, int32_t *ui) {
+    char dir[PATH_MAX], helper[PATH_MAX], python[PATH_MAX], found[PATH_MAX];
+    int script = find_helper(exe, dir, helper);
+    if (script < 0) return script;
     int32_t result = FAILED;
     int bridge[PROVIDERS] = {-1, -1, -1, -1}, count = 0;
     char *path_entry = NULL, *lib_entry = NULL, **env = NULL;

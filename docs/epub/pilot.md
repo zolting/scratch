@@ -1,0 +1,52 @@
+# Using the macOS reader
+
+The reader is an opt-in macOS pilot. Start the release build from the repository root.
+
+```sh
+tools/blood-queue build --release -o scratch
+SCRATCH_EPUB=1 ./scratch
+```
+
+Choose **File → Open Book…**, drop one local EPUB on the note window, or use **Books…** in File, References or the command palette. To launch directly into a book with an isolated note library, run the following with a local path.
+
+```sh
+library=$(mktemp -d)
+SCRATCH_FILE="$library/notes.json" SCRATCH_EPUB=1 ./scratch --blood-ui --book "/path/to/book.epub"
+```
+
+## Reading
+
+- Space, Shift Space and Page Down or Up move through the book. In Pages, Left and Right follow physical progression. **Aa** sets Pages or Scroll, type, size, line spacing, measure and paper. Use **Use for new books** to change the default. The reader has Marker, Galley and Nocturne palettes.
+- **Contents** lists sections and marks. Cmd F searches locally. Reveal an unread match before visiting it. Cmd G and Shift Cmd G cycle revealed matches. Cmd D bookmarks. Cmd [ takes one step back. A visit keeps the original resume position until you choose **Read from here** or keep reading after a pause.
+- Select text to highlight, copy with attribution or write a margin note. Start typing over a selection to begin a note. The notebook shows the same entries in source order. Choose **Read beside note** to arrange the book and its originating window side by side. F6 switches focus in that arrangement.
+- To quote, place a single caret in an editable Text or Markdown block before opening the book. Check the destination on the selection toolbar and press Cmd Return. Scratch rechecks the target before inserting. One Undo removes the insertion. Cmd-click the source link to return. Copies are independent of the book.
+- If an EPUB moves, open the saved entry and choose **Locate**. Scratch checks the file digest. A different edition stays separate. **Aa → Book data** can remove conversations or forget the entire edition. Forget removes the citation destinations. It leaves the original EPUB and any text copied into notes intact.
+
+## Data and compatibility
+
+The original file stays in place. Each edition has a local JSON record in the library's adjacent `.books` directory. It can include the original path, position, display settings, visited text ranges, marks, notes, citations and submitted questions with their exact excerpts. Treat that directory as private when sharing or backing up a workspace. It is separate from notes, note search and the note provider bridge. Saved data is local and unencrypted.
+
+The Blood worker checks the ZIP container, resolves the spine and emits a restricted reading vocabulary. A nonpersistent WebKit view lays out the result. Publisher scripts, styles, remote destinations and embedded fonts stay inactive. Nested navigation, headings, plain tables, preformatted text and bounded JPEG and PNG figures are supported. Missing artwork can fall back to alternative text. The pilot limits archives to 64 MiB, linear markup to 32 MiB and each section to 4 MiB. Protected content, fixed-layout and unsupported ZIP flags can prevent opening. It does not reproduce full publisher layout, mathematical typesetting or interactive content. Scroll defers offscreen layout. Opening still materializes the sanitized document.
+
+## Ask pilot
+
+Press Cmd J or choose **Ask** after selecting a passage. The first time, pick a model from an installed agent. Search by name, provider or model ID. Scratch remembers this choice for Books. Use the model button above the question field to switch. **Refresh** checks installed agents again after sign-in. Reading works offline without any model.
+
+Opening a book starts no agents. Opening the picker asks the installed CLIs for available models without sending book content. **Send** shares a question, bounded excerpts and eligible earlier exchanges with the chosen provider. Its account, billing and retention policies apply. Use **Review excerpts** to inspect the exact context or **Selection only** to narrow it. Removed material stays excluded if you cancel review. A model or scope change invalidates the previous review. Switching models keeps the draft and excludes previous exchanges from the new request.
+
+The bundled Agents bridge runs a fresh session for each question and requests no tools. It receives no library path, private notes or ongoing Agents conversation. The provider may retain requests or use knowledge beyond the book. Scratch verifies that each cited quotation occurs in the supplied evidence. It cannot verify the interpretation or guarantee a spoiler-free answer. **Stop** cancels the local request but cannot retract text already delivered. **Aa → Book data → Disable Ask** turns the feature off across reader windows.
+
+## Regression checks
+
+```sh
+tools/blood-queue check
+tools/blood-queue lint
+tools/blood-queue test
+tools/blood-queue build --release -o scratch
+python3 -B tools/test_epub_probe.py
+python3 -B tools/test_epub_provider.py
+python3 -B tools/test_agent_drafts.py
+tools/test-reader
+```
+
+The AppKit harness uses temporary synthetic books and a private catalog. It exercises the real worker and WebKit shell, verifies paging in both directions, tests reflow, selection release, menu placement and margin gutters, moves the file, uses EPUB 2 and 3 navigation, and checks the actual serialized requests against an offline fixture. It does not contact a provider. Full VoiceOver, long-session reading, live model qualification and Linux reader support remain release work.
