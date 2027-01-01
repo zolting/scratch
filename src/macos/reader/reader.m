@@ -56,6 +56,71 @@ static NSArray *safeArt(NSArray *items) {
 }
 
 extern int scratch_book_command(const char *,char *,char *,char **);
+
+// Books share their recent models, newest first. Tests never touch preferences.
+#ifdef SCRATCH_BOOK_TEST
+static NSArray *recentModels;
+static NSDictionary *savedChoice;
+#endif
+static NSArray *loadRecentModels(void) {
+#ifdef SCRATCH_BOOK_TEST
+    NSArray *rows=recentModels;
+    NSDictionary *choice=savedChoice;
+#else
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSArray *rows=[defaults arrayForKey:@"ScratchReaderRecentModels"];
+    NSDictionary *choice=[defaults dictionaryForKey:@"ScratchReaderModelChoice"];
+#endif
+    // Earlier builds kept one choice. It stays the recipient after an update.
+    return rows.count ? rows : choice ? @[choice] : @[];
+}
+static NSDictionary *modelRoute(id row) {
+    if (![row isKindOfClass:NSDictionary.class]) return nil;
+    NSMutableDictionary *m=[NSMutableDictionary dictionary];
+    for (NSString *key in @[@"provider",@"label",@"model",@"name"]) {
+        NSString *value=row[key];
+        if (![value isKindOfClass:NSString.class] || !value.length || value.length>256) return nil;
+        m[key]=value;
+    }
+    return m;
+}
+static void addModel(NSMutableArray *rows,NSDictionary *m) {
+    for (NSDictionary *row in rows)
+        if ([row[@"provider"] isEqual:m[@"provider"]] && [row[@"model"] isEqual:m[@"model"]]) return;
+    if (m) [rows addObject:m];
+}
+static void rememberModel(NSDictionary *model) {
+    NSMutableArray *rows=[NSMutableArray array];
+    addModel(rows,modelRoute(model));
+    for (id row in loadRecentModels()) if (rows.count<4) addModel(rows,modelRoute(row));
+#ifdef SCRATCH_BOOK_TEST
+    recentModels=rows;
+#else
+    [NSUserDefaults.standardUserDefaults setObject:rows forKey:@"ScratchReaderRecentModels"];
+#endif
+}
+// Recent models, then the favorites starred in Agents. The first one is the
+// default, so most readers never have to choose. No agent runs to build this.
+static NSArray *quickModels(NSString *base) {
+    NSMutableArray *rows=[NSMutableArray array];
+    for (id row in loadRecentModels()) addModel(rows,modelRoute(row));
+    NSString *path=[base stringByAppendingString:@".model-favorites"];
+    NSDictionary *info=[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (![info.fileType isEqual:NSFileTypeRegular] || info.fileSize>262144) return rows;
+    NSData *data=[NSData dataWithContentsOfFile:path];
+    id favorites=data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![favorites isKindOfClass:NSArray.class]) return rows;
+    NSDictionary *providers=@{@"Codex":@"codex",@"Claude":@"claude",@"OpenCode":@"opencode",@"Gemini":@"gemini"};
+    for (id row in favorites) {
+        if (rows.count>=10) break;
+        if (![row isKindOfClass:NSDictionary.class] || ![row[@"provider"] isKindOfClass:NSString.class]) continue;
+        NSMutableDictionary *m=[modelRoute(@{@"provider":providers[row[@"provider"]] ?: @"",@"label":row[@"provider"],
+            @"model":row[@"id"] ?: @"",@"name":row[@"name"] ?: @""}) mutableCopy];
+        m[@"favorite"]=@YES;
+        addModel(rows,m);
+    }
+    return rows;
+}
 extern void *blood_mac_nswindow(uint64_t host);
 
 #pragma clang diagnostic ignored "-Wc23-extensions"
@@ -65,6 +130,10 @@ static const unsigned char shell[] = {
 
 static const unsigned char navigationScript[] = {
 #embed "navigation.js"
+};
+
+static const unsigned char selectionScript[] = {
+#embed "selection.js"
 };
 
 static const unsigned char writingScript[] = {
@@ -306,6 +375,7 @@ static NSMutableSet<SBReader *> *readers;
     _wanted=picker ? @"pick" : @"";
     NSString *html=[[NSString alloc] initWithBytes:shell length:sizeof(shell) encoding:NSUTF8StringEncoding];
     html=[html stringByReplacingOccurrencesOfString:@"/* navigation */" withString:[[NSString alloc] initWithBytes:navigationScript length:sizeof(navigationScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* selection */" withString:[[NSString alloc] initWithBytes:selectionScript length:sizeof(selectionScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* writing */" withString:[[NSString alloc] initWithBytes:writingScript length:sizeof(writingScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];
     [_web loadHTMLString:html baseURL:nil];
@@ -405,12 +475,13 @@ static NSMutableSet<SBReader *> *readers;
                 NSDictionary *prior=[self.store load:key];
                 self.locked=!prior;
                 self.edition=key;
-                self.model=[self preferredModel];
+                NSArray *models=quickModels(self.base);
+                self.model=modelRoute(models.firstObject) ?: @{};
                 NSString *title=[doc[@"title"] length] ? doc[@"title"] : path.lastPathComponent.stringByDeletingPathExtension;
                 self.window.title=title;
                 self.record=@{@"version":@1,@"title":title,@"author":doc[@"author"],@"edition":key,@"path":path,
                     @"state":prior[@"state"] ?: @{},@"updated":@(NSDate.date.timeIntervalSince1970)};
-                [self emit:@"read" value:@{@"doc":doc,@"model":self.model,@"disabled":@([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]),@"theme":@(self.theme),@"citation":self.citation ?: @"",@"defaults":[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderDefaults"] ?: @{},@"title":title,@"state":self.record[@"state"],@"locked":@(self.locked)}];
+                [self emit:@"read" value:@{@"doc":doc,@"model":self.model,@"models":models,@"disabled":@([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]),@"theme":@(self.theme),@"citation":self.citation ?: @"",@"defaults":[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderDefaults"] ?: @{},@"title":title,@"state":self.record[@"state"],@"locked":@(self.locked)}];
             });
         }
     });
@@ -425,16 +496,6 @@ static NSMutableSet<SBReader *> *readers;
     if (!ok) { [self emit:@"warning" value:@"Couldn’t save your place. Check available space and try again."];return NO; }
     _record=record;
     return YES;
-}
-- (NSDictionary *)preferredModel {
-#ifdef SCRATCH_BOOK_TEST
-    return @{@"provider":@"fixture",@"label":@"Offline",@"model":@"fixture",@"name":@"Fixture"};
-#else
-    NSDictionary *m=[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderModelChoice"];
-    for (NSString *key in @[@"provider",@"model",@"label",@"name"])
-        if (![m[key] isKindOfClass:NSString.class] || ![m[key] length]) return @{};
-    return m;
-#endif
 }
 
 // Catalog requests have no book data. A send has only the chosen route and
@@ -502,14 +563,23 @@ static NSMutableSet<SBReader *> *readers;
         if (![choice[@"provider"] isEqual:group[@"provider"]]) continue;
         for (NSDictionary *row in group[@"models"]) {
             if (![choice[@"model"] isEqual:row[@"id"]]) continue;
-            _model=@{@"provider":group[@"provider"],@"label":group[@"label"],@"model":row[@"id"],@"name":row[@"name"]};
-#ifndef SCRATCH_BOOK_TEST
-            [NSUserDefaults.standardUserDefaults setObject:_model forKey:@"ScratchReaderModelChoice"];
-#endif
-            [self emit:@"model" value:_model];
+            [self chooseModel:@{@"provider":group[@"provider"],@"label":group[@"label"],@"model":row[@"id"],@"name":row[@"name"]}];
             return;
         }
     }
+    // Recent and favorite models work before the agents have answered.
+    for (NSDictionary *row in quickModels(_base))
+        if ([choice[@"provider"] isEqual:row[@"provider"]] && [choice[@"model"] isEqual:row[@"model"]]) {
+            [self chooseModel:modelRoute(row)];return;
+        }
+}
+- (void)chooseModel:(NSDictionary *)model {
+    self.model=model;
+    rememberModel(model);
+    [self emit:@"model" value:model];
+    // Other open books keep the recipient they show. Only an empty one is filled.
+    for (SBReader *r in readers)
+        if (r!=self && r.edition && !r.locked && !r.model.count) {r.model=model;[r emit:@"model" value:model];}
 }
 - (void)stopQuestion {
     _request=nil;
@@ -531,6 +601,7 @@ static NSMutableSet<SBReader *> *readers;
         [self emit:@"answer" value:@{@"id":ticket,@"error":@"unavailable"}];return;
     }
     _request=ticket;
+    rememberModel(_model);
     if (![self save:value[@"state"]]) {
         _request=nil;[self emit:@"answer" value:@{@"id":ticket,@"error":@"save"}];return;
     }

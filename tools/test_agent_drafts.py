@@ -371,6 +371,7 @@ class BridgeTests(unittest.TestCase):
             name = row["provider"]
             with self.subTest(provider=name):
                 self.assertTrue(row["models"], row)
+                self.assertIn(row["current"], ["", *(m["id"] for m in row["models"])])
                 self.assertFalse(self.log(name, "prompt"))
                 route = dict(op="ask", provider=name, model=row["models"][0]["id"])
                 for question in ("First?", "Second?"):

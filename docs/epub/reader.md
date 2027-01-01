@@ -52,7 +52,9 @@ Nested visits push a bounded stack of locations with focus and selection. **Back
 
 ## Write without changing the book
 
-Select across runs, paragraphs and page boundaries by pointer or keyboard. Dragging near an edge extends once per controlled turn. Double-click selects a word. Offer **Highlight**, **Note**, **Ask** when enabled, **Quote to [destination]** and Copy. Put secondary actions in overflow. Stay clear of the selected lines. Right-click and Commands expose the same actions.
+Select across runs, paragraphs and page boundaries by pointer or keyboard. Dragging near an edge extends once per controlled turn. Double-click selects a word. Offer **Highlight**, **Note**, **Quote to [destination]**, **Copy with source** and **Ask** when enabled. Right-click and Commands expose the same actions.
+
+The toolbar is a small tail on the selection, in a slightly deeper tone of the same color. It appears on release and continues the last selected line when the space after it is empty. Otherwise it moves to clear space above or below. It never covers the selection or the words that follow. Icons have no permanent labels. Hover or keyboard focus names the action and the full quote destination without moving the icons, and previews the mark or quote without saving anything. Arrow keys move between actions and the selection stays. When saved data needs recovery, only **Copy with source** is offered.
 
 With an active selection in book text, typing printable text starts a margin draft at that range, preserving the first character. Space remains a page command outside an editor. Handle IME composition as one input, never as shortcuts. Provide a visible Note action for dictation and keyboard users. Escape commits a nonempty draft locally, discards an empty one and restores the passage. A failed save retains the draft and recovery controls. Undo removes an accidental new annotation. Typing with no selection never edits the book or silently sends a question.
 
@@ -74,7 +76,8 @@ Use the platform command modifier (Command on macOS, Ctrl on Linux). Scope comma
 | Reader | Cmd F, Return / Shift Return | Book search, next / previous visible match |
 | Book selection | Cmd Return, Cmd J | Quote to the named note, or ask from this selection |
 | Reader paired with note | F6 | Transfer focus. In the existing reference search preserve its documented behavior. |
-| Composer | Return, Shift Return, Escape | Send, newline, dismiss while retaining the draft. IME confirmation always wins. |
+| Composer | Return, Cmd Return, Escape | Newline, send, dismiss while retaining the draft. Return never sends, whatever the length. IME confirmation always wins. |
+| Model picker | Return, Up / Down | Choose the first match, move through models. Choosing never sends. |
 | Any reader surface | Escape | Close the top layer first. Back and Return to reading are separate named commands. |
 
 Every action, including changing sheet height, undo, navigation and returning to a source, needs a focusable alternative. Expose ordered headings, paragraphs, lists, table relationships, figures, note references and back links to assistive technology across virtual page boundaries. Announce page position and answer completion once when relevant. Never announce every streaming token. Require visible focus, shape plus color, 24 pt minimum targets, 4.5:1 normal text contrast and 3:1 meaningful icon contrast. Validate with actual VoiceOver and Orca users or operators, including keyboard-only selection and 200% reading size. Missing host semantics are a release blocker for the affected workflow.

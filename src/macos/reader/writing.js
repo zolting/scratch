@@ -53,12 +53,9 @@ function setupWriting() {
   state.citations ??= [];
   paths.notes = 'M5 3h15v18H5zM3 8h4M3 16h4M11 8h5M11 12h4';
   noteButton = tool('Reading notebook', () => notebook(), 'notes');
-  quoteButton = button('Quote', () => quote(false));
-  $('selection').append(
-    button('Note', () => editNote()),
-    quoteButton,
-    button('Copy with source', () => quote(true))
-  );
+  tailButton('note', 'Note', () => editNote());
+  quoteButton = tailButton('quote', 'Choose insertion point', () => quote(false), 'Meta+Enter');
+  tailButton('copy', 'Copy with source', () => quote(true));
   $('warning').addEventListener('click', () => {
     $('warning').hidden = true;
   });
@@ -72,9 +69,8 @@ function showTarget({ name, status }) {
     persist();
   }
   if (status !== 5) pendingCitation = null;
-  quoteButton.textContent = name ? 'Quote to ' + name : 'Choose insertion point';
-  quoteButton.title = quoteButton.textContent;
-  quoteButton.setAttribute('aria-label', quoteButton.title);
+  quoteButton.setAttribute('aria-label', name ? 'Quote to ' + name : 'Choose insertion point');
+  describeTail();
   if (status === 7) {
     getSelection().removeAllRanges();
     receive('warning', 'Quoted in ' + name + '.');
@@ -167,8 +163,7 @@ function editNote(existing) {
 }
 function quote(copy) {
   const s = selection();
-  if (!s) return;
-  if (pendingCitation) return;
+  if (!s || pendingCitation || (readOnly && !copy)) return;
   if (!copy && !targetName) {
     send('switch');
     return;
@@ -189,7 +184,6 @@ function quote(copy) {
     send('copy', s.text + '\n\n— ' + label);
     return;
   }
-  if (readOnly) return;
   const id = newID();
   pendingCitation = id;
   state.citations.push({ id, a: s.a, b: s.b });

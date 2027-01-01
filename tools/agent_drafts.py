@@ -2020,7 +2020,7 @@ async def book_provider(key, model="", prompt=""):
             if not engine.models:
                 await engine.discover()
             if not prompt:
-                return {"provider": key, "label": cls.label, "models": [
+                return {"provider": key, "label": cls.label, "current": engine.current, "models": [
                     {"id": k, "name": v[0]} for k, v in engine.models.items()]}
             await engine.select(model, "")
             await engine.prepare()

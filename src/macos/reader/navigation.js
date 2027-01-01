@@ -98,100 +98,6 @@ function interval(a, b) {
   r.setEnd(...end);
   return r;
 }
-// Read the final glyph rectangles only after WebKit commits the selection.
-function installSelectionMenu() {
-  const menu = $('selection');
-  let dragging = false,
-    frame = 0;
-  function position() {
-    frame = 0;
-    menu.hidden = true;
-    const s = getSelection();
-    if (
-      dragging ||
-      document.querySelector('.panel:not([hidden])') ||
-      !s.rangeCount ||
-      s.isCollapsed ||
-      !book.contains(s.anchorNode) ||
-      !book.contains(s.focusNode)
-    )
-      return;
-    const range = s.getRangeAt(0);
-    const v = view.getBoundingClientRect();
-    const visible = Array.from(range.getClientRects()).filter(
-      (r) =>
-        r.width > 0 &&
-        r.height > 0 &&
-        r.right > v.left &&
-        r.left < v.right &&
-        r.bottom > v.top &&
-        r.top < v.bottom
-    );
-    if (!visible.length) return;
-    const first = visible[0],
-      last = visible.at(-1);
-    const backwards = s.focusNode === range.startContainer && s.focusOffset === range.startOffset;
-    const end = backwards ? first : last;
-    menu.hidden = false;
-    const gap = 8,
-      w = menu.offsetWidth,
-      h = menu.offsetHeight;
-    const above = first.top - gap - h,
-      below = last.bottom + gap;
-    const fitsAbove = above >= v.top + gap,
-      fitsBelow = below + h <= v.bottom - gap;
-    const top =
-      backwards && fitsAbove
-        ? above
-        : fitsBelow
-          ? below
-          : fitsAbove
-            ? above
-            : backwards
-              ? end.top - gap - h
-              : end.bottom + gap;
-    const center = (Math.max(v.left, end.left) + Math.min(v.right, end.right)) / 2;
-    menu.style.left = Math.round(Math.max(gap, Math.min(innerWidth - w - gap, center - w / 2))) + 'px';
-    menu.style.top = Math.round(Math.max(gap, Math.min(innerHeight - h - gap, top))) + 'px';
-  }
-  function schedule() {
-    if (!dragging && !frame) frame = requestAnimationFrame(position);
-  }
-  document.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (e.button !== 0 || menu.contains(e.target)) return;
-      dragging = true;
-      menu.hidden = true;
-    },
-    true
-  );
-  window.addEventListener(
-    'pointerup',
-    () => {
-      if (!dragging) return;
-      dragging = false;
-      cancelAnimationFrame(frame);
-      position();
-    },
-    true
-  );
-  function cancel() {
-    dragging = false;
-    cancelAnimationFrame(frame);
-    frame = 0;
-    menu.hidden = true;
-  }
-  window.addEventListener('pointercancel', cancel);
-  window.addEventListener('blur', cancel);
-  document.addEventListener('selectionchange', schedule);
-  view.addEventListener('scroll', schedule, true);
-  window.addEventListener('resize', schedule);
-  new ResizeObserver(() => {
-    if (!menu.hidden) schedule();
-  }).observe(menu);
-  menu.onmousedown = (e) => e.preventDefault();
-}
 function selection() {
   const s = getSelection();
   if (!s.rangeCount || s.isCollapsed) return null;
@@ -392,8 +298,7 @@ function setupNavigation() {
     showPeek();
   };
   $('peekClose').onclick = closePanels;
-  $('highlight').onclick = () => mark('Highlight');
-  $('saveMark').onclick = bookmark.onclick;
+  tailButton('highlight', 'Highlight', () => mark('Highlight'));
   installSelectionMenu();
   paintMarks();
 }
@@ -409,11 +314,16 @@ function paintMarks() {
     state.marks.filter((m) => m.kind === 'Highlight').map((m) => interval(m.a, m.b))
   );
 }
+function findMark(kind, s) {
+  return state.marks.find(
+    (m) => m.kind === kind && same(m.a, s?.a || active) && ((!m.b && !s) || same(m.b, s?.b))
+  );
+}
 function mark(kind) {
   if (readOnly) return;
   const s = selection(),
     a = s?.a || active;
-  const old = state.marks.find((m) => m.kind === kind && same(m.a, a) && ((!m.b && !s) || same(m.b, s?.b)));
+  const old = findMark(kind, s);
   if (old) removeMark(old);
   else
     state.marks.push({
@@ -586,21 +496,26 @@ document.addEventListener(
   },
   true
 );
+// The first text run on this page, or in the first chunk on screen.
+function firstRun() {
+  const v = view.getBoundingClientRect(),
+    r = new Range();
+  return firstTrue(runs.length, (j) => {
+    if (!prefs.pages)
+      return runs[j].t.parentElement.closest('.chunk').getBoundingClientRect().bottom >= v.top;
+    r.selectNodeContents(runs[j].t);
+    const rects = r.getClientRects(),
+      last = rects[rects.length - 1];
+    return last && last.right >= v.left;
+  });
+}
 // Store disjoint ranges of fully visible text. Visits, reflow and unfocused
 // windows cannot earn coverage. Offsets here index the edition's JS text.
 function visibleText() {
   const v = view.getBoundingClientRect(),
     r = new Range(),
     ranges = [];
-  const first = firstTrue(runs.length, (j) => {
-    if (!prefs.pages)
-      return runs[j].t.parentElement.closest('.chunk').getBoundingClientRect().bottom >= v.top;
-    r.selectNodeContents(runs[j].t);
-    const rects = r.getClientRects(),
-      last = rects[rects.length - 1];
-    return last && (prefs.pages ? last.right >= v.left : last.bottom >= v.top);
-  });
-  for (let k = first; k < runs.length; k++) {
+  for (let k = firstRun(); k < runs.length; k++) {
     const { i, t, start } = runs[k];
     if (!prefs.pages && t.parentElement.closest('.chunk').getBoundingClientRect().top >= v.bottom) break;
     r.selectNodeContents(t);

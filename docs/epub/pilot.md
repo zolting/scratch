@@ -30,11 +30,13 @@ The Blood worker checks the ZIP container, resolves the spine and emits a restri
 
 ## Ask pilot
 
-Press Cmd J or choose **Ask** after selecting a passage. The first time, pick a model from an installed agent. Search by name, provider or model ID. Scratch remembers this choice for Books. Use the model button above the question field to switch. **Refresh** checks installed agents again after sign-in. Reading works offline without any model.
+Press Cmd J or choose **Ask** after selecting a passage. The first time, pick a model from an installed agent. Search by name, provider or model ID. The last model you use becomes the default for every book. If you have favorite models in Agents, the first one is filled in already and you can send without choosing. Use the model button below the question field to switch. Recent and favorite models come first. **Refresh** checks installed agents again after sign-in. Reading works offline without any model.
 
-Opening a book starts no agents. Opening the picker asks the installed CLIs for available models without sending book content. **Send** shares a question, bounded excerpts and eligible earlier exchanges with the chosen provider. Its account, billing and retention policies apply. Use **Review excerpts** to inspect the exact context or **Selection only** to narrow it. Removed material stays excluded if you cancel review. A model or scope change invalidates the previous review. Switching models keeps the draft and excludes previous exchanges from the new request.
+Opening a book starts no agents. Opening the picker asks the installed CLIs for available models without sending book content. **Send** shares a question, bounded excerpts and eligible earlier exchanges with the chosen provider. Its account, billing and retention policies apply. Use **Review** to inspect the exact context or **Selection only** to narrow it. Removed material stays excluded if you cancel review. A model or scope change invalidates the previous review. Switching models keeps the draft and excludes previous exchanges from the new request.
 
 The bundled Agents bridge runs a fresh session for each question and requests no tools. It receives no library path, private notes or ongoing Agents conversation. The provider may retain requests or use knowledge beyond the book. Scratch verifies that each cited quotation occurs in the supplied evidence. It cannot verify the interpretation or guarantee a spoiler-free answer. **Stop** cancels the local request but cannot retract text already delivered. **Aa → Book data → Disable Ask** turns the feature off across reader windows.
+
+Return adds a line. Cmd Return or **Send** sends the question. Escape returns to the passage and keeps the draft. Questions can be up to 8 KB. Accented letters, Chinese, Japanese, Korean and emoji take more space than plain letters.
 
 ## Regression checks
 
@@ -49,4 +51,4 @@ python3 -B tools/test_agent_drafts.py
 tools/test-reader
 ```
 
-The AppKit harness uses temporary synthetic books and a private catalog. It exercises the real worker and WebKit shell, verifies paging in both directions, tests reflow, selection release, menu placement and margin gutters, moves the file, uses EPUB 2 and 3 navigation, and checks the actual serialized requests against an offline fixture. It does not contact a provider. Full VoiceOver, long-session reading, live model qualification and Linux reader support remain release work.
+The AppKit harness runs its parts side by side. Set `READER_PART` to `book`, `demo.epub`, `two.epub`, `tail`, `recovery`, `ask` or `model` to run one. It uses temporary synthetic books and a private catalog. It exercises the real worker and WebKit shell, verifies paging in both directions, tests reflow, selection release, menu placement and margin gutters, moves the file, uses EPUB 2 and 3 navigation, and checks the actual serialized requests against an offline fixture. It does not contact a provider. Full VoiceOver, long-session reading, live model qualification and Linux reader support remain release work.

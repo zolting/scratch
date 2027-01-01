@@ -49,6 +49,24 @@ def chapters(case):
                "".join(f'<img src="plate{i}.png" alt="Plate {i}"/>' for i in range(5)))
         yield '<table id="key"><tr><th>Location</th><td>Ford</td></tr></table>'
         return
+    if case == "prose":
+        paragraphs = [
+            "In April the river took a shortcut through the pasture. By June the old bend was so still that "
+            "swallows could skim it without breaking their reflections.",
+            "A river leaves a record of its former course in the very ground it has abandoned. You can read it "
+            "in the trees.",
+            "I went back in October with a map and a pair of dry boots. A line of willows ran across the meadow, "
+            "turning in a long arc where the map showed nothing at all.",
+            "The farmer called it the lost water. He meant the ford, I think, though he pointed at the whole "
+            "field. His father had watered horses there, and his father’s father had kept a punt tied to a post "
+            "that now stood forty yards from anything wet.",
+            "Maps are kinder to rivers than rivers are to maps. A blue line holds its place for a century while "
+            "the bank beneath it slumps, heals and wanders off toward the lower ground.",
+            "What stays behind is a habit of growth. Alder first, then willow, then the slow grasses that prefer "
+            "their feet damp."]
+        for title, first in (("A bend remembers", 0), ("The ford", 3), ("High water", 2)):
+            yield f"<h1>{title}</h1>" + "".join(f"<p>{p}</p>" for p in paragraphs[first:] + paragraphs[:first])
+        return
     repeated = "<p>The water was still.</p>"
     yield ('<h1 id="bend">The bend</h1><p>Old riverbeds leave a trace. You can read it in the trees.</p>'
            '<p hidden="">HIDDEN_CANARY</p><p><a href="note.xhtml#n">Oxbows</a></p>' + repeated)
