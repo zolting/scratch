@@ -190,7 +190,7 @@ $$ A = {{side}}^2 $$
 
 ## Color themes
 
-Open **Settings → [Appearance](docs/blood-ui.md#theme-studio) → Browse themes** in the Blood UI. **Classic** combines the built-in color themes with ten quieter studio designs. **Funky** has 50 designs with patterns, ornaments and distinctive finishes. Search by name, filter by light or dark, or try **Mix…** to combine one theme’s colors with another’s styling. [Browse the Web 2.0 collection](docs/images/theme-studio.png) or [see Glitter ’08](docs/images/glitter-08.png).
+Open **Settings → [Appearance](docs/blood-ui.md#theme-studio) → Browse** in the Blood UI. **Classic** combines the built-in color themes with ten quieter studio designs. **Funky** has 50 designs with patterns, ornaments and distinctive finishes. Search by name, filter by light or dark, or try **Mix…** to combine one theme’s colors with another’s styling. [Browse the Web 2.0 collection](docs/images/theme-studio.png) or [see Glitter ’08](docs/images/glitter-08.png).
 
 **Marker**, **Nocturne** and **Galley** lead the Classic gallery. On a new Mac installation, Automatic pairs Marker with Nocturne and follows macOS as the day changes. In a fixed mode, select **Scratch · Auto** in Classic to restore this pairing. Existing saved light and dark choices are preserved. The [Caret icons](tools/caret/) pick up the colors of whichever theme you use.
 
@@ -202,7 +202,7 @@ Scratch includes three core themes, all 41 presets from the Rex 1.0.1 catalog, a
 
 Use **View → Customize Theme** to change colors, import or export a palette, and **Font for This Language** for per-language typography.
 
-In **Settings → Appearance**, choose **Automatic** to follow your Mac. Select either preview to choose a light or dark theme. Each theme keeps its own colors, canvas and shapes. Pick **Light** or **Dark** to keep one scheme active.
+In **Settings → Appearance**, choose **Automatic** to follow your Mac. Select either preview to edit that side, then choose a swatch or open **Browse** for the full gallery. Each theme keeps its own colors, canvas and shapes. Pick **Light** or **Dark** to keep one scheme active.
 
 [Theme gallery](docs/images/themes.png) · [Merino Dark](docs/images/merino-dark.png) · [Theme picker](docs/images/theme-picker.png) · [Alpine Milk](docs/images/alpine-milk.png) · [Oxblood Library at minimum width](docs/images/oxblood-library.png)
 

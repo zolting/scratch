@@ -81,7 +81,7 @@ On Linux, reset launcher update preferences individually.
 
 Choose **Adjust** in the toolbar or **Adjust in note** from Commands. You can also open it from **Markdown**, **Block layout**, **Code & text**, the active theme’s **Canvas**, or **Transparency** in Settings. The inspector shows the current note. In a narrow window it sits below the note. Changes apply across the library.
 
-Drag either end of the Markdown ruler to try a different column width. **Before** shows the note with the settings you started with. **Current** returns to your changes. Editing a control also returns to Current. Each drag saves once when released.
+Drag either end of the Markdown ruler to try a different column width. **Compare** shows the note with the settings you started with. Choose **Show current** or edit a control to return to your changes. Each drag saves once when released.
 
 Choose **Canvas** to try a background, adjust its intensity and add ornaments to the theme in use. Use **All settings** to choose a new photo or customize the other theme in Automatic. **Transparency** is shared across themes on Mac. Set the editor, toolbar and sidebar separately, or choose **Reset to Auto** to let the toolbar or sidebar follow the window material.
 
@@ -89,7 +89,7 @@ Use **Undo** in the inspector to step back one adjustment. **Done** returns to t
 
 ## Theme studio
 
-Open **Settings → Appearance → Browse themes**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search. In Automatic, choose which side to set up. In a fixed appearance, filter by light or dark. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch · Auto** in Classic restores the default appearance.
+Open **Settings → Appearance → Browse**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search. In Automatic, choose which side to set up. In a fixed appearance, filter by light or dark. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch · Auto** in Classic restores the default appearance.
 
 The first three cards show Scratch’s core themes. All three use the [Caret icon set](../tools/caret/) for common actions. The short mark beside a selected note or command shows where you are. Each theme also has its own way to show which tools are on.
 
@@ -99,9 +99,9 @@ The first three cards show Scratch’s core themes. All three use the [Caret ico
 
 Automatic starts with Marker for light appearance and Nocturne for dark appearance. Existing saved light and dark choices take precedence. On macOS, open windows follow changes to the system appearance. On Linux, Automatic uses the dark choice.
 
-In **Appearance**, select either preview to choose a theme for that side. **Undo** reverses the last assignment without rolling back other edits.
+In **Appearance**, select either half of the preview. The underline shows which side you’re editing. Choose a swatch to apply a theme, or open **Browse** for the full gallery. In the gallery, **Undo** reverses the last assignment without rolling back other edits.
 
-To customize either theme, choose **Light** or **Dark** beside **Edit**, then open **Colors**, **Canvas** or **Shapes**. The preview, **Save as** and **Export** follow your selection. You can edit the dark theme in daylight while the window stays light. Each theme remembers its own colors, canvas and shapes. Transparency and block layout apply across themes.
+To customize the selected theme, open **Colors**, **Canvas** or **Shapes**. The preview, **Save as** and **Export** follow your selection. You can edit the dark theme in daylight while the window stays light. Each theme remembers its own colors, canvas and shapes. Transparency and block layout apply across themes.
 
 [Browse the Web 2.0 collection](images/theme-studio.png) · [See Glitter ’08 in the editor](images/glitter-08.png)
 
