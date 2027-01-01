@@ -53,7 +53,9 @@ static void checkButtons(ScratchTitleBar *bar, NSRect original[3]) {
         NSButton *button = [window standardWindowButton:i];
         NSRect r = [button convertRect:button.bounds toView:bar];
         assert(NSMinX(r) == NSMinX(original[i]) && NSEqualSizes(r.size, original[i].size));
-        assert(fabs(NSMidY(r) - NSMidY(bar.bounds)) < 0.01);
+        // This stub has no Blood host. The drag overlay must leave the
+        // system frames alone. bui_window_tests checks host positioning.
+        assert(fabs(NSMidY(r) - NSMidY(original[i])) < 0.01);
         assert(NSContainsRect(button.superview.bounds, button.frame));
         NSPoint center = [bar convertPoint:NSMakePoint(NSMidX(r), NSMidY(r)) toView:nil];
         assert([frame hitTest:center] == button);

@@ -4,6 +4,12 @@
 
 This review covers Scratch's macOS Blood UI changes on top of `91522d1d`, including local build 23 and the drag correction in local build 24. The reference is [Ghostty at 44d45fd8](https://github.com/ghostty-org/ghostty/tree/44d45fd828674ec65077366c9aa725a7e4741c71/macos). The comparison uses source, Scratch tests and an instrumented AppKit harness. Ghostty was not benchmarked. Linux and the classic Scratch renderer are outside the scope.
 
+## Native title bar in Blood 0.0.30
+
+[Scratch](../src/ui/shell/bui_window.blood) measures the system button size and outer margin before showing each standard window. It asks Blood to center the buttons in the 44-point header with `set_traffic_light_inset`. Blood maintains their position. Scratch reads `titlebar_insets` on creation and resize and leaves eight points between the controls and the adjacent UI. It keeps the last measured clearance when the buttons disappear during a full-screen transition.
+
+[The native overlay](../src/macos/titlebar.m) still handles dragging and click routing. [The window tests](../src/ui/shell/bui_window_tests.blood) check alignment and hit targets against real AppKit buttons, including after changes to size and appearance. The standalone harness below checks that the overlay itself leaves the buttons in place.
+
 ## Changes in local build 25
 
 The comparison below describes builds 23 and 24. Build 25 keeps the custom tab strip and gives AppKit continuous control of movement. Two transparent views exclude the interactive parts of the header from native dragging. The editor retains keyboard focus. During resize the header blocks dragging until the new layout is available. The menu tracking workaround has been removed.

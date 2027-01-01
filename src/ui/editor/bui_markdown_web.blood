@@ -1,12 +1,5 @@
 namespace scratch
 
-// Browser clipboard HTML is untrusted. Tokenize it as text without loading
-// resources. Only offer a conversion when it agrees with the plain flavor.
-priv fn mx_decode(s:str)->str {
-    s.replace("&nbsp;"," ").replace("&#160;"," ").replace("&lt;","<").replace("&gt;",">")
-        .replace("&quot;","\"").replace("&#39;","'").replace("&apos;","'").replace("&amp;","&")
-}
-
 priv fn mx_normal(s:str)->str {
     let out=""
     let space=false
@@ -23,14 +16,40 @@ priv fn mx_break(mut out:str) {
     if !out.is_empty() && !out.ends_with("\n") {out.push("\n")}
 }
 
-priv fn mx_web(html:str,plain:str)->Option<str> {
-    if html.len()>262144 || plain.len()>32768 || plain.is_empty() {return .None}
-    let toks=fmt_tokenize_html(html) ?? return .None
-    if toks.len()>8192 {return .None}
+priv fn mx_mark(name:str)->str {
+    match name {"strong" | "b"=>"**","em" | "i"=>"*","s" | "del" | "strike"=>"~~","code"=>"`",_=>""}
+}
+
+// The tolerant tree repairs missing end tags. Require an explicit pair for
+// links and formatting so truncated clipboard fragments cannot extend a mark.
+priv fn mx_paired(source:str)->bool {
+    let tokens=fmt_tokenize_html(source,8192) ?? return false
+    let stack:Vec<str>=[]
+    for token in tokens {
+        if token.name!="a" && mx_mark(token.name).is_empty() {continue}
+        if token.kind==FMT_H_OPEN {
+            if stack.len()>=24 {return false}
+            stack.push(token.name.clone())
+        } else if token.kind==FMT_H_CLOSE && (stack.pop() ?? "")!=token.name {return false}
+    }
+    stack.is_empty()
+}
+
+// Walk only visible children, without fetching resources. The clipboard's
+// plain representation remains the authority for what the user copied.
+priv fn mx_web(source:str,plain:str)->Option<str> {
+    if plain.len()>32768 || plain.trim().is_empty() {return .None}
+    let tree=html.parse(source,html.ParseOptions {
+        max_input_bytes:262144,max_nodes:8192,max_attrs:8192,max_depth:48
+    }) ?? return .None
+    let nodes=tree.nodes()
+    let pending:Vec<(u64,bool)>=[(0,false)]
+    let paired=false
+    let pre=false
+    let body=""
     let out=""
     let seen=""
     let link=""
-    let head=false
     let prefix=""
     let quote=0u64
     let space=false
@@ -39,13 +58,43 @@ priv fn mx_web(html:str,plain:str)->Option<str> {
     let lists:Vec<u64>=[]
     let styled=false
     let code=false
-    for t in toks {
-        let name=t.name
-        let close=t.kind==FMT_H_CLOSE
-        if name=="head" {head=!close;continue}
-        if head || t.kind==FMT_H_OTHER {continue}
-        if t.kind==FMT_H_TEXT {
-            let text=mx_decode(t.text)
+    while !pending.is_empty() {
+        let (id,close)=pending.pop() ?? return .None
+        let name=nodes[id].tag
+        if !close {
+            if name=="head" || name=="title" || name=="script" || name=="style" ||
+                name=="template" || name=="noscript" || name=="iframe" || tree.has_attr(id,"hidden") {continue}
+            if nodes[id].kind is .Element && name!="br" {pending.push((id,true))}
+            let children=tree.children(id)
+            let k=children.len
+            while k>0 {k-=1;pending.push((children[k],false))}
+        }
+        if name=="pre" {
+            if !close {
+                if pre || !marks.is_empty() {return .None}
+                paired=true
+                pre=true
+                continue
+            }
+            if body.contains("```") {return .None}
+            seen.push("\n$body\n")
+            mx_break(mut out)
+            out.push("```\n$body")
+            mx_break(mut out)
+            out.push("```\n")
+            body=""
+            pre=false
+            space=false
+            styled=true
+            continue
+        }
+        if pre {
+            if name=="br" {body.push("\n")}
+            else if !close {body.push(nodes[id].text)}
+            continue
+        }
+        if nodes[id].kind is .Text {
+            let text=nodes[id].text.replace("\u{a0}"," ")
             seen.push(text)
             let part=mx_normal(text)
             if part.is_empty() {space=true;continue}
@@ -64,18 +113,6 @@ priv fn mx_web(html:str,plain:str)->Option<str> {
             space=text.trim_end().len()<text.len()
             continue
         }
-        if t.kind==FMT_H_RAW {
-            if name!="pre" {continue}
-            let a=fmt_html_tag_end(t.text,1) ?? return .None
-            let z=std.text.ascii_lower_str(t.text).find_from("</pre",a) ?? return .None
-            let body=mx_decode(t.text[a..z].clone().replace("<code>","").replace("</code>",""))
-            if body.contains("```") {return .None}
-            seen.push("\n$body\n")
-            mx_break(mut out)
-            out.push("```\n$body\n```\n")
-            styled=true
-            continue
-        }
         if name=="a" {
             if close {
                 if !link.is_empty() {
@@ -85,19 +122,19 @@ priv fn mx_web(html:str,plain:str)->Option<str> {
                 }
             } else {
                 if !link.is_empty() {return .None}
-                let (found,start,stop)=markup_tag_attr(t.text,0,t.text.len(),"href")
-                if found {
-                    let href=mx_decode(t.text[start..stop].clone())
-                    if markdown_url_safe(href) && !href.contains("\\") {
-                        link=href.replace("(","%28").replace(")","%29")
+                if tree.attr(id,"href") is .Some(href) {
+                    if markdown_url_safe(href) {
+                        paired=true
+                        link=href.to_owned().replace("(","%28").replace(")","%29")
                         marks.push("[")
                     }
                 }
             }
             continue
         }
-        let mark=match name {"strong" | "b"=>"**","em" | "i"=>"*","s" | "del"=>"~~","code"=>"`",_=>""}
+        let mark=mx_mark(name)
         if !mark.is_empty() {
+            paired=true
             styled=true
             if name=="code" {code=!close}
             if close {
@@ -136,6 +173,7 @@ priv fn mx_web(html:str,plain:str)->Option<str> {
         }
     }
     if !styled || !marks.is_empty() || !link.is_empty() || code || mx_normal(seen)!=mx_normal(plain) {return .None}
+    if paired && !mx_paired(source) {return .None}
     .Some(out.trim().clone())
 }
 
