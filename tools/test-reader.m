@@ -81,6 +81,14 @@ int main(int argc,char **argv) {
         require([again.store.recent count]==1,@"one edition");
         require(![NSFileManager.defaultManager fileExistsAtPath:base],@"no note writes");
         [again.window close];
+        NSString *platePath=[dir stringByAppendingPathComponent:@"plate.epub"];
+        SBReader *plate=start(base,platePath);
+        require([js(plate,@"change({...prefs,pages:true});restore(point(1,0));settle();!chapters[1].text.trim()&&chapters[1].el.querySelector('img').getBoundingClientRect().width>0&&snapshot().anchor.i===1") boolValue],@"capture illustration between text sections");
+        require([js(plate,@"change({...prefs,size:26});capture().i===1") boolValue],@"illustration survives reflow");
+        [plate.window performClose:nil];pump(.4);
+        plate=start(base,platePath);
+        require([js(plate,@"active.i===1&&capture().i===1") boolValue],@"resume on illustration");
+        [plate.window close];
         for (NSString *name in @[@"demo.epub",@"two.epub"]) {
             SBReader *demo=start(base,[dir stringByAppendingPathComponent:name]);
             require([js(demo,@"outline[0].title") isEqual:@"Part 1"],@"EPUB 2/3 table of contents");
