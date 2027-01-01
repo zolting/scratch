@@ -36,34 +36,6 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
     return self;
 }
 
-// AppKit lays the traffic lights out in its own shorter title bar. Move
-// only their vertical centers, keeping the system buttons and hit targets.
-- (void)alignWindowButtons:(NSNotification *)note {
-    NSWindow *window = self.window;
-    if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
-    for (NSWindowButton kind = NSWindowCloseButton; kind <= NSWindowZoomButton; kind++) {
-        NSButton *button = [window standardWindowButton:kind];
-        NSView *parent = button.superview;
-        if (!parent || button.window != window) continue;
-        NSRect frame = button.frame;
-        CGFloat center = [self convertPoint:NSMakePoint(0, NSMidY(self.bounds)) toView:parent].y;
-        if (fabs(center - NSMidY(frame)) < 0.01) continue;
-        frame.origin.y = center - NSHeight(frame) / 2;
-        if (NSContainsRect(parent.bounds, frame)) [button setFrameOrigin:frame.origin];
-    }
-}
-
-- (void)viewDidMoveToWindow {
-    [super viewDidMoveToWindow];
-    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    for (NSNotificationName name in @[NSWindowDidResizeNotification, NSWindowDidUpdateNotification,
-                                     NSWindowDidExitFullScreenNotification]) {
-        [center removeObserver:self name:name object:nil];
-        if (self.window) [center addObserver:self selector:@selector(alignWindowButtons:) name:name object:self.window];
-    }
-    [self alignWindowButtons:nil];
-}
-
 - (void)resizeSubviewsWithOldSize:(NSSize)size {
     // A resized tab strip is interactive until its new layout arrives.
     _dragArea = NSZeroRect;

@@ -187,7 +187,7 @@ Choose **Copy or export…** in the block menu or search the command palette for
 - **Export resolved Markdown** saves a `.md` file with current values, compact table previews and a text representation of charts.
 - **Export self-contained HTML** includes styles, chart bars and embedded pictures. Remote images stay links. Mermaid and math are preserved as code. macOS can embed pictures from the local library. On Linux, HTML uses placeholders for these pictures, and resolved Markdown reports missing assets before writing.
 - On macOS, **Copy rich text** supplies HTML, RTF and plain text. **Copy section as image** copies a Retina PNG of the section at the editor caret, including its subsections. Introductory prose ends at the first heading. A block without sections copies as one image. For long sections, use **Export PDF** to get a paginated document with selectable text.
-- On macOS, pasting compatible web content offers **Keep formatting** for headings, links, emphasis, lists, quotes and code. The pasted plain text stays available through Undo. Conversion reads the clipboard without loading the web page.
+- On macOS, pasting web content can offer **Keep formatting** for headings, links, emphasis, lists, quotes and code. Scratch reads the clipboard without loading the page. It decodes HTML characters and keeps indentation in code copied from syntax-highlighted examples. Scratch only offers the HTML conversion when the visible text agrees with the plain text after whitespace normalization. Undo returns to the plain text.
 
 Open the [Field Notes demo](../Demos/Field%20Notes/December.json) in an isolated demo library from the repository root. This command opens a writable copy in a temporary folder.
 
