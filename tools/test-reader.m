@@ -47,7 +47,20 @@ static SBReader *start(NSString *base,NSString *path) {
     return r;
 }
 static void check(SBReader *r,NSString *source,NSString *what) { require([js(r,source) boolValue],what); }
-static void size(SBReader *r,CGFloat w,CGFloat h) { [r.window setContentSize:NSMakeSize(w,h)];pump(.25); }
+// AppKit can constrain a window to the runner's desktop. Test the requested
+// WebKit viewport even on small screens and wait for the reader's reflow.
+static void size(SBReader *r,CGFloat w,CGFloat h) {
+    NSSize target=NSMakeSize(w,h);
+    [r.window setContentSize:target];
+    if (!NSEqualSizes(r.web.bounds.size,target)) [r.web setFrameSize:target];
+    NSString *ready=[NSString stringWithFormat:@"innerWidth==%.0f && innerHeight==%.0f && !startup && (!prefs.pages || stride===view.clientWidth)",w,h];
+    for (int i=0;i<60;i++) {
+        pump(.03);
+        if ([js(r,ready) boolValue]) return;
+    }
+    NSLog(@"Viewport wanted %@, got %@",NSStringFromSize(target),js(r,@"JSON.stringify({innerWidth,innerHeight,startup,stride})"));
+    require(NO,@"reader viewport settled");
+}
 // Real key events, so default actions such as a new line are covered too.
 static void key(SBReader *r,NSString *chars,unsigned short code,NSEventModifierFlags flags) {
     [r.window makeFirstResponder:r.web];
@@ -183,11 +196,18 @@ static void recovery(NSString *base,NSString *path) {
 }
 static void questionFlow(NSString *base,NSString *path) {
     SBReader *r=start(base,path);
+    // The default 636pt column needs another 424pt for the dock and margins.
+    size(r,1100,860);
     js(r,passages);
-    js(r,@"window.long='The narrator keeps saying that a river leaves a record, and I follow that as a claim about soil and willows. But it also reads as though it is about memory, because the farmer points at the whole field when he is asked about a single ford. Is the author setting up the landscape as a witness, or am I reading that into it because of the still water on the first page?\\n\\nI would also like to understand the order of events. The shortcut happens in April, the bend goes quiet by June, and the visit with the map is in October. Does the text say how long the channel took to dry out, and does anything explain why the willows follow the arc when the map shows nothing there? Please point me to the exact lines, since I am writing this up for a small reading group and want to quote them accurately.';change({...prefs,pages:true,size:21,lead:1.5});travel(point(0,0));pick('A river leaves','in the trees.');askHere();true");
+    js(r,@"window.long='The narrator keeps saying that a river leaves a record, and I follow that as a claim about soil and willows. But it also reads as though it is about memory, because the farmer points at the whole field when he is asked about a single ford. Is the author setting up the landscape as a witness, or am I reading that into it because of the still water on the first page?\\n\\nI would also like to understand the order of events. The shortcut happens in April, the bend goes quiet by June, and the visit with the map is in October. Does the text say how long the channel took to dry out, and does anything explain why the willows follow the arc when the map shows nothing there? Please point me to the exact lines, since I am writing this up for a small reading group and want to quote them accurately.';change({...original});travel(point(0,0));pick('A river leaves','in the trees.');askHere();true");
     pump(.1);
     check(r,@"tail.hidden&&document.activeElement===question&&$('submitQuestion').disabled&&question.clientHeight<60&&CSS.highlights.get('asking').size===1",@"a short question opens small");
     check(r,@"ask.classList.contains('docked')&&book.getBoundingClientRect().right<ask.getBoundingClientRect().left&&book.getBoundingClientRect().left>=24",@"docked beside the whole column");
+    size(r,1059,800);
+    check(r,@"!ask.classList.contains('docked')&&inside(ask)",@"sheet below the docking threshold");
+    size(r,1060,800);
+    check(r,@"ask.classList.contains('docked')&&book.getBoundingClientRect().right<ask.getBoundingClientRect().left&&book.getBoundingClientRect().left>=24",@"docked at the threshold");
+    size(r,1100,860);
     // Return always starts a line, at any length. Only Command Return submits.
     js(r,@"window.hint=()=>$('askHint').textContent;type('Why the field?');true");
     check(r,@"hint()==='⌘↩ send · ↩ new line'&&question.getAttribute('aria-keyshortcuts')==='Meta+Enter'",@"one set of keys");
@@ -299,6 +319,8 @@ int main(int argc,char **argv) {
         if (runs(@"book")) {
         SBReader *r=start(base,file);
         require([js(r,@"chapters.length") intValue]==40,@"spine order");
+        size(r,1024,720);
+        check(r,@"change({...original});travel(point(0,0));prefs.pages&&page===0",@"start at the first page");
         NSString *shot=NSProcessInfo.processInfo.environment[@"READER_SNAPSHOT"];
         if (shot) {
             __block BOOL done=NO;
@@ -310,9 +332,10 @@ int main(int argc,char **argv) {
             for(int i=0;!done && i<250;i++) pump(.02);
             require(done,@"snapshot deadline");
         }
-        NSLog(@"Checking %d pages",[js(r,@"lastPage+1") intValue]);
+        NSLog(@"Checking %@",js(r,@"JSON.stringify({pages:lastPage+1,stride,width:book.clientWidth,height:book.clientHeight,scrollWidth:book.scrollWidth,scrollHeight:book.scrollHeight})"));
+        check(r,@"lastPage+1>=chapters.length && stride>0",@"120,000 words must span at least 40 pages");
         require([js(r,@"(()=>{let last=-1;for(let i=0;i<=lastPage;i++){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x<=last)return [i,last,x];last=x}return true})()") isEqual:@YES],@"every page advances");
-        require([js(r,@"(()=>{const range=new Range();range.selectNodeContents(runs.at(-1).t);const end=Array.from(range.getClientRects()).at(-1);return end.left>=0&&end.right<=view.clientWidth})()") boolValue],@"last line reachable");
+        require([js(r,@"(()=>{const range=new Range();range.selectNodeContents(runs.at(-1).t);const end=Array.from(range.getClientRects()).at(-1),v=view.getBoundingClientRect();return end.left>=v.left&&end.right<=v.right&&end.top>=v.top&&end.bottom<=v.bottom})()") boolValue],@"last line reachable");
         require([js(r,@"(()=>{let last=Infinity;for(let i=lastPage;i>=0;i--){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x>=last)return false;last=x}return true})()") boolValue],@"every reverse turn retreats");
         js(r,@"startup=false;change({...prefs,pages:false});restore(point(2,520));settle();true");
         pump(.7);
