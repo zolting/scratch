@@ -54,6 +54,10 @@ static Frame *lookup(uint64_t host) {
     return NULL;
 }
 
+void scratch_record_keys(uint64_t host) { (void)host; }
+void scratch_key_labels(uint32_t *labels) { (void)labels; }
+uint32_t scratch_key_reserved(uint32_t code, uint32_t mods) { (void)code; (void)mods; return 0; }
+
 uint64_t scratch_window_key(void) {
     for (GSList *it = frames; it; it = it->next) {
         Frame *f = it->data;
@@ -276,7 +280,9 @@ static gboolean key_event(GtkWidget *widget, GdkEventKey *e, Frame *f) {
     int code = named(e->keyval);
     if (!(mods & 9) && gtk_im_context_filter_keypress(f->im, e)) return TRUE;
     if (e->type == GDK_KEY_RELEASE) return FALSE;
-    if (!code && (mods & 9)) code = gdk_keyval_to_unicode(gdk_keyval_to_lower(e->keyval));
+    // The input method has first refusal on Alt (including composition).
+    // Forward unconsumed Alt chords for the Emacs word commands.
+    if (!code && (mods & 13)) code = gdk_keyval_to_unicode(gdk_keyval_to_lower(e->keyval));
     if (code) post(f, KEY, mods, code, 0);
     return code != 0;
 }

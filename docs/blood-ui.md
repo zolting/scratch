@@ -69,9 +69,27 @@ Hover a block header to bring its controls into focus. Pause over an icon to see
 
 You can float one tile at a time. Floating and full view are temporary. Both use the original block, so your edits stay in the note. Choose **Stack blocks** from **…** to return to a single column.
 
+## Review and reset settings
+
+Open **Settings → Changed** to compare your choices with their defaults. **Reset** on a row restores just that choice. **Reset…** beside a section or **Reset all…** at the top shows a preview. Each arrow points from your current value to the value Scratch will restore. Press Escape to cancel.
+
+After a section or library reset, **Undo** in Changed restores the previous settings in one step. It stays available until you change another setting or quit Scratch. Your notes, note history, saved themes and custom shortcut definitions stay intact. Resetting Shortcuts switches the active key bindings to Default. If a global shortcut is unavailable, Scratch still restores your settings. Open **Shortcuts → From any app** to edit the shortcut or turn it off and on to retry.
+
+On Linux, reset launcher update preferences individually.
+
+## Adjust in note
+
+Choose **Adjust** in the toolbar or **Adjust in note** from Commands. You can also open it from **Markdown**, **Block layout**, **Code & text**, the active theme’s **Canvas**, or **Transparency** in Settings. The inspector shows the current note. In a narrow window it sits below the note. Changes apply across the library.
+
+Drag either end of the Markdown ruler to try a different column width. **Before** shows the note with the settings you started with. **Current** returns to your changes. Editing a control also returns to Current. Each drag saves once when released.
+
+Choose **Canvas** to try a background, adjust its intensity and add ornaments to the theme in use. Use **All settings** to choose a new photo or customize the other theme in Automatic. **Transparency** is shared across themes on Mac. Set the editor, toolbar and sidebar separately, or choose **Reset to Auto** to let the toolbar or sidebar follow the window material.
+
+Use **Undo** in the inspector to step back one adjustment. **Done** returns to the note and offers **Undo session**. If the system switches themes, you can still undo shared changes without changing the new theme’s canvas. Undo also preserves newer edits from another window. Neither action changes note text. **All settings** returns to the corresponding Settings section.
+
 ## Theme studio
 
-Open **Settings → Appearance**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search and light or dark filters. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch · Auto** in Classic restores the default appearance.
+Open **Settings → Appearance → Browse themes**. **Classic** has the built-in palettes and ten quieter studio looks. **Funky** has 50 decorated looks, grouped by collection. Both galleries offer search. In Automatic, choose which side to set up. In a fixed appearance, filter by light or dark. In a narrow window, click **All collections** to browse the Funky collections. Select a card to apply it. **Previous** switches back to your last look. Click it again to compare the two. **Scratch · Auto** in Classic restores the default appearance.
 
 The first three cards show Scratch’s core themes. All three use the [Caret icon set](../tools/caret/) for common actions. The short mark beside a selected note or command shows where you are. Each theme also has its own way to show which tools are on.
 
@@ -81,17 +99,24 @@ The first three cards show Scratch’s core themes. All three use the [Caret ico
 
 Automatic starts with Marker for light appearance and Nocturne for dark appearance. Existing saved light and dark choices take precedence. On macOS, open windows follow changes to the system appearance. On Linux, Automatic uses the dark choice.
 
+In **Appearance**, select either preview to choose a theme for that side. **Undo** reverses the last assignment without rolling back other edits.
+
+To customize either theme, choose **Light** or **Dark** beside **Edit**, then open **Colors**, **Canvas** or **Shapes**. The preview, **Save as** and **Export** follow your selection. You can edit the dark theme in daylight while the window stays light. Each theme remembers its own colors, canvas and shapes. Transparency and block layout apply across themes.
+
 [Browse the Web 2.0 collection](images/theme-studio.png) · [See Glitter ’08 in the editor](images/glitter-08.png)
 
-Try **Piczo Sticker** for pink polka dots or **Skyblog ’06** for square posts and cyan confetti. **Blingee Gold** adds sparkling hearts over champagne facets. For something quieter, try **Wet Slate**, **Herbarium** or **E-paper**.
+Try **Piczo Sticker** for pink polka dots or **Skyblog ’06** for square tabs and cyan confetti. **Blingee Gold** adds sparkling hearts over champagne facets. For something quieter, try **Wet Slate**, **Herbarium** or **E-paper**.
 
-- **Mix…** opens three options. **All** applies the entire design. Choose **Colors** to keep your current effects and layout, or **Style** to keep your current colors. For example, apply **Tidal**, open **Mix…**, switch to **Style**, then choose **Guestbook** to keep Tidal’s sea greens and add glossy tabs, a grid and hearts.
-- In **Customize**, click the sample’s sidebar, canvas, header, writing surface or math result to edit that color. **Reset color** restores the underlying color scheme’s value. **Colors → Custom colors → Edit** exposes the full set of 16 color controls, including syntax, caret and selection.
-- **Customize** changes the canvas, intensity, ornaments, twinkle, edges, headers, tabs, corner radius and spacing. **Shuffle** changes the pattern or ornament positions. **Clear effects** keeps the colors. Minimal layout and reduced transparency hide the wallpaper.
-- On Mac, **Picture…** accepts PNG or JPEG up to 8 MiB, 4,194,304 pixels and 4,096 pixels per side. Scratch keeps a static PNG copy beside the library, scaled to at most 1,920 pixels on the longest edge. The copy must fit in 8 MiB. Scratch keeps it while it belongs to the current look, Previous or any saved look. The original picture stays untouched.
+- **Mix…** lets you choose what to borrow from a tile. **Everything** applies the entire theme. **Colors** keeps the canvas and shapes. **Effects** keeps the colors. Both edit the selected theme and leave the source intact. Choose **Plain** in Classic to remove effects. In Automatic, choose the side first. You can borrow effects from either light or dark designs.
+- **Colors** gives you 16 controls, including syntax, caret and selection. Click a heading, keyword, string or math result in the sample to select its color. **Reset color** restores that role’s original value.
+- **Canvas** changes the background, intensity, ornaments and twinkle. **Shuffle** changes pattern or ornament positions. Minimal layout and reduced transparency hide the wallpaper.
+- **Shapes** changes block edges, headers, controls, the sidebar and tabs. **Block layout** controls spacing, gap, corners and inactive contrast across themes. These stay in place when you apply, import or mix themes.
+- **Transparency** controls the window across all themes. **Reset** restores the defaults, including automatic toolbar and sidebar levels.
+- On Mac, the picture picker accepts PNG or JPEG up to 8 MiB, 4,194,304 pixels and 4,096 pixels per side. Scratch keeps a static PNG copy beside the library, scaled to at most 1,920 pixels on the longest edge. The copy must fit in 8 MiB. Scratch keeps it while it belongs to a theme, Previous or any saved look. The original picture stays untouched.
 - **Controls → Auto** follows the corner radius and uses sharp corners for square tabs. Choose **Square**, **Soft** or **Round** to override it. **Sidebar → Auto** follows the theme. Choose **Plain**, **Tint**, **Ink** or **Gloss** for an independent finish.
-- Open **Display** to choose a color mode, set light and dark palettes for automatic switching, or adjust window transparency.
-- Open **Saved** or click **Save as…**. Give your combination a name and click **Save look**. Each library holds up to 24 named looks. **Export…** in the color editor shares a JSON file with the palette and styling. Pictures stay local. Importing an older palette preserves the current styling.
+- Open **Appearance** to choose a color mode, set light and dark palettes for automatic switching, or adjust window transparency.
+- Open **Saved themes** or click **Save as…**. Give the design a unique name and click **Save theme**. Each library holds up to 24 copies. In Automatic, **Use for light** or **Use for dark** assigns only that side. Choose **More** to rename, replace or remove a copy. Confirm a replacement to update the saved colors and effects. The most recent removal can be undone until another theme operation replaces Previous.
+- **Export…** shares the current theme as JSON. Pictures stay local. **Import…** shows a preview before applying a file. In Saved themes, enter a name to keep a separate copy. The color editor offers to apply the file directly. Importing an older palette preserves the current styling.
 
 Scratch renders Tide, Bloom, Silk and Prism with Blood’s shader package. It caches a 72 × 48 map and recolors it when the palette changes. The editor and sample share a texture per window. Grids, dots and ornaments use bounded drawing commands. Twinkle updates at most twice per second, pauses while typing and respects Reduce Motion and the Off animation setting.
 
@@ -99,7 +124,7 @@ Scratch renders Tide, Bloom, Silk and Prism with Blood’s shader package. It ca
 
 Offscreen previews of the Nightfall demo show the [light workspace](images/blood-ui-light.png), [dark workspace](images/blood-ui-dark.png) and [command palette](images/blood-ui-palette.png). The native desktop backdrop and window buttons appear only in a live Mac window.
 
-Open **Settings → Appearance → Display → Liquid Glass**. On supported Macs it starts on. Try **⇧ ⌘ P** over a colorful document, then press Escape or click outside the palette to dismiss it. **⌘ P**, **⌘ L**, Find, the project switcher, Quick Capture and the new and rename dialogs also float over the workspace.
+Open **Settings → Appearance → Liquid Glass**. On supported Macs it starts on. Try **⇧ ⌘ P** over a colorful document, then press Escape or click outside the palette to dismiss it. **⌘ P**, **⌘ L**, Find, the project switcher, Quick Capture and the new and rename dialogs also float over the workspace.
 
 Blood UI hosts one native macOS glass backdrop behind the toolbar and sidebar. The active tab, menus and floating palettes use Blood UI's Metal glass rendering. Palettes and menus blur the content behind them. Blood UI still handles text, focus, keyboard input and hit testing.
 
@@ -151,7 +176,7 @@ To practice recall, put each question in a summary and its answer inside the dis
 
 In Reading, drag to select rendered text, double-click a word or triple-click a paragraph. Shift-click extends the selection. **⌘ A** selects the preview, **⌘ C** copies plain text and **Esc** clears the selection. Tables copy as tab-separated text.
 
-Markdown shows local and embedded pictures in place while editing and reading. Click an image or move the caret into its line to edit the Markdown link. Pasting an image into Markdown inserts a local link at the selection. Remote pictures remain links and are never downloaded automatically. Choose the body font, size and column width under **Settings → Editor → Markdown**. Source and fenced code use your code font. Other source blocks show attachments below the text.
+Markdown shows local and embedded pictures in place while editing and reading. Click an image or move the caret into its line to edit the Markdown link. Pasting an image into Markdown inserts a local link at the selection. Remote pictures remain links and are never downloaded automatically. Choose the body font, size and column width under **Settings → Markdown**. Source and fenced code use your code font. Other source blocks show attachments below the text.
 
 ### Sharing Markdown
 
@@ -205,7 +230,7 @@ SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/theme.pn
 SCRATCH_FILE="$demo/Studio.json" ./scratch --blood-ui --snapshot "$demo/preview.png"
 ```
 
-Use `--ui-stress --themes` for 30 warm resize samples per gallery look with 200 blocks and 5,003 notes. Use `--ui-stress --gallery` to measure the five Appearance pages and a generated 1,920 × 1,080 photo under the same load. For snapshots, `--look` applies a gallery design to the offscreen window only. Append `--studio` to capture its settings page.
+Use `--ui-stress --themes` for 30 warm resize samples per gallery look with 200 blocks and 5,003 notes. Use `--ui-stress --gallery` to measure text-size, canvas and transparency drags in Adjust, the Appearance pages including the inactive theme editor and a generated 1,920 × 1,080 photo under the same load. For snapshots, `--look` applies a gallery design to the offscreen window only. Append `--studio` to capture its gallery. Use `--settings "Block layout"` in place of `--look` to capture a settings section by name. Use `--settings "Themes"` or `--settings "Saved themes"` for the galleries. With Automatic enabled, use `--settings "Canvas" --other` to preview the inactive theme. Use `--adjust "Markdown"` for the inspector. Append `--compact` to capture the 480 pt layout.
 
 The snapshot command needs a fresh PNG filename. It renders offscreen without registering shortcuts or listening for agent connections. It cannot show the macOS title bar controls. Check those in a real window with the sidebar open and closed. The UI stress command posts resize events through the same live callback in a headless window with 5,003 note names. It measures initial layout and 30 warm resize samples for short notes, 200 blocks and an 8,000-line block. Times include event handling, scene work and submission, and exclude physical display latency. The tab drag samples cover moves within a strip, over the desktop and over another window. They leave out the native preview window.
 

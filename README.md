@@ -27,7 +27,7 @@ To explore a project without touching your notes, follow the [Nightfall demo](do
 
 ## Linux preview
 
-Download an [AppImage for Intel/AMD or ARM64](https://github.com/zolting/scratch/releases) and follow the [installation and update guide](docs/releases.md). Open **Settings → General → Software updates** to switch between Stable and Nightly or check for updates.
+Download an [AppImage for Intel/AMD or ARM64](https://github.com/zolting/scratch/releases) and follow the [installation and update guide](docs/releases.md). Open **Settings → Updates** to switch between Stable and Nightly or check for updates.
 
 Use the main menu in the header or press **F10**. **Ctrl+T** opens a tab and **Ctrl+Shift+N** opens a window. Drag a tab along the strip to reorder it, onto another window’s strip to transfer it, or down into the editor to open it in a new window. Right-click a tab for the same move commands. **Ctrl+Page Up/Down** cycles through tabs. **Ctrl+W** closes a tab, **Ctrl+Shift+W** closes a window, and **Ctrl+Q** saves the workspace and quits. Scratch restores open windows on launch. On Wayland, the compositor places them.
 
@@ -137,7 +137,7 @@ Click **Undo** after a move or choose **More → Undo last move…** after reope
 
 Choose **File → Add Page…** in a note to make a sibling page. If the note is at the library root, Scratch previews a folder for both pages. You can change the folder name or cancel before anything moves. Scratch checks existing note links and reports any it can’t check.
 
-In **Settings → Appearance**, the Light and Dark defaults use separate colors for the workspace, navigation, writing surfaces and Math results. Choose **Custom colors → Edit** to adjust them or choose a preset.
+In **Settings → Appearance**, the Light and Dark defaults use separate colors for the workspace, navigation, writing surfaces and Math results. Choose **Colors** to adjust them or choose a preset.
 
 Use **Capture → Quick Capture** to jot down text or paste an image. Click the destination in the header or press **⌘ D** to cycle through the current buffer, Scratchpad, Today’s Note, available project inboxes and recent buffers. **⇧ ⌘ D** goes back. Choosing a destination keeps your draft and leaves the main editor in place.
 
@@ -147,9 +147,9 @@ If the current buffer changes, another file takes the chosen name or the date ch
 
 When a save fails, the panel keeps the draft for retry. If you merged conflicting edits and saving that merge failed, the capture stays in the unsaved buffer instead.
 
-On macOS, click the Scratch menu bar icon to show the pad from another app. Right-click for the menu. To assign a global shortcut, open **Settings → Shortcuts → Show Scratchpad**.
+On macOS, click the Scratch menu bar icon to show the pad from another app. Right-click for the menu. To assign a global shortcut, open **Settings → Shortcuts → From any app → Show Scratchpad**.
 
-Enable **⌥ Space** for Quick Capture or **⇧ ⌥ Space** for clipboard append in Settings. **Open Today’s Scratchpad** opens the daily buffer directly. You can also float a selection or block as a snapshot, optionally for ten minutes.
+On macOS, open **Settings → Shortcuts → From any app** to enable Quick Capture (**⌥ Space**) or append the clipboard to the current note (**⇧ ⌥ Space**). Choose **Edit**, press a combination, then choose **Use shortcut** to change and enable it. **Esc** cancels recording. If macOS declines the new combination, the previous shortcut stays in place. **Open Today’s Scratchpad** opens the daily buffer directly. You can also float a selection or block as a snapshot, optionally for ten minutes.
 
 Clipboard history is off by default. Enabling it keeps up to 32 recent text clips in memory for this session. Disabling clears them. Scratch skips items marked concealed or transient. Unmarked sensitive text can still be captured. Capturing content from another application may store that app’s name with the block.
 
@@ -190,9 +190,9 @@ $$ A = {{side}}^2 $$
 
 ## Color themes
 
-Open **Settings → [Appearance](docs/blood-ui.md#theme-studio)** in the Blood UI. **Classic** combines the built-in color themes with ten quieter studio designs. **Funky** has 50 designs with patterns, ornaments and distinctive finishes. Search by name, filter by light or dark, or try **Mix…** to combine one theme’s colors with another’s styling. [Browse the Web 2.0 collection](docs/images/theme-studio.png) or [see Glitter ’08](docs/images/glitter-08.png).
+Open **Settings → [Appearance](docs/blood-ui.md#theme-studio) → Browse themes** in the Blood UI. **Classic** combines the built-in color themes with ten quieter studio designs. **Funky** has 50 designs with patterns, ornaments and distinctive finishes. Search by name, filter by light or dark, or try **Mix…** to combine one theme’s colors with another’s styling. [Browse the Web 2.0 collection](docs/images/theme-studio.png) or [see Glitter ’08](docs/images/glitter-08.png).
 
-**Marker**, **Nocturne** and **Galley** lead the Classic gallery. On a new Mac installation, Automatic pairs Marker with Nocturne and follows macOS as the day changes. Select **Scratch · Auto** to restore this pairing. Existing saved light and dark choices are preserved. The [Caret icons](tools/caret/) pick up the colors of whichever theme you use.
+**Marker**, **Nocturne** and **Galley** lead the Classic gallery. On a new Mac installation, Automatic pairs Marker with Nocturne and follows macOS as the day changes. In a fixed mode, select **Scratch · Auto** in Classic to restore this pairing. Existing saved light and dark choices are preserved. The [Caret icons](tools/caret/) pick up the colors of whichever theme you use.
 
 ### Classic color themes
 
@@ -202,7 +202,7 @@ Scratch includes three core themes, all 41 presets from the Rex 1.0.1 catalog, a
 
 Use **View → Customize Theme** to change colors, import or export a palette, and **Font for This Language** for per-language typography.
 
-In **Settings → Themes**, choose a preset for light mode and another for dark mode. Choose **Automatic** to follow your Mac or pick **Light** or **Dark** to keep one scheme active. Use the arrows above each row to browse the full collection.
+In **Settings → Appearance**, choose **Automatic** to follow your Mac. Select either preview to choose a light or dark theme. Each theme keeps its own colors, canvas and shapes. Pick **Light** or **Dark** to keep one scheme active.
 
 [Theme gallery](docs/images/themes.png) · [Merino Dark](docs/images/merino-dark.png) · [Theme picker](docs/images/theme-picker.png) · [Alpine Milk](docs/images/alpine-milk.png) · [Oxblood Library at minimum width](docs/images/oxblood-library.png)
 
@@ -210,9 +210,9 @@ In **Settings → Themes**, choose a preset for light mode and another for dark 
 
 Open **Settings → Appearance** with **⌘ ,**. Liquid Glass is on by default where available on macOS 26 and later. The [Blood UI interface](docs/blood-ui.md#liquid-glass-on-mac) uses it for the sidebar and toolbar, with glass styling on the active tab, menus and floating palettes.
 
-The editor starts opaque. In [Appearance](docs/images/appearance.png), adjust the **Editor**, **Toolbar** and **Sidebar** sliders independently from 0 to 85%. Text and images stay fully opaque. Try 15–25% with **Blur behind window** for a softer backdrop. **Opaque when Scratch is inactive** restores the solid background when you switch apps. Save remembers your choices for this library. Cancel discards the preview.
+The editor starts opaque. In [Appearance](docs/images/appearance.png), adjust the **Editor**, **Toolbar** and **Sidebar** sliders independently from 0 to 85%. Text and images stay fully opaque. Try 15–25% with **Blur behind window** for a softer backdrop. **Opaque when Scratch is inactive** restores the solid background when you switch apps. Changes save to this library as you make them.
 
-In **Settings → Layout**, choose Comfortable or Compact block spacing, set inactive contrast from 40% to 100% and choose Snappy, Natural or Off for animations. Use the Settings search field to find a control or a theme by name. The back and forward arrows revisit pages.
+In **Settings → Block layout**, choose Comfortable or Compact block spacing, set inactive contrast from 40% to 100% and choose Snappy, Natural or Off for animations. Use the Settings search field to find a control or a theme by name. **Changed** lists overrides by section and lets you reset one setting at a time. In narrow windows, **‹ Settings** opens the section list.
 
 The macOS **Reduce Transparency** setting overrides glass, transparency and blur. **Reduce Motion** disables transitions. A busy desktop may lower text contrast at higher transparency levels.
 
@@ -278,7 +278,7 @@ Use the Markdown header or command palette to switch between **Source**, **Live*
 
 Type `/` on an empty line for inserts, live values, charts, tasks, and note links. Open **Outline** to navigate or reorganize sections. Choose **Copy or export…** in the block menu to share a snapshot. See the [Markdown guide](docs/blood-ui.md#writing-in-markdown) or try the [Field Notes demo](Demos/Field%20Notes/December.json).
 
-Choose **Writing Focus** in the block menu to give the current block the whole window. Escape restores the layout. In **Settings → Editor → Markdown**, choose the writing font, size and column width independently of code. [Try the Umbra demo](Demos/README.md).
+Choose **Writing Focus** in the block menu to give the current block the whole window. Escape restores the layout. In **Settings → Markdown**, choose the writing font, size and column width independently of code. [Try the Umbra demo](Demos/README.md).
 
 Preview shows pasted images, library images and embedded PNG, JPEG, GIF and WebP data URLs. To bring in a file with relative links such as `![Cover](art/cover.png)`, choose **File → Import Heynote or Text…** and select the original `.md` or `.markdown` file. Scratch copies supported images from the document’s folder and its subfolders into the library. The original text stays intact. If you imported the file with an older build, import it again into a new buffer to bring those images along.
 
@@ -322,7 +322,9 @@ Paste a PNG or TIFF into the text at the caret. Dropping local image files or ch
 
 Choose a color theme in Settings or use **⌥ ⌘ T**. Spellcheck applies to Text and Markdown. **⌃ ⌥ Space** can show or hide Scratch while it is running. This shortcut is off by default. Set your own combination in Settings. You can also change the font, tab width, indentation, line numbers, fold controls, whitespace display, automatic pairs, floating window, menu bar icon and Dock visibility. Launch at login and starting hidden are opt-in. macOS can require approval in Login Items.
 
-The keyboard can use the default shortcuts, Emacs-style movement and editing, or custom overrides. **Scratch → Custom Shortcuts** accepts one rule per line. Saving enables these overrides in the editor. Default shortcuts remain available on unmatched keys.
+Open **Settings → Shortcuts → Inside Scratch** and choose **Custom** to search, add or edit shortcuts. On Linux, key bindings appear directly under **Shortcuts**. Type a combination or use **Record** on macOS, then choose a command and save. Switching to Default or Emacs keeps your custom bindings. Unmatched keys retain their default behavior.
+
+**Edit as text** accepts one rule per line and preserves comments starting with `#`. Include `cmd` or `ctrl` for printable keys so they don’t type into the note. On Linux, `cmd` means Ctrl, `ctrl` means Super and `opt` means Alt. For a navigation key without a modifier, such as `escape`, use the text editor. If a rule fails validation, Scratch keeps your last saved bindings while you correct it.
 
 ```text
 cmd+shift+j=split

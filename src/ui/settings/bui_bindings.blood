@@ -1,0 +1,306 @@
+namespace scratch
+
+// The active map stays untouched until the whole edit validates. Keep the
+// original source as a revision so another window cannot silently lose work.
+priv struct BBindingEdit {
+    mode:str = ""
+    source:str = ""
+    keyboard:str = ""
+    line:u64 = 0
+    chord:str = ""
+    command:str = ""
+    original:str = ""
+    picked:bool = false
+    lines:Vec<str> = []
+    recording:bool = false
+    problem:str = ""
+    bad_line:u64 = 0
+}
+
+priv fn bkl_root(b:Bui)->ui.Id {
+    let main=ui.key("root").child("settings").child("main")
+    let page=if b.query.trim().is_empty() {main.child("Shortcuts").child("page")}
+        else {main.child("results").child("page").child("Shortcuts")}
+    page.child("custom")
+}
+
+priv fn bkl_key(hk:Hotkey,legends:Vec<str>)->str {
+    if hk.name=="return" {return "enter"}
+    if is_special_key(hk.name) {return hk.name.clone()}
+    let label=bk_legend(legends,hk)
+    if label=="−" && hk.name=="minus" {return "-"}
+    if label.len()==1 {ascii_lower(label)} else {""}
+}
+
+priv fn bkl_chord(key:str,mask:u64)->str {
+    let text=""
+    if mask&MOD_CTRL!=0 {text.push("ctrl+")}
+    if mask&MOD_OPT!=0 {text.push("opt+")}
+    if mask&MOD_SHIFT!=0 {text.push("shift+")}
+    if mask&MOD_CMD!=0 {text.push("cmd+")}
+    text.push(key)
+    text
+}
+
+priv fn bkl_global(b:Bui,entry:Entry)->str {
+    if std.os.linux() || entry.action=="nothing" {return ""}
+    for id in BK_ACTIONS {
+        if !bk_on(b.prefs,id) {continue}
+        let hk=parse_hotkey(bk_value(b.prefs,id)) ?? continue
+        let (_,mask)=bui_key_chord(.Escape,hotkey_mods(hk))
+        if entry.mods==mask && entry.key==bkl_key(hk,b.settings.shortcuts.legends) {
+            return "${bkl_chord(entry.key,entry.mods)} opens ${bk_title(id)}. Turn it off or choose a different shortcut."
+        }
+    }
+    ""
+}
+
+// Both window hosts send printable keys without Command or Control to
+// text input. AppKit also handles these menu commands before the editor.
+priv fn bkl_reserved(key:str,mods:u64)->str {
+    if std.os.linux() {
+        if mods==MOD_CMD && key=="q" {return "Quit"}
+        if mods==(MOD_CMD|MOD_SHIFT) && key=="w" {return "Close Window"}
+        if mods==(MOD_CMD|MOD_SHIFT) && key=="n" {return "New Window"}
+        if (mods==MOD_CMD && key=="`") || (mods==(MOD_CMD|MOD_SHIFT) && (key=="`" || key=="~")) {return "Cycle Windows"}
+        return ""
+    }
+    if mods==MOD_CMD {
+        return match key {"q"=>"Quit","h"=>"Hide Scratch","m"=>"Minimize",","=>"Settings",_=>""}
+    }
+    if key=="h" && mods==(MOD_CMD|MOD_OPT) {return "Hide Others"}
+    if key=="f" && mods==(MOD_CMD|MOD_CTRL) {return "Full Screen"}
+    if key=="w" && mods==(MOD_CMD|MOD_SHIFT) {return "Close Window"}
+    ""
+}
+
+priv fn bkl_dispatchable(key:str,mods:u64,form:bool)->str {
+    if !valid_key(key) {return "This key isn’t supported on the current keyboard layout."}
+    if key.len()==1 && mods&(MOD_CMD|MOD_CTRL)==0 {
+        return if std.os.linux() {"Include Ctrl or Super with a printable key."} else {"Include Command or Control so this key doesn’t type text."}
+    }
+    if form && mods==0 {return "Include a modifier. Use Edit as text for a bare navigation key."}
+    let owner=bkl_reserved(key,mods)
+    if owner.is_empty() {""} else {"Already used for $owner."}
+}
+
+priv fn bkl_error(mut b:Bui,message:str,field:str="chord",line:u64=0) {
+    let root=bkl_root(b).child("draft")
+    b.focus=if field=="command" {root.child("command").child("field")}
+        else if field=="text" && line<b.settings.shortcuts.local.lines.len() {root.child("raw-$line").child("rule")}
+        else if field=="cancel" || b.settings.shortcuts.local.mode=="text" {root.child("actions").child("cancel")}
+        else {root.child("shortcut").child("chord")}
+    b.settings.shortcuts.local.bad_line=line
+    b.settings.shortcuts.local.problem=message.clone()
+    b.settings.shortcuts.announce=message.clone()
+}
+
+priv fn bkl_system(legends:Vec<str>,entry:Entry)->bool needs {Mac} {
+    let code=if entry.key.len()==1 {
+        for i in 0..legends.len() {if ascii_lower(legends[i])==entry.key {break i.to_u32()}} else {return false}
+    } else {(key_info(entry.key) ?? return false).code}
+    let bits=0u32
+    if entry.mods&MOD_CMD!=0 {bits|=HOTKEY_MOD_CMD}
+    if entry.mods&MOD_OPT!=0 {bits|=HOTKEY_MOD_OPT}
+    if entry.mods&MOD_CTRL!=0 {bits|=HOTKEY_MOD_CTRL}
+    if entry.mods&MOD_SHIFT!=0 {bits|=HOTKEY_MOD_SHIFT}
+    Mac.key_reserved(code,bits)!=0
+}
+
+// Keep the source line so text mode can focus the rule that failed, including
+// a duplicate separated from the first rule by blank lines or comments.
+priv fn bkl_problem(b:Bui,source:str,touched:str)->(str,u64) needs {Mac} {
+    let only=custom_keymap(touched)
+    let choices=bkl_choices()
+    let seen=std.buf.filled<bool>(16*128,false)
+    let index=0u64
+    for raw in source.lines() {
+        let i=index
+        index+=1
+        let line=raw.trim()
+        if line.is_empty() || line.starts_with("#") {continue}
+        let invalid=validate_rule(i+1,line)
+        if !invalid.is_empty() {return (invalid,i)}
+        let map=custom_keymap(line)
+        let entry=map.entries[0]
+        if !only.entries.is_empty() && (entry.key!=only.entries[0].key || entry.mods!=only.entries[0].mods) {
+            // Save and enable activates every saved rule, including older ones.
+            if b.prefs.keyboard!="Custom" {
+                let conflict=bkl_global(b,entry)
+                if !conflict.is_empty() {return ("Line ${i+1}. $conflict",i)}
+            }
+            continue
+        }
+        if touched.is_empty() && !choices.contains(entry.action) && !known_selector(entry.action) {
+            return ("Line ${i+1}. ${entry.action} is unavailable on this platform.",i)
+        }
+        let blocked=bkl_dispatchable(entry.key,entry.mods,!touched.is_empty())
+        if !blocked.is_empty() {return (blocked,i)}
+        if !std.os.linux() && b.menu_target!=0 && bkl_system(b.settings.shortcuts.legends,entry) {
+            return ("This shortcut is enabled in macOS System Settings.",i)
+        }
+        let key=match entry.key {
+            "enter"=>0u64,"backspace"=>1,"tab"=>2,"escape"=>3,"left"=>4,"right"=>5,"up"=>6,"down"=>7
+            _=>entry.key.byte(0).to_u64()
+        }
+        let pos=(entry.mods>>17)*128+key
+        if seen[pos] {return ("${bkl_chord(entry.key,entry.mods)} is assigned twice. Keep one binding.",i)}
+        seen[pos]=true
+        let issue=bkl_global(b,entry)
+        if !issue.is_empty() {return (issue,i)}
+    }
+    ("",0)
+}
+
+priv fn bkl_capture(mut b:Bui,key:str,mods:u64) {
+    if !b.settings.shortcuts.local.recording {return}
+    b.settings.shortcuts.local.recording=false
+    b.focus=bkl_root(b).child("draft").child("shortcut").child("chord")
+    if key=="escape" && mods==0 {b.settings.shortcuts.announce="Recording cancelled.";return}
+    let problem=bkl_dispatchable(key,mods,true)
+    if !problem.is_empty() {bkl_error(mut b,problem);return}
+    let chord=bkl_chord(key,mods)
+    b.settings.shortcuts.announce="Recorded $chord."
+    b.settings.shortcuts.local.chord=move chord
+    b.settings.shortcuts.local.problem=""
+    b.focus=bkl_root(b).child("draft").child("command").child("field")
+}
+
+priv fn bkl_open(mut b:Bui,m:BMsg) {
+    let raw=b.prefs.shortcuts
+    let lines=raw.split("\n")
+    let draft=BBindingEdit {mode:m.value.clone(),source:raw.clone(),keyboard:b.prefs.keyboard.clone(),line:m.i}
+    let root=bkl_root(b).child("draft")
+    if m.value=="text" {
+        draft.lines=raw.replace("\r\n","\n").split("\n")
+        if draft.lines.is_empty() {draft.lines.push("")}
+        b.focus=root.child("raw-0").child("rule")
+    } else if m.value=="edit" || m.value=="remove" {
+        if m.i>=lines.len() || lines[m.i]!=m.text {return}
+        let line=lines[m.i]
+        let eq=line.find("=") catch {std.NotFound {..}=>return}
+        draft.chord=line[0..eq].trim().clone()
+        draft.command=line[eq+1..line.len()].trim().clone()
+        draft.original=draft.command.clone()
+        draft.picked=true
+        b.focus=if m.value=="remove" {root.child("actions").child("cancel")} else {root.child("shortcut").child("chord")}
+    } else if m.value=="new" {b.focus=root.child("shortcut").child("chord")}
+    else {return}
+    b.settings.shortcuts.edit=BRecorder {}
+    b.settings.shortcuts.local=move draft
+}
+
+priv fn bkl_save(mut b:Bui) needs {Mac} {
+    let d=b.settings.shortcuts.local
+    if d.mode.is_empty() {return}
+    if d.source!=b.prefs.shortcuts || d.keyboard!=b.prefs.keyboard {
+        bkl_error(mut b,"Bindings changed in another window. Cancel and reopen to edit the latest version.","cancel")
+        return
+    }
+    let lines=d.source.split("\n")
+    let touched=""
+    let at=d.line
+    let remove=d.mode=="remove"
+    if d.mode=="text" {lines=d.lines.clone()}
+    else if d.mode=="remove" {let _=lines.try_remove(d.line)}
+    else {
+        let command=d.command.trim()
+        let chord=ascii_lower(d.chord.trim())
+        if chord.is_empty() || chord.starts_with("#") || chord.contains("\n") || chord.contains("\r") {
+            bkl_error(mut b,"Enter a shortcut.")
+            return
+        }
+        if !valid_target(command) {
+            bkl_error(mut b,"Choose a command from the list.","command")
+            return
+        }
+        if !known_selector(command) && !bkl_choices().contains(command) && !(d.mode=="edit" && command==d.original) {
+            bkl_error(mut b,"This command isn’t available in the current editor.","command")
+            return
+        }
+        let rule="$chord=$command"
+        touched=rule.clone()
+        if d.mode=="new" {
+            if !lines.is_empty() && lines[lines.len()-1].is_empty() {let _=lines.pop() ?? ""}
+            at=lines.len()
+            lines.push(rule)
+        } else if d.line<lines.len() {lines[d.line]=rule}
+        else {return}
+    }
+    let source=std.text.join(lines,"\n")
+    if !remove {
+        let (problem,bad)=bkl_problem(b,source,touched)
+        if !problem.is_empty() {
+            bkl_error(mut b,problem,if d.mode=="text" {"text"} else {"chord"},bad)
+            return
+        }
+    }
+    let keyboard=if remove {d.keyboard.clone()} else {"Custom"}
+    let root=bkl_root(b)
+    b.focus=if !touched.is_empty() {root.child("list").child("line-$at").child("edit")} else {root.child("heading").child("add").child("new")}
+    b.settings.shortcuts.local=BBindingEdit {}
+    b.settings.shortcuts.filter=""
+    if b.prefs.shortcuts!=source || b.prefs.keyboard!=keyboard {
+        b.prefs.shortcuts=move source
+        b.prefs.keyboard=move keyboard
+        bui_settings_keep(mut b)
+    }
+    b.settings.shortcuts.announce="Custom bindings saved."
+}
+
+priv fn bkl_action(mut b:Bui,m:BMsg) needs {Mac} {
+    if m.op=="settings-bind-open" {bkl_open(mut b,m);return}
+    if m.op=="settings-bind-filter" {b.settings.shortcuts.filter=m.text.clone();return}
+    if b.settings.shortcuts.local.mode.is_empty() {return}
+    b.settings.shortcuts.local.problem=""
+    b.settings.shortcuts.local.recording=false
+    match m.op {
+        "settings-bind-save"=>bkl_save(mut b)
+        "settings-bind-cancel"=>{
+            let d=b.settings.shortcuts.local
+            let root=bkl_root(b)
+            b.focus=if (d.mode=="edit" || d.mode=="remove") && d.source==b.prefs.shortcuts {root.child("list").child("line-${d.line}").child("edit")}
+                else if d.mode=="text" {root.child("tools").child("text")}
+                else {root.child("heading").child("add").child("new")}
+            b.settings.shortcuts.local=BBindingEdit {}
+            b.settings.shortcuts.announce="Edit cancelled."
+        }
+        "settings-bind-record"=>{
+            bk_layout(mut b)
+            b.settings.shortcuts.local.recording=true
+            b.settings.shortcuts.announce="Press a shortcut or Escape to cancel."
+        }
+        "settings-bind-chord"=>b.settings.shortcuts.local.chord=m.text.clone()
+        "settings-bind-stop"=>{
+            b.settings.shortcuts.announce="Recording cancelled."
+            b.focus=bkl_root(b).child("draft").child("shortcut").child("chord")
+        }
+        "settings-bind-command"=>{
+            b.settings.shortcuts.local.picked=false
+            b.settings.shortcuts.local.command=m.text.clone()
+        }
+        "settings-bind-pick"=>{
+            b.settings.shortcuts.local.picked=true
+            b.settings.shortcuts.local.command=m.text.clone()
+            b.focus=bkl_root(b).child("draft").child("actions").child("save")
+        }
+        "settings-bind-source"=>if m.i<b.settings.shortcuts.local.lines.len() {
+            let rows=m.text.replace("\r\n","\n").split("\n")
+            b.settings.shortcuts.local.lines[m.i]=if rows.is_empty() {""} else {rows[0].clone()}
+            for i in 1..rows.len() {b.settings.shortcuts.local.lines.insert(m.i+i,rows[i].clone()) ?? ()}
+            if rows.len()>1 {b.focus=bkl_root(b).child("draft").child("raw-${m.i+rows.len()-1}").child("rule")}
+        }
+        "settings-bind-more"=>{
+            let i=b.settings.shortcuts.local.lines.len()
+            b.settings.shortcuts.local.lines.push("")
+            b.focus=bkl_root(b).child("draft").child("raw-$i").child("rule")
+        }
+        "settings-bind-drop"=>{
+            let _=b.settings.shortcuts.local.lines.try_remove(m.i)
+            let n=b.settings.shortcuts.local.lines.len()
+            let root=bkl_root(b).child("draft")
+            b.focus=if n==0 {root.child("more")} else {root.child("raw-${std.num.min(m.i,n-1)}").child("rule")}
+        }
+        _=>()
+    }
+}

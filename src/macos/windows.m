@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
@@ -37,6 +38,91 @@ static NSWindow *windowFor(uint64_t host) { return host ? windows[@(host)] : nil
 
 static uint64_t hostFor(NSWindow *window) {
     for (NSNumber *host in windows) if (windows[host] == window) return host.unsignedLongLongValue;
+    return 0;
+}
+
+// Blood normally translates key events directly in its poll loop. A hosted
+// first responder routes them through AppKit instead, where the local monitor
+// gets the physical key before menu equivalents or IME composition.
+@interface ScratchKeyRecorder : NSView
+@property(nonatomic, weak) NSResponder *previous;
+@end
+
+@implementation ScratchKeyRecorder
+- (BOOL)acceptsFirstResponder { return YES; }
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)releaseFocus {
+    if (self.window.firstResponder == self) [self.window makeFirstResponder:self.previous];
+}
+@end
+
+void scratch_record_keys(uint64_t host) {
+    static uint64_t owner;
+    static id monitor;
+    static ScratchKeyRecorder *recorder;
+    if (owner == host && (!host || recorder.window.firstResponder == recorder)) return;
+    if (monitor) [NSEvent removeMonitor:monitor];
+    [recorder releaseFocus];
+    [recorder removeFromSuperview];
+    recorder = nil;
+    owner = 0;
+    monitor = nil;
+    NSWindow *window = windowFor(host);
+    if (!window) return;
+    ScratchKeyRecorder *view = [[ScratchKeyRecorder alloc] initWithFrame:NSZeroRect];
+    view.previous = window.firstResponder;
+    [window.contentView addSubview:view];
+    if (![window makeFirstResponder:view]) {
+        [view removeFromSuperview];
+        return;
+    }
+    recorder = view;
+    owner = host;
+    monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+        handler:^NSEvent *(NSEvent *e) {
+            NSWindow *w = view.window;
+            if (!w || e.window != w || w.firstResponder != view || NSApp.modalWindow) return e;
+            if (!e.isARepeat && blood_ui_post_event(host, 318, 0, e.keyCode,
+                e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                   NSEventModifierFlagOption | NSEventModifierFlagShift))) {
+                [view releaseFocus];
+            }
+            return nil;
+        }];
+}
+
+// Stored names refer to physical Carbon positions. Resolve their legends in
+// the current input source without invoking dead keys or changing IME state.
+void scratch_key_labels(uint32_t *labels) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) return;
+    CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    const UCKeyboardLayout *layout = data ? (const UCKeyboardLayout *)CFDataGetBytePtr(data) : NULL;
+    UInt32 type = LMGetKbdType();
+    for (UInt16 code = 0; layout && code < 51; code++) {
+        UInt32 dead = 0;
+        UniChar chars[4] = {0};
+        UniCharCount count = 0;
+        UCKeyTranslate(layout, code, kUCKeyActionDisplay, 0, type, kUCKeyTranslateNoDeadKeysMask,
+                       &dead, 4, &count, chars);
+        if (count != 1 || chars[0] <= 32 || chars[0] >= 0xd800) continue;
+        NSString *upper = [NSString stringWithCharacters:chars length:1].uppercaseString;
+        labels[code] = upper.length == 1 ? [upper characterAtIndex:0] : chars[0];
+    }
+    CFRelease(source);
+}
+
+// Carbon allows multiple ordinary registrations. Check the enabled system
+// shortcuts separately when the user proposes or enables a combination.
+uint32_t scratch_key_reserved(uint32_t code, uint32_t mods) {
+    CFArrayRef array = NULL;
+    if (CopySymbolicHotKeys(&array) != noErr || !array) return 0;
+    NSArray *keys = CFBridgingRelease(array);
+    for (NSDictionary *key in keys) {
+        if ([key[(__bridge NSString *)kHISymbolicHotKeyEnabled] boolValue] &&
+            [key[(__bridge NSString *)kHISymbolicHotKeyCode] unsignedIntValue] == code &&
+            [key[(__bridge NSString *)kHISymbolicHotKeyModifiers] unsignedIntValue] == mods) return 1;
+    }
     return 0;
 }
 
@@ -336,6 +422,10 @@ static char normalFrameKey;
 
 static void observeFrames(void) {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:NSTextInputContextKeyboardSelectionDidChangeNotification
+                        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        for (NSNumber *host in windows) blood_ui_post_event(host.unsignedLongLongValue, 319, 0, 0, 0);
+    }];
     for (NSNotificationName name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification,
                                      NSWindowWillEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
                                      NSWindowDidEnterFullScreenNotification]) {
