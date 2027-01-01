@@ -334,9 +334,11 @@ int main(int argc,char **argv) {
         }
         NSLog(@"Checking %@",js(r,@"JSON.stringify({pages:lastPage+1,stride,width:book.clientWidth,height:book.clientHeight,scrollWidth:book.scrollWidth,scrollHeight:book.scrollHeight})"));
         check(r,@"lastPage+1>=chapters.length && stride>0",@"120,000 words must span at least 40 pages");
+        check(r,@"book.clientHeight===view.clientHeight-2*parseFloat(getComputedStyle(view).paddingTop)&&book.scrollWidth>book.clientWidth&&book.scrollHeight<=book.clientHeight+1",@"long book overflows horizontally within the page");
         require([js(r,@"(()=>{let last=-1;for(let i=0;i<=lastPage;i++){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x<=last)return [i,last,x];last=x}return true})()") isEqual:@YES],@"every page advances");
         require([js(r,@"(()=>{const range=new Range();range.selectNodeContents(runs.at(-1).t);const end=Array.from(range.getClientRects()).at(-1),v=view.getBoundingClientRect();return end.left>=v.left&&end.right<=v.right&&end.top>=v.top&&end.bottom<=v.bottom})()") boolValue],@"last line reachable");
         require([js(r,@"(()=>{let last=Infinity;for(let i=lastPage;i>=0;i--){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x>=last)return false;last=x}return true})()") boolValue],@"every reverse turn retreats");
+        check(r,@"(()=>{const last=lastPage;change({...prefs,pages:false});if(book.scrollHeight<=view.clientHeight)return false;change({...prefs,pages:true});goPage(lastPage);return lastPage===last&&capture().i===chapters.length-1})()",@"last page remains reachable after switching back from scroll");
         js(r,@"startup=false;change({...prefs,pages:false});restore(point(2,520));settle();true");
         pump(.7);
         require([r.record[@"state"][@"anchor"][@"byte"] intValue]>390,@"resume inside sentence");
