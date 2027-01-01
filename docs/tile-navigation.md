@@ -76,7 +76,7 @@ When the editor has focus, a custom rule for Esc runs before Find or Focus Mode 
 
 ## Custom shortcuts
 
-Open **Scratch → Custom Shortcuts…** and add one rule per line. The following commands work in the editor.
+Open **Settings → Shortcuts → Inside Scratch** and choose **Custom**. On Linux, choose **Custom** under **Shortcuts**. Use **Add shortcut** to search by command name or **Edit as text** to enter one rule per line.
 
 | Name | Command |
 |---|---|
@@ -100,11 +100,11 @@ cmd+opt+enter=zoomTile
 cmd+ctrl+m=nothing
 ```
 
-A rule adds a key. The default keeps working until you map it to `nothing` or to another command. Menus keep showing the defaults.
+A rule adds a key. The default keeps working until you map it to `nothing` or to another command. On macOS, the menu bar reflects custom Command shortcuts.
 
 Custom rules apply to the editor in both List and Tiles. In List view, a direction or zoom rule reports that there are no tiles, so avoid keys you use for text. Holding a remapped split, zoom or toggle key runs it once. Holding a direction keeps moving.
 
-`escape=zoomTile` makes Esc zoom as well as restore, ahead of Find and Focus Mode. `escape=nothing` disables Esc in the editor, including for zoom, so keep another key for `zoomTile`.
+In **Edit as text**, `escape=zoomTile` makes Esc zoom as well as restore, ahead of Find and Focus Mode. `escape=nothing` disables Esc in the editor, including for zoom, so keep another key for `zoomTile`.
 
 ## Cards
 

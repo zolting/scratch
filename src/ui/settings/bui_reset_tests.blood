@@ -1,0 +1,301 @@
+namespace scratch
+
+test "reset preview is reversible, section scoped and guards other windows" {
+    provide {Mac,std.sys.MemFs,ui.desktop.Host.Memory} {
+        let b=Bui {base:"pad",panel:"settings",prefs:Settings {markdown_face:"Serif",markdown_size:20,font_size:18.0}}
+        b.settings.section="Changed"
+        let start=std.json.encode(b.prefs)
+        let review=BMsg {op:"settings-reset-review",text:"Markdown"}
+        br_action(mut b,review)
+        assert std.json.encode(b.prefs)==start && b.pending.is_empty() && !std.sys.Fs.exists("pad.settings")?
+        bui_settings_on(mut b,bui_settings_escape(b))
+        assert b.settings.preview.is_none() && b.pending.is_empty()
+        br_action(mut b,review)
+        b.prefs.markdown_size=19
+        br_action(mut b,BMsg {op:"settings-reset-apply"})
+        assert b.settings.preview.is_none() && b.pending.is_empty() && b.settings.issue.contains("changed")
+        assert b.focus==br_root().child("Markdown").child("heading").child("reset")
+        br_action(mut b,review)
+        br_action(mut b,BMsg {op:"settings-reset-apply"})
+        assert b.prefs.markdown_size==17 && b.prefs.markdown_face=="System" && b.prefs.font_size==18.0
+        assert b.pending.len()==1 && b.fleet.recovery.is_some()
+        assert load_settings("pad.settings").markdown_size==17
+        br_action(mut b,BMsg {op:"settings-reset-apply"})
+        assert b.pending.len()==1
+        br_action(mut b,BMsg {op:"settings-reset-undo"})
+        assert b.prefs.markdown_size==19 && b.prefs.markdown_face=="Serif" && load_settings("pad.settings").markdown_size==19
+        assert b.fleet.recovery.is_none() && b.pending.len()==2
+    }
+}
+
+test "reset keeps saved looks, custom rules and private photos through undo and retires them on the next edit" {
+    provide {Mac,std.sys.MemFs} {
+        let id="11111111-1111-4111-8111-111111111111"
+        let path="pad.wall-$id.png"
+        let p=Settings {finish:Finish {canvas:"Photo",photo:id.clone(),gap:13},keyboard:"Custom",shortcuts:"ctrl+j=find",rates:"EUR = 0.9",font_size:19.0,spelling:true}
+        p.looks.push(workspace_look(Settings {},"Cove"))
+        let b=Bui {panel:"settings",base:"pad",prefs:normalize_settings(p)}
+        b.settings.section="Changed"
+        studio_init(mut b.prefs,false)
+        std.sys.Fs.write_atomic(path,"private")?
+        assert save_settings("pad.settings",b.prefs)
+        for i in 0..2 {
+            br_action(mut b,BMsg {op:"settings-reset-review",text:"all"})
+            br_action(mut b,BMsg {op:"settings-reset-apply"})
+            assert bui_setting_changes(b).is_empty()
+            assert b.prefs.looks.len()==1 && b.prefs.shortcuts==p.shortcuts && b.prefs.rates==p.rates && b.prefs.spelling
+            assert std.sys.Fs.exists(path)? && b.prefs.finish.photo.is_empty()
+            if i==0 {
+                br_action(mut b,BMsg {op:"settings-reset-undo"})
+                assert b.prefs.finish.photo==id && b.prefs.finish.gap==13 && b.prefs.keyboard=="Custom"
+                assert std.sys.Fs.exists(path)?
+            }
+        }
+        assert save_settings("pad.settings",b.prefs) && !std.sys.Fs.exists(path)?
+    }
+}
+
+test "failed reset leaves the draft and live settings intact" {
+    provide {Mac,std.sys.MemFs} {
+        let b=Bui {panel:"settings",base:"pad",prefs:Settings {markdown_size:20}}
+        b.settings.section="Changed"
+        std.sys.Fs.make_dir_all("pad.settings")?
+        br_action(mut b,BMsg {op:"settings-reset-review",text:"all"})
+        br_action(mut b,BMsg {op:"settings-reset-apply"})
+        assert b.prefs.markdown_size==20 && !b.settings.issue.is_empty() && b.pending.is_empty()
+        assert b.settings.preview.is_some() && b.fleet.recovery.is_none()
+    }
+}
+
+test "Changed confirms the reset with Cancel focused in compact and full layouts" {
+    provide {Mac,std.sys.MemFs,ui.desktop.Host.Memory} {
+        for width in [480.0f32,720.0,1100.0] {
+            let b=Bui {width,height:760.0,base:"pad",panel:"settings",prefs:Settings {markdown_width:"Narrow",font_size:18.0}}
+            b.settings.section="Changed"
+            let w=ui.Scene.open<BMsg>(512,width,b.height)
+            let sh=ui.Window.headless(.Light)
+            let _=w.step_with(b,mut sh,ui.OutlineText {},bui_set_test_draw)
+            w.input_with(mut b,.Activate {id:br_root().child("summary").child("reset")},bui_set_test_draw,bui_set_test_on)
+            assert bui_set_test_settle(mut b)==0 && b.settings.preview.is_some()
+            w.invalidate()
+            let _=w.step_with(b,mut sh,ui.OutlineText {},bui_set_test_draw)
+            let actions=br_root().child("confirm").child("actions")
+            assert b.focus==actions.child("cancel") && w.rect_of(b.focus).is_some()
+            let rect=w.rect_of(actions.child("apply")) ?? {assert false;return}
+            assert rect.x>0.0 && rect.x+rect.w<=width
+            w.input_with(mut b,.Activate {id:actions.child("apply")},bui_set_test_draw,bui_set_test_on)
+            assert bui_set_test_settle(mut b)==1
+            w.invalidate()
+            let _=w.step_with(b,mut sh,ui.OutlineText {},bui_set_test_draw)
+            assert b.focus==br_root().child("receipt").child("undo") && w.rect_of(b.focus).is_some()
+        }
+    }
+}
+
+test "undo reset re-registers global keys and never rewinds a note" {
+    if std.os.linux() {return}
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let app=bwt_open(["Alpha"])
+        defer bwt_shut(mut app)
+        bwt_type(mut app,0,"Keep this note")
+        let before=bwt_text(app,0)
+        let generation=app.wins[0].b.s.history.generation
+        bwt_do(mut app,0,BMsg {op:"panel",text:"settings"})
+        bwt_do(mut app,0,BMsg {op:"settings-section",text:"Changed"})
+        app.wins[0].b.prefs.pad_key=true
+        app.wins[0].b.prefs.quick_key=true
+        bwt_do(mut app,0,BMsg {op:"settings-reset-review",text:"all"})
+        bwt_do(mut app,0,BMsg {op:"settings-reset-apply"})
+        assert !app.wins[0].b.prefs.pad_key && !app.wins[0].b.prefs.quick_key
+        let night=!app.wins[0].b.system_dark
+        bfl_appearance(mut app,night)
+        bwt_do(mut app,0,BMsg {op:"settings-reset-undo"})
+        assert app.wins[0].b.prefs.theme_id==studio_slot(app.wins[0].b.prefs,night)
+        assert bk_registered(app.shortcuts,"pad") && bk_registered(app.shortcuts,"quick")
+        assert app.wins[0].b.prefs.pad_key && app.wins[0].b.prefs.quick_key
+        assert bwt_text(app,0)==before && app.wins[0].b.s.history.generation==generation
+    }
+}
+
+test "an unavailable second shortcut leaves the rest of Undo intact" {
+    if std.os.linux() {return}
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let app=bwt_open(["Alpha"])
+        defer bwt_shut(mut app)
+        bwt_do(mut app,0,BMsg {op:"panel",text:"settings"})
+        bwt_do(mut app,0,BMsg {op:"settings-section",text:"Changed"})
+        app.wins[0].b.prefs.toggle=true
+        app.wins[0].b.prefs.quick_key=true
+        app.wins[0].b.prefs.quick_hotkey=HOTKEY_DEFAULT
+        app.wins[0].b.prefs.pad_key=true
+        app.wins[0].b.prefs.markdown_size=21
+        bwt_do(mut app,0,BMsg {op:"prefs"})
+        assert bk_registered(app.wins[0].b.fleet.failed_keys,"quick")
+        bwt_do(mut app,0,BMsg {op:"settings-reset-review",text:"all"})
+        bwt_do(mut app,0,BMsg {op:"settings-reset-apply"})
+        assert app.shortcuts.is_empty() && app.wins[0].b.fleet.failed_keys.is_empty()
+        bwt_do(mut app,0,BMsg {op:"settings-reset-undo"})
+        assert app.wins[0].b.prefs.markdown_size==21 && load_settings("$BWT.settings").markdown_size==21
+        assert bk_registered(app.shortcuts,"toggle") && bk_registered(app.shortcuts,"pad")
+        assert !bk_registered(app.shortcuts,"quick") && bk_registered(app.wins[0].b.fleet.failed_keys,"quick")
+        assert app.wins[0].b.settings.issue.contains("Quick Capture") && app.wins[0].b.fleet.recovery.is_none()
+    }
+}
+
+test "failed Undo does not register shortcuts or lose recovery" {
+    if std.os.linux() {return}
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let app=bwt_open(["Alpha"])
+        defer bwt_shut(mut app)
+        bwt_do(mut app,0,BMsg {op:"panel",text:"settings"})
+        bwt_do(mut app,0,BMsg {op:"settings-section",text:"Changed"})
+        app.wins[0].b.prefs.pad_key=true
+        bwt_do(mut app,0,BMsg {op:"settings-reset-review",text:"all"})
+        bwt_do(mut app,0,BMsg {op:"settings-reset-apply"})
+        std.sys.Fs.remove("$BWT.settings")?
+        std.sys.Fs.make_dir_all("$BWT.settings")?
+        bwt_do(mut app,0,BMsg {op:"settings-reset-undo"})
+        assert app.shortcuts.is_empty() && app.wins[0].b.fleet.recovery.is_some()
+        assert !app.wins[0].b.prefs.pad_key && app.wins[0].b.settings.issue.contains("save")
+    }
+}
+
+test "Changed hands focus to Undo after another window resets the last override" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let app=bwt_two()
+        defer bwt_shut(mut app)
+        bfl_hold(mut app,0)
+        app.wins[0].b.prefs.markdown_size=23
+        bwt_do(mut app,0,BMsg {op:"prefs"})
+        for i in 0..2 {
+            bwt_do(mut app,i,BMsg {op:"panel",text:"settings"})
+            bwt_do(mut app,i,BMsg {op:"settings-section",text:"Changed"})
+            bwt_do(mut app,i,BMsg {op:"settings-reset-review",text:"all"})
+            assert app.wins[i].b.settings.preview.is_some()
+        }
+        bwt_do(mut app,1,BMsg {op:"settings-reset-apply"})
+        bwt_do(mut app,0,BMsg {op:"settings-reset-cancel"})
+        bfl_hold(mut app,0)
+        assert app.wins[0].b.focus==br_root().child("receipt").child("undo")
+        assert app.wins[0].scene.rect_of(app.wins[0].b.focus).is_some()
+        bwt_do(mut app,0,BMsg {op:"settings-reset-undo"})
+        bfl_hold(mut app,1)
+        assert app.wins[1].b.prefs.markdown_size==23 && app.wins[1].b.fleet.recovery.is_none()
+    }
+}
+
+test "reset only rolls back login changes actually applied by macOS" {
+    provide {std.sys.MemFs} {
+        assert login_matches(0,false) && login_matches(3,false)
+        assert !login_matches(1,false) && !login_matches(2,false)
+        let b=Bui {base:"pad",prefs:Settings {open_at_login:true}}
+        std.sys.Fs.make_dir_all("pad.settings")?
+        assert !br_persist(mut b,Settings {},1,false,|enabled| {assert !enabled;LoginChange.Refused})
+        assert b.settings.issue.contains("Launch at login")
+        assert !br_persist(mut b,Settings {},1,false,|enabled| {assert !enabled;LoginChange.Unchanged})
+        assert b.settings.issue.contains("writable")
+        assert !br_persist(mut b,Settings {},1,false,|enabled| if enabled {LoginChange.Refused} else {LoginChange.Changed})
+        assert b.settings.issue.contains("Login Items") && b.prefs.open_at_login && b.pending.is_empty()
+    }
+}
+
+test "only library settings retain or remove private reset photo copies" {
+    provide {std.sys.MemFs} {
+        let id="11111111-1111-4111-8111-111111111111"
+        let photo="pad.wall-$id.png"
+        std.sys.Fs.write_atomic(photo,"private")?
+        for path in ["x","pad.12345678"] {
+            std.sys.Fs.write_atomic(path,"{\"reset_photo_ids\":[\"$id\"]}")?
+            assert save_settings(path,Settings {})
+            assert std.sys.Fs.exists(photo)?
+        }
+        assert save_settings_status("export",Settings {},[id]) is .Saved
+        assert !std.sys.Fs.read_text("export")?.contains("reset_photo_ids")
+    }
+}
+
+test "restoring global keys skips macOS reservations without losing the other actions" {
+    if std.os.linux() {return}
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let app=bwt_open(["Alpha"])
+        defer bwt_shut(mut app)
+        app.wins[0].b.prefs.pad_key=true
+        app.wins[0].b.prefs.quick_key=true
+        let blocked=parse_hotkey(HOTKEY_QUICK) ?? {assert false;return}
+        let issue=bk_sync_checked(mut app,|hk| hk.key==blocked.key && hk.modifiers==blocked.modifiers)
+        assert issue.contains("Quick Capture") && bk_registered(app.wins[0].b.fleet.failed_keys,"quick")
+        assert bk_registered(app.shortcuts,"pad") && !bk_registered(app.shortcuts,"quick")
+        assert bk_sync_checked(mut app,|_| true).is_empty()
+        assert bk_registered(app.shortcuts,"pad")
+    }
+}
+
+test "same-count edits replace reset confirmation and stale Undo expires" {
+    provide {Mac,std.sys.MemFs,ui.desktop.Host.Memory} {
+        let b=Bui {panel:"settings",base:"pad",width:480.0,height:760.0,prefs:Settings {markdown_size:20}}
+        b.settings.section="Changed"
+        let review=BMsg {op:"settings-reset-review",text:"all"}
+        br_action(mut b,review)
+        b.prefs.markdown_size=19
+        b.fleet.styled+=1
+        br_refresh_preview(mut b)
+        let w=ui.Scene.open<BMsg>(512,b.width,b.height)
+        let sh=ui.Window.headless(.Light)
+        let _=w.step_with(b,mut sh,ui.OutlineText {},bui_set_test_draw)
+        let panel=br_root().child("confirm")
+        assert w.rect_of(panel.child("stale")).is_some() && w.rect_of(b.focus).is_some()
+        assert w.rect_of(panel.child("actions").child("apply")).is_none()
+        br_action(mut b,BMsg {op:"settings-reset-cancel"})
+        br_action(mut b,review)
+        br_action(mut b,BMsg {op:"settings-reset-apply"})
+        assert b.fleet.recovery.is_some()
+        b.prefs.markdown_size=21
+        br_action(mut b,BMsg {op:"settings-reset-undo"})
+        assert b.fleet.recovery.is_none() && b.prefs.markdown_size==21 && b.settings.issue.contains("changed")
+        assert b.focus==br_root().child("summary").child("reset")
+        b.query="font"
+        assert !br_visible(b)
+        b.query=""
+        b.settings.listing=true
+        assert !br_visible(b)
+    }
+}
+
+test "automatic appearance changes carry live previews forward without reviving stale ones" {
+    provide {Mac,ui.WindowHost,std.sys.MemFs,std.sys.Clock.Fixed,ui.desktop.Host.Memory} {
+        let pool=host_pool()
+        defer host_drain(pool)
+        let app=bwt_two()
+        defer bwt_shut(mut app)
+        bfl_hold(mut app,0)
+        app.wins[0].b.prefs.markdown_size=22
+        for i in 0..2 {
+            bwt_do(mut app,i,BMsg {op:"panel",text:"settings"})
+            bwt_do(mut app,i,BMsg {op:"settings-section",text:"Changed"})
+            bwt_do(mut app,i,BMsg {op:"settings-reset-review",text:"Markdown"})
+            if i==0 {
+                bfl_hold(mut app,0)
+                app.wins[0].b.prefs.markdown_size=19
+                bwt_do(mut app,0,BMsg {op:"prefs"})
+            }
+        }
+        let night=!app.wins[app.held].b.system_dark
+        bfl_appearance(mut app,night)
+        bwt_do(mut app,0,BMsg {op:"settings-reset-apply"})
+        bfl_hold(mut app,0)
+        assert app.wins[0].b.prefs.markdown_size==19 && app.wins[0].b.settings.issue.contains("changed")
+        bwt_do(mut app,1,BMsg {op:"settings-reset-apply"})
+        bfl_hold(mut app,1)
+        assert app.wins[1].b.prefs.markdown_size==17 && app.wins[1].b.fleet.recovery.is_some()
+    }
+}

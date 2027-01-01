@@ -10,10 +10,10 @@ The AppImage bundles Scratch and wgpu-native. It expects a recent Ubuntu desktop
 
 ## Updates
 
-Open **Settings → General → Software updates**. Scratch checks at startup and every 24 hours while running. You can disable background checks and automatic downloads independently. **Check for updates** works with background checks off. A manual check contacts GitHub. Library contents are never included.
+Open **Settings → Updates**. Scratch checks at startup and every 24 hours while running. You can disable background checks and automatic downloads independently. **Check for updates** works with background checks off. A manual check contacts GitHub. Library contents are never included.
 
 - **Stable** tracks published version tags. **Nightly** tracks successful pushes to `dev`, which may arrive more than once per day. A new installation defaults to the channel of the file you downloaded.
-- **Later** dismisses the current offer for this session. You can return to General to install. **Update and restart** asks Scratch to save the current note and workspace before it exits.
+- **Later** dismisses the current offer for this session. You can return to Updates to install. **Update and restart** asks Scratch to save the current note and workspace before it exits.
 - Downloads are full AppImages. The launcher verifies a signed manifest against the public key shipped in the running AppImage, then checks the SHA-256 digest for the machine’s architecture. This protects subsequent updates. Get the first build from the official repository.
 - The previous executable remains beside the current one as `Scratch.AppImage.previous` for a standard install. If the new process exits before presenting its first window, the launcher restores the old executable and starts it again. This does not roll back notes or protect against a hung process.
 - Installed files and update preferences live under `~/.local/share/scratch/`. The launcher entry is `~/.local/share/applications/scratch-blood.desktop`. The library stays at `~/.scratch-blood.json` and its adjacent files unless overridden by `SCRATCH_FILE`.
