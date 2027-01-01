@@ -1,5 +1,7 @@
 # Scratch
 
+[<img src="docs/images/icon.png" alt="Scratch app icon, Slipstream in Junction Day" width="112" height="112" align="right">](packaging/icons/)
+
 A local, keyboard-first scratchpad for Apple Silicon Macs, with [experimental Linux support](#linux-preview), inspired by [Heynote](https://github.com/heyman/heynote). The application, tests and icon generator are written in [Blood](https://github.com/anomalyco/blood). The default window uses [Blood UI](https://github.com/anomalyco/blood/tree/HEAD/pkg/ui) with Metal on macOS and Vulkan on Linux. Blood bindings handle macOS services.
 
 **[Blood UI guide](docs/blood-ui.md)** · Start here for the current shortcuts, demo library, stress test and migration status.
@@ -403,7 +405,7 @@ codesign --verify --strict Scratch.app
 ditto -c -k --keepParent Scratch.app Scratch-macOS-arm64.zip
 ```
 
-The icon is reproducible with `(cd tools/icon && blood pkg fetch && blood run --release)`. The app is ad hoc signed for local development. It has no Developer ID signature or notarization.
+Scratch ships with Slipstream in Junction Day. [Browse the app icons](packaging/icons/) for both designs in six palettes and instructions to regenerate them. The app is ad hoc signed for local development. It has no Developer ID signature or notarization.
 
 ## Scope
 
