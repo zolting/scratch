@@ -46,10 +46,14 @@ function receiveModel(model) {
   if (!ask.hidden && $('modelSearch')) compose();
   else if (askView === 'compose') drawComposer();
 }
-function receiveModels(groups) {
-  loadingModels = false;
-  catalogs = groups;
-  if (!ask.hidden && $('modelSearch')) $('modelSearch').oninput();
+// Agents answer one at a time. Each joins the end of the list, so nothing
+// already on screen moves or loses focus.
+let showCatalog = null;
+function receiveModels({ group, done }) {
+  if (done) loadingModels = false;
+  catalogs ??= [];
+  if (group) catalogs.push(group);
+  if (!ask.hidden && $('modelSearch')) showCatalog(group);
 }
 function chooseModel(refresh = false) {
   if (busy || state.disabled || readOnly) return;
@@ -91,12 +95,35 @@ function chooseModel(refresh = false) {
     e.preventDefault();
     (choices()[choices().indexOf(document.activeElement) + step] || (step < 0 ? search : document.activeElement)).focus();
   };
+  const typed = () => search.value.trim().toLowerCase(),
+    fits = (m) => [m.label, m.name, m.model].join(' ').toLowerCase().includes(typed()),
+    status = node('p');
+  showCatalog = (group) => {
+    const rows = (group?.models || [])
+      .map((m) => ({ provider: group.provider, label: group.label, model: m.id, name: m.name }))
+      .filter(fits)
+      .sort((a, b) => (b.model === group.current) - (a.model === group.current));
+    const login = !rows.length && !typed() && group?.login;
+    if (rows.length || login) results.append(node('h3', group.label));
+    if (login) results.append(node('small', login));
+    for (const m of rows)
+      offer(m, m.model === group.current ? 'Default in ' + group.label : m.name !== m.model ? m.model : '');
+    const empty = !results.querySelector('h3');
+    status.textContent = loadingModels
+      ? catalogs?.length
+        ? 'Checking other agents…'
+        : 'Checking installed agents…'
+      : !empty
+        ? ''
+        : typed()
+          ? 'No matching models.'
+          : 'Install and sign in to an agent supported by Scratch, then refresh.';
+    status.hidden = !status.textContent;
+    results.append(status);
+  };
   search.oninput = () => {
-    // A slow agent must not take the focus from a row already reached.
     const held = results.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
     results.replaceChildren();
-    const query = search.value.trim().toLowerCase(),
-      fits = (m) => [m.label, m.name, m.model].join(' ').toLowerCase().includes(query);
     for (const [title, rows] of [
       ['Recent', quickModels.filter((m) => !m.favorite && fits(m)).slice(0, 4)],
       ['Favorites from Agents', quickModels.filter((m) => m.favorite && fits(m))],
@@ -104,28 +131,9 @@ function chooseModel(refresh = false) {
       if (rows.length) results.append(node('h3', title));
       for (const m of rows) offer(m, m.label);
     }
-    for (const group of catalogs || []) {
-      const rows = group.models
-        .map((m) => ({ provider: group.provider, label: group.label, model: m.id, name: m.name }))
-        .filter(fits)
-        .sort((a, b) => (b.model === group.current) - (a.model === group.current));
-      if (!rows.length && (query || !group.login)) continue;
-      results.append(node('h3', group.label));
-      if (!rows.length) results.append(node('small', group.login));
-      for (const m of rows)
-        offer(m, m.model === group.current ? 'Default in ' + group.label : m.name !== m.model ? m.model : '');
-    }
+    for (const group of catalogs || []) showCatalog(group);
+    showCatalog();
     if (held) choices().find((b) => b.getAttribute('aria-label') === held)?.focus();
-    if (!catalogs) results.append(node('p', 'Checking installed agents…'));
-    else if (!results.childElementCount)
-      results.append(
-        node(
-          'p',
-          query
-            ? 'No matching models.'
-            : 'Install and sign in to an agent supported by Scratch, then refresh.'
-        )
-      );
   };
   askBody.replaceChildren(
     node(
@@ -178,7 +186,11 @@ function setupQuestions(model, disabled, models) {
     review = null;
     exceptionThread = null;
     state.generation++;
-    if (value) loadingModels = false;
+    // Agents still being asked were stopped. Ask them all again next time.
+    if (value && loadingModels) {
+      loadingModels = false;
+      catalogs = null;
+    }
     state.disabled = value;
     enabled();
     persist();
@@ -943,7 +955,7 @@ function fitAsk() {
     room = innerHeight - top - bottom;
   ask.classList.toggle('docked', docked);
   ask.classList.toggle('high', !docked && !full && askHigh);
-  root.style.setProperty('--slide', Math.min(0, Math.max(24 - gutter, gutter - 400)) + 'px');
+  book.style.setProperty('--slide', Math.min(0, Math.max(24 - gutter, gutter - 400)) + 'px');
   const beside = !passage
     ? 0
     : docked

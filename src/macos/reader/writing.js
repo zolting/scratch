@@ -11,12 +11,27 @@ function leaveNote() {
   }
   selectedRange(m);
 }
+// Where each note sits in the book. Notes never move once written.
+const noteSpans = new WeakMap();
+function noteSpan(m) {
+  let span = noteSpans.get(m);
+  if (!span) {
+    span = [m.a, m.b || m.a].map((p) => chapters[p.i].start + offsetOf(p));
+    noteSpans.set(m, span);
+  }
+  return span;
+}
 function renderMargins() {
   const root = $('margins');
   root.replaceChildren();
+  if (startup || !state.notes.length) return;
+  const shown = shownSpan();
+  if (!shown) return;
   const v = view.getBoundingClientRect(),
     items = [];
   for (const m of state.notes) {
+    const [from, to] = noteSpan(m);
+    if (to <= shown[0] || from >= shown[1]) continue;
     const r = interval(m.a, m.b);
     const rect =
       r &&
@@ -79,10 +94,7 @@ function showTarget({ name, status }) {
     receive('warning', 'The destination changed. Check the insertion point before quoting again.');
 }
 function paintNotes() {
-  drawHighlight(
-    'annotated',
-    state.notes.map((m) => interval(m.a, m.b))
-  );
+  paintPassages('annotated', state.notes);
   renderMargins();
   noteButton.title = state.notes.length ? 'Reading notebook · ' + state.notes.length : 'Reading notebook';
 }

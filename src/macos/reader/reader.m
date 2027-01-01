@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <sys/mman.h>
 #import <sys/stat.h>
 #import <dirent.h>
 #import <ImageIO/ImageIO.h>
@@ -31,13 +32,93 @@ static NSData *drainPipe(NSPipe *pipe, NSUInteger limit) {
     }
 }
 
+// Each agent answers on its own line, in its own time. Pass on every complete one.
+static void readCatalogs(NSPipe *pipe, void (^found)(NSDictionary *)) {
+    NSMutableData *line=[NSMutableData data];
+    NSUInteger total=0;
+    int fd=pipe.fileHandleForReading.fileDescriptor;
+    char buffer[32768];
+    for (;;) @autoreleasepool {
+        ssize_t n=read(fd,buffer,sizeof buffer);
+        if (!n) return;
+        if (n<0 && errno==EINTR) continue;
+        if (n<0 || (total+=n)>4*1024*1024) { [pipe.fileHandleForReading closeFile];return; }
+        for (char *at=buffer,*end=buffer+n;at<end;) {
+            char *stop=memchr(at,'\n',end-at);
+            [line appendBytes:at length:(stop ?: end)-at];
+            if (!stop) break;
+            NSDictionary *reply=[NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
+            NSDictionary *group=[reply isKindOfClass:NSDictionary.class] ? reply[@"catalog"] : nil;
+            if ([group isKindOfClass:NSDictionary.class]) found(group);
+            line.length=0;
+            at=stop+1;
+        }
+    }
+}
+
+// Signals when a task has exited. waitUntilExit polls its run loop, which adds
+// about 60 ms to every book and catalog.
+static dispatch_semaphore_t exitSignal(NSTask *task) {
+    dispatch_semaphore_t gone=dispatch_semaphore_create(0);
+    task.terminationHandler=^(NSTask *done){dispatch_semaphore_signal(gone);};
+    return gone;
+}
+
+// A book can hold 64 MiB. Map it, so closing the reader returns every page.
+static NSData *mapPipe(NSPipe *pipe, size_t limit) {
+    int fd=pipe.fileHandleForReading.fileDescriptor;
+    char *bytes=mmap(NULL,limit+1,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    if (bytes==MAP_FAILED) { [pipe.fileHandleForReading closeFile];return nil; }
+    size_t length=0;
+    for (;;) {
+        ssize_t n=read(fd,bytes+length,limit+1-length);
+        if (n<0 && errno==EINTR) continue;
+        if (n>0) length+=n;
+        if (n<0 || length>limit) {
+            [pipe.fileHandleForReading closeFile];
+            munmap(bytes,limit+1);
+            return nil;
+        }
+        if (!n) break;
+    }
+    return [[NSData alloc] initWithBytesNoCopy:bytes length:length deallocator:^(void *at,NSUInteger size){munmap(at,limit+1);}];
+}
+
+// Serves only the figures already checked below, by position. Nothing else resolves.
+static NSString *const artScheme=@"scratch-art";
+@interface SBArt : NSObject <WKURLSchemeHandler>
+@property(copy) NSArray<NSData *> *images;
+@property(copy) NSArray<NSString *> *types;
+@end
+@implementation SBArt
+- (void)webView:(WKWebView *)web startURLSchemeTask:(id<WKURLSchemeTask>)task {
+    NSString *name=task.request.URL.lastPathComponent;
+    NSInteger i=name.integerValue;
+    if (i<0 || i>=(NSInteger)_images.count ||
+        ![task.request.URL.absoluteString isEqual:[NSString stringWithFormat:@"%@://book/%ld",artScheme,(long)i]]) {
+        [task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil]];
+        return;
+    }
+    [task didReceiveResponse:[[NSURLResponse alloc] initWithURL:task.request.URL MIMEType:_types[i]
+        expectedContentLength:_images[i].length textEncodingName:nil]];
+    [task didReceiveData:_images[i]];
+    [task didFinish];
+}
+- (void)webView:(WKWebView *)web stopURLSchemeTask:(id<WKURLSchemeTask>)task {}
+@end
+
 // Decode dimensions before WebKit sees an image. Never expose a publisher MIME type.
-static NSArray *safeArt(NSArray *items) {
-    NSMutableArray *out=[NSMutableArray array];
+static NSArray *safeArt(NSArray *items, NSData *wire, NSUInteger at, SBArt *art) {
+    NSMutableArray *out=[NSMutableArray array],*images=[NSMutableArray array],*types=[NSMutableArray array];
     NSInteger budget=48000000;
     for (NSDictionary *item in items) @autoreleasepool {
-        NSData *data=[[NSData alloc] initWithBase64EncodedString:item[@"data"] options:0];
-        if (!data.length) continue;
+        NSUInteger size=[item[@"size"] unsignedIntegerValue];
+        if (size>wire.length-at) break;
+        // A view of the mapped book. The block keeps that mapping for as long as it is used.
+        NSData *data=[[NSData alloc] initWithBytesNoCopy:(char *)wire.bytes+at length:size
+            deallocator:^(void *bytes,NSUInteger length){(void)wire;}];
+        at+=size;
+        if (!size) continue;
         CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)data,NULL);
         if (!src) continue;
         NSString *type=(__bridge NSString *)CGImageSourceGetType(src);
@@ -47,11 +128,15 @@ static NSArray *safeArt(NSArray *items) {
         CFRelease(src);
         NSInteger w=[props[(__bridge NSString *)kCGImagePropertyPixelWidth] integerValue];
         NSInteger h=[props[(__bridge NSString *)kCGImagePropertyPixelHeight] integerValue];
-        if (w<=0 || h<=0 || w>8192 || h>8192 || w*h>MIN(budget,16000000)) continue;
+        if (w<=0 || h<=0 || w>8192 || h>8192 || w*h>16000000 || w*h>budget) continue;
         budget-=w*h;
-        [out addObject:@{@"path":item[@"path"],@"width":@(w),@"height":@(h),
-            @"src":[(png ? @"data:image/png;base64," : @"data:image/jpeg;base64,") stringByAppendingString:item[@"data"]]}];
+        [out addObject:@{@"path":item[@"path"],@"src":[NSString stringWithFormat:@"%@://book/%lu",artScheme,images.count],
+            @"width":@(w),@"height":@(h)}];
+        [images addObject:data];
+        [types addObject:png ? @"image/png" : @"image/jpeg"];
     }
+    art.types=types;
+    art.images=images;
     return out;
 }
 
@@ -246,6 +331,7 @@ static NSMutableSet<SBReader *> *readers;
 @property(strong) NSWindow *window;
 @property(weak) NSWindow *origin;
 @property(strong) WKWebView *web;
+@property(strong) SBArt *art;
 @property(strong) NSTask *job,*answerJob,*catalogJob;
 @property(copy) NSDictionary *model;
 @property(copy) NSArray *catalogs;
@@ -366,6 +452,8 @@ static NSMutableSet<SBReader *> *readers;
     [_window center];
     WKWebViewConfiguration *config=[WKWebViewConfiguration new];
     config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
+    self.art=[SBArt new];
+    [config setURLSchemeHandler:_art forURLScheme:artScheme];
     [config.userContentController addScriptMessageHandler:self name:@"reader"];
     self.web=[[WKWebView alloc] initWithFrame:_window.contentView.bounds configuration:config];
     _web.navigationDelegate=self;
@@ -423,23 +511,35 @@ static NSMutableSet<SBReader *> *readers;
     NSPipe *out=NSPipe.pipe, *err=NSPipe.pipe;
     task.standardOutput=out;
     task.standardError=err;
+    dispatch_semaphore_t gone=exitSignal(task);
     if (![task launchAndReturnError:nil]) {[self problem:@"The book worker could not start."];return;}
     _job=task;
+    // A deadline must not keep a closed reader and its book alive.
+    __weak SBReader *weakSelf=self;
+    __weak NSTask *weakTask=task;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-        if (self.job==task && task.running) { [self cancel]; [self problem:@"Opening timed out. Try again with a smaller book."]; }
+        SBReader *reader=weakSelf;
+        NSTask *late=weakTask;
+        if (late.running && reader.job==late) {[reader cancel];[reader problem:@"Opening timed out. Try again with a smaller book."];}
     });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         @autoreleasepool {
             __block NSData *failure;
             dispatch_group_t group=dispatch_group_create();
             dispatch_group_async(group,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{failure=drainPipe(err,65536);});
-            NSData *data=drainPipe(out,67108864);
+            NSData *data=mapPipe(out,67108864);
             dispatch_group_wait(group,DISPATCH_TIME_FOREVER);
-            [task waitUntilExit];
-            NSMutableDictionary *doc=task.terminationStatus==0 && data.length ?
-                [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil] : nil;
+            dispatch_semaphore_wait(gone,DISPATCH_TIME_FOREVER);
+            // One line of JSON, then the bytes of every image it lists.
+            const char *end=task.terminationStatus==0 && data.length ? memchr(data.bytes,'\n',data.length) : NULL;
+            NSUInteger text=end ? end-(const char *)data.bytes : 0;
+            NSMutableDictionary *doc=end ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:(void *)data.bytes
+                length:text freeWhenDone:NO] options:NSJSONReadingMutableContainers error:nil] : nil;
             if (![doc isKindOfClass:NSMutableDictionary.class]) doc=nil;
-            doc[@"art"]=safeArt(doc[@"art"]);
+            // A cancelled load can still finish decoding. Publish its figures
+            // only after the main thread accepts this generation and edition.
+            SBArt *art=[SBArt new];
+            if (doc) doc[@"art"]=safeArt(doc[@"art"],data,text+1,art);
             NSString *code=[[[NSString alloc] initWithData:failure encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             dispatch_async(dispatch_get_main_queue(),^{
                 if (self.closed || self.generation!=ticket) return;
@@ -475,6 +575,8 @@ static NSMutableSet<SBReader *> *readers;
                 NSDictionary *prior=[self.store load:key];
                 self.locked=!prior;
                 self.edition=key;
+                self.art.types=art.types;
+                self.art.images=art.images;
                 NSArray *models=quickModels(self.base);
                 self.model=modelRoute(models.firstObject) ?: @{};
                 NSString *title=[doc[@"title"] length] ? doc[@"title"] : path.lastPathComponent.stringByDeletingPathExtension;
@@ -504,19 +606,33 @@ static NSMutableSet<SBReader *> *readers;
     char helper[PATH_MAX],python[PATH_MAX],*search=NULL;
     NSTask *task=[NSTask new];
     NSString *ticket=_request;
+    // A reply or a deadline must not keep a closed reader and its book alive.
+    __weak SBReader *weakSelf=self;
+    __weak NSTask *weakTask=task;
+    __block BOOL replied=NO;
+    void (^offer)(NSDictionary *)=^(NSDictionary *group){
+        SBReader *reader=weakSelf;
+        NSTask *current=weakTask;
+        if (!current || !reader || reader.closed || reader.catalogJob!=current) return;
+        reader.catalogs=replied ? [reader.catalogs ?: @[] arrayByAddingObject:group] : @[group];
+        replied=YES;
+        [reader emit:@"models" value:@{@"group":group}];
+    };
     void (^finish)(NSDictionary *)=^(NSDictionary *reply){
-        if (self.closed) return;
+        SBReader *reader=weakSelf;
+        NSTask *current=weakTask;
+        if (!current || !reader || reader.closed) return;
         if (catalog) {
-            if (self.catalogJob!=task) return;
-            self.catalogJob=nil;
-            self.catalogs=reply[@"catalogs"] ?: @[];
-            [self emit:@"models" value:self.catalogs];
+            if (reader.catalogJob!=current) return;
+            reader.catalogJob=nil;
+            if (!replied) reader.catalogs=@[];
+            [reader emit:@"models" value:@{@"done":@YES}];
         } else {
-            if (self.answerJob!=task || ![ticket isEqual:self.request]) return;
+            if (reader.answerJob!=current || ![ticket isEqual:reader.request]) return;
             if (reply[@"error"]) {
-                [self stopQuestion];
-                [self emit:@"answer" value:@{@"id":ticket,@"error":reply[@"error"]}];
-            } else [self answer:ticket result:reply[@"response"]];
+                [reader stopQuestion];
+                [reader emit:@"answer" value:@{@"id":ticket,@"error":reply[@"error"]}];
+            } else [reader answer:ticket result:reply[@"response"]];
         }
     };
     if (catalog) _catalogJob=task;
@@ -540,17 +656,22 @@ static NSMutableSet<SBReader *> *readers;
     task.standardInput=in; task.standardOutput=out; task.standardError=NSFileHandle.fileHandleWithNullDevice;
     fcntl(in.fileHandleForWriting.fileDescriptor,F_SETNOSIGPIPE,1);
     NSData *input=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    dispatch_semaphore_t gone=exitSignal(task);
     if (!input || ![task launchAndReturnError:nil]) {finish(nil);return;}
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         [in.fileHandleForWriting writeData:input error:nil];
         [in.fileHandleForWriting closeFile];
-        NSData *data=drainPipe(out,catalog ? 4*1024*1024 : 262144);
-        [task waitUntilExit];
+        NSData *data=nil;
+        if (catalog) readCatalogs(out,^(NSDictionary *group){dispatch_async(dispatch_get_main_queue(),^{offer(group);});});
+        else data=drainPipe(out,262144);
+        dispatch_semaphore_wait(gone,DISPATCH_TIME_FOREVER);
         id reply=!task.terminationStatus && data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         dispatch_async(dispatch_get_main_queue(),^{finish([reply isKindOfClass:NSDictionary.class] ? reply : nil);});
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(catalog ? 25 : 160)*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-        if (self.catalogJob==task || self.answerJob==task) {[self stopTask:task];finish(nil);}
+        SBReader *reader=weakSelf;
+        NSTask *late=weakTask;
+        if (late && (reader.catalogJob==late || reader.answerJob==late)) {[reader stopTask:late];finish(nil);}
     });
 }
 - (void)loadModels {
@@ -708,6 +829,7 @@ static NSMutableSet<SBReader *> *readers;
     [self cancel];
     [_web.configuration.userContentController removeScriptMessageHandlerForName:@"reader"];
     _web.navigationDelegate=nil;
+    _art.images=nil;
     [readers removeObject:self];
 }
 @end

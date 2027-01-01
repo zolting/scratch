@@ -27,7 +27,55 @@ def page(body, title="River"):
             f'<head><title>{title}</title></head><body>{body}</body></html>').encode()
 
 
+def prose(rng, count):
+    """Ragged multilingual sentences. Byte, code unit and grapheme counts all differ."""
+    words = ("dawn water willow leaf restless silent ferry current eddy gentle trees orchard bank marsh "
+             "crossing shelter reed grass sun shadow downstream upstream light Café naïve façade “quoted” "
+             "don’t — … 河流 柳树 نهر 🧑‍🔬 🌊 e\u0301cluse").split()
+    return " ".join(rng.choices(words, k=count))
+
+
+def complicated(case):
+    """Publisher-shaped markup: indented wrappers, inline runs, notes, nested lists, tables and figures."""
+    rng = random.Random(6948)
+    sections, paragraphs = (1, 1400) if case == "volume" else (24, 90)
+    for i in range(sections):
+        rows = [f'<h1 id="c{i}">Reach {i+1}</h1>']
+        for j in range(paragraphs):
+            n = rng.randrange(8, 90)
+            rows.append(f'<p class="body">{prose(rng, n)} <span><em>{prose(rng, 3)}</em></span> '
+                        f'<a id="r{i}-{j}" href="#n{i}-{j % 12}"><sup>{j % 12 + 1}</sup></a> {prose(rng, n // 2)}</p>')
+            if j % 30 == 12:
+                rows.append(f"<h2>Landing {j}</h2>\n<blockquote>\n<p>{prose(rng, 30)}</p>\n</blockquote>")
+            if j % 45 == 20:
+                rows.append("<ul>\n" + "\n".join(f"<li><p>{prose(rng, 12)}</p></li>" for _ in range(8)) + "\n</ul>")
+            if j == 40:
+                rows.append(f'<figure>\n<img src="plate{i % 4}.png" alt="Plate"/>\n<figcaption>The bank</figcaption>\n</figure>')
+            if j == 60:
+                cells = "".join(f"<tr><th>{k}</th><td>{prose(rng, 3)}</td></tr>\n" for k in range(5))
+                rows.append(f"<table>\n{cells}</table>")
+        if i % 6 == 0:
+            # Wider than any measure, so it scrolls. WebKit gives a scroller its own layer.
+            cells = "".join("<tr>" + "".join(f"<td>{'0' * 12}{k}.{m}</td>" for m in range(12)) + "</tr>\n" for k in range(4))
+            rows.append(f"<table>\n{cells}</table>")
+        rows.append("<ol>\n" + "\n".join(f'<li id="n{i}-{k}"><p>{prose(rng, 25)} <a href="#r{i}-{k}">Back</a></p></li>'
+                                         for k in range(12)) + "\n</ol>")
+        body = "\n".join(rows)
+        yield f'\n<div class="wrap">\n<div class="inner">\n{body}\n</div>\n</div>\n'
+    if case == "volume":
+        return
+    yield '\n<div>\n<img src="plate0.png" alt="Full page"/>\n</div>\n'
+    entries = "\n".join(
+        f'<li><p>{prose(rng, 2)}, <a href="p{k % 23 + 1}.xhtml#c{k % 23 + 1}">{k}</a></p>\n<ul>\n' +
+        "\n".join(f'<li><p>{prose(rng, 3)}, <a href="p{m + 1}.xhtml">{m}</a></p></li>' for m in range(5)) +
+        "\n</ul></li>" for k in range(320))
+    yield f'\n<div>\n<section>\n<h1>Index</h1>\n<ul>\n{entries}\n</ul>\n</section>\n</div>\n'
+
+
 def chapters(case):
+    if case in ("complex", "volume"):
+        yield from complicated(case)
+        return
     if case in ("long", "single"):
         count = 40 if case == "long" else 1
         rng = random.Random(57167)
@@ -120,7 +168,10 @@ def build(path, case):
             attrs = ' properties="rendition:layout-pre-paginated"' if case == "item-fixed" and i == 1 else ""
             spine.append(f'<itemref idref="c{i}"{attrs}/>')
             nav.append(href)
-        if case not in ("long", "single", "technical"):
+        if case in ("complex", "volume"):
+            for i in range(4):
+                item(f"plate{i}", f"plate{i}.png", "image/png", image(900, 700, i))
+        if case not in ("long", "single", "technical", "complex", "volume"):
             item("map", "map.png", "image/png", image(16, 16, 9))
             item("note", "note.xhtml", XHTML, page('<p id="n">An abandoned meander.</p>'))
             spine.insert(1, '<itemref idref="note" linear="no"/>')

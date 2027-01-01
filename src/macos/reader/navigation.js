@@ -142,6 +142,7 @@ function visit(p, b) {
   if (r && CSS.highlights) CSS.highlights.set('found', new Highlight(r));
 }
 function travel(p, sel) {
+  finishLayout();
   clearTimeout(saveTimer);
   cancelCoverage();
   getSelection().removeAllRanges();
@@ -308,10 +309,29 @@ function drawHighlight(name, ranges) {
   for (const r of ranges) if (r) h.add(r);
   CSS.highlights.set(name, h);
 }
+// Saved passages keep their ranges. Only what was added or removed is resolved.
+const painted = {};
+function paintPassages(name, items) {
+  if (!CSS.highlights) return;
+  const { highlight, ranges } = (painted[name] ??= { highlight: new Highlight(), ranges: new Map() }),
+    wanted = new Set(items);
+  for (const [item, r] of ranges) {
+    if (wanted.has(item)) continue;
+    if (r) highlight.delete(r);
+    ranges.delete(item);
+  }
+  for (const item of wanted) {
+    if (ranges.has(item)) continue;
+    const r = interval(item.a, item.b);
+    ranges.set(item, r);
+    if (r) highlight.add(r);
+  }
+  CSS.highlights.set(name, highlight);
+}
 function paintMarks() {
-  drawHighlight(
+  paintPassages(
     'marked',
-    state.marks.filter((m) => m.kind === 'Highlight').map((m) => interval(m.a, m.b))
+    state.marks.filter((m) => m.kind === 'Highlight')
   );
 }
 function findMark(kind, s) {
@@ -324,16 +344,18 @@ function mark(kind) {
   const s = selection(),
     a = s?.a || active;
   const old = findMark(kind, s);
-  if (old) removeMark(old);
-  else
-    state.marks.push({
-      id: newID(),
-      kind,
-      a,
-      b: s?.b,
-      label: s?.text.slice(0, 120) || chapters[a.i].text.slice(offsetOf(a), offsetOf(a) + 64),
-    });
   getSelection().removeAllRanges();
+  if (old) {
+    removeMark(old);
+    return;
+  }
+  state.marks.push({
+    id: newID(),
+    kind,
+    a,
+    b: s?.b,
+    label: s?.text.slice(0, 120) || chapters[a.i].text.slice(offsetOf(a), offsetOf(a) + 64),
+  });
   paintMarks();
   syncNavigation();
   persist();
@@ -508,6 +530,23 @@ function firstRun() {
       last = rects[rects.length - 1];
     return last && last.right >= v.left;
   });
+}
+// From the first to the last text on this page, in book offsets.
+function shownSpan() {
+  const v = view.getBoundingClientRect(),
+    r = new Range(),
+    k = firstRun();
+  if (k === runs.length) return null;
+  const n = firstTrue(runs.length - k, (j) => {
+    const t = runs[k + j].t;
+    if (!prefs.pages) return t.parentElement.closest('.chunk').getBoundingClientRect().top >= v.bottom;
+    r.selectNodeContents(t);
+    const first = r.getClientRects()[0];
+    return first && first.left >= v.right;
+  });
+  const from = runs[k],
+    to = runs[k + Math.max(0, n - 1)];
+  return [chapters[from.i].start + from.start, chapters[to.i].start + to.start + to.t.length];
 }
 // Store disjoint ranges of fully visible text. Visits, reflow and unfocused
 // windows cannot earn coverage. Offsets here index the edition's JS text.

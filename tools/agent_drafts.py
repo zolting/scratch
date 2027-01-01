@@ -2051,9 +2051,13 @@ async def book_run(request):
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
     if request == {"op": "models"}:
-        catalogs = await asyncio.gather(*(discover(key) for key, cls in PROVIDERS.items()
-                                          if shutil.which(cls.command)))
-        return {"catalogs": catalogs}
+        # One line for each agent as it answers, so a slow one never holds back the rest.
+        async def report(key):
+            sys.stdout.buffer.write(frame({"catalog": await discover(key)}))
+            sys.stdout.buffer.flush()
+
+        await asyncio.gather(*(report(key) for key, cls in PROVIDERS.items() if shutil.which(cls.command)))
+        return None
     if (not isinstance(request, dict) or set(request) != {"op", "provider", "model", "wire"}
             or request["op"] != "ask" or request["provider"] not in PROVIDERS
             or not identifier(request["model"])):
@@ -2077,7 +2081,8 @@ def book_main():
         result = {"error": "invalid"}
     except Exception:
         result = {"error": "unavailable"}
-    sys.stdout.buffer.write(frame(result))
+    if result is not None:
+        sys.stdout.buffer.write(frame(result))
 
 
 def main():

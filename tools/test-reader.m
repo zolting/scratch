@@ -368,7 +368,7 @@ int main(int argc,char **argv) {
             require([js(demo,@"closePanels();openNav('Find');const q=nav.querySelector('input');q.value='Mara';q.oninput();!nav.textContent.includes('Mara')&&hits.length===1") boolValue],@"unread search result hidden");
             require([js(demo,@"hits[0].click();hits[0].click();active.i>0&&snapshot().anchor.i===0&&!state.coverage.length") boolValue],@"visiting never earns progress");
             require([js(demo,@"returnHome();selectedRange({a:point(0,2),b:point(0,7)});mark('Highlight');state.marks.length===1&&active.i===0") boolValue],@"select and highlight");
-            require([js(demo,@"book.querySelector('img').src.startsWith('data:image/png')") boolValue],@"safe local figure");
+            require([js(demo,@"book.querySelector('img').src.startsWith('scratch-art://book/')") boolValue],@"safe local figure");
             require([js(demo,@"(()=>{const a=point(0,20);active=a;restore(a);selectedRange({a,b:point(0,31)});const text=getSelection().toString();for(let i=0;i<200;i++)change({...prefs,pages:i%2===0,size:i%3?21:42});return !!text&&getSelection().toString()===text&&same(active,a)})()") boolValue],@"200 reflows preserve selection");
             require([js(demo,@"change({...prefs,pages:false});travel(point(0,0));visibleText().length>0") boolValue],@"scroll coverage");
             js(demo,@"window.touches=b=>tailPage.selected.some(r=>overlaps({left:b.left,right:b.right,top:b.top+1,bottom:b.bottom-1},r));change({...prefs,pages:true,size:21});true");

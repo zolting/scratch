@@ -92,7 +92,9 @@ function installSelectionMenu() {
   window.addEventListener('resize', moveTail);
   tail.onmousedown = (e) => e.preventDefault();
   tail.addEventListener('pointerover', (e) => {
-    tailHover = e.target.closest('button');
+    const b = e.target.closest('button');
+    if (b === tailHover) return;
+    tailHover = b;
     describeTail();
   });
   tail.addEventListener('pointerleave', () => {
@@ -118,6 +120,7 @@ function installSelectionMenu() {
   });
 }
 function moveTail() {
+  if (trialEnd && !getSelection().isCollapsed) endTrial();
   if (!tail.hidden && getSelection().isCollapsed) hideTail();
   if (!tailDragging && !tailFrame) tailFrame = requestAnimationFrame(placeTail);
 }
@@ -146,7 +149,16 @@ function readPage(range) {
   const v = view.getBoundingClientRect(),
     part = new Range(),
     chunks = new Set(),
-    page = { selected: [], blocked: [] };
+    page = { selected: [], blocked: [], holders: new Set() };
+  // The elements whose selection color shows here: the text, and what spans the gaps.
+  const top = range.commonAncestorContainer,
+    stop = top.nodeType === 1 ? top : top.parentElement;
+  const hold = (el) => {
+    for (; el && el !== book && !page.holders.has(el); el = el.parentElement) {
+      page.holders.add(el);
+      if (el === stop) break;
+    }
+  };
   const shown = (r) =>
     r.width > 0 && r.height > 0 && r.right > v.left && r.left < v.right && r.bottom > v.top && r.top < v.bottom;
   for (let k = firstRun(); k < runs.length; k++) {
@@ -166,6 +178,7 @@ function readPage(range) {
           bottom: r.bottom - r.height * 0.05,
         });
     if (!range.intersectsNode(t)) continue;
+    hold(t.parentElement);
     if (t === range.startContainer) part.setStart(t, range.startOffset);
     if (t === range.endContainer) part.setEnd(t, range.endOffset);
     for (const r of part.getClientRects()) {
@@ -180,7 +193,10 @@ function readPage(range) {
     }
   }
   for (const c of chunks)
-    for (const img of c?.querySelectorAll('img') || []) page.blocked.push(img.getBoundingClientRect());
+    for (const img of c?.querySelectorAll('img') || []) {
+      page.blocked.push(img.getBoundingClientRect());
+      if (range.intersectsNode(img)) hold(img);
+    }
   for (const el of document.querySelectorAll('header button, footer button, #heading, #visit, #warning'))
     page.blocked.push(el.getBoundingClientRect());
   page.blocked.push(...page.selected);
@@ -205,6 +221,7 @@ function placeTail() {
   if (
     tailDragging ||
     !doc ||
+    sketch ||
     document.querySelector('.panel:not([hidden])') ||
     !s.rangeCount ||
     s.isCollapsed ||
@@ -269,12 +286,22 @@ function placeTail() {
   tail.hidden = false;
   describeTail();
 }
+let trialed = new Set(),
+  trialEnd = 0;
+// Restoring the selection color can lay out a list again. Without a selection
+// there is nothing to restore yet, so a click paints its result first.
+function endTrial() {
+  clearTimeout(trialEnd);
+  trialEnd = 0;
+  for (const el of trialed) el.classList.remove('trial');
+  trialed = new Set();
+}
 function clearPreview() {
   tailLabel.hidden = tailTip.hidden = tailTrace.hidden = true;
-  if (root.classList.contains('trial')) {
-    root.classList.remove('trial');
-    CSS.highlights?.delete('trial');
-  }
+  if (!trialed.size) return;
+  CSS.highlights?.delete('trial');
+  if (!getSelection().isCollapsed) endTrial();
+  else trialEnd ||= setTimeout(endTrial, 300);
 }
 // Name the action beside the icons. Use a separate label when the line is tight.
 function describeTail() {
@@ -336,7 +363,10 @@ function showTip(b, words, shortcut) {
 // Show what an action would leave behind, only when it would leave something.
 function previewAction(key) {
   if (key === 'highlight' && CSS.highlights && !findMark('Highlight', selection())) {
-    root.classList.add('trial');
+    // Only the selected elements on this page change, never the whole book.
+    endTrial();
+    trialed = new Set(tailPage.holders);
+    for (const el of trialed) el.classList.add('trial');
     drawHighlight('trial', [tailPage.range]);
   }
   if (key === 'note' || (key === 'quote' && targetName)) {
