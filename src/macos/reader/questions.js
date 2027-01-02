@@ -435,7 +435,7 @@ function inContext(f, limit) {
 // ones. Only a code for it leaves this Mac.
 const commonWords = {
   en: 'the of is and what why how who does did this that it was he she they in to mean here you your my about',
-  fr: 'le les des du est et que qui quoi pourquoi comment dans pas pour ce ça une il elle où ici au veut dire sens tu ne on vous je cette avec traduis',
+  fr: 'le les des du est et que qui quoi pourquoi comment dans pas pour ce ça une il elle où ici au veut dire sens tu ne vous je cette avec traduis',
   es: 'el los las del es y qué que quién por cómo en no para este una se',
   de: 'der die das ist und was warum wie wer nicht ein eine zu den von er sie',
   it: 'il gli del della è e che chi perché come non per questo una di',
@@ -514,8 +514,8 @@ function eligible(turn, limit = limitOf(thread)) {
 // Whether the company behind one model may see what was asked of another. OpenCode
 // reaches many companies, and its model names don't always say which.
 function sameCompany(a, b) {
-  const agent = (route) => /^\["(codex|claude|gemini)",/.exec(route)?.[1];
-  return !!a && (a === b || (!!agent(a) && agent(a) === agent(b)));
+  const agent = (route) => typeof route === 'string' && /^\["(\w+)","[^"]*"\]$/.exec(route)?.[1];
+  return !!agent(a) && (a === b || (agent(a) === agent(b) && ['codex', 'claude', 'gemini'].includes(agent(a))));
 }
 // Exchanges from anywhere else in the book, newest first. Only the company that
 // answered them may see them again.
