@@ -51,7 +51,8 @@ The book is always underneath.
 | **Questions** (list) | Toolbar, **All questions** | ×, Escape, the button again |
 | **Discussion** | **Ask**, ⌘J, the list, **Ask more** | ×, Escape, the button again, **All questions** |
 | **Full page** | **Full page** in the margin | **Show the page**, Escape |
-| **Model**, **Prepare this book** | The model's name, the list, ⋯ | A choice, Escape and the way up go back one step. × closes the margin |
+| **Prepare this book** | The list, ⋯ | Escape and the way up go back one step. × closes the margin |
+| The model menu | The model's name, or **Choose a model** | A choice, Escape or a click anywhere else. In **All models**, Escape goes back to the short list first |
 
 ## Moves within the book
 
@@ -81,6 +82,5 @@ Every one of them but a page turn can be undone with **Back to [chapter]** in th
 
 ## Still to come
 
-- **Small choices stay small.** Choosing a model still replaces the whole discussion. It becomes a menu on the model's name: the current model, recent ones and favorites once each, one line per model, then **All models** with a search field in the same menu.
 - **One question field.** With a field at the foot of the list that says what it asks about, **New question** is not needed.
 - **Other books.** Changing books still means closing this one.

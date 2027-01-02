@@ -98,10 +98,7 @@ function summariesUpTo(limit) {
 const mapEnd = (limit) => summaries().reduce((n, [, to]) => (to <= limit ? Math.max(n, to) : n), 0);
 function prepareBook() {
   if (preparing || !canPrepare()) return;
-  if (!provider) {
-    chooseModel();
-    return;
-  }
+  if (!provider) return;
   const left = unread(),
     done = summaries();
   if (!left.length) return;
@@ -284,7 +281,8 @@ function fillMap() {
   if (!state.whole) say('While you avoid spoilers, answers only use the summaries of what you’ve read.', 'aside');
   if (!preparing && left) {
     if (provider) {
-      const other = act(bookModel.name, 'model', () => chooseModel());
+      const other = act(bookModel.name, 'model', () => {});
+      opensModels(other, '#askBody [data-act=model]');
       other.append(icon('down'));
       other.title = provider;
       other.setAttribute('aria-label', 'Change model, ' + provider);
@@ -293,6 +291,7 @@ function fillMap() {
     }
     const go = act(!provider ? 'Choose a model' : some ? 'Continue' : 'Prepare', 'go', prepareBook);
     go.className = 'primary';
+    if (!provider) opensModels(go, '#askBody [data-act=go]');
     actions.append(go);
   }
   if (!preparing && some) actions.prepend(act('Delete summaries', 'delete', dropMap));

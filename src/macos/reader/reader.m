@@ -283,6 +283,10 @@ static const unsigned char questionsScript[] = {
 #embed "questions.js"
 };
 
+static const unsigned char modelsScript[] = {
+#embed "models.js"
+};
+
 static const unsigned char wordsScript[] = {
 #embed "words.js"
 };
@@ -572,6 +576,7 @@ static NSDictionary *looks;
     html=[html stringByReplacingOccurrencesOfString:@"/* selection */" withString:[[NSString alloc] initWithBytes:selectionScript length:sizeof(selectionScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* writing */" withString:[[NSString alloc] initWithBytes:writingScript length:sizeof(writingScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* models */" withString:[[NSString alloc] initWithBytes:modelsScript length:sizeof(modelsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* words */" withString:[[NSString alloc] initWithBytes:wordsScript length:sizeof(wordsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* index */" withString:[[NSString alloc] initWithBytes:indexScript length:sizeof(indexScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* contents */" withString:[[NSString alloc] initWithBytes:contentsScript length:sizeof(contentsScript) encoding:NSUTF8StringEncoding]];

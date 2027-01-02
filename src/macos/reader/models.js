@@ -1,0 +1,262 @@
+// The model's name opens a small menu: the one in use, recent ones and favorites, a line
+// each. All models takes their place in the same menu, with a field to search them.
+const modelMenu = $('models');
+let bookModel = {},
+  quickModels = [],
+  catalogs = null,
+  loadingModels = false,
+  // The button the menu opened from, found again when it is drawn again, and the word
+  // that is waiting for a model.
+  modelsAt = '',
+  modelsFor = null,
+  allModels = false,
+  // What was picked here, until the app confirms it.
+  picked = null;
+function modelKey() {
+  return JSON.stringify([bookModel.provider, bookModel.model]);
+}
+function useModel(model) {
+  bookModel = model || {};
+  provider = bookModel.model ? bookModel.label + ' · ' + bookModel.name : '';
+}
+const isModel = (a, b) => a.provider === b.provider && a.model === b.model;
+// The last model used in any book is the default for the next one.
+function rememberModel() {
+  if (!provider) return;
+  quickModels = [{ ...bookModel }, ...quickModels.filter((m) => !isModel(m, bookModel))];
+}
+function receiveModel(model) {
+  const old = modelKey(),
+    mine = picked && isModel(picked, model) ? picked : null;
+  useModel(model);
+  rememberModel();
+  if (old !== modelKey()) {
+    state.generation++;
+    mapError = '';
+    persist();
+  }
+  if (askView === 'compose') drawComposer();
+  else if (askView === 'map') drawMap();
+  // Only a model picked here looks the word up. Another window's choice must never send
+  // this book's text.
+  if (word && !word.turns.length) mine?.word === word ? lookUp() : drawWord();
+  if (!mine) {
+    if (modelsOpen()) allModels ? modelMenu.querySelector('input').oninput() : drawModels(false);
+    return;
+  }
+  picked = null;
+  if (!modelsOpen()) return;
+  closeModels(mine.word ? wordCard : askView === 'compose' ? question : askBody.querySelector('[data-act=go]'));
+}
+// Agents answer one at a time. Each joins the end of the list, so nothing
+// already on screen moves or loses focus.
+let showCatalog = () => {};
+function receiveModels({ group, done }) {
+  if (done) loadingModels = false;
+  catalogs ??= [];
+  if (group) catalogs.push(group);
+  if (modelsOpen() && allModels) showCatalog(group);
+}
+function findModels() {
+  if (loadingModels) return;
+  catalogs = null;
+  loadingModels = true;
+  send('models');
+}
+const modelsOpen = () => modelMenu.matches(':popover-open'),
+  modelsButton = () => document.querySelector(modelsAt || '#modelChoice'),
+  // Each once: the one in use, the last few, then the favorites starred in Agents.
+  ownModels = () =>
+    [bookModel, ...quickModels.filter((m) => !m.favorite).slice(0, 4), ...quickModels.filter((m) => m.favorite)].filter(
+      (m, k, all) => m.model && all.findIndex((x) => isModel(x, m)) === k
+    );
+// The browser opens and closes the menu from its button, and a click outside closes it too.
+function opensModels(b, at, t = null) {
+  b.popoverTargetElement = modelMenu;
+  b.setAttribute('aria-haspopup', 'dialog');
+  b.addEventListener('click', () => {
+    modelsAt = at;
+    modelsFor = t;
+  });
+}
+function openModels(at) {
+  if (modelsOpen()) return;
+  modelsAt = at;
+  modelsFor = null;
+  modelMenu.showPopover();
+}
+function closeModels(to = null) {
+  if (!modelsOpen()) return;
+  modelMenu.hidePopover();
+  if (to?.getClientRects().length) handKeyboard(to);
+}
+function pickModel(m) {
+  const t = modelsFor;
+  if (isModel(m, bookModel)) {
+    closeModels(modelsButton());
+    return;
+  }
+  picked = { ...m, word: t };
+  send('selectModel', { provider: m.provider, model: m.model });
+}
+// One line for each model. Its agent is at the end, or what tells it from another of the
+// same name.
+function modelRow(m, aside) {
+  const b = button(m.name, () => pickModel(m)),
+    now = isModel(m, bookModel);
+  b.replaceChildren(icon('check'), node('span', m.name), node('small', aside));
+  b.className = 'model';
+  b.title = m.model;
+  b.setAttribute('aria-label', [m.name, m.label, aside].filter((x, k, all) => x && all.indexOf(x) === k).join(', '));
+  b.setAttribute('aria-pressed', now);
+  return b;
+}
+function drawModels(all) {
+  const own = ownModels(),
+    held = modelMenu.contains(document.activeElement) ? nameOf(document.activeElement) : null;
+  // With nothing used or starred yet, every model is the only place to start.
+  allModels = all || !own.length;
+  modelMenu.classList.toggle('all', allModels);
+  modelMenu.classList.remove('none');
+  const results = node('div', '', 'list'),
+    foot = node('div', '', 'foot');
+  foot.append(node('small', 'The model sees your questions and the parts of the book they’re about.'));
+  if (allModels) drawCatalogs(results, foot, own.length > 0);
+  else {
+    const more = button('All models', () => {
+      drawModels(true);
+    });
+    more.className = 'model';
+    more.replaceChildren(node('i'), node('span', 'All models'), icon('next'));
+    results.append(...own.map((m) => modelRow(m, m.label)));
+    results.firstChild.autofocus = true;
+    foot.prepend(more);
+    modelMenu.replaceChildren(results, foot);
+  }
+  const stops = stopsIn(modelMenu);
+  // The row with the keyboard keeps it when another window's choice draws them again.
+  (stops.find((x) => nameOf(x) === held) || stops.find((x) => x.matches('input')) || stops[0])?.focus({ preventScroll: true });
+  placeModels();
+}
+function drawCatalogs(results, foot, back) {
+  const search = node('input'),
+    head = node('div', '', 'head'),
+    status = node('p'),
+    again = button('Refresh', () => {
+      findModels();
+      search.focus();
+      search.oninput();
+    });
+  search.id = 'modelSearch';
+  search.type = 'search';
+  search.autofocus = true;
+  search.placeholder = 'Search models';
+  search.setAttribute('aria-label', search.placeholder);
+  again.title = 'Ask the installed agents again';
+  if (!catalogs) findModels();
+  if (back) head.append(button('Recent models', ownAgain, 'prev'));
+  head.append(search, again);
+  const words = () => search.value.trim().toLowerCase(),
+    fits = (m) => [m.label, m.name, m.model].join(' ').toLowerCase().includes(words());
+  showCatalog = (group) => {
+    const rows = (group?.models || [])
+        .map((m) => ({ provider: group.provider, label: group.label, model: m.id, name: m.name }))
+        .filter(fits)
+        .sort((a, b) => (b.model === group.current) - (a.model === group.current)),
+      login = !rows.length && !words() && group?.login;
+    if (rows.length || login) results.append(node('h3', group.label));
+    if (login) results.append(node('small', login, 'login'));
+    for (const m of rows) {
+      const unclear = m.name !== m.model && (rows.some((x) => x !== m && x.name === m.name) || !(m.label + ' ' + m.name).toLowerCase().includes(words())),
+        row = modelRow(m, unclear ? m.model : m.model === group.current ? 'Default' : '');
+      row.classList.toggle('unclear', unclear);
+      results.append(row);
+    }
+    status.textContent = loadingModels
+      ? catalogs?.length
+        ? 'Checking other agents…'
+        : 'Checking installed agents…'
+      : results.querySelector('h3')
+        ? ''
+        : words()
+          ? 'No matching models.'
+          : 'No agents found. Install Codex, Claude, OpenCode or Gemini, sign in, then refresh.';
+    status.hidden = !status.textContent;
+    modelMenu.classList.toggle('none', !loadingModels && !words() && !results.querySelector('h3'));
+    results.append(status);
+    again.disabled = loadingModels;
+  };
+  search.oninput = () => {
+    const held = results.contains(document.activeElement) && nameOf(document.activeElement);
+    results.replaceChildren();
+    results.scrollTop = 0;
+    for (const group of catalogs || []) showCatalog(group);
+    showCatalog();
+    if (held) ([...results.querySelectorAll('.model')].find((b) => nameOf(b) === held) || search).focus();
+  };
+  modelMenu.replaceChildren(head, results, foot);
+  search.oninput();
+}
+// One step back, to the row that led here.
+function ownAgain() {
+  drawModels(false);
+  modelMenu.querySelector('.foot button')?.focus();
+}
+// Over its button, or under it when the button is near the top. That edge stays put while
+// the text changes.
+function placeOver(box, b, wanted) {
+  // It clears the whole card of a word.
+  const { left } = b.getBoundingClientRect(),
+    at = (b.closest('#word') || b).getBoundingClientRect(),
+    right = (b.closest('.companion')?.getBoundingClientRect().right ?? innerWidth - 4) - 8,
+    over = at.top - 66,
+    under = innerHeight - at.bottom - 18,
+    above = over >= wanted || over >= under;
+  box.style.left = Math.max(12, Math.min(right - Math.min(300, innerWidth - 24), left)) + 'px';
+  box.style.top = above ? 'auto' : at.bottom + 6 + 'px';
+  box.style.bottom = above ? innerHeight - at.top + 6 + 'px' : 'auto';
+  box.style.setProperty('--room', (above ? over : under) + 'px');
+}
+function placeModels() {
+  const b = modelsButton();
+  if (b?.getClientRects().length) placeOver(modelMenu, b, 320);
+  else closeModels();
+}
+function installModels() {
+  paths.check = 'm5 12.5 4.5 4.5L19 7.5';
+  modelMenu.addEventListener('beforetoggle', (e) => {
+    if (e.newState === 'open') drawModels(false);
+    else picked = null;
+  });
+  // Going anywhere else closes it. Drawing its rows again goes nowhere.
+  modelMenu.addEventListener('focusout', (e) => {
+    if (e.relatedTarget && !modelMenu.contains(e.relatedTarget) && e.relatedTarget !== modelsButton()) closeModels();
+  });
+  window.addEventListener('resize', () => modelsOpen() && placeModels());
+  modelMenu.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229 || e.metaKey) return;
+    // The page under it has the same keys.
+    e.stopPropagation();
+    const rows = [...modelMenu.querySelectorAll('.model')],
+      search = modelMenu.querySelector('input'),
+      step = { ArrowDown: 1, ArrowUp: -1 }[e.key],
+      k = rows.indexOf(document.activeElement);
+    if (step) (rows[k + step] || (step < 0 && search) || document.activeElement).focus();
+    else if (e.key === 'Enter' && e.target === search) {
+      if (search.value.trim() && !e.repeat) rows[0]?.click();
+    } else return;
+    e.preventDefault();
+  });
+  // Escape takes one step, before anything under the menu hears it.
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key !== 'Escape' || e.isComposing || !modelsOpen()) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (allModels && ownModels().length) ownAgain();
+      else closeModels(modelsButton());
+    },
+    true
+  );
+}

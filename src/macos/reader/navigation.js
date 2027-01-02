@@ -198,7 +198,7 @@ function syncSolid() {
   if (!CSS.highlights) return;
   const shown = ['found', 'shown'].some((name) => CSS.highlights.has(name)),
     panel = openMargin(),
-    about = panel === ask ? (['compose', 'models'].includes(askView) ? thread : null) : panel && writing,
+    about = panel === ask ? (askView === 'compose' ? thread : null) : panel && writing,
     r = about?.b && interval(about.a, about.b);
   for (const name of ['asking', 'resting']) CSS.highlights.delete(name);
   if (r) drawHighlight(shown ? 'resting' : 'asking', [r]);

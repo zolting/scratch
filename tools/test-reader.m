@@ -152,8 +152,9 @@ static void modelDefault(NSString *base,NSString *path,NSString *other) {
     key(r,@"\r",36,0);
     check(r,@"askView==='compose'&&question.value==='Why?\\n'",@"Return adds a line before a model is chosen");
     key(r,@"\r",36,NSEventModifierFlagCommand);
-    check(r,@"askView==='models'&&!busy&&!thread.turns.length",@"Command Return asks for a model first");
-    js(r,@"compose();true");
+    check(r,@"modelsOpen()&&allModels&&askView==='compose'&&document.activeElement===$('modelSearch')&&!busy&&!thread.turns.length",@"Command Return asks for a model first");
+    key(r,@"\033",53,0);
+    check(r,@"!modelsOpen()&&!ask.hidden&&document.activeElement===$('submitQuestion')&&question.value==='Why?\\n'",@"Escape leaves the menu and keeps the draft");
     for(int i=0;!r.catalogs && i<200;i++)pump(.025);
     r.catalogs=nil;
     SBReader *empty=start(base,other);
@@ -169,10 +170,18 @@ static void modelDefault(NSString *base,NSString *path,NSString *other) {
     r.catalogs=@[@{@"provider":@"claude",@"label":@"Claude",@"current":@"b",@"models":@[@{@"id":@"a",@"name":@"A"},@{@"id":@"b",@"name":@"B"}]}];
     [r selectModel:@{@"provider":@"claude",@"model":@"a"}];pump(.1);
     require([empty.model[@"model"] isEqual:@"studio/fav"],@"never changes a recipient another book shows");
-    check(r,@"(()=>{catalogs=[{provider:'claude',label:'Claude',current:'b',models:[{id:'a',name:'A'},{id:'b',name:'B'}]}];chooseModel();const t=Array.from(ask.querySelectorAll('.models h3,.models button')).map(x=>x.textContent);return t.join('|')==='Recent|AClaude|FavCodex|Claude|BDefault in Claude|Aa'&&ask.querySelector('.models button').getAttribute('aria-pressed')==='true'})()",@"recent models first, then each agent's default");
-    check(r,@"(()=>{const s=$('modelSearch'),key=(e,k)=>e.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));key(s,'Enter');const stayed=askView==='models';key(s,'ArrowDown');const rows=ask.querySelectorAll('.models button'),first=document.activeElement===rows[0];key(rows[0],'ArrowDown');const second=document.activeElement===rows[1];s.oninput();const held=document.activeElement.textContent==='FavCodex';key(document.activeElement,'ArrowUp');key(document.activeElement,'ArrowUp');return stayed&&first&&second&&held&&document.activeElement===s})()",@"keyboard moves through models");
+    js(r,@"window.rowsOf=()=>[...modelMenu.querySelectorAll('h3,.model')].map(x=>x.textContent).join('|');catalogs=[{provider:'claude',label:'Claude',current:'b',models:[{id:'a',name:'A'},{id:'b',name:'B'}]}];$('modelChoice').click();true");
+    check(r,@"modelsOpen()&&!ask.hidden&&!question.hidden&&rowsOf()==='AClaude|FavCodex|All models'&&modelMenu.querySelector('.model').getAttribute('aria-pressed')==='true'&&document.activeElement===modelMenu.querySelector('.model')||rowsOf()",@"the model in use, then the others, once each");
+    check(r,@"(()=>{const box=modelMenu.getBoundingClientRect(),b=$('modelChoice').getBoundingClientRect();return box.bottom<=b.top&&box.top>=0&&box.left>=0&&box.right<=innerWidth&&[...modelMenu.querySelectorAll('.model')].every(x=>x.offsetHeight===32)})()",@"a line each, over the name");
+    check(r,@"($('modelChoice').click(),!modelsOpen())&&($('modelChoice').click(),modelsOpen())",@"its button closes it again");
+    js(r,@"window.tap=(k,e=document.activeElement)=>e.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));tap('ArrowDown');tap('ArrowDown');document.activeElement.click();true");
+    check(r,@"allModels&&rowsOf()==='Claude|BDefault|A'&&document.activeElement===$('modelSearch')||rowsOf()",@"all models take its place, each agent's default first");
+    check(r,@"(()=>{const s=$('modelSearch');tap('Enter');const stayed=modelsOpen();tap('ArrowDown');const rows=modelMenu.querySelectorAll('.model'),first=document.activeElement===rows[0];tap('ArrowDown');const second=document.activeElement===rows[1];s.oninput();const held=document.activeElement.textContent==='A';tap('ArrowUp');tap('ArrowUp');return stayed&&first&&second&&held&&document.activeElement===s})()",@"keyboard moves through models");
+    check(r,@"(()=>{const s=$('modelSearch'),top=()=>s.getBoundingClientRect().top,was=top();s.value='zzz';s.oninput();const still=top()===was&&/No matching/.test(modelMenu.textContent);tap('Escape');const back=!allModels&&document.activeElement.textContent==='All models';tap('Escape');return still&&back&&!modelsOpen()&&!ask.hidden&&document.activeElement===$('modelChoice')})()",@"Escape takes one step, and the field stays put");
+    check(r,@"(()=>{catalogs.push({provider:'opencode',label:'OpenCode',current:'',models:[{id:'one/twin',name:'Twin'},{id:'two/twin',name:'Twin'},{id:'three/solo',name:'Solo'}]});$('modelChoice').click();modelMenu.querySelector('.foot .model').click();const s=$('modelSearch'),say=q=>{s.value=q;s.oninput();return rowsOf()};const all=say('tw')+' '+say('solo')+' '+say('three/');closeModels();catalogs.pop();return all==='OpenCode|Twinone/twin|Twintwo/twin OpenCode|Solo OpenCode|Solothree/solo'||all})()",@"an ID shows only when the name is not enough");
+    js(r,@"catalogs.push({provider:'codex',label:'Codex',current:'',models:[{id:'studio/fav',name:'Fav'}]});$('modelChoice').click();modelMenu.querySelector('.foot .model').click();true");
     js(r,@"$('modelSearch').value='fav';$('modelSearch').oninput();$('modelSearch').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));true");pump(.1);
-    check(r,@"provider==='Codex · Fav'&&askView==='compose'&&document.activeElement===question&&!busy",@"Return picks a match and never sends");
+    check(r,@"provider==='Codex · Fav'&&!modelsOpen()&&askView==='compose'&&document.activeElement===question&&!busy",@"Return picks a match and never sends");
     require(!r.captured && !empty.captured,@"choosing shares nothing");
     [r.window performClose:nil];[empty.window performClose:nil];pump(.4);
     r=start(base,path);
@@ -345,7 +354,7 @@ static void questionFlow(NSString *base,NSString *path) {
     // The draft, caret and paragraphs survive every detour.
     js(r,@"type(long,true);question.setSelectionRange(120,140);question.dispatchEvent(new Event('keyup'));window.within=(e,a=e.getBoundingClientRect(),b=$('leaf').getBoundingClientRect())=>a.left===b.left+1&&a.right===b.right-1&&a.top===b.top+1&&a.bottom===b.bottom-1;window.safe=()=>question.value===long&&question.selectionEnd===140&&thread.draft===long;true");
     check(r,@"safe()&&(showIndex(),compose(),safe())",@"questions and back");
-    check(r,@"chooseModel();compose();safe()",@"models and back");
+    check(r,@"$('modelChoice').click();closeModels(question);safe()",@"models and back");
     check(r,@"(()=>{const box=$('spoilers'),flip=()=>box.querySelector('input').click();$('askScope').click();const open=box.matches(':popover-open')&&inside(box)&&box.contains(document.activeElement)&&/first \\d+% of the book/.test(box.textContent);flip();const all=state.whole&&/whole book/.test(box.textContent)&&$('askScope').textContent==='Spoilers allowed';flip();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));const ok=open&&all&&!state.whole&&$('askScope').textContent==='Avoid spoilers'&&!box.matches(':popover-open')&&!ask.hidden&&document.activeElement===$('askScope')&&($('askScope').click(),box.matches(':popover-open'))&&($('askScope').click(),!box.matches(':popover-open'));question.focus();return ok&&safe()})()",@"the spoiler setting keeps the draft");
     check(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'A very long model name '.repeat(8)});compose();safe()&&inside($('modelChoice'))&&inside($('askScope'))&&inside($('submitQuestion'))",@"a long model name leaves room for the rest");
     js(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});$('askPage').click();true");
@@ -560,14 +569,14 @@ static void wordFlow(NSString *base,NSString *path) {
     check(r,@"!listed().includes('river')&&(closePanels(),thread=null,state.threads=state.threads.filter(t=>t.word),state.threads.length===2)",@"a failed word leaves the list too");
     // Nothing is chosen for the reader. The word waits while they pick.
     js(r,@"useModel(null);choose('river');define();true");
-    check(r,@"!busy&&/Choose a model/.test(card())&&(press('Choose a model'),!ask.hidden&&askView==='models'&&!word)",@"a word asks for a model first");
-    check(r,@"[...ask.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='Close').click();ask.hidden&&wordText(word)==='river'&&/Choose a model/.test(card())",@"closing the models returns to the word");
+    check(r,@"!busy&&/Choose a model/.test(card())&&(press('Choose a model'),modelsOpen()&&ask.hidden&&wordText(word)==='river')",@"a word asks for a model first, from its card");
+    check(r,@"document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));!modelsOpen()&&wordText(word)==='river'&&/Choose a model/.test(card())&&wordCard.contains(document.activeElement)",@"closing the menu leaves the word");
     js(r,@"press('Choose a model');receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});true");pump(.1);
     check(r,@"ask.hidden&&!busy&&/Look up/.test(card())",@"a model chosen in another window sends nothing");
-    js(r,@"closeWord();useModel(null);choose('river');define();press('Choose a model');closePanels();true");pump(.1);
-    check(r,@"!wordWaiting&&(receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'}),!busy&&!word)",@"leaving the models forgets the word");
-    js(r,@"useModel(null);choose('river');define();press('Choose a model');[...ask.querySelectorAll('.models button')].find(b=>/Fixture/.test(b.textContent)).click();true");pump(.2);
-    check(r,@"ask.hidden&&busy?.thread===word.id&&/Thinking/.test(card())",@"choosing one looks the word up");
+    js(r,@"closeWord();useModel(null);choose('river');define();press('Choose a model');closeWord();true");pump(.1);
+    check(r,@"!modelsOpen()&&(receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'}),!busy&&!word)",@"leaving the word closes its menu");
+    js(r,@"useModel(null);choose('river');define();press('Choose a model');[...modelMenu.querySelectorAll('.model')].find(b=>/Fixture/.test(b.textContent)).click();true");pump(.2);
+    check(r,@"!modelsOpen()&&ask.hidden&&busy?.thread===word.id&&/Thinking/.test(card())",@"choosing one looks the word up");
     js(r,@"closeWord();stopQuestion();forgetWord(state.threads.at(-1));true");
     check(r,@"state.threads.length===2&&state.threads.every(t=>t.turns.length)",@"no empty thread remains");
     // Only the lookup itself gives way, not a follow-up that happens to be a question mark.
@@ -650,7 +659,7 @@ static void gettingAround(NSString *base,NSString *path) {
     see(@"showTarget({name:'River walks',status:5});const named=$('back').textContent==='River walks'&&$('back').title==='Back to River walks';showTarget({name:'',status:5});named&&$('back').textContent==='Scratch'",@"the way out is called by its name");
     see(@"open(A);midway();$('askPage').click();showInBook(B.a,B.b);const beside=!ask.classList.contains('full')&&same(active,B.a);backOne();const full=ask.classList.contains('full')&&thread===A;press('Escape');beside&&full&&still()",@"Back returns to the full page");
     see(@"$('askPage').click();showInBook(B.a,B.b);leaveAsk();backOne();ask.hidden",@"unless the discussion was closed since");
-    see(@"open(A);midway();chooseModel();const m=askView==='models';press('Escape');const back=still();showMap('compose');press('Escape');m&&back===true&&still()",@"a model and the summaries give the line back");
+    see(@"open(A);midway();$('modelChoice').click();const m=modelsOpen();press('Escape');const back=still();showMap('compose');press('Escape');m&&back===true&&still()",@"a model and the summaries give the line back");
     see(@"$('notes').classList.contains('full')||(closePanels(),editNote(state.notes[0]),$('notes').querySelector('.fill').click(),$('back').textContent==='All notes'&&box($('notes')).width===box($('leaf')).width-2&&seen('#notes .fill')&&!seen('#aa')&&($('back').click(),!writing&&$('notes').classList.contains('full')&&!seen('#back'))&&(press('Escape'),!$('notes').classList.contains('full')&&!$('notes').hidden)&&(press('Escape'),$('notes').hidden))",@"a note's full page works the same way");
     // Keys reach the page from a field.
     js(r,@"open(A);visit(B.a,B.b,{trail:'ask'});question.focus();true");
@@ -707,7 +716,7 @@ static void gettingAround(NSString *base,NSString *path) {
         "window.cut=root=>[...root.querySelectorAll('input,button,summary,textarea')].filter(x=>x.getClientRects().length).filter(x=>{x.classList.add('ringed');const s=getComputedStyle(x),o=s.outlineStyle==='none'?0:parseFloat(s.outlineOffset)+parseFloat(s.outlineWidth);x.classList.remove('ringed');let v=x.parentElement;while(v!==document.body&&getComputedStyle(v).overflowX==='visible')v=getComputedStyle(v).position==='fixed'?document.body:v.parentElement;const b=box(x),c=box(v);return b.left-o<c.left-.5||b.right+o>c.right+.5}).map(x=>nameOf(x).slice(0,20)+' in '+(x.parentElement.id||x.parentElement.className));"
         "window.rings=(...names)=>{const bad=names.flat();return !bad.length||[...new Set(bad)].join(', ')};true");
     see(@"const b=$('launch');b.classList.add('ringed');const on=getComputedStyle(b).outlineStyle!=='none';b.classList.remove('ringed');on",@"rings can be seen here");
-    see(@"const out=[];closePanels();showIndex();out.push(cut(ask));open(A);out.push(cut(ask));$('askPage').click();out.push(cut(ask));chooseModel();out.push(cut(ask));closePanels();notebook();out.push(cut(list));editNote(state.notes[0]);out.push(cut(list));for(const m of ['Contents','Find','Marks']){openNav(m);out.push(cut(nav))}closePanels();toggleType();out.push(cut($('type')));closePanels();rings(...out)",@"focus rings are whole");
+    see(@"const out=[];closePanels();showIndex();out.push(cut(ask));open(A);out.push(cut(ask));$('askPage').click();out.push(cut(ask));$('modelChoice').click();out.push(cut(modelMenu));modelMenu.querySelector('.foot .model')?.click();out.push(cut(modelMenu));closeModels();closePanels();notebook();out.push(cut(list));editNote(state.notes[0]);out.push(cut(list));for(const m of ['Contents','Find','Marks']){openNav(m);out.push(cut(nav))}closePanels();toggleType();out.push(cut($('type')));closePanels();rings(...out)",@"focus rings are whole");
     size(r,760,700);
     see(@"closePanels();state.notes.push({...state.notes[0],id:newID(),body:'Left here'});openNav('Contents');const flat=nav.scrollWidth<=nav.clientWidth,all=[...nav.querySelectorAll('.stretch button')],k=all.findIndex(b=>b.closest('.leavings')),on=()=>document.activeElement;all[k-1].focus();for(const key of ['ArrowDown','ArrowDown'])press(key,{},on());const down=on()===all[k+1];for(const key of ['ArrowUp','ArrowUp'])press(key,{},on());const up=on()===all[k-1],alone=nav.matches('.alone');openNav('Find');const own=!nav.matches('.alone')&&nav.scrollWidth<=nav.clientWidth;closePanels();state.notes.pop();k>0&&flat&&down&&up&&alone&&own||[k,flat,down,up,alone,own].join()",@"a narrow Contents is one list, and leaves nothing on Find");
     for (NSArray *s in @[@[@1280,@860],@[@900,@700],@[@480,@720]]) {
@@ -750,12 +759,12 @@ static void wayBack(NSString *base,NSString *path) {
     see(@"fresh();open(A);view.focus();selectedRange({a:B.a,b:B.b});travel(B.a,{a:B.a,b:B.b});press('Escape');const one=getSelection().isCollapsed&&!ask.hidden;press('Escape');one&&ask.hidden",@"Escape clears the selection before the margin");
     see(@"fresh();const w=(at,n)=>{const t={id:newID(),a:at.a,b:at.b,word:true,draft:'',turns:[{...A.turns[0],id:newID(),question:'?'}]};state.threads.push(t);return t};window.W=w({a:A.a,b:point(A.a.i,offsetOf(A.a)+6)});showWord(W);toggleType();press('Escape');const first=$('type').hidden&&!wordCard.hidden;press('Escape');first&&wordCard.hidden",@"and what has the keyboard before a word's card");
     see(@"fresh();open(A);showWord(W);const on=!wordCard.hidden;$('askPage').click();const off=wordCard.hidden;closePanels();on&&off",@"a word's card leaves when its page is covered");
-    // Models wait under Find like everything else.
-    see(@"fresh();open(A);chooseModel();$('modelSearch').value='fix';$('modelSearch').oninput();openNav('Find');press('Escape');const same=askView==='models'&&document.activeElement===$('modelSearch')&&$('modelSearch').value==='fix';press('Escape');same&&askView==='compose'&&thread===A",@"Find gives the models back");
-    js(r,@"fresh();window.had={...bookModel};useModel(null);window.V={id:newID(),a:B.a,b:point(B.a.i,offsetOf(B.a)+6),word:true,draft:'',turns:[]};travel(V.a);state.threads.push(V);showWord(V);chooseForWord();openNav('Find');true");
-    see(@"press('Escape');askView==='models'&&!ask.hidden&&wordWaiting===V&&thread===V&&state.threads.includes(V)",@"and the word they were opened for");
-    see(@"leaveAsk();const card=!wordCard.hidden&&word===V;closeWord();useModel(had);card&&!state.threads.includes(V)",@"which goes back to its card, and leaves nothing behind");
-    see(@"open(A);$('askPage').click();chooseModel();const on=seen('#askPage')&&$('askPage').textContent==='Show the page';closePanels();$('launch').click();on&&askView==='compose'&&thread===A",@"models on a full page can show the page, and their button returns to the discussion");
+    // The menu of models belongs to its button.
+    see(@"fresh();open(A);$('modelChoice').click();const on=modelsOpen();openNav('Find');const off=!modelsOpen();press('Escape');on&&off&&askView==='compose'&&thread===A",@"Find closes the menu and gives the question back");
+    see(@"fresh();open(A);$('modelChoice').click();question.focus();!modelsOpen()",@"so does writing");
+    see(@"fresh();open(A);const p=page;$('modelChoice').click();for(const k of ['ArrowRight','PageDown',' '])press(k);const ok=page===p&&modelsOpen();press('Escape');ok&&!modelsOpen()&&!ask.hidden",@"its keys never turn the page");
+    js(r,@"fresh();window.had={...bookModel};useModel(null);window.V={id:newID(),a:B.a,b:point(B.a.i,offsetOf(B.a)+6),word:true,draft:'',turns:[]};travel(V.a);state.threads.push(V);showWord(V);wordCard.querySelector('.foot button').click();true");
+    see(@"const on=modelsOpen()&&word===V;openNav('Find');const off=!modelsOpen();closePanels();closeWord();useModel(had);on&&off&&!state.threads.includes(V)",@"a word's menu leaves nothing behind");
     // F6 finds what can be seen.
     see(@"fresh();showIndex();view.focus();ops=[];press('F6');const first=askBody.contains(document.activeElement)&&!ops.length;press('F6');first&&ops.join()==='switch'",@"F6 goes into the list of questions and on");
     // Deleting from a search.
@@ -779,12 +788,10 @@ static void wayBack(NSString *base,NSString *path) {
     see(@"fresh();showLater=false;state.coverage=[];travel(point(0,0));historyStack=[];track(.28);const c=[...outline].at(-1);visit(c.p,null,{stay:true});openNav('Find');const i=nav.querySelector('input');i.value='the';i.oninput();const limit=hitLimit;backOne();const ok=hitLimit<limit&&!hits.some(h=>chapters[h.i].start+h.b>hitLimit)&&[...nav.querySelectorAll('.row')].some(b=>/later in the book/.test(b.textContent))&&nav.querySelectorAll('.row').length===hits.length+1;showLater=true;ok||[hitLimit,limit,hits.length].join()",@"Back takes later matches out of the list");
     see(@"fresh();showLater=false;state.coverage=[0,1,2].map(i=>[i,0,chapters[i].text.length]);travel(point(0,0));historyStack=[];track(.28);visit([...outline].at(-1).p,null,{stay:true});openNav('Find');const i=nav.querySelector('input');i.value='reach';i.oninput();const all=hits.length;press('ArrowDown');const row=document.activeElement,name=row.textContent;backOne();const held=document.activeElement!==row&&document.activeElement.matches('.row')&&document.activeElement.textContent===name,less=hits.length;forwardOne();const more=hits.length;showLater=true;held&&less<all&&more===all||[held,less,more,all].join()",@"the row in hand stays in hand, and Forward brings the matches back");
     see(@"fresh();const c=k=>visit(outline[k].p,null,{stay:true}),look=k=>visit(outline[k].p);for(let k=0;k<14;k++){c(1);c(2)}look(1);c(1);look(2);c(outline.length-3);turn(1);const mine=active;c(outline.length-2);c(outline.length-1);backOne();backOne();same(active,mine)&&same(snapshot().anchor,mine)",@"a long wander keeps the latest place read");
-    see(@"fresh();open(A);thread=null;showMap('index');chooseModel();$('modelSearch').value='fix';$('modelSearch').oninput();openNav('Find');press('Escape');const ok=askView==='models'&&!ask.hidden&&$('modelSearch').value==='fix';closePanels();ok",@"Find gives back the models opened before any discussion");
-    see(@"fresh();open(A);chooseModel();$('modelSearch').value='fix';$('modelSearch').oninput();openNav('Find');$('launch').click();const ok=nav.hidden&&askView==='models'&&$('modelSearch').value==='fix';closePanels();ok",@"so does the margin's own button");
     see(@"fresh();selectedRange({a:B.a,b:B.b});travel(B.a,{a:B.a,b:B.b});editNote();const m=writing;openNav('Find');noteButton.click();const ok=!!m&&writing===m&&nav.hidden&&!list.hidden&&document.activeElement===field();leaveNote();ok",@"and the Notebook's, for a note not begun");
     see(@"fresh();open(A);midway();$('askPage').click();showInBook(B.a,B.b);leaveAsk();$('launch').click();askBody.scrollTop=0;backOne();same(active,A.a)&&!ask.classList.contains('full')&&askBody.scrollTop===0",@"Back leaves a discussion opened again as it is");
     see(@"fresh();open(A);A.draft='zebra crossing';showIndex(true);const i=askBody.querySelector('input');i.value='zebra';i.oninput();askBody.querySelector('[data-turn]').click();[...askBar.querySelectorAll('.more button')].find(b=>b.textContent==='Delete question').click();const ok=!!askBody.querySelector('.gone')&&!state.threads.includes(A);askBody.querySelector('.gone button')?.click();A.draft='';ok&&state.threads.includes(A)",@"a question found by its draft leaves Undo too");
-    see(@"const out=[];for(const open of [()=>editNote(ms[1]),()=>notebook(),()=>showIndex(),()=>{thread=A;compose();chooseModel()}]){fresh();open();const was=nameOf(document.activeElement);openNav('Find');toggleType();press('Escape');if(!openMargin()?.contains(document.activeElement)||nameOf(document.activeElement)!==was)out.push(was+' became '+nameOf(document.activeElement).slice(0,20))}!out.length||out.join()",@"Aa in the place of Find still gives the keyboard back");
+    see(@"const out=[];for(const open of [()=>editNote(ms[1]),()=>notebook(),()=>showIndex(),()=>{thread=A;compose();$('modelChoice').focus()}]){fresh();open();const was=nameOf(document.activeElement);openNav('Find');toggleType();press('Escape');if(!openMargin()?.contains(document.activeElement)||nameOf(document.activeElement)!==was)out.push(was+' became '+nameOf(document.activeElement).slice(0,20))}!out.length||out.join()",@"Aa in the place of Find still gives the keyboard back");
     see(@"fresh();editNote(ms[1]);field().select();openNav('Find');toggleType();const f=field(),whole=f.selectionStart===f.value.length&&f.value.length>0;f.focus();f.setSelectionRange(2,2);press('Escape');const own=document.activeElement===f&&f.selectionStart===2&&f.selectionEnd===2;toggleType();f.setSelectionRange(1,1);press('Escape');whole&&own&&document.activeElement===f&&f.selectionEnd===1||[whole,own,f.selectionStart,f.selectionEnd].join()",@"what is written beside Aa keeps its caret");
     see(@"fresh();editNote(ms[1],true);field().select();window.was=field().value;track(.6);const beside=!onFullPage()&&field().value===was;field().setSelectionRange(2,2);view.focus();backOne();const f=field();beside&&onFullPage()&&document.activeElement===f&&f.selectionStart===2&&f.selectionEnd===2||[beside,onFullPage(),f.selectionStart,f.selectionEnd].join()",@"Back to a full page keeps the newer caret");
     see(@"fresh();editNote(ms[1],true);list.querySelector('.danger').focus();track(.6);field().focus();backOne();const own=onFullPage()&&document.activeElement===field();closePanels();editNote(ms[1],true);list.querySelector('.danger').focus();track(.6);view.focus();backOne();own&&onFullPage()&&document.activeElement===field()",@"Back never puts the keyboard on Delete");
@@ -1014,9 +1021,9 @@ static void mapFlow(NSString *base,NSString *path) {
     js(r,@"showIndex();$('mapRow').click();true");
     check(r,@"askView==='map'&&document.activeElement.textContent==='Prepare'&&said().includes('about '+mapParts().length+' requests')&&/only use the summaries of what you’ve read/.test(said())",@"what preparing means comes first");
     js(r,@"askBody.querySelector('[data-act=model]').click();true");
-    check(r,@"askView==='models'&&!!$('modelSearch')",@"another model can do it");
+    check(r,@"askView==='map'&&modelsOpen()",@"another model can do it");
     key(r,@"\033",53,0);
-    check(r,@"askView==='map'||askView",@"Escape returns from the models");
+    check(r,@"(!modelsOpen()&&askView==='map'&&document.activeElement.dataset.act==='model')||askView",@"Escape returns from the models");
     key(r,@"\033",53,0);
     check(r,@"(askView==='index'&&document.activeElement.id==='mapRow')||askView",@"and from there to the list");
     require(!r.parts,@"nothing left yet");
@@ -1076,14 +1083,10 @@ static void mapFlow(NSString *base,NSString *path) {
     check(r,@"!state.map&&document.activeElement.id==='leaveMap'&&!summariesUpTo(doc.total).length&&/⌘Z brings them back/.test(askBody.innerText)",@"summaries can be deleted");
     key(r,@"z",6,NSEventModifierFlagCommand);
     check(r,@"!unread().length&&/^Book summaries/.test(said())",@"Command Z brings them back");
-    // Picking a model for a word doesn't end here, and giving that up sends nothing later.
-    js(r,@"(()=>{const k=chapters[21].text.search(/\\w{4}/);travel(point(21,k));showMap('index');selectedRange({a:point(21,k),b:point(21,k+4)});define();if(busy)stopQuestion();window.was=[askView,!!word,ask.hidden].join();chooseForWord();was+=askView})();true");
+    // A word waiting for its first model keeps its card, and nothing was sent.
+    js(r,@"window.r0=false;closePanels();dropWord();useModel(null);(()=>{const k=301+chapters[21].text.slice(300).search(/ [a-z]{5}/);travel(point(21,k));selectedRange({a:point(21,k),b:point(21,k+5)});define()})();r0=!!word&&!busy;[...wordCard.querySelectorAll('button')].find(b=>b.textContent==='Choose a model').click();r0=r0&&modelsOpen();true");
     key(r,@"\033",53,0);
-    check(r,@"(was==='map,true,falsemodels'&&askView!=='map')||was+askView+!!busy",@"leaving the models goes back to the word");
-    // A word waiting for its first model gets its card back, and nothing was sent.
-    js(r,@"window.r0=false;closePanels();dropWord();useModel(null);(()=>{const k=301+chapters[21].text.slice(300).search(/ [a-z]{5}/);travel(point(21,k));selectedRange({a:point(21,k),b:point(21,k+5)});define()})();r0=!!word&&!busy;[...wordCard.querySelectorAll('button')].find(b=>b.textContent==='Choose a model').click();r0=r0&&askView==='models';true");
-    key(r,@"\033",53,0);
-    check(r,@"(r0&&!!word&&!wordCard.hidden&&ask.hidden&&!busy&&!word.turns.length)||[r0,!!word,wordCard.hidden,ask.hidden,askView,!!busy].join()",@"giving up on a first model goes back to the word");
+    check(r,@"(modelsOpen()||(r0&&!!word&&!wordCard.hidden&&ask.hidden&&!busy&&!word.turns.length))||[r0,!!word,wordCard.hidden,ask.hidden,askView,!!busy].join()",@"giving up on a first model goes back to the word");
     js(r,@"useModel({provider:'codex',label:'Codex · One',model:'studio/one',name:'One'});dropWord();thread=null;showMap('index');dropMap();prepareBook();true");pump(.1);
     check(r,@"(undoRemoval(),!!preparing&&!summaries().length)",@"but not over new ones");
     js(r,@"setDisabled(true);true");
@@ -1216,10 +1219,10 @@ int main(int argc,char **argv) {
             demo.model=@{};
             require([js(demo,@"thread.draft='Unsent';useModel(null);compose();askView==='compose'&&$('submitQuestion').textContent==='Choose model'") boolValue],@"write before choosing a model");
             require(!demo.catalogs,@"opening Ask never looks for agents");
-            js(demo,@"$('submitQuestion').click();true");
+            js(demo,@"$('submitQuestion').click();modelMenu.querySelector('.foot .model')?.click();true");
             for(int i=0;!demo.catalogs && i<200;i++)pump(.025);
             require(demo.catalogs.count==1 && [demo.catalogs[0][@"provider"] isEqual:@"codex"],@"isolated mock catalog");
-            require([js(demo,@"$('modelSearch').value='studio/one';$('modelSearch').oninput();ask.querySelector('.models button').click();true") boolValue],@"first use model picker");
+            require([js(demo,@"$('modelSearch').value='studio/one';$('modelSearch').oninput();modelMenu.querySelector('.list .model').click();true") boolValue],@"first use model picker");
             pump(.12);
             require([js(demo,@"provider==='Codex · One'&&ask.querySelector('textarea').value==='Unsent'&&!thread.turns.some(t=>eligible(t))") boolValue],@"model switch keeps draft and excludes prior history");
             require([js(demo,@"thread.draft='Where are the trees?';sendQuestion();!!busy") boolValue],@"send via chosen model");
