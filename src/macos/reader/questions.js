@@ -37,11 +37,13 @@ function receiveModel(model) {
   rememberModel();
   if (old !== modelKey()) {
     state.generation++;
+    mapError = '';
     persist();
   }
   if (resumeWord()) return;
-  if (!ask.hidden && $('modelSearch')) compose();
+  if (!ask.hidden && $('modelSearch')) leaveModels();
   else if (askView === 'compose') drawComposer();
+  else if (askView === 'map') drawMap();
 }
 // Agents answer one at a time. Each joins the end of the list, so nothing
 // already on screen moves or loses focus.
@@ -52,8 +54,11 @@ function receiveModels({ group, done }) {
   if (group) catalogs.push(group);
   if (!ask.hidden && $('modelSearch')) showCatalog(group);
 }
+let leaveModels = () => compose();
 function chooseModel(refresh = false) {
   if (busy || state.disabled || readOnly) return;
+  // Back to where it was opened from.
+  if (!refresh) leaveModels = askView === 'map' && !ask.hidden && !wordWaiting ? () => showMap() : () => compose();
   if ((!catalogs || refresh) && !loadingModels) {
     catalogs = null;
     loadingModels = true;
@@ -61,7 +66,7 @@ function chooseModel(refresh = false) {
   }
   const search = node('input'),
     results = node('div');
-  showAsk('models', 'Model', [button('Refresh', () => chooseModel(true)), button('Close', () => compose(), 'close')]);
+  showAsk('models', 'Model', [button('Refresh', () => chooseModel(true)), button('Close', () => leaveModels(), 'close')]);
   search.id = 'modelSearch';
   search.type = 'search';
   search.placeholder = 'Search models';
@@ -165,6 +170,7 @@ function setupQuestions(model, disabled, models) {
       'Delete your place, highlights, notes and questions for this book? The EPUB file stays.',
       () => {
         stopQuestion();
+        stopPreparing();
         send('forget');
       }
     );
@@ -185,7 +191,7 @@ function setupQuestions(model, disabled, models) {
   // Labelled, since this is the only way back to what was asked before.
   const launch = tool(
     'Questions',
-    () => (!ask.hidden ? leaveAsk() : state.threads.some(indexed) ? showIndex() : askHere()),
+    () => (!ask.hidden ? leaveAsk() : state.threads.some(indexed) || state.map ? showIndex() : askHere()),
     'ask'
   );
   launch.append(node('span', 'Questions'));
@@ -201,6 +207,7 @@ function setupQuestions(model, disabled, models) {
   };
   setDisabled = (value) => {
     stopQuestion();
+    stopPreparing();
     dropWord();
     state.generation++;
     // Agents still being asked were stopped. Ask them all again next time.
@@ -286,7 +293,7 @@ function askAbout() {
 }
 // Put an unanswered question's passage back in hand. The draft stays with it.
 function leaveAsk() {
-  const t = askView === 'index' ? null : thread;
+  const t = ['index', 'map'].includes(askView) ? null : thread;
   closePanels();
   if (t?.b && (t.draft || !t.turns.length) && passageLines(t)) selectedRange(t);
 }
@@ -459,6 +466,7 @@ function outgoing(f) {
     context: f.context,
     page: f.page,
     excerpts: passages(f.excerpts, f.limit),
+    map: f.map,
   });
 }
 // Avoiding spoilers, a question sees the book up to the furthest place read, or to the end
@@ -605,7 +613,7 @@ const unspaced = '[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}ー]',
   wordParts = new RegExp(unspaced + '+|(?:(?!' + unspaced + ')[\\p{L}\\p{M}\\p{N}])+', 'gu'),
   unspacedStart = new RegExp('^' + unspaced, 'u');
 // Accents and ligatures are often typed without, or differ between editions.
-const folded = (s) => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
+const folded = (s) => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/ς/g, 'σ').replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
 function terms(s) {
   const out = [];
   for (const w of folded(s).match(wordParts) || []) {
@@ -679,6 +687,19 @@ function nearby(asked, limit) {
     if (lo < page[0]) take(lo === from ? opening(lo, Math.min(hi, page[0])) : lo, Math.min(hi, page[0]));
     if (hi > page[1]) take(Math.max(lo, page[1]), hi);
   }
+  // In a prepared book, whatever was read since the last summary goes too, if there is room.
+  const told = !t.b && mapEnd(limit);
+  if (told && out.length) {
+    const gaps = [];
+    let at = told;
+    for (const [lo, hi] of out.map(([i, x, y]) => [chapters[i].start + x, chapters[i].start + y]).sort((x, y) => x[0] - y[0])) {
+      if (lo > at) gaps.push([at, lo]);
+      at = Math.max(at, hi);
+    }
+    // After turning back, that is further on.
+    if (limit > at) gaps.push([at, limit]);
+    if (gaps.reduce((n, [lo, hi]) => n + hi - lo, 0) < 12000) for (const gap of gaps) take(...gap);
+  }
   return { ranges: out, page: out.slice(0, count) };
 }
 const contextLimit = 24576,
@@ -687,7 +708,7 @@ const contextLimit = 24576,
   historyLimit = 64000,
   askedLimit = 3072,
   wordsLimit = 2048,
-  wireLimit = 163840;
+  wireLimit = 229376;
 // What goes with the question: the selection and the text around it. The model
 // asks for anything else, so a question that doesn't need the book stays small.
 function gather(t) {
@@ -837,6 +858,8 @@ function freeze(t, question) {
       focus: excerpts.slice(0, focus).map((x) => x.id),
       page: excerpts.filter((x) => page.includes(x.range)).map((x) => x.id),
       history: earlier(t),
+      // A word is explained by its sentence.
+      map: t.word && !t.turns.length ? [] : summariesUpTo(limit),
       mode: state.whole ? 'whole' : 'here',
       provider,
       route: modelKey(),
@@ -966,6 +989,7 @@ function refreshAsk(turn) {
     drawIndex();
     return;
   }
+  if (askView === 'map') drawMap();
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
     if (old) {
@@ -1057,6 +1081,7 @@ function submit(t, words, sent) {
   for (const key of ['chapters', 'context', 'language', 'page', 'written']) delete turn[key];
   turn.asked = f.asked.rows.length;
   if (f.asked.words.length) turn.words = f.asked.words.length;
+  turn.map = f.map.length;
   busy = turn;
   // A word looked up beside a discussion doesn't move it.
   if (thread === t) {
@@ -1116,9 +1141,16 @@ function moreMenu() {
     save
   );
   if (!t.about) list.append(button('Show in book', () => showInBook(t.a, t.b)));
+  if (canPrepare()) {
+    const map = button(mapName(), () => showMap('compose'));
+    map.id = 'mapItem';
+    list.append(map);
+  }
   list.append(
     button('Delete question', () => {
       dropQuestion(t);
+      // Back to the search it was opened from, and to no other.
+      if (t !== indexFor) forgetSearch();
       if (state.threads.some(indexed)) showIndex(true);
       else closePanels();
     })
@@ -1764,6 +1796,8 @@ function showTurn(turn) {
       if (asked) shared.append(node('small', asked === 1 ? 'One other question you asked' : 'A list of ' + asked + ' other questions you asked', 'aside'));
       const { words = 0 } = turn;
       if (words) shared.append(node('small', words === 1 ? 'One word you looked up' : 'A list of ' + words + ' words you looked up', 'aside'));
+      const { map = 0 } = turn;
+      if (map) shared.append(node('small', map === 1 ? 'The summary of one part of the book' : 'Summaries of ' + map + ' parts of the book', 'aside'));
       if (recalled.length)
         shared.append(node('small', recalled.length === 1 ? 'One earlier answer' : recalled.length + ' earlier answers', 'aside'));
       // The words are the model's own. While spoilers are avoided, they could name something still ahead.

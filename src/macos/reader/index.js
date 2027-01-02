@@ -209,6 +209,7 @@ function searchIndex(typed) {
 function forgetSearch() {
   indexQuery = indexTurn = '';
   indexTop = 0;
+  indexFor = null;
 }
 // Returning from a discussion finds the same search, place and row.
 function showIndex(back = false) {
@@ -283,6 +284,11 @@ function showIndex(back = false) {
         list.append(box);
       }
       if (!groups.length) list.append(node('p', 'No questions yet.', 'empty'));
+      if (canPrepare() && !indexSaved) {
+        // Out of the way once it is done.
+        if (preparing || unread().length) list.prepend(mapRow());
+        else list.append(mapRow());
+      }
     }
     askBody.scrollTop = top;
     fitAsk();
