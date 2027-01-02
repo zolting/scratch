@@ -17,7 +17,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 | Length follows the question | A sentence for a word, up to about fifteen paragraphs when the question needs them. |
 | Language | Answer in the language of the question. Search in the language of the book. |
 | The gesture chooses the surface | **Define** opens the card, **Ask** opens the discussion. The model never picks. |
-| Scratch searches, not the provider | Providers stay tool-free. They ask in a line of text, at most twice. No MCP server: Codex could only use one with its command tools on, and a book is untrusted text. |
+| Scratch searches, not the provider | Providers stay tool-free. They ask in a line of text, at most three times. No MCP server: Codex could only use one with its command tools on, and a book is untrusted text. |
 | No passages chosen in advance | Ranking a French question against an English book found nothing useful, and scores could not tell a question about the book from a general one. |
 | Spoiler limit | It follows the furthest place read. Going back from page 200 to page 50 hides nothing. **Start a reread** sets it back. |
 | **Avoid spoilers** | Replaces “Up to here / Whole book”. On by default, remembered for each book. While it is on, web search is off. |
@@ -39,7 +39,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 ## Before building
 
 - **Step 3:** update the Paper screens. Show the opening gesture and close controls, replace the diagonal arrow with a labelled button, add an obvious way into the index, show the spoiler setting in the composer, and correct the counts in the index.
-- **Step 5:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear.
+- **Step 5:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
 
 ## What the measurements say
 
@@ -54,3 +54,17 @@ Facts in the book's text were altered, so a right answer had to come from the pa
 | Step 1 with Codex, Gemini, Claude and a small OpenCode model | 9, 9, 8 and 6 of 9 |
 
 None of the four searched the book for a general question, and none revealed the ending when asked about it from an early chapter.
+
+A stress test then collected about 840 answers on twelve books and a few made to break things. Its worst cases, 66 questions with follow-ups, were asked again after the fixes and graded by another agent:
+
+| | Good | Acceptable | Bad |
+| --- | --- | --- | --- |
+| Claude Sonnet | 59 | 7 | 0 |
+| Codex | 53 | 9 | 4 |
+| Claude Haiku | 28 | 20 | 18 |
+| Small Codex model | 25 | 22 | 19 |
+
+- **Small models** do well with words and the page, and poorly with memory and lists. Suggest a stronger model where models are chosen.
+- **Order matters.** Small models follow what they read last. The reminder to search comes after everything else, or they stop searching.
+- **“Summarize the story so far”** still fails: word matching can't choose what matters. The book map must solve it. It would also have answered about 12 of 14 questions whose passages were missed.
+- **Spoilers also come from tone.** Praise for a right theory, or “I can't say without spoiling it”, gives the answer away. Say that the book hasn't settled it.
