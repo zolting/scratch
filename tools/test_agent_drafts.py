@@ -659,7 +659,8 @@ class BridgeTests(unittest.TestCase):
     def test_book_pages(self):
         row = dict(title="T", url="https://example.com/é", text="x\ny")
         # Addresses in other scripts are common, and some models don't escape a line break.
-        for raw in (json.dumps([row]), json.dumps([dict(query="x")]) + json.dumps([row]), json.dumps([row]).replace("\\n", "\n")):
+        for raw in (json.dumps([row]), json.dumps([dict(query="x")]) + json.dumps([row]), json.dumps([row]).replace("\\n", "\n"),
+                    json.dumps([dict(row, url="HTTPS://Example.com/é")])):
             self.assertEqual(agent_drafts.book_pages(raw), [dict(title="T", url="https://example.com/%C3%A9", text="x y")])
         for raw in ("", "[]", "None found.", "[{", "[1]", '[{"url": "https://example.com"}]'):
             self.assertEqual(agent_drafts.book_pages(raw), [], raw)
@@ -675,7 +676,9 @@ class BridgeTests(unittest.TestCase):
         def kept(url, found):
             return bool(asyncio.run(agent_drafts.book_checked(dict(url=url), found)))
         for url, found in (("https://example.com/a", '"https://example.com/a"'), ("https://example.com/a/", "(https://example.com/a)"),
-                           ("https://example.com/a", "See https://example.com/a. Then"), ("https://example.com/a", "One\nhttps://example.com/a/, two"), ("https://example.com/%C3%A9(1)", "https://example.com/é(1)\\n"), ("https://example.com/%C3%A9", '"https://example.com/%c3%a9"')):
+                           ("https://example.com/a", "See https://example.com/a. Then"), ("https://example.com/a", "One\nhttps://example.com/a/, two"),
+                           ("https://example.com/a", "“https://example.com/a”"), ("https://example.com/a", "評価はhttps://Example.com/a。次"),
+                           ("https://example.com/%E2%80%93a", "https://example.com/–a"), ("https://example.com/%C3%A9(1)", "https://example.com/é(1)\\n"), ("https://example.com/%C3%A9", '"https://example.com/%c3%a9"')):
             self.assertTrue(kept(url, found), url)
         for url, found in (("https://example.com/a", "https://example.com/ab"), ("https://example.com/a", "https://example.com/a/b"),
                            ("https://example.com", "https://example.com.evil.org/"), ("https://example.com/a", "https://my.example.com/a"),
@@ -839,7 +842,7 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(agent_drafts.book_reply(raw), dict(answer=expected[0], sources=expected[1]))
         for kept in ("It reads `[w1]`.", "As is:\n```\nx = y [w1]\n```", "It says:\n> see [w1] there", "It says “[w1]”."):
             self.assertEqual(agent_drafts.book_reply(kept, {"w1"})["answer"], kept)
-        self.assertEqual(agent_drafts.book_reply("One did [w1].[w2] Another (w1, w2) didn't [w3]: x[w1].", {"w1", "w2"})["answer"],
+        self.assertEqual(agent_drafts.book_reply("One did [w1][w2].[w2] Another (w1, w2) didn't [w3]: x[w1].", {"w1", "w2"})["answer"],
                          "One did. Another didn't [w3]: x[w1].")
         for raw in ("", " \n", "---SOURCES---\n[]"):
             with self.subTest(raw=raw), self.assertRaises(ValueError):

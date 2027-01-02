@@ -2349,7 +2349,7 @@ def book_reply(raw, pages=()):
         # Small models number the pages they cite in the text anyway.
         page = f"(?:{'|'.join(pages)})"
         code = r"(```.*?(?:```|\Z)|`[^`\n]*`|^[ \t]*>[^\n]*)"     # or a quotation, kept as it is
-        answer = re.sub(rf"{code}|(?:[ \t]+|(?<![\w)\]“\"]))[\[(]{page}(?:[,; ]+{page})*[\])]",
+        answer = re.sub(rf"{code}|(?:[ \t]+|(?<![\w)\]“\"]))(?:[\[(]{page}(?:[,; ]+{page})*[\])])+",
                         lambda m: m[1] or "", answer, flags=re.S | re.M)
     answer = answer.strip()
     if not answer:
@@ -2418,19 +2418,20 @@ async def book_provider(key, model="", prompt="", report=None, look=None, watch=
 
 def ascii_link(text):
     """Any address in a text as it is sent, with accents and other scripts escaped."""
+    text = re.sub(r"(?i)https?://[^/?#\s]+", lambda m: m[0].lower(), text)
     text = re.sub(r"[^\x00-\x7f]+", lambda m: urllib.parse.quote(m[0]), text)
     return re.sub(r"%[0-9a-fA-F]{2}", lambda m: m[0].upper(), text)
 
 
 def book_link(url):
     """An address that is safe to offer, or nothing: a plain one, with no sign-in in front of its host."""
-    if not isinstance(url, str) or not re.match(r"https?://[!-~]", url):
+    if not isinstance(url, str) or not re.match(r"(?i)https?://[!-~]", url):
         return ""
     try:
         host = urllib.parse.urlsplit(url).netloc
         url = ascii_link(url.strip())
         parts = urllib.parse.urlsplit(url)
-        safe = (host == parts.netloc and re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", parts.hostname or "")
+        safe = (host.isascii() and re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", parts.hostname or "")
                 and "@" not in host and parts.port != 0)
     except ValueError:
         return ""
@@ -2484,7 +2485,9 @@ async def book_checked(page, found):
         return dict(page, url=book_link(url)) if book_link(url) else None
     # The same address, whole: no part of a longer one, and not one inside another.
     whole = rf"(?<![\w/=?&#%:]){re.escape(url.rstrip('/'))}/?(?![\w/%?=&#~+@$*-]|[.:,;!()][\w/%?])"
-    return page if re.search(whole, ascii_link(found)) else None
+    # Or with the quotes and full stops of other scripts right around it.
+    apart = re.sub(r"[^\x00-\x7f\w]|(?<=[^\x00-\x7f])(?=https?://)", " ", found)
+    return page if re.search(whole, ascii_link(found) + "\n" + ascii_link(apart)) else None
 
 
 async def book_web(key, model, query, watch):
