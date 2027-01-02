@@ -399,7 +399,7 @@ function bookHeadings() {
     };
   });
   spelled = {};
-  return headings.sort((x, y) => x.at - y.at);
+  return headings.sort((x, y) => x.at - y.at || x.i - y.i);
 }
 function opensHere([from, to]) {
   const list = bookHeadings(),
@@ -409,7 +409,8 @@ function opensHere([from, to]) {
 function chapterAt(i, offset, limit = Infinity) {
   const list = limit === Infinity ? bookHeadings() : bookHeadings().filter((h) => h.end <= limit),
     c = chapters[i],
-    k = firstTrue(list.length, (j) => list[j].at > c.start + offset),
+    // Files with only a picture all start at one place in the text.
+    k = firstTrue(list.length, (j) => list[j].at > c.start + offset || (list[j].at === c.start + offset && list[j].i > i)),
     found = list[k - 1];
   if (found?.i === i) return found.full;
   // What comes well before a file's first heading belongs to the chapter before.

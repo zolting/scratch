@@ -292,9 +292,14 @@ function firstWords() {
       return some && some !== plain(chapterAt(i, a) || chapters[i].title);
     });
   if (k < 0) return '';
-  const [i, a] = shown[k],
-    b = shown.findLast((x) => x[0] === i)[2],
-    words = plain(spaced([i, a, Math.min(b, a + 200)]));
+  const [i, a] = shown[k];
+  let b = shown[k][2];
+  // Text out of sight, such as the end of a wide line of code, ends it.
+  for (const [j, from, to] of shown.slice(k + 1)) {
+    if (j !== i || chapters[i].text.slice(b, from).trim()) break;
+    b = to;
+  }
+  const words = plain(spaced([i, a, Math.min(b, a + 200)]));
   return words.length > 50 ? words.slice(0, 50).replace(/\s\S*$/, '') + '…' : words;
 }
 function syncNavigation() {

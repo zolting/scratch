@@ -50,7 +50,7 @@ function pageOf(p) {
   const c = chapters[p.i],
     from = offsetOf(p),
     k = c.text.slice(from).search(/\S/);
-  let shown = c.el.querySelector('img, svg');
+  let shown = [...c.el.querySelectorAll('img, svg')].find((x) => x.getClientRects().length);
   if (k >= 0) {
     const [t, offset] = at(point(p.i, from + k));
     shown = new Range();
@@ -79,7 +79,9 @@ function freshContents() {
       last = to < end ? starts.get(to) : prefs.pages && !sketch ? lastPage + 1 : null,
       pages = first == null || last == null ? 0 : last - first,
       ahead = last == null ? 0 : last - 1 - page,
-      seen = [];
+      seen = [],
+      // What comes before the first entry has no place in its bar.
+      inside = part === now && here >= from;
     let sum = 0;
     for (const [a, b] of read) {
       const lo = Math.max(a, from),
@@ -106,9 +108,9 @@ function freshContents() {
         if (part === now && Math.abs(b - here) < longest * 0.02) i.classList.remove('short');
         return i;
       }),
-      ...(part === now ? [spot(here, 'here')] : [])
+      ...(inside ? [spot(here, 'here')] : [])
     );
-    count.textContent = part === now ? (ahead > 0 ? ahead + ' left' : last == null ? '' : 'last page') : pages > 0 ? pages : '';
+    count.textContent = inside ? (ahead > 0 ? ahead + ' left' : last == null ? '' : 'last page') : pages > 0 ? pages : '';
     row.classList.toggle('bare', reach.hidden && !count.textContent);
     if (part === now) row.setAttribute('aria-current', true);
     else row.removeAttribute('aria-current');
@@ -116,7 +118,7 @@ function freshContents() {
       'aria-label',
       [
         item.title,
-        part === now ? last != null && (ahead > 0 ? counted(ahead, 'page') + ' left of ' + pages : 'last page') : pages > 0 && counted(pages, 'page'),
+        inside ? last != null && (ahead > 0 ? counted(ahead, 'page') + ' left of ' + pages : 'last page') : pages > 0 && counted(pages, 'page'),
         sum && Math.max(1, Math.round((sum / size) * 100)) + '% read',
       ]
         .filter(Boolean)
