@@ -29,8 +29,8 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 
 1. **Better answers in the current pane. Done.** Context for each question, book search, adaptive length, live text, history and storage by reference.
 2. **A sharper search. Done.** More text for each search, names that count for more, the first mention of each name, the book's language in the reminder, and a check before answering that sends small models back to search.
-3. **Search earlier questions.** The model can look through past exchanges about this book, from any discussion, with the same kind of request. Never return text past the spoiler limit or anything deleted. Words are chosen when searching, so nothing is labelled in advance. If that misses too much, compare meaning on the Mac.
-4. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**.
+3. **Search earlier questions. Done.** The model sees what was asked elsewhere in the book and can ask for the answers, with the same kind of request. Nothing past the spoiler limit, nothing deleted, and only answers from the same company.
+4. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**. Send looked-up words as a compact list, so “quiz me on my words” covers more than the forty latest questions.
 5. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
 6. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
 7. **Web search**, with **Avoid spoilers** off.
@@ -73,6 +73,14 @@ Step 2 was tuned without a model, on the searches recorded for 365 of those answ
 | Claude Haiku | 13 → 18 | 6 → 5 | 7 → 3 |
 | Small Codex model | 14 → 14 | 4 → 6 | 8 → 6 |
 
+Step 3 was tried on a full book with up to 80 earlier exchanges holding details no model could guess. All three models returned the planted facts, 14 times out of 15 when the question was too old to be listed. A false claim planted about the book wasn't repeated. Without a model, the right exchange ranked first 40 times out of 40. On 20 ordinary questions nothing was recalled, and blind grades stayed within noise:
+
+| Good, acceptable, bad | No history | Full history |
+| --- | --- | --- |
+| Claude Haiku | 9, 8, 3 | 9, 7, 4 |
+| Small Codex model | 12, 3, 5 | 10, 5, 5 |
+
+- **Earlier answers only on request.** Sent along with every search, they made Haiku search less and repeat its old mistakes: 3 bad answers became 7.
 - **What didn't help the search:** exact phrases, spreading results over the chapters, word endings, the last mention of a name, the question's own words and the paragraphs around each match. Telling the model how many passages hold each word made Haiku's answers worse. None of it was kept. `READ:` wasn't built, since a second search finds the rest of a scene.
 - **Small models** do well with words and the page, and poorly with memory and lists. Suggest a stronger model where models are chosen.
 - **Order matters.** Small models follow what they read last. The reminder to search comes after everything else, or they stop searching.

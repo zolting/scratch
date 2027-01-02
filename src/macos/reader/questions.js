@@ -434,7 +434,7 @@ function inContext(f, limit) {
 // “lead?” could be in any language. This question tells which, or else earlier
 // ones. Only a code for it leaves this Mac.
 const commonWords = {
-  en: 'the of is and what why how who does did this that it was he she they in to mean here',
+  en: 'the of is and what why how who does did this that it was he she they in to mean here on you your me my about',
   fr: 'le les des du est et que qui quoi pourquoi comment dans pas pour ce ça une il elle où ici au veut dire sens tu ne on vous je cette avec traduis',
   es: 'el los las del es y qué que quién por cómo en no para este una se',
   de: 'der die das ist und was warum wie wer nicht ein eine zu den von er sie',
@@ -478,6 +478,7 @@ function outgoing(f) {
     question: f.question,
     language: f.language,
     written: f.written,
+    asked: f.asked,
     history: f.history.map(({ turn, length }) => {
       const { question, answer } = turns.find((u) => u.id === turn);
       return { question, answer: length < answer.length ? answer.slice(0, length).trimEnd() + '\n\n[…]' : answer };
@@ -503,14 +504,85 @@ const endOf = ([i, , b]) => chapters[i].start + b;
 // Earlier exchanges go along unless they were sent with a later limit. An answer can
 // repeat anything it was shown, and so can the ones after it. Older versions didn't
 // save the limit, so what those follow-ups saw is unknown.
+const allowed = (turn, limit, whole) =>
+  turn.status === 'verified' &&
+  (whole || turn.mode !== 'whole') &&
+  (turn.limit ?? (turn.history.length ? doc.total : Math.max(...turn.excerpts.map((x) => endOf(x.range))))) <= limit;
 function eligible(turn, limit = limitOf(thread)) {
-  return (
-    turn.status === 'verified' &&
-    turn.route === modelKey() &&
-    turn.generation === state.generation &&
-    (state.whole || turn.mode !== 'whole') &&
-    (turn.limit ?? (turn.history.length ? doc.total : Math.max(...turn.excerpts.map((x) => endOf(x.range))))) <= limit
+  return turn.route === modelKey() && turn.generation === state.generation && allowed(turn, limit, state.whole);
+}
+// One agent can reach several companies, named in its models: “openai/…”.
+function maker(route) {
+  const [agent, model = ''] = JSON.parse(route || '[]');
+  return agent + ' ' + (model.includes('/') ? model.split('/')[0] : '');
+}
+// Exchanges from anywhere else in the book, newest first. Only the company that
+// answered them may see them again.
+function remembered(f) {
+  const sent = new Set([...f.history, ...(f.recalled || [])].map((x) => x.turn));
+  return state.threads
+    .flatMap((t) => t.turns.map((turn) => ({ t, turn })))
+    .filter(
+      ({ turn }) =>
+        !sent.has(turn.id) && turn.id !== f.id && maker(turn.route) === maker(f.route) && allowed(turn, f.limit, f.mode === 'whole')
+    )
+    .sort((x, y) => y.turn.date - x.turn.date);
+}
+const shorten = (text, n) => (text.length > n ? text.slice(0, whole(text, n)).trimEnd() + '…' : text);
+// What was asked before, without the answers. A word's question is often just “meaning?”.
+function askedBefore(f) {
+  const all = remembered(f),
+    rows = [];
+  let bytes = 0;
+  for (const { t, turn } of all) {
+    const words = t.b && turn === t.turns[0] ? spaced([t.a.i, offsetOf(t.a), t.a.i === t.b.i ? offsetOf(t.b) : chapters[t.a.i].text.length]) : '',
+      row = (words.trim() ? '“' + shorten(words.trim().replace(/\s+/g, ' '), 60) + '” ' : '') + shorten(turn.question.replace(/\s+/g, ' '), 140);
+    bytes += length8(row);
+    if (rows.length === 40 || bytes > askedLimit) break;
+    rows.push(row);
+  }
+  return { rows, older: all.length - rows.length };
+}
+// The exchanges that best match what the model recalls and the reader's question. Words that are
+// common in the book, or in the exchanges, say little about which one is meant.
+function recall(query, f) {
+  const before = remembered(f);
+  if (!before.length) return [];
+  const plainWords = new Set(Object.values(commonWords).flatMap(terms)),
+    telling = (text) => terms(text).filter((w) => !plainWords.has(w)),
+    wanted = new Set(telling(query + ' ' + f.question)),
+    rows = before.map(({ t, turn }) => {
+      const said = telling(turn.answer);
+      return { turn, t, asked: new Set(telling(turn.question + ' ' + selectedSlices(t).map(extract).join(' '))), said: new Set(said), length: said.length };
+    }),
+    mean = rows.reduce((n, r) => n + r.length, 0) / rows.length,
+    seen = new Map();
+  let all = 0;
+  for (const [i, c] of chapters.entries()) {
+    if (c.start >= f.limit) break;
+    for (const range of passagesOf(i, f.limit)) {
+      all++;
+      for (const w of new Set(terms(extract(range)))) if (wanted.has(w)) seen.set(w, (seen.get(w) || 0) + 1);
+    }
+  }
+  const weight = new Map(
+    [...wanted].map((w) => [
+      w,
+      Math.log(1 + all / ((seen.get(w) || 0) + 0.5)) *
+        Math.log(1 + (rows.length + 1) / (1 + rows.filter((r) => r.asked.has(w) || r.said.has(w)).length)),
+    ])
   );
+  for (const r of rows) {
+    // A long answer has more words to match by chance.
+    const share = 1 / (0.5 + (0.5 * r.length) / (mean || 1));
+    r.score = [...wanted].reduce((n, w) => n + (r.asked.has(w) ? 2 : r.said.has(w) ? share : 0) * weight.get(w), 0);
+  }
+  const clear = 0.8 * Math.max(0, ...telling(f.question).map((w) => weight.get(w))),
+    top = Math.max(...rows.map((r) => r.score));
+  return rows
+    .filter((r) => r.score > 0 && r.score >= Math.max(clear, top / 2))
+    .sort((x, y) => y.score - x.score)
+    .slice(0, 3);
 }
 // Whole paragraphs, with short neighbors joined and long ones split by sentence. Where
 // the limit falls inside a chapter, what follows it must not decide where they are cut.
@@ -619,6 +691,7 @@ const contextLimit = 24576,
   searchLimit = 24576,
   passageLimit = 16384,
   historyLimit = 64000,
+  askedLimit = 3072,
   wireLimit = 163840;
 // What goes with the question: the selection and the text around it. The model
 // asks for anything else, so a question that doesn't need the book stays small.
@@ -774,7 +847,7 @@ function freeze(t, question) {
       generation: state.generation,
       thread: t.id,
     };
-  return { ...f, context: inContext(f, limit) };
+  return { ...f, asked: askedBefore(f), context: inContext(f, limit) };
 }
 // The model asks for passages by their words. What it gets is found here, kept
 // to the limit this question was sent with and recorded before it leaves.
@@ -784,6 +857,20 @@ function searchBook({ id, query }) {
   (busy.searches ??= []).push(query);
   busy.excerpts.push(...found);
   send('found', { id, wire: JSON.stringify({ passages: passages(found, busy.limit) }), state: snapshot() });
+  showProgress();
+}
+// Earlier answers come back only when the model asks for them. Sent with every
+// search, a mistake in one would spread to the next.
+function searchAsked({ id, query }) {
+  if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  const found = recall(query, busy);
+  (busy.recalled ??= []).push(...found.map(({ turn }) => ({ turn: turn.id })));
+  const asked = found.map(({ t, turn }) => ({
+    where: whereIs([t.a.i, offsetOf(t.a), offsetOf(t.a) + 1], busy.limit),
+    question: shorten(turn.question, 500),
+    answer: turn.answer.slice(0, fitting(turn.answer, 2400)).trim(),
+  }));
+  send('found', { id, wire: JSON.stringify({ asked }), state: snapshot() });
   showProgress();
 }
 // Models straighten quotes and dashes and collapse spaces. Match through that
@@ -895,7 +982,7 @@ function showProgress() {
   fitAsk();
   if (following && thread.turns.at(-1) === busy) showLatest();
 }
-const waiting = (turn) => (turn.answer ? '' : turn.searches ? 'Reading what it found in the book…' : 'Thinking…');
+const waiting = (turn) => (turn.answer ? '' : turn.searches ? 'Reading what it found in the book…' : turn.recalled ? 'Reading what you asked before…' : 'Thinking…');
 function stopQuestion() {
   if (!busy) return;
   busy.status = 'interrupted';
@@ -953,6 +1040,7 @@ function sendQuestion(again = '') {
     const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
     // Worked out again for each question, so not worth saving.
     for (const key of ['chapters', 'context', 'language', 'page', 'written']) delete turn[key];
+    turn.asked = f.asked.rows.length;
     busy = turn;
     following = true;
     thread.turns.push(turn);
@@ -1409,6 +1497,11 @@ function showTurn(turn, box = node('div', '', 'answer')) {
     () => {
       const n = turn.history.length;
       if (n) shared.append(node('small', n === 1 ? 'One earlier exchange' : n + ' earlier exchanges', 'aside'));
+      // Questions from other discussions go as a list, and a few with their answers.
+      const { asked = 0, recalled = [] } = turn;
+      if (asked) shared.append(node('small', asked === 1 ? 'One other question, without its answer' : asked + ' other questions, without their answers', 'aside'));
+      if (recalled.length)
+        shared.append(node('small', recalled.length === 1 ? 'One other question with its answer' : recalled.length + ' other questions with their answers', 'aside'));
       // The words are the model's own. Up to here, they could name something still ahead.
       if (turn.searches)
         shared.append(

@@ -712,6 +712,8 @@ static NSMutableSet<SBReader *> *readers;
             [reader emit:@"part" value:@{@"id":ticket,@"text":reply[@"text"],@"reset":@([reply[@"reset"] isEqual:@YES])}];
         else if ([reply[@"search"] isKindOfClass:NSString.class])
             [reader emit:@"search" value:@{@"id":ticket,@"query":reply[@"search"]}];
+        else if ([reply[@"recall"] isKindOfClass:NSString.class])
+            [reader emit:@"recall" value:@{@"id":ticket,@"query":reply[@"recall"]}];
         else last=reply;
     };
     void (^finish)(NSDictionary *)=^(NSDictionary *reply){
