@@ -37,6 +37,7 @@ function receiveModel(model) {
   rememberModel();
   if (old !== modelKey()) {
     state.generation++;
+    mapError = '';
     persist();
   }
   if (resumeWord()) return;
@@ -57,7 +58,7 @@ let leaveModels = () => compose();
 function chooseModel(refresh = false) {
   if (busy || state.disabled || readOnly) return;
   // Back to where it was opened from.
-  if (!refresh) leaveModels = askView === 'map' && !ask.hidden ? () => showMap() : () => compose();
+  if (!refresh) leaveModels = askView === 'map' && !ask.hidden && !wordWaiting ? () => showMap() : () => compose();
   if ((!catalogs || refresh) && !loadingModels) {
     catalogs = null;
     loadingModels = true;
@@ -169,6 +170,7 @@ function setupQuestions(model, disabled, models) {
       'Delete your place, highlights, notes and questions for this book? The EPUB file stays.',
       () => {
         stopQuestion();
+        stopPreparing();
         send('forget');
       }
     );
@@ -189,7 +191,7 @@ function setupQuestions(model, disabled, models) {
   // Labelled, since this is the only way back to what was asked before.
   const launch = tool(
     'Questions',
-    () => (!ask.hidden ? leaveAsk() : state.threads.some(indexed) ? showIndex() : askHere()),
+    () => (!ask.hidden ? leaveAsk() : state.threads.some(indexed) || state.map ? showIndex() : askHere()),
     'ask'
   );
   launch.append(node('span', 'Questions'));
@@ -291,7 +293,7 @@ function askAbout() {
 }
 // Put an unanswered question's passage back in hand. The draft stays with it.
 function leaveAsk() {
-  const t = askView === 'index' ? null : thread;
+  const t = ['index', 'map'].includes(askView) ? null : thread;
   closePanels();
   if (t?.b && (t.draft || !t.turns.length) && passageLines(t)) selectedRange(t);
 }
@@ -987,6 +989,7 @@ function refreshAsk(turn) {
     drawIndex();
     return;
   }
+  if (askView === 'map') drawMap();
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
     if (old) {

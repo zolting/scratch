@@ -831,9 +831,10 @@ static NSMutableSet<SBReader *> *readers;
         good+=[part isKindOfClass:NSString.class] && [part lengthOfBytesUsingEncoding:NSUTF8StringEncoding]<=4*wireLimit;
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"] || !_model.count ||
         ![value[@"model"] isEqual:_model] || _locked || !_edition || ![book isKindOfClass:NSString.class] ||
-        !good || good!=parts.count || ![self save:value[@"state"]]) {
+        !good || good!=parts.count) {
         [self emit:@"prepared" value:@{@"id":run,@"error":@"unavailable"}];return;
     }
+    if (![self save:value[@"state"]]) {[self emit:@"prepared" value:@{@"id":run,@"error":@"save"}];return;}
     _preparation=run;
     rememberModel(_model);
 #ifdef SCRATCH_BOOK_TEST

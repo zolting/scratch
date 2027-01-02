@@ -589,9 +589,9 @@ class BridgeTests(unittest.TestCase):
                 # Each part is read by a session of its own.
                 self.assertTrue(all(text.count("Chapter p") == 1 for text in prompts))
                 self.assertFalse(self.folder(name).exists())
-        # One part that fails twice is left out. An agent that keeps failing is not asked about the rest.
+        # One part that fails twice is left out, and said. An agent that keeps failing is not asked about the rest.
         *told, last = prepare(route, part("p0", "never"), *(part(f"p{i}") for i in range(1, 9)))
-        self.assertEqual((len(told), last), (8, dict(response={})))
+        self.assertEqual((len(told), last), (8, dict(error="unavailable")))
         count = len(self.log(name, "prompt"))
         self.assertEqual(prepare(route, *(part(f"p{i}", "never") for i in range(40))), [{"error": "unavailable"}])
         self.assertLess(len(self.log(name, "prompt")) - count, 24)

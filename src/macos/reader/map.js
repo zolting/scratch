@@ -37,15 +37,27 @@ function mapParts() {
   }
   cut(doc.total);
   // A cover or a page of pictures has nothing to read.
-  bookParts = bookParts.filter(([a, b]) => chapters.some((c) => c.text.slice(Math.max(0, a - c.start), Math.max(0, b - c.start)).trim()));
+  bookParts = bookParts.filter((p) => partText(p).trim());
   return bookParts;
 }
-const partText = ([from, to]) =>
-  chapters
-    .map((c, i) => [i, Math.max(from, c.start) - c.start, Math.min(to, c.start + c.text.length) - c.start])
-    .filter(([, a, b]) => a < b)
-    .map(spaced)
-    .join('\n\n');
+// Contents pages stay out. They name what comes later, beside a first chapter that doesn't.
+function partText([from, to]) {
+  const kept = [];
+  for (const [i, c] of chapters.entries()) {
+    const a = Math.max(from, c.start) - c.start,
+      b = Math.min(to, c.start + c.text.length) - c.start;
+    if (a >= b) continue;
+    let last = null,
+      x = a;
+    for (const y of [...breaksOf(c).filter((n) => n > a && n < b), b]) {
+      if (mostlyLinks([i, x, y])) last = null;
+      else if (last) last[2] = y;
+      else kept.push((last = [i, x, y]));
+      x = y;
+    }
+  }
+  return kept.map(spaced).join('\n\n');
+}
 // A part can begin in the middle of a scene. The lines before it say who is there.
 const partBefore = ([from]) => partText([Math.max(0, from - 2000), from]).replace(/^[\udc00-\udfff]/, '').trim() || 'This is the beginning.';
 // Where a part is, as excerpts say it. A heading further on never names it.
@@ -138,12 +150,13 @@ function dropMap() {
   stopPreparing();
   const old = state.map;
   delete state.map;
-  mapError = '';
+  mapError = 'deleted';
   persist();
   drawMap();
   removals.push(() => {
     if (preparing || state.map) return;
     state.map = old;
+    mapError = '';
     persist();
     drawMap();
   });
@@ -188,6 +201,7 @@ let mapFrom = 'index',
   mapTop = 0;
 function showMap(from = mapFrom) {
   mapFrom = from;
+  if (mapError === 'deleted') mapError = '';
   const back = button(from === 'index' ? 'All questions' : 'Back', leaveMap);
   back.title = '';
   back.id = 'leaveMap';
@@ -243,8 +257,12 @@ function fillMap() {
       say(
         mapError === 'setup'
           ? 'Sign in to this agent again, or choose another model.'
-          : 'The agent stopped before the end. It may be offline or out of quota.',
-        'error'
+          : mapError === 'save'
+            ? 'Couldn’t save, so nothing was sent.'
+            : mapError === 'deleted'
+              ? 'Summaries deleted. ⌘Z brings them back.'
+              : 'The agent didn’t finish. It may be offline or out of quota.',
+        mapError === 'deleted' ? 'aside' : 'error'
       );
     say(
       some
@@ -256,7 +274,7 @@ function fillMap() {
         'This sends ' +
           (some ? 'the rest, with a little of what comes before,' : 'all of it') +
           ' to ' +
-          bookModel.label +
+          provider +
           ' in about ' +
           counted(left, 'request') +
           (left === 1 ? ', which counts' : ', which count') +
