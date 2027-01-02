@@ -113,6 +113,8 @@ static void checks(NSString *base,NSString *dir) {
     expect(r,@"const img=chapters[capture().i].plate,r=runs.findLast(prose);img.click();visit(point(r.i,r.start));const there=page;await frame();const ok=!$('zoom').open&&page===there&&capture().i===r.i&&document.activeElement===view;backOne();return ok",@"a citation closes a zoomed figure and stays at its place");
     expect(r,@"const i=chapters.findIndex(c=>c.plate),c=chapters[i],img=c.plate,a=document.createElement('a'),r=runs.findLast(prose),depth=historyStack.length;travel(point(i,0));a.dataset.ref=chapters[r.i].path.split('/').at(-1);img.replaceWith(a);a.append(img);wireLinks(a.parentElement,c.path,i);const at=page,out=[];img.click();out.push($('zoom').open&&page===at);unzoom();img.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));out.push($('zoom').open&&page===at&&historyStack.length===depth);unzoom();a.click();out.push(!$('zoom').open&&capture().i===r.i);backOne();a.replaceWith(img);return out.every(Boolean)||out",@"a linked figure opens, and its link still works");
 
+    // Contents covers the page too. Hidden text costs the same as an inert book.
+    expect(r,@"plain();goTo(.45);const put=()=>toggleNav('Contents'),slow=await slowed(20,put,put);if(nav.hidden)return 'closed';const shut=await slowed(20,put,put),open=!nav.hidden;plain();return slow||shut||!open",@"Contents opens at once over a highlighted book");
     expect(r,@"plain();change({...original,pages:false});goTo(.5);const slow=await slowed(100,()=>{$('caption').textContent='x'},()=>{$('caption').textContent=''});const kept=()=>book.querySelectorAll('.kept').length,lot=kept();plain();return slow||(lot>1&&!kept()?true:['kept',lot,kept()])",@"a change beside a highlighted book stays quick while scrolling");
 
     // The docked question leaves the page where it is.
@@ -217,7 +219,7 @@ static NSDictionary *pointer(SBReader *r) {
     return times;
 }
 static BOOL timings(NSString *base,NSArray<NSString *> *books,double limit) {
-    printf("%-10s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s  %s\n","book","pages","open","drag","tail","hover","click","turn","mark","notes","size","full","relaid","app MiB over opens");
+    printf("%-10s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s  %s\n","book","pages","open","drag","tail","hover","click","turn","mark","notes","list","size","full","relaid","app MiB over opens");
     BOOL met=YES;
     for (NSUInteger b=0;b<books.count;b++) @autoreleasepool {
         NSString *name=books[b].lastPathComponent.stringByDeletingPathExtension;
@@ -244,7 +246,7 @@ static BOOL timings(NSString *base,NSArray<NSString *> *books,double limit) {
                 pages=[js(r,@"lastPage+1") intValue];
                 js1=run(r,@"const o={},T=async(n,f)=>{const a=[];for(let i=0;i<n;i++){const t=performance.now();f(i);await frame();a.push(performance.now()-t)}return median(a)};goTo(.4);o.turn=await T(20,()=>turn(1));"
                     "state.marks=spread(500,70).map(m=>({...m,kind:'Highlight',label:'x'}));paintMarks();const k=runs[firstRun()+1];const sel=i=>({a:point(k.i,k.start+i),b:point(k.i,k.start+i+1)});o.mark=await T(8,i=>{state.marks.push({id:newID(),kind:'Highlight',...sel(i),label:'x'});paintMarks();syncNavigation();persist()});"
-                    "state.notes=spread(200,90).map(m=>({...m,text:'t',body:'b'}));paintNotes();o.notes=await T(16,i=>turn(i%2?-1:1));plain();goTo(.5);await frame();"
+                    "state.notes=spread(200,90).map(m=>({...m,text:'t',body:'b'}));paintNotes();o.notes=await T(16,i=>turn(i%2?-1:1));o.list=await T(8,()=>toggleNav('Contents'));plain();goTo(.5);await frame();"
                     "const a=[];for(let i=0;i<16;i++){const t=performance.now();adjust({...prefs,size:18+i%8});await frame();a.push(performance.now()-t)}o.size=median(a);const t=performance.now();finishLayout();o.full=performance.now()-t;o.relaid=(()=>{const t=performance.now();change({...prefs,size:21});return performance.now()-t})();return o");
                 require([js1 isKindOfClass:NSDictionary.class],@"timings on this book");
                 js(r,@"state.prefs={...original};true");
@@ -259,8 +261,8 @@ static BOOL timings(NSString *base,NSArray<NSString *> *books,double limit) {
         double drag=middle(moves[@"drag"]),tail=middle(moves[@"tail"]),hover=middle(moves[@"hover"]),click=middle(moves[@"click"]);
         NSMutableArray *mib=[NSMutableArray array];
         for (NSNumber *size in sizes) [mib addObject:[NSString stringWithFormat:@"%.0f",size.doubleValue]];
-        printf("%-10s %6d %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f  %s\n",name.UTF8String,pages,middle(opens),drag,tail,hover,click,
-            [js1[@"turn"] doubleValue],[js1[@"mark"] doubleValue],[js1[@"notes"] doubleValue],[js1[@"size"] doubleValue],[js1[@"full"] doubleValue],[js1[@"relaid"] doubleValue],
+        printf("%-10s %6d %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f %6.0f  %s\n",name.UTF8String,pages,middle(opens),drag,tail,hover,click,
+            [js1[@"turn"] doubleValue],[js1[@"mark"] doubleValue],[js1[@"notes"] doubleValue],[js1[@"list"] doubleValue],[js1[@"size"] doubleValue],[js1[@"full"] doubleValue],[js1[@"relaid"] doubleValue],
             [mib componentsJoinedByString:@" "].UTF8String);
         fflush(stdout);
         if (limit>0) for (NSNumber *ms in @[@(drag),@(tail),@(hover),@(click)]) if (!(ms.doubleValue<=limit)) met=NO;

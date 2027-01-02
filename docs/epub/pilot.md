@@ -70,6 +70,6 @@ The AppKit harness runs its parts side by side. Set `READER_PART` to `book`, `de
 
 ### Timing
 
-`tools/reader-bench` prints the median milliseconds from each action to its painted frame for opening, selecting, the selection menu, page turns, 500 highlights, 200 notes, text size and repeated opens. Pass local EPUB paths to measure those instead. They appear only as "book 1" and so on. Run it on an idle Mac with the display on. Use `--limit 33` to fail when selecting, hovering or clicking takes longer than 33 ms. Times depend on the machine, so keep the limit out of CI.
+`tools/reader-bench` prints the median milliseconds from each action to its painted frame for opening, selecting, the selection menu, page turns, 500 highlights, 200 notes, Contents, text size and repeated opens. Pass local EPUB paths to measure those instead. They appear only as "book 1" and so on. Run it on an idle Mac with the display on. Use `--limit 33` to fail when selecting, hovering or clicking takes longer than 33 ms. Times depend on the machine, so keep the limit out of CI.
 
 Build `./scratch` and the reader from the same revision. The worker sends figures to the reader as raw bytes after the document, and an older worker uses a different format.

@@ -190,3 +190,22 @@ function stepContents(e) {
   to?.scrollIntoView({ block: 'nearest' });
   return true;
 }
+// The page is only covered, so Tab goes by it. macOS can leave buttons out of Tab, and then
+// nothing else would be left to go to. What else takes the keyboard there gives it back.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || e.metaKey || e.ctrlKey || !onContents() || e.defaultPrevented) return;
+  const stops = stopsIn(document.body).filter((x) => !x.disabled && !$('page').contains(x)),
+    now = stops.indexOf(document.activeElement),
+    from = now < 0 ? stops.indexOf(stopsIn(nav)[0]) - !e.shiftKey : now;
+  e.preventDefault();
+  stops.at((from + (e.shiftKey ? -1 : 1)) % stops.length).focus();
+});
+document.addEventListener(
+  'focusin',
+  (e) => {
+    if (!onContents() || !view.contains(e.target)) return;
+    e.stopPropagation();
+    (nav.contains(e.relatedTarget) ? e.relatedTarget : nav.querySelector('.row[aria-current]') || stopsIn(nav)[0]).focus({ preventScroll: true });
+  },
+  true
+);
