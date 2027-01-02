@@ -31,7 +31,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 2. **A sharper search. Done.** More text for each search, names that count for more, the first mention of each name, the book's language in the reminder, and a check before answering that sends small models back to search.
 3. **Search earlier questions. Done.** The model sees what was asked elsewhere in the book and can ask for the answers, with the same kind of request. Nothing past the spoiler limit, nothing deleted, and only answers from the same company.
 4. **Word card. Done.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**. Looked-up words go as a compact list, so “quiz me on my words” covers more than the forty latest questions.
-5. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
+5. **Discussions and index. Done.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange. A question is about the book itself when it was asked from the index, since its wording can't tell.
 6. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
 7. **Web search**, with **Avoid spoilers** off.
 
@@ -39,7 +39,6 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 
 ## Before building
 
-- **Step 5:** the Paper screens are up to date: a labelled way into the index, “Full page” instead of the diagonal arrow, and discussions and words counted apart.
 - **Step 6:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
 
 ## What the measurements say
@@ -89,6 +88,8 @@ The small Codex model often takes “you” for the narrator and searches the bo
 | Small Codex model | 12, 3, 5 | 10, 5, 5 |
 
 Step 4 was tried on thirteen words and names in five books, with the small Codex model, Haiku, Sonnet and DeepSeek Flash. All 52 definitions gave the sense the word has in its sentence, in 16 to 64 words and 2 to 10 seconds, and none needed a search. After one question in French, a word in an English book was explained in French. “Which words have I looked up?” was right every time. Quizzes asked about a word from the list, but the small Codex model once mixed up two of them.
+
+Step 5 needs no model. With 1,000 questions and words in *Moby-Dick*, the index opens in 0.09 s and a search takes at most 0.06 s for each key.
 
 - **Earlier answers only on request.** Sent along with every search, they made Haiku search less and repeat its old mistakes: 3 bad answers became 7.
 - **What didn't help the search:** exact phrases, spreading results over the chapters, word endings, the last mention of a name, the question's own words and the paragraphs around each match. Telling the model how many passages hold each word made Haiku's answers worse. None of it was kept. `READ:` wasn't built, since a second search finds the rest of a scene.

@@ -180,9 +180,17 @@ function setupQuestions(model, disabled, models) {
     });
   if (readOnly) return;
   paths.ask = 'M3 4h18v13H10l-5 4v-4H3zM8 10h.1M12 10h.1M16 10h.1';
-  const launch = tool('Ask · ⌘J', () => (ask.hidden ? askHere() : leaveAsk()), 'ask');
+  // Labelled, since this is the only way back to what was asked before.
+  const launch = tool(
+    'Questions',
+    () => (!ask.hidden ? leaveAsk() : state.threads.some(indexed) ? showIndex() : askHere()),
+    'ask'
+  );
+  launch.append(node('span', 'Questions'));
+  launch.id = 'launch';
   panelTools.ask = launch;
   installWords();
+  installIndex();
   tailButton('ask', 'Ask', () => askHere(), 'Meta+J');
   const enabled = () => {
     launch.hidden = !!state.disabled;
@@ -227,75 +235,6 @@ function confirmData(label, action) {
   );
   box.scrollIntoView({ block: 'nearest' });
 }
-let drawPast = () => {};
-function threads() {
-  const input = node('input'),
-    list = node('div');
-  let saved = false;
-  showAsk('threads', 'Past questions', [
-    button('Saved', () => {
-      saved = !saved;
-      filter.setAttribute('aria-pressed', saved);
-      draw();
-    }),
-    button('Close', () => (thread ? compose() : leaveAsk()), 'close'),
-  ]);
-  const filter = $('askBar').querySelector('button');
-  filter.setAttribute('aria-pressed', false);
-  filter.hidden = !state.threads.some((t) => t.saved);
-  input.placeholder = 'Search questions';
-  input.type = 'search';
-  function draw() {
-    list.replaceChildren();
-    const typed = input.value.trim().toLowerCase();
-    let chapter = '';
-    for (const t of [...state.threads].sort((x, y) => x.a.i - y.a.i || x.a.byte - y.a.byte)) {
-      const found = [t.word && wordText(t), ...t.turns.map((x) => (x === lookedUp(t) ? '' : x.question)), t.draft].find(
-        (q) => q?.trim() && q.toLowerCase().includes(typed)
-      );
-      if (!found || (saved && !t.saved)) continue;
-      const from = Math.max(0, found.toLowerCase().indexOf(typed) - 60),
-        { title } = chapters[t.a.i],
-        when = t.turns.length ? new Date(t.turns.at(-1).date).toLocaleDateString() : 'Draft';
-      if (title !== chapter) list.append(node('h3', (chapter = title)));
-      const words = (from ? '…' : '') + found.slice(from, from + 240),
-        row = listRow(words, when + (t.word && t.turns.length < 2 ? ' · Word' : '') + (t.saved ? ' · Saved' : ''), () => {
-          thread = t;
-          compose();
-        });
-      const item = listItem(row, 'Delete question', () => {
-          if (busy?.thread === t.id) stopQuestion();
-          state.threads = state.threads.filter((x) => x !== t);
-          if (thread === t) thread = null;
-          if (word === t) closeWord(false);
-          removals.push(() => {
-            state.threads.push(t);
-            persist();
-            if (!ask.hidden && askView === 'threads') threads();
-          });
-          persist();
-          draw();
-        });
-      item.dataset.thread = t.id;
-      list.append(item);
-    }
-    if (!list.children.length) list.append(node('p', typed ? 'No matches.' : 'No questions yet.', 'empty'));
-  }
-  input.oninput = draw;
-  drawPast = () => {
-    const held = document.activeElement,
-      at = list.contains(held) && held.closest('[data-thread]');
-    if (!at) return draw();
-    const k = [...at.querySelectorAll('button')].indexOf(held);
-    draw();
-    const now = [...list.children].find((x) => x.dataset.thread === at.dataset.thread);
-    (now?.querySelectorAll('button')[k] || input).focus();
-  };
-  input.setAttribute('aria-label', input.placeholder);
-  askBody.replaceChildren(input, list);
-  input.focus();
-  draw();
-}
 // The passage if any of it is on this page.
 function passageLines(t) {
   const v = view.getBoundingClientRect(),
@@ -324,7 +263,7 @@ function askHere(fresh = false) {
     return;
   }
   state.threads = state.threads.filter((t) => t === word || (!spent(t) && (t.draft || t.turns.length || t.saved)));
-  const matching = state.threads.filter((t) => same(t.a, a) && ((!s && !t.b) || same(s?.b, t.b))).reverse();
+  const matching = state.threads.filter((t) => !t.about && same(t.a, a) && ((!s && !t.b) || same(s?.b, t.b))).reverse();
   thread = !fresh && (matching.find((t) => t.draft) || matching[0]);
   if (!thread) {
     thread = { id: newID(), a, b: s?.b, draft: '', turns: [] };
@@ -333,9 +272,19 @@ function askHere(fresh = false) {
   getSelection().removeAllRanges();
   compose();
 }
+// A question about the book itself keeps its page only to know how far the reader is.
+function askAbout() {
+  if (dirty) active = capture();
+  thread = state.threads.find((t) => t.about && !t.turns.length);
+  if (!thread) {
+    thread = { id: newID(), a: active, draft: '', turns: [], about: true };
+    state.threads.push(thread);
+  }
+  compose();
+}
 // Put an unanswered question's passage back in hand. The draft stays with it.
 function leaveAsk() {
-  const t = thread;
+  const t = askView === 'index' ? null : thread;
   closePanels();
   if (t?.b && (t.draft || !t.turns.length) && passageLines(t)) selectedRange(t);
 }
@@ -1007,11 +956,16 @@ function finishQuestion({ id, response, error }) {
 // Draw an exchange again once it is over, with the buttons that go with it.
 function refreshAsk(turn) {
   if (ask.hidden) return;
+  if (askView === 'index') {
+    drawIndex();
+    return;
+  }
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
     if (old) {
       old.replaceWith(showTurn(turn, old.querySelector('.answer')));
       $('askStatus').textContent = turn.status === 'verified' ? 'Answer ready' : 'No answer';
+      drawOutline();
     }
   }
   drawComposer();
@@ -1088,7 +1042,13 @@ function submit(t, words, sent) {
   if (f.asked.words.length) turn.words = f.asked.words.length;
   busy = turn;
   // A word looked up beside a discussion doesn't move it.
-  if (thread === t) following = true;
+  if (thread === t) {
+    following = true;
+    // Earlier exchanges fold as the discussion goes on. The one this may be about stays open.
+    unfolded.clear();
+    unhidden.clear();
+    if (t.turns.length) unfolded.add(t.turns.at(-1).id);
+  }
   t.turns.push(turn);
   sent?.();
   rememberModel();
@@ -1104,15 +1064,19 @@ function showAsk(mode, title, controls) {
   ask.dataset.view = askView = mode;
   quiet(false);
   if (opening) {
+    // It starts beside the page again.
+    ask.classList.remove('full', 'wide');
     const p = thread && passageLines(thread);
     askHigh = !!p && p.top + p.bottom > innerHeight;
     $('askStatus').textContent = '';
   }
   const bar = $('askBar');
-  bar.replaceChildren(node('h2', title), ...controls);
+  bar.replaceChildren(typeof title === 'string' ? node('h2', title) : title, ...controls);
   askBody.replaceChildren();
-  $('composer').hidden = mode === 'models' || mode === 'threads';
-  drawHighlight('asking', thread?.b ? [interval(thread.a, thread.b)] : []);
+  $('askOutline').hidden = true;
+  CSS.highlights?.delete('sought');
+  $('composer').hidden = mode !== 'compose';
+  drawHighlight('asking', mode !== 'index' && thread?.b ? [interval(thread.a, thread.b)] : []);
   fitAsk();
 }
 function moreMenu() {
@@ -1126,41 +1090,201 @@ function moreMenu() {
     persist();
     save.textContent = thread.saved ? 'Remove from Saved' : 'Save question';
   });
-  const list = node('div');
+  const list = node('div'),
+    t = thread;
   list.append(
-    button('New question', () => askHere(true)),
-    button('Past questions', threads),
-    save,
-    button('Show in book', () => visit(thread.a, thread.b, { trail: 'ask', keep: true }))
+    button('New question', () => (t.about ? askAbout() : askHere(true))),
+    save
+  );
+  if (!t.about) list.append(button('Show in book', () => showInBook(t.a, t.b)));
+  list.append(
+    button('Delete question', () => {
+      dropQuestion(t);
+      if (state.threads.some(indexed)) showIndex(true);
+      else closePanels();
+    })
   );
   d.append(label, list);
   return d;
 }
-// Start at the latest question, so a long answer reads from its first line.
+// A discussion can fill the window. The book comes back when it does.
+function pageControl() {
+  const b = button('', () => {
+    // Keep what was being read where it was, whatever the new width does to the lines.
+    const top = askBody.getBoundingClientRect().top,
+      held = [...askBody.querySelectorAll('.answer > *, .asked, .row, summary')].find((x) => x.getBoundingClientRect().bottom > top + 8),
+      was = held?.getBoundingClientRect().top;
+    ask.classList.toggle('full');
+    label();
+    fitAsk();
+    if (held) askBody.scrollTop += held.getBoundingClientRect().top - was;
+    if (askView !== 'compose') return;
+    drawOutline();
+    showCaret();
+    question.focus({ preventScroll: true });
+  });
+  const label = () => {
+    b.textContent = ask.classList.contains('full') ? 'Show the page' : 'Full page';
+    b.setAttribute('aria-label', b.textContent);
+    b.title = '';
+  };
+  b.label = label;
+  b.id = 'askPage';
+  label();
+  return b;
+}
+function showInBook(a, b) {
+  ask.classList.remove('full');
+  fitAsk();
+  $('askPage')?.label();
+  visit(a, b, { trail: 'ask', keep: true });
+}
+// The start of an exchange goes to the top, so a long answer reads from its first line.
+function showTurnTop(id) {
+  const section = $(id);
+  if (section) askBody.scrollTop += section.firstChild.getBoundingClientRect().top - askBody.getBoundingClientRect().top - 4;
+}
+// One folded exchange stays in sight above the latest, as a sign that there are more.
 function showLatest() {
-  const last = thread.turns.length && $(thread.turns.at(-1).id);
-  if (last) askBody.scrollTop += last.firstChild.getBoundingClientRect().top - askBody.getBoundingClientRect().top - 4;
+  const last = $(thread.turns.at(-1)?.id),
+    above = last?.previousElementSibling;
+  if (last) showTurnTop(above?.matches('.folded') ? above.id : last.id);
+}
+// Exchanges open above the latest one, and folded ones brought back from a long run.
+const unfolded = new Set(),
+  unhidden = new Set();
+// An exchange found by searching, with the words to show in it.
+let sought = null;
+function showSought({ turn, words }) {
+  showTurnTop(turn.id);
+  const texts = document.createTreeWalker($(turn.id).querySelector('.answer'), NodeFilter.SHOW_TEXT),
+    r = new Range();
+  let best = null;
+  while (texts.nextNode()) {
+    const { currentNode: t } = texts,
+      k = words.findIndex((w) => findWords(t.data, [w]));
+    if (k < 0 || (best && best.k <= k)) continue;
+    best = { t, k };
+  }
+  if (!best) return;
+  const [from, to] = findWords(best.t.data, [words[best.k]]);
+  r.setStart(best.t, from);
+  r.setEnd(best.t, to);
+  drawHighlight('sought', [r]);
+  const at = r.getBoundingClientRect(),
+    v = askBody.getBoundingClientRect();
+  if (at.bottom > v.bottom - 30) askBody.scrollTop += at.top - v.top - v.height / 3;
+}
+// The latest exchange is whole. The two before it and the first keep a line each, and a
+// long run between them keeps one line in all.
+function drawTurns() {
+  const { turns } = thread,
+    runs = [];
+  for (const [k, turn] of turns.entries()) {
+    const away = k > 0 && k < turns.length - 3 && !unfolded.has(turn.id) && !unhidden.has(turn.id);
+    if (away && runs.at(-1)?.away) runs.at(-1).turns.push(turn);
+    else runs.push({ away, turns: [turn] });
+  }
+  for (const { away, turns: some } of runs) {
+    if (!away || some.length < 2) {
+      askBody.append(...some.map((turn) => showTurn(turn)));
+      continue;
+    }
+    const b = button(some.length + ' follow-ups', () => {
+      for (const turn of some) unhidden.add(turn.id);
+      b.replaceWith(...some.map((turn) => showTurn(turn)));
+      drawOutline();
+      fitAsk();
+      $(some[0].id).querySelector('button').focus({ preventScroll: true });
+    });
+    b.className = 'run';
+    b.setAttribute('aria-expanded', false);
+    b.append(icon('down'));
+    askBody.append(b);
+  }
+}
+function foldTurn(turn, open) {
+  if (open) unfolded.add(turn.id);
+  else unfolded.delete(turn.id);
+  // A folded exchange stays in the list, even in the middle of a long run.
+  unhidden.add(turn.id);
+  $(turn.id).replaceWith(showTurn(turn));
+  drawOutline();
+  fitAsk();
+  $(turn.id).querySelector('[aria-expanded]').focus({ preventScroll: true });
+}
+// Beside a full-page discussion: its questions, and the headings of the open answers.
+let outlineStops = [];
+function drawOutline() {
+  const box = $('askOutline');
+  outlineStops = [];
+  box.replaceChildren();
+  if (thread)
+    for (const turn of thread.turns) {
+      const name = lookedUp(thread) === turn ? wordText(thread) : turn.question;
+      const go = button(shorten(name.replace(/\s+/g, ' '), 90), () => {
+        following = false;
+        if (!$(turn.id)?.querySelector('.answer')) {
+          unfolded.add(turn.id);
+          compose();
+        }
+        showTurnTop(turn.id);
+      });
+      go.title = '';
+      box.append(go);
+      outlineStops.push([go, $(turn.id)]);
+      for (const h of $(turn.id)?.querySelectorAll('.answer h4') || []) {
+        const b = button(h.textContent, () => {
+          following = false;
+          askBody.scrollTop += h.getBoundingClientRect().top - askBody.getBoundingClientRect().top - 12;
+        });
+        b.title = '';
+        b.className = 'inner';
+        box.append(b);
+        outlineStops.push([b, h]);
+      }
+    }
+  box.hidden = askView !== 'compose' || outlineStops.length < 2 || !ask.classList.contains('wide');
+  markOutline();
+}
+function markOutline() {
+  if ($('askOutline').hidden) return;
+  // A folded exchange isn't being read.
+  const top = askBody.getBoundingClientRect().top + 110,
+    now =
+      outlineStops.findLast(([, el]) => el?.isConnected && !el.matches('.folded') && el.getBoundingClientRect().top <= top) ||
+      outlineStops[0];
+  for (const stop of outlineStops) {
+    if (stop === now) stop[0].setAttribute('aria-current', true);
+    else stop[0].removeAttribute('aria-current');
+  }
+  const box = $('askOutline'),
+    at = now[0].offsetTop;
+  if (at < box.scrollTop || at + now[0].offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = at - box.clientHeight / 3;
 }
 function compose(focus = true) {
   if (resumeWord()) return;
-  showAsk('compose', 'Ask', [
-    moreMenu(),
-    expandControl(ask, () => {
-      fitAsk();
-      showCaret();
-      if (askView === 'compose') question.focus();
-    }),
-    button('Close', leaveAsk, 'close'),
-  ]);
+  let title = 'Ask';
+  if (state.threads.some((t) => t !== thread && indexed(t)) || thread.turns.length) {
+    title = button('All questions', () => showIndex(true));
+    title.title = '';
+    title.id = 'allQuestions';
+    title.prepend(icon('prev'));
+  }
+  showAsk('compose', title, [moreMenu(), pageControl(), button('Close', leaveAsk, 'close')]);
   if (thread.b) {
     const quote = node('blockquote', selectedSlices(thread).map(spaced).join(' ').replace(/\s+/g, ' ').slice(0, 600));
     quote.id = 'askPassage';
     askBody.append(quote);
   }
-  for (const turn of thread.turns) askBody.append(showTurn(turn));
+  drawTurns();
   drawComposer();
   fitAsk();
-  showLatest();
+  drawOutline();
+  const found = sought;
+  sought = null;
+  if (found && thread.turns.includes(found.turn)) showSought(found);
+  else showLatest();
   if (focus) question.focus({ preventScroll: true });
 }
 // The limit is UTF-8 bytes, so accents, CJK and emoji use it up faster than a
@@ -1190,7 +1314,9 @@ function drawComposer() {
     ? 'Ask a follow-up…'
     : thread.b
       ? 'Ask about this passage…'
-      : 'Ask about this book…';
+      : thread.about
+        ? 'Ask about the book…'
+        : 'Ask about this page or the book…';
   question.setAttribute('aria-label', question.placeholder);
   const recipient = button(provider || 'Choose a model', () => chooseModel());
   recipient.replaceChildren(node('span', bookModel.name || 'Choose a model'), icon('down'));
@@ -1232,6 +1358,7 @@ function installComposer() {
   paths.more = 'M5 12h.1M12 12h.1M19 12h.1';
   for (const type of ['wheel', 'pointerdown', 'keydown'])
     askBody.addEventListener(type, () => (following = false), { passive: true });
+  askBody.addEventListener('scroll', markOutline, { passive: true });
   const keep = () => {
     if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
   };
@@ -1285,7 +1412,7 @@ function installComposer() {
   });
   new MutationObserver(() => {
     if (!ask.hidden) return;
-    CSS.highlights?.delete('asking');
+    for (const name of ['asking', 'sought']) CSS.highlights?.delete(name);
     $('spoilers').hidePopover();
     dropWaiting();
   }).observe(ask, { attributeFilter: ['hidden'] });
@@ -1306,7 +1433,8 @@ function fitAsk() {
   if ($('spoilers').matches(':popover-open')) queueMicrotask(placeSpoilers);
   const full = ask.classList.contains('full'),
     docked = dock(),
-    passage = thread && passageLines(thread),
+    passage = askView !== 'index' && thread && passageLines(thread),
+    head = document.querySelector('header').offsetHeight,
     top = 60,
     bottom = 54,
     room = innerHeight - top - bottom;
@@ -1336,10 +1464,16 @@ function fitAsk() {
   };
   const read = askBody.scrollTop,
     written = question.scrollTop;
-  if (docked || full) size(room, !beside);
+  // The margins of a full page hold the outline and the quotations when there is room.
+  const column = full ? $('askFoot').offsetWidth || askBody.clientWidth : 0;
+  ask.classList.toggle('wide', full && askView === 'compose' && innerWidth - column >= 580);
+  if (full) size(innerHeight - head, !beside);
+  else if (docked) size(room, !beside);
   else if (!beside || !size(Math.min(room, beside), false))
     size(Math.min(room, Math.max(innerHeight * 0.78, 300)), true);
-  if (full) ask.style.height = room + 'px';
+  if (full) ask.style.height = innerHeight - head + 'px';
+  // The search field stays put while the list under it grows and shrinks.
+  else if (askView === 'index' && !docked) ask.style.height = ask.style.maxHeight;
   askBody.scrollTop = read;
   question.scrollTop = written;
   ask.style.top = docked
@@ -1483,7 +1617,18 @@ const troubles = (turn) =>
 function showTurn(turn, box = node('div', '', 'answer')) {
   const section = node('section');
   section.id = turn.id;
-  const asked = node('p', lookedUp(thread) === turn ? 'Define' : turn.question, 'asked');
+  const latest = turn === thread.turns.at(-1),
+    name = lookedUp(thread) === turn ? 'Define “' + wordText(thread) + '”' : turn.question;
+  if (!latest && !unfolded.has(turn.id)) {
+    const row = listRow(name, '', () => foldTurn(turn, true));
+    row.firstChild.classList.add('asked');
+    row.append(node('span', gist(turn), 'gist'));
+    row.setAttribute('aria-expanded', false);
+    section.className = 'folded';
+    section.append(row);
+    return section;
+  }
+  const asked = node('p', name, 'asked');
   asked.title = new Date(turn.date).toLocaleString();
   section.append(asked);
   if (turn.question.includes('\n') || turn.question.length > 160) {
@@ -1495,21 +1640,27 @@ function showTurn(turn, box = node('div', '', 'answer')) {
     });
     section.append(more);
   }
+  if (!latest) {
+    const fold = button('Fold', () => foldTurn(turn, false), 'down');
+    fold.className = 'fold';
+    fold.setAttribute('aria-expanded', true);
+    asked.after(fold);
+  }
   section.append(drawAnswer(box, turn.answer || ''));
   if (turn.status === 'verified') {
     if (turn.unknown?.length)
       section.append(
         node('p', 'Not in this much of the book: ' + turn.unknown.join(', ') + '. The model may be relying on memory.', 'error')
       );
+    const sources = node('div', '', 'sources');
+    if (turn.sources.length) section.append(sources);
     for (const src of turn.sources) {
       // A quotation can run from a heading into its text. Keep them apart.
       const words = spaced([src.a.i, offsetOf(src.a), offsetOf(src.b)]).replace(/\s+/g, ' ');
-      const row = listRow(words, '', () =>
-        visit(src.a, src.b, { trail: 'ask', keep: true })
-      );
+      const row = listRow(words, '', () => showInBook(src.a, src.b));
       row.firstChild.classList.add('quoted');
       row.setAttribute('aria-label', 'Show in book: ' + words);
-      section.append(row);
+      sources.append(row);
     }
   } else {
     const note = node(
