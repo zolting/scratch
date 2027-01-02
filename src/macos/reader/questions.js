@@ -441,21 +441,33 @@ const commonWords = {
   it: 'il gli del della è e che chi perché come non per questo una di',
   pt: 'o os do da é e que quem por como não para este uma em',
 };
-function readerLanguage(question) {
-  const clear = (texts) => {
-    const words = texts.flatMap((x) => x.toLowerCase().match(/\p{L}+/gu) || []),
-      [first, second] = Object.entries(commonWords)
-        .map(([code, list]) => [words.filter((w) => list.split(' ').includes(w)).length, code])
-        .sort((x, y) => y[0] - x[0]);
-    return first[0] > second[0] && first[1];
-  };
-  // Some scripts name their language.
-  const script = { ja: /[\p{sc=Hiragana}\p{sc=Katakana}]/u, ko: /\p{sc=Hangul}/u, zh: /\p{sc=Han}/u },
-    written = Object.keys(script).find((code) => script[code].test(question));
-  if (written) return written;
-  const asked = state.threads.flatMap((t) => t.turns).sort((x, y) => y.date - x.date);
-  return clear([question]) || clear(asked.slice(0, 20).map((u) => u.question)) || navigator.language;
+// The lead is the share of words that must set a language apart from the next one.
+function languageOf(texts, lead = 0) {
+  // Some scripts name their language, unless they are only quoted in another one.
+  const count = (script) => texts.join(' ').match(script)?.length || 0,
+    kana = count(/[\p{sc=Hiragana}\p{sc=Katakana}]/gu),
+    hangul = count(/\p{sc=Hangul}/gu),
+    han = count(/\p{sc=Han}/gu),
+    others = count(/(?:(?![\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Han}])\p{L})+/gu);
+  const written = hangul > kana + han ? 'ko' : kana > han / 10 ? 'ja' : 'zh';
+  if (kana + hangul + han > 4 * others) return written;
+  const words = texts.flatMap((x) => x.toLowerCase().match(/\p{L}+/gu) || []),
+    [first, second] = Object.entries(commonWords)
+      .map(([code, list]) => {
+        const known = new Set(list.split(' '));
+        return [words.filter((w) => known.has(w)).length, code];
+      })
+      .sort((x, y) => y[0] - x[0]);
+  return first[0] - second[0] > lead * words.length ? first[1] : kana + hangul + han > others ? written : '';
 }
+function readerLanguage(question) {
+  const asked = state.threads.flatMap((t) => t.turns).sort((x, y) => y.date - x.date);
+  return languageOf([question]) || languageOf(asked.slice(0, 20).map((u) => u.question)) || navigator.language;
+}
+// What the model's search words should be in. The start is often a licence or a
+// preface in another language, so look where the reader is. A Dutch or Latin page has
+// a few English or French words, so a language not listed above stays unnamed.
+const bookLanguage = (ranges) => languageOf(ranges.map(extract), 0.09);
 function outgoing(f) {
   const turns = state.threads.find((t) => t.id === f.thread).turns;
   return JSON.stringify({
@@ -465,6 +477,7 @@ function outgoing(f) {
     scope: f.mode === 'whole' ? 'whole' : 'here',
     question: f.question,
     language: f.language,
+    written: f.written,
     history: f.history.map(({ turn, length }) => {
       const { question, answer } = turns.find((u) => u.id === turn);
       return { question, answer: length < answer.length ? answer.slice(0, length).trimEnd() + '\n\n[…]' : answer };
@@ -499,12 +512,14 @@ function eligible(turn, limit = limitOf(thread)) {
     (turn.limit ?? (turn.history.length ? doc.total : Math.max(...turn.excerpts.map((x) => endOf(x.range))))) <= limit
   );
 }
-// Whole paragraphs, with short neighbors joined and long ones split by sentence.
-function passagesOf(i) {
-  const c = chapters[i];
-  if (c.passages) return c.passages;
-  const ends = [...breaksOf(c), c.text.length];
-  c.passages = [];
+// Whole paragraphs, with short neighbors joined and long ones split by sentence. Where
+// the limit falls inside a chapter, what follows it must not decide where they are cut.
+function passagesOf(i, limit) {
+  const c = chapters[i],
+    stop = whole(c.text, Math.min(c.text.length, limit - c.start)),
+    out = [];
+  if (stop === c.text.length && c.passages) return c.passages;
+  const ends = [...breaksOf(c).filter((at) => at < stop), stop];
   let from = 0;
   for (const [k, end] of ends.entries()) {
     if (end - from < 400 && k < ends.length - 1) continue;
@@ -512,13 +527,14 @@ function passagesOf(i) {
       const stops = [...c.text.slice(from + 600, from + 1400).matchAll(/[.!?…]["”’)]*\s/g)],
         last = stops.at(-1),
         to = last ? from + 600 + last.index + last[0].length : whole(c.text, from + 1400);
-      c.passages.push([i, from, to]);
+      out.push([i, from, to]);
       from = to;
     }
-    if (c.text.slice(from, end).trim()) c.passages.push([i, from, end]);
+    if (c.text.slice(from, end).trim()) out.push([i, from, end]);
     from = end;
   }
-  return c.passages;
+  if (stop === c.text.length) c.passages = out;
+  return out;
 }
 // Never cut a character in half.
 function whole(text, at) {
@@ -529,11 +545,11 @@ function whole(text, at) {
 const unspaced = '[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}ー]',
   wordParts = new RegExp(unspaced + '+|(?:(?!' + unspaced + ')[\\p{L}\\p{M}\\p{N}])+', 'gu'),
   unspacedStart = new RegExp('^' + unspaced, 'u');
+// Accents and ligatures are often typed without, or differ between editions.
+const folded = (s) => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
 function terms(s) {
-  const out = [],
-    // Accents and ligatures are often typed without, or differ between editions.
-    plain = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
-  for (const w of plain.match(wordParts) || []) {
+  const out = [];
+  for (const w of folded(s).match(wordParts) || []) {
     if (unspacedStart.test(w)) {
       const c = [...w];
       if (c.length === 1) out.push(w);
@@ -600,7 +616,7 @@ function nearby(t, limit) {
   return { ranges: out, page: out.slice(0, count) };
 }
 const contextLimit = 24576,
-  searchLimit = 14336,
+  searchLimit = 24576,
   passageLimit = 16384,
   historyLimit = 64000,
   wireLimit = 163840;
@@ -636,36 +652,44 @@ function gather(t) {
   const rest = picked.splice(selected.length).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
   return { ranges: [...picked, ...rest], focus: selected.length, page };
 }
-// The passages that best match a search, in reading order. Text past the limit
-// is never even scored. What the model already has is left out.
+// The passages that best match a search, in reading order. Text past the limit is
+// never even scored. What the model already has is left out.
 function lookup(query, limit, taken) {
   const wanted = new Set(terms(query)),
-    // One Chinese or Japanese character can be a word, and the text only has pairs.
-    alone = [...wanted].filter((w) => [...w].length === 1),
+    // The text only has pairs of Chinese or Japanese characters. Look for the words
+    // themselves too, since one may be a single character or a longer name.
+    unspacedWords = new Set((folded(query).match(wordParts) || []).filter((w) => unspacedStart.test(w))),
+    // Names start with a capital. Scripts without spaces have none to tell them by.
+    names = new Set([...unspacedWords, ...(query.match(wordParts) || []).filter((w) => /^\p{Lu}/u.test(w)).flatMap(terms)]),
     overlaps = (list, [i, a, b]) => list.some(([j, x, y]) => i === j && a < y && x < b),
     pool = [],
-    spread = new Map();
+    seen = new Map();
   for (const [i, c] of chapters.entries()) {
     if (c.start >= limit) break;
-    for (const [, a, end] of passagesOf(i)) {
-      const b = whole(c.text, Math.min(end, limit - c.start));
-      if (a >= b || mostlyLinks([i, a, b])) continue;
+    for (const range of passagesOf(i, limit)) {
+      if (mostlyLinks(range)) continue;
       const counts = new Map(),
-        text = spaced([i, a, b]),
-        words = terms(text);
+        text = spaced(range),
+        words = terms(text),
+        same = unspacedWords.size ? folded(text) : '',
+        p = { range, counts, length: words.length, k: pool.length };
       for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
-      for (const w of alone) if (text.includes(w)) counts.set(w, text.split(w).length - 1);
-      for (const w of counts.keys()) spread.set(w, (spread.get(w) || 0) + 1);
-      pool.push({ range: [i, a, b], counts, length: words.length, k: pool.length });
+      for (const w of unspacedWords) if (same.includes(w)) counts.set(w, same.split(w).length - 1);
+      for (const w of counts.keys()) {
+        const s = seen.get(w);
+        seen.set(w, { n: (s?.n || 0) + 1, first: s?.first || p });
+      }
+      pool.push(p);
     }
   }
   const mean = pool.reduce((n, p) => n + p.length, 0) / (pool.length || 1);
-  // Rank by the words that set a paragraph apart, so common ones count for little.
+  // Rank by the words that set a paragraph apart, so common ones count for little
+  // and names for more.
   for (const p of pool) {
     p.score = 0;
     for (const [w, n] of p.counts)
       p.score +=
-        (Math.log(1 + (pool.length - spread.get(w) + 0.5) / (spread.get(w) + 0.5)) * n * 2.2) /
+        ((names.has(w) ? 1.5 : 1) * Math.log(1 + (pool.length - seen.get(w).n + 0.5) / (seen.get(w).n + 0.5)) * n * 2.2) /
         (n + 1.2 * (0.25 + (0.75 * p.length) / mean));
   }
   // Every word is common in the first few pages, so a weak match there still counts.
@@ -673,21 +697,25 @@ function lookup(query, limit, taken) {
     best = pool
       .filter((p) => p.score > enough && !overlaps(taken, p.range))
       .sort((x, y) => y.score - x.score)
-      .slice(0, 12),
+      .slice(0, 22),
     found = [];
   let bytes = 0;
   const add = (p) => {
     const n = sent(p.range, limit);
-    if (found.length === 14 || (found.length && bytes + n > searchLimit) || overlaps([...taken, ...found], p.range)) return;
+    if (found.length === 24 || (found.length && bytes + n > searchLimit) || overlaps([...taken, ...found], p.range)) return;
     bytes += n;
     found.push(p.range);
   };
-  for (const [k, p] of best.entries()) {
-    add(p);
+  if (best.length) {
+    add(best[0]);
     // The best match may say “he”. The paragraph before it often says who.
-    const before = !k && pool[p.k - 1];
-    if (before && before.range[0] === p.range[0]) add(before);
+    const before = pool[best[0].k - 1];
+    if (before?.range[0] === best[0].range[0]) add(before);
   }
+  // A name is explained where it first comes up, which ranking alone can miss.
+  const known = [...names].filter((w) => seen.has(w));
+  for (const w of known.sort((x, y) => seen.get(x).n - seen.get(y).n).slice(0, 4)) add(seen.get(w).first);
+  best.forEach(add);
   return found.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
 }
 // As much of a text as fits, ending with a whole paragraph unless that loses too much.
@@ -735,6 +763,7 @@ function freeze(t, question) {
       chapters: t.b ? [] : chapterTitles(limit),
       question,
       language: readerLanguage(question),
+      written: bookLanguage(ranges),
       excerpts,
       focus: excerpts.slice(0, focus).map((x) => x.id),
       page: excerpts.filter((x) => page.includes(x.range)).map((x) => x.id),
@@ -923,7 +952,7 @@ function sendQuestion(again = '') {
       throw Error('Questions for this book have run out of room. Delete some older ones to continue.');
     const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
     // Worked out again for each question, so not worth saving.
-    for (const key of ['chapters', 'context', 'language', 'page']) delete turn[key];
+    for (const key of ['chapters', 'context', 'language', 'page', 'written']) delete turn[key];
     busy = turn;
     following = true;
     thread.turns.push(turn);
