@@ -1,0 +1,56 @@
+# Book assistant: plan and decisions
+
+[Overview](README.md) · [Ask about a book](questions.md)
+
+Where the redesign of Ask is going, what is settled and what comes next. [questions.md](questions.md) describes what ships. Update this page when a step lands or a decision changes.
+
+Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z88TCPCGBSCCN0W/Pa15) in Paper.
+
+## The idea
+
+**One memory, not one thread.** A word gets a small card beside its line. A real question gets a discussion next to the page. Every question about the book can be found again in one index, by chapter. The model decides whether to use the page, search the book or rely on what it knows.
+
+## Settled
+
+| Decision | Detail |
+| --- | --- |
+| Length follows the question | A sentence for a word, up to about fifteen paragraphs when the question needs them. |
+| Language | Answer in the language of the question. Search in the language of the book. |
+| The gesture chooses the surface | **Define** opens the card, **Ask** opens the discussion. The model never picks. |
+| Scratch searches, not the provider | Providers stay tool-free. They ask in a line of text, at most twice. No MCP server: Codex could only use one with its command tools on, and a book is untrusted text. |
+| No passages chosen in advance | Ranking a French question against an English book found nothing useful, and scores could not tell a question about the book from a general one. |
+| Spoiler limit | It follows the furthest place read. Going back from page 200 to page 50 hides nothing. **Start a reread** sets it back. |
+| **Avoid spoilers** | Replaces “Up to here / Whole book”. On by default, remembered for each book. While it is on, web search is off. |
+| Index counts | Discussions and words are counted separately: “2 discussions · 9 words”. |
+| Scratch owns the history | A provider session may speed things up, but can always be rebuilt from what Scratch saved. |
+| History budget | 64 KB per question, no limit on the number of exchanges. The latest always goes. |
+
+## Steps
+
+1. **Better answers in the current pane.** Context for each question, book search, adaptive length, live text, history and storage by reference.
+2. **Search earlier questions.** The model can look through past exchanges about this book, from any discussion, with the same kind of request. Never return text past the spoiler limit or anything deleted. Words are chosen when searching, so nothing is labelled in advance. If that misses too much, compare meaning on the Mac.
+3. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**.
+4. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
+5. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
+6. **Web search**, with **Avoid spoilers** off.
+
+**Maybe: one live session per discussion.** Keep it while the model, limit and history stay the same, otherwise start again from saved history. It would keep found passages for the next follow-up. Starting fresh takes about 0.6 s with Claude and 1.1 s with Gemini, so speed alone is a small gain.
+
+## Before building
+
+- **Step 3:** update the Paper screens. Show the opening gesture and close controls, replace the diagonal arrow with a labelled button, add an obvious way into the index, show the spoiler setting in the composer, and correct the counts in the index.
+- **Step 5:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear.
+
+## What the measurements say
+
+Facts in the book's text were altered, so a right answer had to come from the page and not from memory. Small samples, two books.
+
+| | Right answers |
+| --- | --- |
+| Passages ranked in advance, English questions | 3 of 5 |
+| Passages ranked in advance, French questions on an English book | 0 of 5 |
+| One search allowed | 5 of 10 |
+| Two searches allowed | 8 of 10 |
+| Step 1 with Codex, Gemini, Claude and a small OpenCode model | 9, 9, 8 and 6 of 9 |
+
+None of the four searched the book for a general question, and none revealed the ending when asked about it from an early chapter.

@@ -47,7 +47,12 @@ function validateState() {
                 u.thread === t.id &&
                 typeof u.question === 'string' &&
                 Array.isArray(u.excerpts) &&
-                u.excerpts.every((x) => x && range(x.range) && extract(x.range) === x.text) &&
+                u.excerpts.every(
+                  (x) =>
+                    x &&
+                    range(x.range) &&
+                    (x.text === undefined ? checksum(extract(x.range)) === x.sum : extract(x.range) === x.text)
+                ) &&
                 Array.isArray(u.history) &&
                 (u.status !== 'verified' ||
                   (typeof u.answer === 'string' &&

@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -66,9 +67,27 @@ class Turn:
             data = json.loads(prompt.splitlines()[-1])
             if data["question"] == "invoke":
                 self.tool()
+            if data["question"] == "hang":
+                self.say("So far")
+                time.sleep(60)
+            if data["question"].startswith("look"):
+                self.say("Let me check.\nSEA")
+                time.sleep(0.15)
+                self.say("RCH: Mara willows")
+                return self.end("", "done")
+            self.say("By the ")
+            time.sleep(0.15)
+            self.say("bank.\n\n---SOUR")
+            time.sleep(0.15)
             excerpt = data["excerpts"][0]
-            self.say(json.dumps(dict(answer="By the bank.", sources=[
-                dict(id=excerpt["id"], quote=excerpt["text"])])))
+            self.say("CES---\n" + json.dumps([dict(id=excerpt["id"], quote=excerpt["text"])]))
+            return self.end("", "done")
+        if prompt.startswith("Passages from the book"):
+            if "may search once more" in prompt and setup.get("greedy"):
+                self.say("SEARCH: planted")
+                return self.end("", "done")
+            rows = json.loads(prompt.splitlines()[-1]) if prompt.endswith("]") else []
+            self.say("Mara planted them.\n---SOURCES---\n" + json.dumps([dict(id=r["id"], quote=r["text"]) for r in rows]))
             return self.end("", "done")
         word = prompt.split()[0]
         if word == "crash":
@@ -356,62 +375,147 @@ class BridgeTests(unittest.TestCase):
             path.write_text(f"#!{sys.executable}\n{FAKE}")
             path.chmod(0o755)
 
-    def test_book_bridge(self):
-        def run(**request):
-            result = subprocess.run(
-                [sys.executable, "-IB", str(TOOLS / "agent_drafts.py"), "--book"],
-                input=json.dumps(request), text=True, capture_output=True, check=True, timeout=15,
-                env=dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8"))
-            self.assertEqual(result.stderr, "")
-            return [json.loads(line) for line in result.stdout.splitlines()]
+    def book(self, *answers, **request):
+        """Run one book request. Each search gets the next answer. Returns the replies and the last one."""
+        process = subprocess.Popen(
+            [sys.executable, "-IB", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); import agent_drafts as a\n"
+             + "".join(f"a.{k} = {v}\n" for k, v in request.pop("constants", {}).items()) + "a.main()",
+             str(TOOLS), "--book"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8"))
+        answers, replies = list(answers), []
+        with process:
+            watchdog = threading.Timer(15, process.kill)
+            watchdog.start()
+            process.stdin.write(json.dumps(request) + "\n")
+            process.stdin.flush()
+            for line in process.stdout:
+                replies.append(json.loads(line))
+                if "search" in replies[-1]:
+                    process.stdin.write(json.dumps(dict(passages=answers.pop(0))) + "\n")
+                    process.stdin.flush()
+            watchdog.cancel()
+            self.assertEqual((process.stderr.read(), process.wait()), ("", 0))
+        return replies
 
-        groups = [line["catalog"] for line in run(op="models")]
+    def shown(self, replies):
+        """What the reader has on screen after each partial reply."""
+        text, seen = "", []
+        for reply in replies:
+            if "text" in reply:
+                text = reply["text"] if reply.get("reset") else text + reply["text"]
+                seen.append(text)
+        return seen
+
+    PAYLOAD = dict(book="Bend by A. Writer", chapter="The willows", chapters=[], scope="here", question="Where?",
+                   history=[], focus=["a1"], excerpts=[dict(id="a1", text="The river bank.")])
+
+    def routes(self):
+        groups = [line["catalog"] for line in self.book(op="models")]
         self.assertEqual({row["provider"] for row in groups}, set(NAMES))
-        payload = dict(book="Bend by A. Writer", scope="here", question="Where?", history=[], focus=["a1"],
-                       excerpts=[dict(id="a1", text="The river bank.")])
-        for row in groups:
+        return [(row, dict(op="ask", provider=row["provider"], model=row["models"][0]["id"])) for row in groups]
+
+    def test_book_bridge(self):
+        payload = self.PAYLOAD
+        for row, route in self.routes():
             name = row["provider"]
             with self.subTest(provider=name):
                 self.assertTrue(row["models"], row)
                 self.assertIn(row["current"], ["", *(m["id"] for m in row["models"])])
                 self.assertFalse(self.log(name, "prompt"))
-                route = dict(op="ask", provider=name, model=row["models"][0]["id"])
                 for question in ("First?", "Second?"):
                     wire = dict(payload, question=question)
-                    [reply] = run(**route, wire=json.dumps(wire))
+                    *partial, reply = self.book(**route, wire=json.dumps(wire))
                     self.assertEqual(reply, dict(response=dict(answer="By the bank.", sources=[
                         dict(id="a1", quote="The river bank.")])))
+                    # The answer grows on screen, and its source list never appears there.
+                    seen = self.shown(partial)
+                    self.assertIn("By the ", seen)
+                    self.assertTrue(all("By the bank.".startswith(text.strip()) for text in seen), seen)
                     texts = self.log(name, "prompt")[-1]
                     self.assertEqual(json.loads(next(t for t in texts if t.startswith(
                         "Answer a reading question")).splitlines()[-1]), wire)
                     self.assertNotIn("First?" if question == "Second?" else "Second?", str(texts))
                 self.assertFalse(self.folder(name).exists())
-                self.assertEqual(run(**route, wire=json.dumps(dict(payload, notes="private"))),
+                self.assertEqual(self.book(**route, wire=json.dumps(dict(payload, notes="private"))),
                                  [{"error": "invalid"}])
                 self.assertEqual(len(self.log(name, "prompt")), 2)
-                self.assertIn("error", run(**route, wire=json.dumps(dict(payload, question="invoke")))[0])
+                self.assertIn("error", self.book(**route, wire=json.dumps(dict(payload, question="invoke")))[-1])
 
-    def test_book_prompt_and_reply(self):
-        wire = dict(book="Bend", scope="here", question="Where?", history=[], focus=["a1"],
-                    excerpts=[dict(id="a1", text="The river bank.")])
+    def test_book_searches(self):
+        wire = json.dumps(dict(self.PAYLOAD, question="look it up"))
+        found = [dict(id="b1", text="Mara planted the willows.")]
+        for row, route in self.routes():
+            name = row["provider"]
+            with self.subTest(provider=name):
+                replies = self.book(found, **route, wire=wire)
+                self.assertEqual([r["search"] for r in replies if "search" in r], ["Mara willows"])
+                self.assertEqual(replies[-1], dict(response=dict(answer="Mara planted them.", sources=[
+                    dict(id="b1", quote="Mara planted the willows.")])))
+                self.assertFalse([text for text in self.shown(replies) if "SEA" in text])
+                # Both turns use one session, and the second holds only what was found.
+                first, second = self.log(name, "prompt")
+                self.assertEqual(len(self.log(name, "stop")), 0)
+                self.assertIn(json.dumps(found, separators=(",", ":")), str(second[-1]))
+                self.assertNotIn("The river bank.", str(second))
+        # A search that finds nothing still ends in an answer.
+        self.assertEqual(self.book([], **route, wire=wire)[-1]["response"]["answer"], "Mara planted them.")
+        # Two searches at most. What comes back is checked like the request itself.
+        (self.home / f"{COMMANDS[name]}.json").write_text('{"greedy": true}')
+        replies = self.book(found, [dict(id="b2", text="She planted them.")], **route, wire=wire)
+        self.assertEqual(len([r for r in replies if "search" in r]), 2)
+        self.assertIn("No searches are left", str(self.log(name, "prompt")[-1]))
+        self.assertIn("response", replies[-1])
+        for bad in ([dict(id="b1", text="x", path="/private")], [dict(id="b1", text="x")] * 2,
+                    [dict(id="b1", text="x" * (agent_drafts.BOOK_TEXT + 1))]):
+            self.assertEqual(self.book(bad, **route, wire=wire)[-1], {"error": "invalid"})
+
+    def test_book_waits_for_writing_but_not_for_silence(self):
+        for name in NAMES:
+            with self.subTest(provider=name):
+                route = dict(op="ask", provider=name, wire=json.dumps(dict(self.PAYLOAD, question="hang")))
+                route["model"] = {"codex": "studio/one", "claude": "studio-one"}.get(name, "gemini-4")
+                replies = self.book(**route, constants=dict(TURN_SECONDS=1.5))
+                self.assertEqual((self.shown(replies), replies[-1]), (["So far"], {"error": "unavailable"}))
+
+    def test_book_prompt(self):
+        wire = self.PAYLOAD
         self.assertTrue(agent_drafts.book_prompt(json.dumps(wire)).startswith("Answer a reading question"))
         rows = [dict(id=f"a{i}", text="x") for i in range(agent_drafts.BOOK_EXCERPTS + 1)]
+        turn = dict(question="Who?", answer="x" * 40 * 1024)
+        agent_drafts.book_prompt(json.dumps(dict(wire, history=[turn] + [dict(question="Who?", answer="Mara.")] * 40, chapters=["One", "Two"])))
         for change in (dict(scope="later"), dict(focus=["a2"]), dict(focus="a1"), dict(book=None), dict(excerpts=[]),
                        dict(excerpts=rows), dict(excerpts=[dict(id="a1", text="x" * (agent_drafts.BOOK_TEXT + 1))]),
-                       dict(excerpts=[dict(id="a1", text="x")] * 2), dict(path="/private")):
+                       dict(excerpts=[dict(id="a1", text="x")] * 2), dict(path="/private"), dict(chapter=3),
+                       dict(chapters="One"), dict(chapters=["x" * 3000]), dict(history=[turn] * 2)):
             with self.subTest(change=str(change)[:60]), self.assertRaises(ValueError):
                 agent_drafts.book_prompt(json.dumps(dict(wire, **change)))
+
+    def test_book_replies(self):
         sources = [dict(id="a1", quote="river")]
-        reply = json.dumps(dict(answer="By the bank.", sources=sources))
+        listed = json.dumps(sources)
         for raw, expected in (
-                (reply, dict(answer="By the bank.", sources=sources)),
-                (f"```json\n{reply}\n```", dict(answer="By the bank.", sources=sources)),
-                ('{"answer":"Yes."}', dict(answer="Yes.", sources=[])),
-                ("By the bank, probably.", dict(answer="By the bank, probably.", sources=[]))):
-            self.assertEqual(agent_drafts.book_reply(raw), expected)
-        for raw in ("", '{"answer": 3}', '{"answer": "cut of'):
+                (f"By the bank.\n\n---SOURCES---\n{listed}", ("By the bank.", sources)),
+                (f"By the bank.\n**SOURCES**\n```json\n{listed}\n```", ("By the bank.", sources)),
+                ("One.\n\nTwo.\n\n---SOURCES---\n[]", ("One.\n\nTwo.", [])),
+                ("By the bank, probably.", ("By the bank, probably.", [])),
+                ('By the bank.\n---SOURCES---\n[{"id": "a1", "quo', ("By the bank.", [])),
+                ('By the bank.\n---SOURCES---\n["a1", 4]', ("By the bank.", []))):
+            self.assertEqual(agent_drafts.book_reply(raw), dict(answer=expected[0], sources=expected[1]))
+        for raw in ("", " \n", "---SOURCES---\n[]"):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 agent_drafts.book_reply(raw)
+        for raw, query in (("SEARCH: Mara willows", "Mara willows"), ("**SEARCH:** `Mara`", "Mara"),
+                           ("I’ll look.\n\nSEARCH: Mara\n", "Mara"), ("They kept up the search: nothing.", ""),
+                           ("SEARCH: " + "é" * 400, "é" * 200)):
+            self.assertEqual(agent_drafts.book_query(raw), query)
+        # Every prefix of a reply shows only its answer.
+        for raw, answer in ((f"By the bank.\n\n- One\n---SOURCES---\n{listed}", "By the bank.\n\n- One"),
+                            ("SEARCH: Mara", ""), ("Hm.\nSEARCH: Mara", "Hm.")):
+            for end in range(len(raw) + 1):
+                shown = agent_drafts.book_visible(raw[:end])
+                self.assertTrue(answer.startswith(shown.rstrip()), (raw[:end], shown))
+            self.assertEqual(agent_drafts.book_visible(raw), answer)
 
     def test_book_catalogs_arrive_one_agent_at_a_time(self):
         (self.home / f"{COMMANDS['codex']}.json").write_text('{"delay": 60}')

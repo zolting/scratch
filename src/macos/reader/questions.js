@@ -144,7 +144,16 @@ function setupQuestions(model, disabled, models) {
   state.threads ??= [];
   state.generation ??= 0;
   for (const t of state.threads)
-    for (const turn of t.turns) if (turn.status === 'sending') turn.status = 'interrupted';
+    for (const turn of t.turns) {
+      if (turn.status === 'sending') turn.status = 'interrupted';
+      // Earlier versions saved a copy of every passage. The book already has it.
+      if (!readOnly)
+        for (const x of turn.excerpts)
+          if (x.text !== undefined) {
+            x.sum = checksum(x.text);
+            delete x.text;
+          }
+    }
   $('forget').onclick = () =>
     confirmData(
       'Delete your place, highlights, notes and questions for this book? The EPUB file stays.',
@@ -322,14 +331,28 @@ function selectedSlices(t) {
 function extract([i, a, b]) {
   return chapters[i].text.slice(a, b);
 }
+// Saved with a range in place of its words, to notice if the text ever differs.
+function checksum(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36);
+}
+const excerpt = (range) => ({ id: newID(), range, sum: checksum(extract(range)) });
+const passages = (excerpts) => excerpts.map(({ id, range }) => ({ id, text: spaced(range) }));
 function outgoing(f) {
+  const turns = state.threads.find((t) => t.id === f.thread).turns;
   return JSON.stringify({
-    book: f.book || '',
+    book: f.book,
+    chapter: f.chapter,
+    chapters: f.chapters,
     scope: f.mode === 'whole' ? 'whole' : 'here',
     question: f.question,
-    history: f.history,
-    focus: f.focus || [],
-    excerpts: f.excerpts.map(({ id, text, range }) => ({ id, text: f.book ? spaced(range) : text })),
+    history: f.history.map(({ turn, length }) => {
+      const { question, answer } = turns.find((u) => u.id === turn);
+      return { question, answer: length < answer.length ? answer.slice(0, length).trimEnd() + '\n\n[…]' : answer };
+    }),
+    focus: f.focus,
+    excerpts: passages(f.excerpts),
   });
 }
 // "Here" runs to the end of the passage or of the page on screen, whichever is later.
@@ -402,89 +425,144 @@ function nearby(t, limit) {
       if (c.text.slice(range[1], range[2]).trim()) out.push(range);
     }
   };
-  take(Math.max(0, a - 7000), a, true);
+  take(Math.max(0, a - 3500), a, true);
   take(b, Math.min(limit, b + 3500), false);
   return out;
 }
 const contextLimit = 24576,
-  passageLimit = 16384;
-// Everything the model will see. Text past the limit is never even scored.
-function gather(t, question) {
-  const limit = limitOf(t),
-    selected = selectedSlices(t),
+  passageLimit = 16384,
+  historyLimit = 64000,
+  wireLimit = 163840;
+// What goes with the question: the selection and the text around it. The model
+// asks for anything else, so a question that doesn't need the book stays small.
+function gather(t) {
+  const selected = selectedSlices(t),
     picked = [];
   let bytes = 0;
-  const overlapsPicked = ([i, a, b]) => picked.some(([j, x, y]) => i === j && a < y && x < b);
-  const add = (range) => {
-    const n = length8(extract(range));
-    if (picked.length === 12 || bytes + n > contextLimit) return false;
-    bytes += n;
-    picked.push(range);
-    return true;
-  };
   if (selected.reduce((n, x) => n + length8(extract(x)), 0) > passageLimit || selected.length > 6)
     throw Error('Select a shorter passage.');
-  for (const range of selected) add(range);
-  for (const range of nearby(t, limit)) add(range);
-  const last = t.turns.findLast((u) => u.status === 'verified'),
-    wanted = new Map();
-  for (const [text, weight] of [
-    [question, 1],
-    [last?.question || '', 0.5],
-    [selected.map(extract).join(' ').slice(0, 2000), 0.25],
-  ])
-    for (const w of terms(text)) wanted.set(w, Math.max(wanted.get(w) || 0, weight));
-  // Rank by the words that set a paragraph apart, so common ones count for little.
-  const pool = [],
+  for (const range of [...selected, ...nearby(t, limitOf(t))]) {
+    const n = length8(extract(range));
+    if (picked.length === 12 || bytes + n > contextLimit) continue;
+    bytes += n;
+    picked.push(range);
+  }
+  if (!picked.length) throw Error('There’s no text here to ask about yet.');
+  return { ranges: picked, focus: selected.length };
+}
+// The passages that best match a search, in reading order. Text past the limit
+// is never even scored. What the model already has is left out.
+function lookup(query, limit, taken) {
+  const wanted = new Set(terms(query)),
+    overlaps = (list, [i, a, b]) => list.some(([j, x, y]) => i === j && a < y && x < b),
+    pool = [],
     spread = new Map();
   for (const [i, c] of chapters.entries()) {
     if (c.start >= limit) break;
     for (const [, a, end] of passagesOf(i)) {
       const b = whole(c.text, Math.min(end, limit - c.start));
-      if (a >= b || overlapsPicked([i, a, b])) continue;
+      if (a >= b) continue;
       const counts = new Map(),
         words = terms(c.text.slice(a, b));
       for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
       for (const w of counts.keys()) spread.set(w, (spread.get(w) || 0) + 1);
-      pool.push({ range: [i, a, b], counts, length: words.length });
+      pool.push({ range: [i, a, b], counts, length: words.length, k: pool.length });
     }
   }
   const mean = pool.reduce((n, p) => n + p.length, 0) / (pool.length || 1);
+  // Rank by the words that set a paragraph apart, so common ones count for little.
   for (const p of pool) {
     p.score = 0;
     for (const [w, n] of p.counts)
       p.score +=
-        (wanted.get(w) * Math.log(1 + (pool.length - spread.get(w) + 0.5) / (spread.get(w) + 0.5)) * n * 2.2) /
+        (Math.log(1 + (pool.length - spread.get(w) + 0.5) / (spread.get(w) + 0.5)) * n * 2.2) /
         (n + 1.2 * (0.25 + (0.75 * p.length) / mean));
   }
-  for (const p of pool.filter((x) => x.score > 0.5).sort((x, y) => y.score - x.score).slice(0, 24)) add(p.range);
-  if (!picked.length) throw Error('There’s no text here to ask about yet.');
-  return { ranges: picked, focus: selected.length };
+  const best = pool
+      .filter((p) => p.score > 0.5 && !overlaps(taken, p.range))
+      .sort((x, y) => y.score - x.score)
+      .slice(0, 6),
+    found = [];
+  let bytes = 0;
+  const add = (p) => {
+    const n = length8(extract(p.range));
+    if (found.length === 8 || (found.length && bytes + n > 7168) || overlaps([...taken, ...found], p.range)) return;
+    bytes += n;
+    found.push(p.range);
+  };
+  for (const [k, p] of best.entries()) {
+    add(p);
+    // The best match may say “he”. The paragraph before it often says who.
+    const before = !k && pool[p.k - 1];
+    if (before && before.range[0] === p.range[0]) add(before);
+  }
+  return found.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+}
+// As much of a text as fits, ending with a whole paragraph unless that loses too much.
+function fitting(text, bytes) {
+  if (length8(text) <= bytes) return text.length;
+  const end = whole(text, new TextDecoder().decode(new TextEncoder().encode(text).slice(0, Math.max(0, bytes - 3))).length - 1),
+    stop = text.lastIndexOf('\n\n', end);
+  return stop > end / 2 ? stop : Math.max(0, end);
+}
+// Earlier exchanges, newest first until the room runs out. The latest always
+// goes. Each is kept as a reference, since the thread already holds its words.
+function earlier(t) {
+  const limit = limitOf(t),
+    rows = [];
+  let left = historyLimit;
+  for (const turn of t.turns.slice().reverse()) {
+    if (!eligible(turn, limit)) continue;
+    left -= length8(turn.question);
+    const length = fitting(turn.answer, left);
+    if (length < 1) break;
+    left -= length8(turn.answer.slice(0, length));
+    rows.unshift({ turn: turn.id, length });
+    if (length < turn.answer.length) break;
+  }
+  return rows;
+}
+// The chapters a question about the whole book may name. Later titles can give
+// the story away.
+function chapterTitles(limit) {
+  const titles = [];
+  let bytes = 0;
+  for (const c of chapters.filter((c) => c.start < limit && c.title).reverse()) {
+    const title = c.title.slice(0, 120);
+    bytes += length8(title);
+    if (titles.length === 40 || bytes > 1536) break;
+    if (title !== titles[0]) titles.unshift(title);
+  }
+  return titles;
 }
 function freeze(t, question) {
-  const { ranges, focus } = gather(t, question),
-    excerpts = ranges.map((range) => ({ id: newID(), text: extract(range), range })),
-    history = [];
-  let used = 0;
-  for (const turn of t.turns.slice().reverse()) {
-    if (!eligible(turn, limitOf(t))) continue;
-    const pair = { question: turn.question, answer: turn.answer };
-    used += length8(JSON.stringify(pair));
-    if (used > 8192 || history.length === 4) break;
-    history.unshift(pair);
-  }
+  const { ranges, focus } = gather(t),
+    excerpts = ranges.map(excerpt);
   return {
     book: [$('title').textContent, doc.author].filter(Boolean).join(' by ').slice(0, 200),
+    chapter: chapters[t.a.i].title.slice(0, 200),
+    chapters: t.b ? [] : chapterTitles(limitOf(t)),
     question,
     excerpts,
     focus: excerpts.slice(0, focus).map((x) => x.id),
-    history,
+    history: earlier(t),
     mode: state.whole ? 'whole' : 'here',
     provider,
     route: modelKey(),
     generation: state.generation,
     thread: t.id,
   };
+}
+// The model asks for passages by their words. What it gets is found here, kept
+// to the limit this question was sent with and recorded before it leaves.
+let busyLimit = 0;
+function searchBook({ id, query }) {
+  if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  const found = lookup(query, busyLimit, busy.excerpts.map((x) => x.range)).map(excerpt);
+  (busy.searches ??= []).push(query);
+  busy.excerpts.push(...found);
+  send('found', { id, wire: JSON.stringify({ passages: passages(found) }), state: snapshot() });
+  showProgress();
 }
 // Models straighten quotes and dashes and collapse spaces. Match through that
 // and point at the book's own characters.
@@ -511,16 +589,31 @@ function verify(turn, result) {
   const sources = [];
   for (const src of Array.isArray(result.sources) ? result.sources.slice(0, 6) : []) {
     const item = turn.excerpts.find((e) => e.id === src?.id),
-      found = item && typeof src.quote === 'string' && locate(item.text, src.quote);
+      text = item && extract(item.range),
+      found = item && typeof src.quote === 'string' && locate(text, src.quote);
     if (!found) continue;
     const [i, a] = item.range,
-      quote = item.text.slice(...found);
+      quote = text.slice(...found);
     if (!sources.some((x) => x.quote === quote))
       sources.push({ quote, a: point(i, a + found[0]), b: point(i, a + found[1]) });
   }
   turn.answer = result.answer.trim().slice(0, 32768);
   turn.sources = sources;
+  turn.unknown = guesses(turn);
   return true;
+}
+// A model can take a name from memory, search for it, then trust its own search.
+// Point out the ones this much of the book never mentions.
+function guesses(turn) {
+  const names = new Set((turn.searches || []).join(' ').match(/(?<![\p{L}\p{N}])\p{Lu}[\p{L}’'-]{2,}/gu)),
+    said = (text, name) => new RegExp('(?<![\\p{L}\\p{N}])' + name + '(?![\\p{L}\\p{N}])', 'u').test(text),
+    asked = [turn.book, turn.question].join(' ');
+  return [...names].filter(
+    (name) =>
+      said(turn.answer, name) &&
+      !said(asked, name) &&
+      !chapters.some((c) => c.start < busyLimit && said(c.text.slice(0, busyLimit - c.start), name))
+  );
 }
 function finishQuestion({ id, response, error }) {
   if (!busy || busy.id !== id || busy.generation !== state.generation) return;
@@ -543,14 +636,34 @@ function finishQuestion({ id, response, error }) {
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
     if (old) {
-      old.replaceWith(showTurn(turn));
+      old.replaceWith(showTurn(turn, old.querySelector('.answer')));
       $('askStatus').textContent = turn.status === 'verified' ? 'Answer ready' : 'No answer';
     }
   }
   drawComposer();
   fitAsk();
-  if (askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
+  if (following && askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
 }
+// The answer grows below its question. The view moves only until that question
+// reaches the top, and not at all once the reader scrolls.
+let following = true;
+function receivePart({ id, text, reset }) {
+  if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  busy.answer = (reset ? '' : busy.answer || '') + text;
+  showProgress();
+}
+function showProgress() {
+  if (ask.hidden || askView !== 'compose' || thread?.id !== busy.thread) return;
+  const section = $(busy.id);
+  if (!section) return;
+  drawAnswer(section.querySelector('.answer'), busy.answer || '');
+  const wait = section.querySelector('.error');
+  wait.textContent = waiting(busy);
+  wait.hidden = !wait.textContent;
+  fitAsk();
+  if (following && thread.turns.at(-1) === busy) showLatest();
+}
+const waiting = (turn) => (turn.answer ? '' : turn.searches ? 'Reading what it found in the book…' : 'Thinking…');
 function stopQuestion() {
   if (!busy) return;
   busy.status = 'interrupted';
@@ -602,11 +715,13 @@ function sendQuestion(again = '') {
   try {
     const f = freeze(thread, words),
       wire = outgoing(f);
-    if (length8(wire) > 65536) throw Error('That’s too much to send. Shorten the question or the selection.');
+    if (length8(wire) > wireLimit) throw Error('That’s too much to send. Shorten the question or the selection.');
     if (length8(JSON.stringify(state.threads)) + length8(wire) > 4194304)
       throw Error('Questions for this book have run out of room. Delete some older ones to continue.');
     const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
     busy = turn;
+    busyLimit = limitOf(thread);
+    following = true;
     thread.turns.push(turn);
     if (!again) thread.draft = '';
     rememberModel();
@@ -749,6 +864,8 @@ function drawDraft() {
 }
 function installComposer() {
   paths.more = 'M5 12h.1M12 12h.1M19 12h.1';
+  for (const type of ['wheel', 'pointerdown', 'keydown'])
+    askBody.addEventListener(type, () => (following = false), { passive: true });
   const keep = () => {
     if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
   };
@@ -859,7 +976,50 @@ function fitAsk() {
     ? Math.max(top, Math.min(innerHeight - bottom - ask.offsetHeight, passage ? passage.top - 14 : top)) + 'px'
     : '';
 }
-function showTurn(turn) {
+// Answers use a little Markdown. Everything becomes text in a known element, so
+// nothing a model writes can turn into markup.
+function inline(el, text) {
+  for (const part of text.split(/(\*\*[^*\n]+\*\*|\*[^*\s](?:[^*\n]*[^*\s])?\*)/)) {
+    const mark = part.startsWith('**') && part.length > 4 ? 2 : part.startsWith('*') && part.length > 2 ? 1 : 0;
+    el.append(mark ? node(mark === 2 ? 'strong' : 'em', part.slice(mark, -mark)) : part);
+  }
+  return el;
+}
+function drawPart(text) {
+  const part = node('div');
+  let list = null,
+    plain = [];
+  const rest = () => {
+    if (plain.length) part.append(inline(node('p'), plain.join('\n')));
+    plain = [];
+  };
+  for (const line of text.split('\n')) {
+    const heading = line.match(/^ {0,3}#{1,6} +(.+?)[ #]*$/),
+      item = line.match(/^\s*(?:[-*•]|(\d{1,3})[.)]) +(.+)$/);
+    if (!item) list = null;
+    if (heading || item) rest();
+    if (heading) part.append(inline(node('h4'), heading[1].replace(/\*\*/g, '')));
+    else if (item) {
+      if (!list) part.append((list = node(item[1] ? 'ol' : 'ul')));
+      if (item[1] && !list.children.length) list.start = +item[1];
+      list.append(inline(node('li'), item[2]));
+    } else if (line.trim()) plain.push(line);
+  }
+  rest();
+  return part;
+}
+// Only what changed is drawn again, so a selection in an earlier paragraph
+// survives while the rest arrives.
+function drawAnswer(box, text) {
+  const parts = text.split(/\n\s*\n/).filter((x) => x.trim());
+  let k = 0;
+  while (k < parts.length && box.children[k]?.source === parts[k]) k++;
+  while (box.children.length > k) box.lastChild.remove();
+  for (; k < parts.length; k++) box.append(Object.assign(drawPart(parts[k]), { source: parts[k] }));
+  box.hidden = !parts.length;
+  return box;
+}
+function showTurn(turn, box = node('div', '', 'answer')) {
   const section = node('section');
   section.id = turn.id;
   const asked = node('p', turn.question, 'asked');
@@ -874,31 +1034,38 @@ function showTurn(turn) {
     });
     section.append(more);
   }
+  section.append(drawAnswer(box, turn.answer || ''));
   if (turn.status === 'verified') {
-    for (const part of turn.answer.split(/\n\s*\n/)) section.append(node('p', part, 'answer'));
+    if (turn.unknown?.length)
+      section.append(
+        node('p', 'Not in this much of the book: ' + turn.unknown.join(', ') + '. The model may be relying on memory.', 'error')
+      );
     for (const src of turn.sources) {
-      const row = listRow(src.quote.replace(/\s+/g, ' '), '', () =>
+      // A quotation can run from a heading into its text. Keep them apart.
+      const words = spaced([src.a.i, offsetOf(src.a), offsetOf(src.b)]).replace(/\s+/g, ' ');
+      const row = listRow(words, '', () =>
         visit(src.a, src.b, { trail: 'ask', keep: true })
       );
       row.firstChild.classList.add('quoted');
-      row.setAttribute('aria-label', 'Show in book: ' + src.quote);
+      row.setAttribute('aria-label', 'Show in book: ' + words);
       section.append(row);
     }
   } else {
-    section.append(
-      node(
-        'p',
-        {
-          sending: 'Thinking…',
-          unsupported: 'No answer came back.',
-          interrupted: 'Stopped.',
-          unavailable: 'The model didn’t answer.',
-          setup: 'Sign in to this agent again, or choose another model.',
-          unsaved: 'Couldn’t save, so nothing was sent.',
-        }[turn.status],
-        'error'
-      )
+    const note = node(
+      'p',
+      turn.status === 'sending'
+        ? waiting(turn)
+        : {
+            unsupported: 'No answer came back.',
+            interrupted: 'Stopped.',
+            unavailable: turn.answer ? 'The model stopped before it finished.' : 'The model didn’t answer.',
+            setup: 'Sign in to this agent again, or choose another model.',
+            unsaved: 'Couldn’t save, so nothing was sent.',
+          }[turn.status],
+      'error'
     );
+    note.hidden = !note.textContent;
+    section.append(note);
     if (turn.status !== 'sending')
       section.append(
         button('Try again', () => {
@@ -920,7 +1087,17 @@ function showTurn(turn) {
   if (turn.status === 'sending') return section;
   const shared = node('details', '', 'shared');
   shared.append(node('summary', 'What was shared'), node('small', turn.provider));
-  for (const x of turn.excerpts) shared.append(node('blockquote', x.text.trim()));
+  // Long threads hold many of these. Read the passages only when one opens.
+  shared.addEventListener(
+    'toggle',
+    () => {
+      const n = turn.history.length;
+      if (n) shared.append(node('small', n === 1 ? 'One earlier exchange' : n + ' earlier exchanges', 'aside'));
+      if (turn.searches) shared.append(node('small', 'Searched the book for ' + turn.searches.join(' · '), 'aside'));
+      for (const x of turn.excerpts) shared.append(node('blockquote', spaced(x.range).trim()));
+    },
+    { once: true }
+  );
   section.append(shared);
   return section;
 }
