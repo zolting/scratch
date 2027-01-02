@@ -190,3 +190,26 @@ function stepContents(e) {
   to?.scrollIntoView({ block: 'nearest' });
   return true;
 }
+// The page is only covered, so Tab goes by it, and what else takes the keyboard there gives
+// it back.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || !onContents() || e.defaultPrevented) return;
+  const now = document.activeElement,
+    tool = stopsIn(document.querySelector('header'))
+      .filter((x) => !x.disabled)
+      .at(-1),
+    first = stopsIn(nav)[0],
+    to = e.shiftKey ? now === first && tool : now === tool && first;
+  if (!to) return;
+  e.preventDefault();
+  to.focus();
+});
+document.addEventListener(
+  'focusin',
+  (e) => {
+    if (!onContents() || !view.contains(e.target)) return;
+    e.stopPropagation();
+    (nav.contains(e.relatedTarget) ? e.relatedTarget : nav.querySelector('.row[aria-current]') || stopsIn(nav)[0]).focus({ preventScroll: true });
+  },
+  true
+);
