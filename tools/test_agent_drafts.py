@@ -78,6 +78,11 @@ class Turn:
             if data["question"].startswith("recall"):
                 self.say("RECALL: Who planted?")
                 return self.end("", "done")
+            if data["question"].startswith("web"):
+                self.say("WE")
+                time.sleep(0.15)
+                self.say("B: critics " + data["question"])
+                return self.end("", "done")
             self.say("By the ")
             time.sleep(0.15)
             self.say("bank.\n\n---SOUR")
@@ -94,6 +99,22 @@ class Turn:
                 tried.touch()
                 return self.end("Something broke.", "error")
             self.say("**None.**" if part["text"].startswith("licence") else "Mara is in\n" + part["where"] + ".")
+            return self.end("", "done")
+        if prompt.startswith("Search the web"):
+            if "slow" in prompt:
+                time.sleep(60)
+            self.tool() if "tools" in prompt else self.search()
+            page = dict(title="A\nreview", url="https://example.com/a", text="A critic loved it.")
+            bad = [dict(page, url=u) for u in ("javascript:alert(1)", "https://a@example.com/", "https://", "file:///etc/hosts", 3)]
+            self.say("Here they are [1]:\n```json\n" + json.dumps([*bad, page, page, 7, dict(page, url="https://example.com/b", text="")]) + "\n```")
+            return self.end("", "done")
+        if prompt.startswith("What pages on the web say"):
+            rows = json.loads(prompt.splitlines()[-1]) if prompt.endswith("]") else []
+            self.say("WEB: again" if setup.get("greedy") and "No searches" not in prompt else
+                     "A critic did.\n---SOURCES---\n" + json.dumps([dict(id=r["id"]) for r in rows]))
+            return self.end("", "done")
+        if prompt.startswith(("The web couldn", "No searches are left")):
+            self.say("I couldn't check.")
             return self.end("", "done")
         if prompt.startswith("Exchanges that match"):
             self.say("SEARCH: planted" if setup.get("greedy") else "I said: " + prompt.splitlines()[-1])
@@ -169,6 +190,9 @@ def codex():
             self.note("item/agentMessage/delta", itemId="a", delta=text)
         def tool(self):
             self.note("item/started", item=dict(type="mcpToolCall", id="t"))
+        def search(self):
+            self.note("item/started", item=dict(type="webSearch", id="w"))
+            self.note("item/completed", item=dict(type="webSearch", id="w"))
         def ask(self):
             out(dict(id=900, method="item/commandExecution/requestApproval", params={}))
         def is_stop(self, message):
@@ -239,6 +263,8 @@ def claude():
             self.event(type="content_block_delta", delta=dict(type="text_delta", text=text))
         def tool(self):
             self.event(type="content_block_start", content_block=dict(type="tool_use"))
+        def search(self):
+            self.event(type="content_block_start", content_block=dict(type="tool_use", name="WebSearch"))
         def ask(self):
             out(dict(type="control_request", request_id="q", request=dict(subtype="can_use_tool")))
         def is_stop(self, message):
@@ -274,6 +300,9 @@ def acp():
             self.update("agent_message_chunk", content=dict(type="text", text=text))
         def tool(self):
             self.update("tool_call", toolCallId="t")
+        def search(self):
+            self.update("tool_call", toolCallId="w", title="websearch" if me == "opencode" else "search_web")
+            self.update("tool_call_update", toolCallId="w", status="completed")
         def ask(self):
             out(dict(jsonrpc="2.0", id=900, method="session/request_permission", params=dict(sessionId=session)))
         def is_stop(self, message):
@@ -408,9 +437,9 @@ class BridgeTests(unittest.TestCase):
             process.stdin.flush()
             for line in process.stdout:
                 replies.append(json.loads(line))
-                key = dict(search="passages", recall="asked").get(next(iter(replies[-1])))
+                key = dict(search="passages", recall="asked", web="web").get(next(iter(replies[-1])))
                 if key:
-                    process.stdin.write(json.dumps({key: answers.pop(0)}) + "\n")
+                    process.stdin.write(json.dumps({key: True if key == "web" else answers.pop(0)}) + "\n")
                     process.stdin.flush()
             watchdog.cancel()
             self.assertEqual((process.stderr.read(), process.wait()), ("", 0))
@@ -427,7 +456,7 @@ class BridgeTests(unittest.TestCase):
 
     PAYLOAD = dict(book="Bend by A. Writer", chapter="The willows", chapters=[], scope="here", question="Where?",
                    language="en", written="en", asked=dict(rows=[], older=0, words=[], more=0), history=[], focus=["a1"], context="The river ⟦bank⟧.", page=[],
-                   excerpts=[dict(id="a1", where="The willows (4%)", text="The river bank.")], map=[])
+                   excerpts=[dict(id="a1", where="The willows (4%)", text="The river bank.")], map=[], web=False)
 
     def routes(self):
         groups = [line["catalog"] for line in self.book(op="models")]
@@ -454,7 +483,7 @@ class BridgeTests(unittest.TestCase):
                     texts = self.log(name, "prompt")[-1]
                     self.assertEqual(json.loads(next(t for t in texts if t.startswith(
                         "Answer a reading question")).partition("\n\nWrite in the language")[0].splitlines()[-1]),
-                        {k: v for k, v in wire.items() if k not in ("written", "map")})
+                        {k: v for k, v in wire.items() if k not in ("written", "map", "web")})
                     self.assertNotIn("First?" if question == "Second?" else "Second?", str(texts))
                 self.assertFalse(self.folder(name).exists())
                 self.assertEqual(self.book(**route, wire=json.dumps(dict(payload, notes="private"))),
@@ -513,6 +542,83 @@ class BridgeTests(unittest.TestCase):
         for bad in ([dict(row, id="x")], [row] * 4, [dict(row, answer="x" * 17 * 1024)], [dict(row, answer=3)]):
             self.assertEqual(self.book(bad, **route, wire=wire)[-1], {"error": "invalid"})
 
+    def test_book_looks_on_the_web(self):
+        allowed = dict(self.PAYLOAD, scope="whole", web=True)
+        page = dict(id="w1", title="A review", url="https://example.com/a", text="A critic loved it.")
+        for data, route in self.routes():
+            name = data["provider"]
+            with self.subTest(provider=name):
+                replies = self.book(**route, wire=json.dumps(dict(allowed, question="web it")))
+                self.assertEqual([r for r in replies if set(r) & {"web", "pages"}], [dict(web="critics web it"), dict(pages=[page])])
+                self.assertEqual(replies[-1], dict(response=dict(answer="A critic did.", sources=[dict(id="w1")])))
+                self.assertFalse([text for text in self.shown(replies) if "W" in text])
+                # A session of its own searches, and sees only the words.
+                asked, search, found = self.log(name, "prompt")
+                self.assertIn("critics web it", str(search))
+                self.assertNotIn("The river bank.", str(search))
+                self.assertNotIn("A. Writer", str(search))
+                self.assertIn("A critic loved it.", str(found))
+                # Any other tool ends that session, and the answer goes on without the web.
+                replies = self.book(**route, wire=json.dumps(dict(allowed, question="web tools")))
+                self.assertEqual([r["pages"] for r in replies if "pages" in r], [None])
+                self.assertEqual(replies[-1]["response"]["answer"], "I couldn't check.")
+                # Nothing is looked up while spoilers are avoided, whatever the model asks for.
+                before = len(self.log(name, "prompt"))
+                replies = self.book(**route, wire=json.dumps(dict(self.PAYLOAD, question="web it")))
+                self.assertFalse([r for r in replies if set(r) & {"web", "pages"}])
+                self.assertEqual(replies[-1]["response"]["answer"], "I couldn't check.")
+                self.assertEqual(len(self.log(name, "prompt")), before + 2)
+        slow = self.book(**route, wire=json.dumps(dict(allowed, question="web slow")), constants=dict(BOOK_WEB_SECONDS=1))
+        self.assertEqual(slow[-1]["response"]["answer"], "I couldn't check.")
+        # Three requests at most, of any kind.
+        (self.home / f"{COMMANDS[name]}.json").write_text('{"greedy": true}')
+        replies = self.book(**route, wire=json.dumps(dict(allowed, question="web it")))
+        self.assertEqual([r["web"] for r in replies if "web" in r], ["critics web it", "again", "again"])
+        # The same page keeps its name.
+        self.assertEqual([r["pages"][0]["id"] for r in replies if "pages" in r], ["w1"] * 3)
+        self.assertEqual(replies[-1]["response"]["answer"], "A critic did.")
+
+    def test_only_the_web_session_has_a_web_search(self):
+        allowed = dict(self.PAYLOAD, scope="whole", web=True, question="web it")
+        for data, route in self.routes():
+            name = data["provider"]
+            (self.home / f"{COMMANDS[name]}.log").unlink()
+            self.book(**route, wire=json.dumps(allowed))
+            def has(start):
+                return ('web_search="live"' in start["args"] or "WebSearch" in start["args"]
+                        or "websearch" in start["env"].get("OPENCODE_CONFIG_CONTENT", ""))
+            if name != "gemini":
+                starts = [has(start) for start in self.log(name, "start")]
+                half = len(starts) // 2     # Claude starts again once its model is known
+                self.assertEqual(starts, [False] * half + [True] * half, name)
+
+    def test_book_pages(self):
+        row = dict(title="T", url="https://example.com/é", text="x")
+        self.assertEqual(agent_drafts.book_pages(json.dumps([row])), [])
+        for raw in ("", "[]", "None found.", "[{", "[1]", '[{"url": "https://example.com"}]'):
+            self.assertEqual(agent_drafts.book_pages(raw), [], raw)
+        rows = [dict(title="T" * 999, url=f"http://example.com/{i}", text="é" * 9999) for i in range(9)]
+        pages = agent_drafts.book_pages("I searched [twice].\n" + json.dumps(rows) + "\nDone.")
+        self.assertEqual([p["url"] for p in pages], [f"http://example.com/{i}" for i in range(6)])
+        self.assertLess(len(json.dumps(pages, ensure_ascii=False).encode()), 16 * 1024)
+        self.assertEqual(agent_drafts.book_pages('[{"url": "https://example.com", "text": "x"}]')[0]["title"], "https://example.com")
+        for url in ("https://example.com/a\\b", "https://example.com:x y", "ftp://example.com", "https://[", "https://user:pass@example.com"):
+            self.assertFalse(agent_drafts.book_link(url), url)
+        # Google's own addresses lead somewhere else. Any other is left as it is.
+        self.assertEqual(agent_drafts.book_direct("https://example.com/a"), "https://example.com/a")
+        asked = []
+        class Server:
+            def __init__(self, host, timeout): asked.append(host)
+            def request(self, how, path): asked.append((how, path))
+            def getresponse(self): return self
+            def getheader(self, name): return lead
+            def close(self): pass
+        temporary = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/x"
+        with patch.object(agent_drafts.http.client, "HTTPSConnection", Server):
+            for lead, end in (("https://example.com/b", "https://example.com/b"), ("javascript:x", temporary), (None, temporary)):
+                self.assertEqual(agent_drafts.book_direct(temporary), end)
+        self.assertEqual(asked[:2], ["vertexaisearch.cloud.google.com", ("HEAD", "/grounding-api-redirect/x")])
+
     def test_book_waits_for_writing_but_not_for_silence(self):
         for name in NAMES:
             with self.subTest(provider=name):
@@ -541,6 +647,10 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("RECALL: that question or word", looked)
         self.assertNotIn("older questions are not listed", looked)
         self.assertIn(" 7 older questions", agent_drafts.book_prompt(json.dumps(dict(wire, asked=dict(rows=["Who?"], older=7, words=[], more=0)))))
+        # Only an answer that may use the whole book hears of the web.
+        self.assertNotIn("WEB:", before)
+        whole = agent_drafts.book_prompt(json.dumps(dict(wire, scope="whole", web=True)))
+        self.assertTrue("\nWEB: " in whole and '"web"' not in whole and whole.endswith("SEARCH: line, in English.\n"))
         # Summaries come after the request, only when there are some.
         told = [dict(where="April (9%)", text="Mara planted the willows.")]
         self.assertNotIn("Notes on the parts", agent_drafts.book_prompt(json.dumps(wire)))
@@ -553,7 +663,7 @@ class BridgeTests(unittest.TestCase):
         rows = [dict(one, id=f"a{i}") for i in range(agent_drafts.BOOK_EXCERPTS + 1)]
         turn = dict(question="Who?", answer="x" * 40 * 1024)
         agent_drafts.book_prompt(json.dumps(dict(wire, history=[turn] + [dict(question="Who?", answer="Mara.")] * 40, chapters=["One", "Two"])))
-        for change in (dict(scope="later"), dict(focus=["a2"]), dict(focus="a1"), dict(book=None), dict(excerpts=[]),
+        for change in (dict(web=True), dict(web=1, scope="whole"), dict(web=None), dict(scope="later"), dict(focus=["a2"]), dict(focus="a1"), dict(book=None), dict(excerpts=[]),
                        dict(excerpts=rows), dict(excerpts=[dict(one, text="x" * (agent_drafts.BOOK_TEXT + 1))]),
                        dict(excerpts=[one] * 2), dict(excerpts=[dict(id="a1", text="x")]), dict(page=["a2"]), dict(context=None),
                        dict(language=3), dict(written="xx"), dict(written=None), dict(written=["zh"]),
@@ -630,6 +740,7 @@ class BridgeTests(unittest.TestCase):
                 # A line drawn above the sources isn't part of the answer. One inside it is.
                 (f"One.\n\n---\n\nTwo.\n\n---\n\n---SOURCES---\n{listed}", ("One.\n\n---\n\nTwo.", sources)),
                 ("By the bank, probably.", ("By the bank, probably.", [])),
+                ("One critic did [w1]. Another (w2, w3) [w4] didn't [note].", ("One critic did. Another didn't [note].", [])),
                 ('By the bank.\n---SOURCES---\n[{"id": "a1", "quo', ("By the bank.", [])),
                 ('By the bank.\n---SOURCES---\n["a1", 4]', ("By the bank.", [])),
                 ("By the bank.\n---SOURCES---\nNone.", ("By the bank.", [])),
