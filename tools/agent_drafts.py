@@ -1988,8 +1988,8 @@ have.
 Honesty: what you say the book says must be in the text you were given. Your search words are guesses, not evidence,
 so take names, numbers and dates from the book's text. If it doesn't settle the question, say plainly that you
 couldn't find it. You may add what you know of this book or its author, but say once that it isn't from the book. If a
-line they quote isn't the author's, say so first. Quotations in your earlier answers came from the book, so don't
-withdraw them because you no longer see them. The text may stop in mid-sentence at the reader's page. Don't mention
+line they quote isn't the author's, say so first. You no longer see what your earlier answers were based on. That alone
+is no reason to take one back: search again when it matters. The text may stop in mid-sentence at the reader's page. Don't mention
 that, and never fault the author for what may follow.
 
 Spoilers: if "scope" is "here", they have not read further. Never reveal or hint at what comes later in the book, even
@@ -2034,23 +2034,27 @@ BOOK_MAX = 600          # the whole answer. Silence ends it sooner, after TURN_S
 BOOK_LOOKUP = 20        # for the reader to answer a search on this machine
 BOOK_LINE = 4 * BOOK_WIRE
 BOOK_PACE = 1 / 15
-BOOK_SEARCH = re.compile(r"^[ \t*_`>-]*SEARCH:[ \t*_`]*(.*?)[ \t*_`]*$", re.M)
+BOOK_SEARCH = re.compile(r"^[ \t*_`-]*SEARCH:[ \t*_`]*(.*?)[ \t*_`]*$", re.M)
 BOOK_SOURCES = re.compile(r"(?:^[ \t*_`#>-]*(?:SOURCES|--[ \t]*(?i:sources))|---SOURCES---)[ \t*_`:-]*(?=\[|$)", re.M)
 BOOK_LIST = re.compile(r"\s*(?:```\w*\s*)?(?:\[|$)")
 
 
 def book_end(text):
     """Where the answer stops and its sources begin. A book may hold that word too."""
-    marks = list(BOOK_SOURCES.finditer(text))
+    marks = [m for m in BOOK_SOURCES.finditer(text)
+             if not text[text.rfind("\n", 0, m.end()) + 1:].lstrip().startswith(">")]
     ends = ([m for m in marks if BOOK_LIST.match(text, m.end())]
             or [m for m in marks if "--" in m[0]])
     return ends[-1] if ends else None
 
 
 def book_ask(text):
-    """A line that asks for a search, which is the whole reply or its last line."""
-    for m in BOOK_SEARCH.finditer(text):
-        if not text[:m.start()].strip() or not text[m.end():].strip():
+    """A line that asks for a search. It opens the reply, or ends one without sources:
+    an answer that has them only quotes a book that holds such a line."""
+    end = book_end(text)
+    body = text[:end.start()] if end else text
+    for m in BOOK_SEARCH.finditer(body):
+        if not body[:m.start()].strip() or not end and not body[m.end():].strip():
             return m
     return None
 
@@ -2164,9 +2168,7 @@ def book_prompt(wire):
 
 def book_query(raw):
     """What a reply asks to find, or nothing when it is an answer."""
-    # Some models end even a search with a list of sources.
-    end = book_end(raw)
-    found = book_ask(raw[:end.start()] if end else raw)
+    found = book_ask(raw)
     return clip(brief(found[1]), BOOK_QUERY).strip() if found else ""
 
 

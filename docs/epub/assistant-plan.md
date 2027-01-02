@@ -28,18 +28,20 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 ## Steps
 
 1. **Better answers in the current pane.** Context for each question, book search, adaptive length, live text, history and storage by reference.
-2. **Search earlier questions.** The model can look through past exchanges about this book, from any discussion, with the same kind of request. Never return text past the spoiler limit or anything deleted. Words are chosen when searching, so nothing is labelled in advance. If that misses too much, compare meaning on the Mac.
-3. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**.
-4. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
-5. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
-6. **Web search**, with **Avoid spoilers** off.
+2. **A sharper search.** Words in quotes match exactly. Every result says how many passages match, how they spread over the chapters, and always includes the first one. `READ:` opens the text around a passage or the start of a chapter. Tell the model which language the book is in, and push for a second search on lists and counts, since small models stop after one. No regular expressions.
+3. **Search earlier questions.** The model can look through past exchanges about this book, from any discussion, with the same kind of request. Never return text past the spoiler limit or anything deleted. Words are chosen when searching, so nothing is labelled in advance. If that misses too much, compare meaning on the Mac.
+4. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**.
+5. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
+6. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
+7. **Web search**, with **Avoid spoilers** off.
 
 **Maybe: one live session per discussion.** Keep it while the model, limit and history stay the same, otherwise start again from saved history. It would keep found passages for the next follow-up. Starting fresh takes about 0.6 s with Claude and 1.1 s with Gemini, so speed alone is a small gain.
 
 ## Before building
 
-- **Step 3:** update the Paper screens. Show the opening gesture and close controls, replace the diagonal arrow with a labelled button, add an obvious way into the index, show the spoiler setting in the composer, and correct the counts in the index.
-- **Step 5:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
+- **Step 2:** ask the 66 regression questions again with a strong and a small model. Keep only what helps.
+- **Step 4:** update the Paper screens. Show the opening gesture and close controls, replace the diagonal arrow with a labelled button, add an obvious way into the index, show the spoiler setting in the composer, and correct the counts in the index.
+- **Step 6:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
 
 ## What the measurements say
 

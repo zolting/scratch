@@ -512,7 +512,9 @@ class BridgeTests(unittest.TestCase):
                 # The book's own text may hold the words that end an answer or ask for a search.
                 (f"It ends with:\nSOURCES\nA list.\n\nSo it does.\n---SOURCES---\n{listed}",
                  ("It ends with:\nSOURCES\nA list.\n\nSo it does.", sources)),
-                ("It reads:\nSEARCH: the attic\nThat is a note.", ("It reads:\nSEARCH: the attic\nThat is a note.", []))):
+                ("It reads:\nSEARCH: the attic\nThat is a note.", ("It reads:\nSEARCH: the attic\nThat is a note.", [])),
+                ("It says:\n> ---SOURCES---\nThat ends it.", ("It says:\n> ---SOURCES---\nThat ends it.", [])),
+                (f"It says:\n> SEARCH: the attic\n---SOURCES---\n{listed}", ("It says:\n> SEARCH: the attic", sources))):
             self.assertEqual(agent_drafts.book_reply(raw), dict(answer=expected[0], sources=expected[1]))
         for raw in ("", " \n", "---SOURCES---\n[]"):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
@@ -520,11 +522,13 @@ class BridgeTests(unittest.TestCase):
         for raw, query in (("SEARCH: Mara willows", "Mara willows"), ("**SEARCH:** `Mara`", "Mara"),
                            ("I’ll look.\n\nSEARCH: Mara\n", "Mara"), ("They kept up the search: nothing.", ""),
                            ("SEARCH: " + "é" * 400, "é" * 200), ("It reads:\nSEARCH: the attic\nA note.", ""),
-                           ("SEARCH: Mara\n---SOURCES---\n[]", "Mara"), (f"By the bank.\n---SOURCES---\n{listed}", "")):
+                           ("SEARCH: Mara\n---SOURCES---\n[]", "Mara"), ("It says:\n> SEARCH: the attic", ""),
+                           ("It says:\nSEARCH: the attic\n---SOURCES---\n[]", ""), (f"By the bank.\n---SOURCES---\n{listed}", "")):
             self.assertEqual(agent_drafts.book_query(raw), query)
         # Every prefix of a reply shows only its answer.
         for raw, answer in ((f"By the bank.\n\n- One\n---SOURCES---\n{listed}", "By the bank.\n\n- One"),
-                            ("SEARCH: Mara", ""), ("Hm.\nSEARCH: Mara", "Hm.")):
+                            ("SEARCH: Mara", ""), ("Hm.\nSEARCH: Mara", "Hm."), ("SEARCH: Mara\n---SOURCES---\n[]", ""),
+                            ("It says:\n> SEARCH: attic\n---SOURCES---\n[]", "It says:\n> SEARCH: attic")):
             for end in range(len(raw) + 1):
                 shown = agent_drafts.book_visible(raw[:end])
                 self.assertTrue(answer.startswith(shown.rstrip()), (raw[:end], shown))

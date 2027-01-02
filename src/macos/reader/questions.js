@@ -338,7 +338,10 @@ function checksum(text) {
   return (h >>> 0).toString(36);
 }
 const excerpt = (range) => ({ id: newID(), range, sum: checksum(extract(range)) });
-const passages = (excerpts) => excerpts.map(({ id, range }) => ({ id, where: whereIs(range), text: spaced(range) }));
+const passages = (excerpts, limit) =>
+  excerpts.map(({ id, range }) => ({ id, where: whereIs(range, limit), text: spaced(range) }));
+// What a passage takes up in a request. Spacing out its blocks can double it.
+const sent = (range, limit) => length8(spaced(range)) + length8(whereIs(range, limit));
 // Each heading in Contents with its place in the whole book. One file often holds
 // several chapters, and a name like “Chapter 2” needs the part above it.
 let headings = null;
@@ -358,12 +361,20 @@ function bookHeadings() {
   });
   return headings.sort((x, y) => x.at - y.at);
 }
-function chapterAt(i, offset) {
+function chapterAt(i, offset, limit) {
   const list = bookHeadings(),
-    found = list[firstTrue(list.length, (k) => list[k].at > chapters[i].start + offset) - 1];
-  return found?.i === i ? found.full : chapters[i].title.slice(0, 180);
+    k = firstTrue(list.length, (j) => list[j].at > chapters[i].start + offset),
+    found = list[k - 1];
+  if (found?.i === i) return found.full;
+  // A file is named after its first heading, which may still be ahead of the reader.
+  const c = chapters[i],
+    next = list[k]?.i === i && list[k],
+    heading = !next && c.el.querySelector('h1,h2,h3,h4'),
+    at = next ? next.at : heading ? c.start + offsetOf(toPoint(heading, 0)) : 0;
+  return at >= limit ? found?.full || '' : next ? next.full : c.title.slice(0, 180);
 }
-const whereIs = ([i, a]) => `${chapterAt(i, a)} (${Math.round((100 * (chapters[i].start + a)) / doc.total)}%)`;
+const whereIs = ([i, a], limit) =>
+  `${chapterAt(i, a, limit)} (${Math.round((100 * (chapters[i].start + a)) / doc.total)}%)`.trim();
 // A selected word alone could be any of several on the page. Show it in its sentence.
 function inContext(f, limit) {
   const x = f.focus.length === 1 && f.excerpts.find((e) => e.id === f.focus[0]);
@@ -415,7 +426,7 @@ function outgoing(f) {
     focus: f.focus,
     context: f.context,
     page: f.page,
-    excerpts: passages(f.excerpts),
+    excerpts: passages(f.excerpts, f.limit),
   });
 }
 // "Here" runs to the end of the passage or of the page on screen, whichever is later.
@@ -430,14 +441,15 @@ function limitOf(t) {
   );
 }
 const endOf = ([i, , b]) => chapters[i].start + b;
-// Earlier exchanges go along unless they hold text past the current limit.
+// Earlier exchanges go along unless they were sent with a later limit. An answer can
+// repeat anything it was shown, and so can the ones after it.
 function eligible(turn, limit = limitOf(thread)) {
   return (
     turn.status === 'verified' &&
     turn.route === modelKey() &&
     turn.generation === state.generation &&
     (state.whole || turn.mode !== 'whole') &&
-    turn.excerpts.every((x) => endOf(x.range) <= limit)
+    (turn.limit ?? Math.max(...turn.excerpts.map((x) => endOf(x.range)))) <= limit
   );
 }
 // Whole paragraphs, with short neighbors joined and long ones split by sentence.
@@ -473,7 +485,7 @@ const unspaced = '[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}ー]',
 function terms(s) {
   const out = [],
     // Accents and ligatures are often typed without, or differ between editions.
-    plain = s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC').replace(/œ/g, 'oe').replace(/æ/g, 'ae');
+    plain = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae');
   for (const w of plain.match(wordParts) || []) {
     if (unspacedStart.test(w)) {
       const c = [...w];
@@ -498,32 +510,45 @@ function pageEnd() {
   const page = visibleText().at(-1);
   return page ? chapters[page[0]].start + page[2] : 0;
 }
-// The pages around the passage, back first, up to the limit. With nothing selected,
-// the page itself is kept apart from the rest.
+// The page on screen and the text around the passage, up to the limit, most useful
+// first. A selection speaks for itself, unless the reader has turned the page since.
 function nearby(t, limit) {
   const a = chapters[t.a.i].start + offsetOf(t.a),
     b = t.b ? chapters[t.b.i].start + offsetOf(t.b) : a,
-    end = pageEnd(),
-    page = !t.b && end > a && end - a < 6000 ? Math.min(end, limit) : b,
+    seen = visibleText(),
+    top = seen.length ? chapters[seen[0][0]].start + seen[0][1] : 0,
+    end = Math.min(limit, pageEnd(), top + 6000),
+    page = t.b && a < end && b > top ? [b, b] : [top, end],
     out = [];
-  const take = (from, to, back) => {
-    // The side nearest the passage is kept when there is too much.
+  const take = (from, to) => {
     for (const [i, c] of chapters.entries()) {
       const lo = Math.max(from, c.start) - c.start,
         hi = Math.min(to, c.start + c.text.length) - c.start;
       if (lo >= hi) continue;
-      const list = breaksOf(c),
-        start = back && lo ? list[firstTrue(list.length, (j) => list[j] >= lo)] ?? lo : lo;
-      const range = [i, whole(c.text, Math.min(start, hi)), whole(c.text, hi)];
+      const range = [i, whole(c.text, lo), whole(c.text, hi)];
       if (c.text.slice(range[1], range[2]).trim()) out.push(range);
     }
   };
-  take(Math.max(0, a - 3500), a, true);
-  const before = out.length;
-  take(b, page, false);
-  const after = out.length;
-  take(page, Math.max(page, Math.min(limit, b + 3500)), false);
-  return { ranges: out, page: out.slice(before, after) };
+  // Start with a whole paragraph when one begins soon enough.
+  const opening = (from, to) => {
+    const c = chapters.findLast((x) => x.start <= from),
+      list = breaksOf(c),
+      next = list[firstTrue(list.length, (j) => c.start + list[j] >= from)];
+    return from > c.start && c.start + next < to ? c.start + next : from;
+  };
+  take(...page);
+  const count = out.length,
+    from = Math.max(0, a - 3500),
+    to = Math.min(limit, b + 3500);
+  // The same text never goes twice.
+  for (const [lo, hi] of [
+    [from, a],
+    [b, to],
+  ]) {
+    if (lo < page[0]) take(lo === from ? opening(lo, Math.min(hi, page[0])) : lo, Math.min(hi, page[0]));
+    if (hi > page[1]) take(Math.max(lo, page[1]), hi);
+  }
+  return { ranges: out, page: out.slice(0, count) };
 }
 const contextLimit = 24576,
   searchLimit = 14336,
@@ -534,19 +559,21 @@ const contextLimit = 24576,
 // asks for anything else, so a question that doesn't need the book stays small.
 function gather(t) {
   const selected = selectedSlices(t),
-    around = nearby(t, limitOf(t)),
+    limit = limitOf(t),
+    around = nearby(t, limit),
     picked = [];
   let bytes = 0;
-  if (selected.reduce((n, x) => n + length8(extract(x)), 0) > passageLimit || selected.length > 6)
+  if (selected.reduce((n, x) => n + length8(spaced(x)), 0) > passageLimit || selected.length > 6)
     throw Error('Select a shorter passage.');
   for (const range of [...selected, ...around.ranges]) {
-    const n = length8(extract(range));
+    const n = sent(range, limit);
     if (picked.length === 14 || bytes + n > contextLimit) continue;
     bytes += n;
     picked.push(range);
   }
   if (!picked.length) throw Error('There’s no text here to ask about yet.');
-  return { ranges: picked, focus: selected.length, page: around.page };
+  const rest = picked.splice(selected.length).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  return { ranges: [...picked, ...rest], focus: selected.length, page: around.page };
 }
 // The passages that best match a search, in reading order. Text past the limit
 // is never even scored. What the model already has is left out.
@@ -561,7 +588,7 @@ function lookup(query, limit, taken) {
       const b = whole(c.text, Math.min(end, limit - c.start));
       if (a >= b || mostlyLinks([i, a, b])) continue;
       const counts = new Map(),
-        words = terms(c.text.slice(a, b));
+        words = terms(spaced([i, a, b]));
       for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
       for (const w of counts.keys()) spread.set(w, (spread.get(w) || 0) + 1);
       pool.push({ range: [i, a, b], counts, length: words.length, k: pool.length });
@@ -583,7 +610,7 @@ function lookup(query, limit, taken) {
     found = [];
   let bytes = 0;
   const add = (p) => {
-    const n = length8(extract(p.range));
+    const n = sent(p.range, limit);
     if (found.length === 14 || (found.length && bytes + n > searchLimit) || overlaps([...taken, ...found], p.range)) return;
     bytes += n;
     found.push(p.range);
@@ -636,7 +663,8 @@ function freeze(t, question) {
     limit = limitOf(t),
     f = {
       book: [$('title').textContent, doc.author].filter(Boolean).join(' by ').slice(0, 200),
-      chapter: chapterAt(t.a.i, offsetOf(t.a)),
+      limit,
+      chapter: chapterAt(t.a.i, offsetOf(t.a), limit),
       chapters: t.b ? [] : chapterTitles(limit),
       question,
       language: readerLanguage(question),
@@ -654,13 +682,12 @@ function freeze(t, question) {
 }
 // The model asks for passages by their words. What it gets is found here, kept
 // to the limit this question was sent with and recorded before it leaves.
-let busyLimit = 0;
 function searchBook({ id, query }) {
   if (!busy || busy.id !== id || busy.generation !== state.generation) return;
-  const found = lookup(query, busyLimit, busy.excerpts.map((x) => x.range)).map(excerpt);
+  const found = lookup(query, busy.limit, busy.excerpts.map((x) => x.range)).map(excerpt);
   (busy.searches ??= []).push(query);
   busy.excerpts.push(...found);
-  send('found', { id, wire: JSON.stringify({ passages: passages(found) }), state: snapshot() });
+  send('found', { id, wire: JSON.stringify({ passages: passages(found, busy.limit) }), state: snapshot() });
   showProgress();
 }
 // Models straighten quotes and dashes and collapse spaces. Match through that
@@ -696,7 +723,7 @@ function verify(turn, result) {
     if (!sources.some((x) => x.quote === quote))
       sources.push({ quote, a: point(i, a + found[0]), b: point(i, a + found[1]) });
   }
-  turn.answer = result.answer.trim().slice(0, 32768);
+  turn.answer = result.answer.trim();
   turn.sources = sources;
   turn.unknown = guesses(turn);
   return true;
@@ -711,12 +738,17 @@ function guesses(turn) {
     ),
     said = (text, name) =>
       new RegExp('(?<![\\p{L}\\p{N}])' + name.replace(/[’']/g, "[’']") + '(?![\\p{L}\\p{N}])', 'u').test(text),
-    asked = [turn.book, turn.question].join(' ');
+    asked = [turn.book, turn.question].join(' '),
+    read = names.size
+      ? chapters
+          .filter((c) => c.start < turn.limit)
+          .map((c, i) => spaced([i, 0, Math.min(c.text.length, turn.limit - c.start)]))
+      : [];
   return [...names].filter(
     (name) =>
       said(turn.answer, name) &&
       !said(asked, name) &&
-      !chapters.some((c) => c.start < busyLimit && said(c.text.slice(0, busyLimit - c.start), name))
+      !read.some((text) => said(text, name))
   );
 }
 function finishQuestion({ id, response, error }) {
@@ -826,7 +858,6 @@ function sendQuestion(again = '') {
     // Worked out again for each question, so not worth saving.
     for (const key of ['chapters', 'context', 'language', 'page']) delete turn[key];
     busy = turn;
-    busyLimit = limitOf(thread);
     following = true;
     thread.turns.push(turn);
     if (!again) thread.draft = '';

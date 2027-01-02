@@ -46,6 +46,7 @@ function validateState() {
                 u &&
                 u.thread === t.id &&
                 typeof u.question === 'string' &&
+                (u.limit === undefined || Number.isSafeInteger(u.limit)) &&
                 Array.isArray(u.excerpts) &&
                 u.excerpts.every(
                   (x) =>
