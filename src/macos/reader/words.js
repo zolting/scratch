@@ -3,15 +3,16 @@
 const wordCard = $('word');
 let word = null,
   wordSide = null,
-  // A word looked up before any model was chosen.
-  wordWaiting = null;
+  // A word looked up before any model was chosen, and the model picked for it here.
+  wordWaiting = null,
+  wordModel = null;
 const lookedUp = (t) => (t.word && t.turns[0]?.question === '?' ? t.turns[0] : null);
 const wordText = (t) => selectedSlices(t).map(spaced).join(' ').replace(/\s+/g, ' ').trim();
 // Anything longer is a passage, which needs a discussion.
 function definable(s) {
   return !!s && s.a.i === s.b.i && s.text.trim().length <= 80 && !/\n/.test(s.text.trim());
 }
-function define() {
+function define(keyed = tail.contains(document.activeElement)) {
   const s = selection();
   if (readOnly || state.disabled || !definable(s)) return;
   let t = state.threads.find(
@@ -21,7 +22,6 @@ function define() {
     t = { id: newID(), a: s.a, b: s.b, draft: '', turns: [], word: true };
     state.threads.push(t);
   }
-  const keyed = tail.contains(document.activeElement);
   getSelection().removeAllRanges();
   showWord(t);
   if (!t.turns.length) lookUp();
@@ -41,23 +41,33 @@ function closeWord(back = true) {
     focused = wordCard.contains(document.activeElement);
   word = null;
   wordCard.hidden = true;
+  delete wordCard.dataset.shown;
+  $('wordStatus').textContent = '';
   CSS.highlights?.delete('defining');
   forgetWord(t);
   if (focused && back) view.focus({ preventScroll: true });
 }
-// A word that got no answer leaves nothing behind.
+// A lookup that got no answer, and nothing else the reader wrote or kept.
+const spent = (t) =>
+  t.word &&
+  !t.draft &&
+  !t.saved &&
+  busy?.thread !== t.id &&
+  (!t.turns.length || (t.turns.length === 1 && lookedUp(t) && !['verified', 'sending'].includes(t.turns[0].status)));
+// It leaves nothing behind.
 function forgetWord(t) {
-  if (!t?.word || t === word || t.draft || t.saved || busy?.thread === t.id || t.turns.some((u) => u.status === 'verified')) return;
-  if (thread === t) return;
+  if (!t || t === word || t === thread || !spent(t)) return;
   state.threads = state.threads.filter((x) => x !== t);
   persist();
 }
 function lookUp() {
   const t = word;
   // One word gives way to the next. A question being answered does not.
-  if (busy && busy.question === '?' && state.threads.find((x) => x.id === busy.thread)?.word) {
-    const old = state.threads.find((x) => x.id === busy.thread);
+  const turn = busy,
+    old = turn && state.threads.find((x) => x.id === turn.thread);
+  if (old && lookedUp(old) === turn) {
     stopQuestion();
+    refreshAsk(turn);
     forgetWord(old);
   }
   if (!provider || busy) {
@@ -68,6 +78,7 @@ function lookUp() {
   try {
     // The prompt reads a bare question mark as asking what the selection means here.
     submit(t, '?');
+    if (!ask.hidden) drawComposer();
     drawWord();
   } catch (err) {
     drawWord(err.message);
@@ -79,69 +90,87 @@ function drawWord(problem = '') {
   const turn = lookedUp(t),
     answered = turn?.status === 'verified',
     waits = turn?.status === 'sending',
-    head = node('div', '', 'head'),
-    foot = node('div', '', 'foot');
-  let box = wordCard.querySelector('.answer');
-  if (!box || wordCard.dataset.thread !== t.id) box = node('div', '', 'answer');
-  wordCard.dataset.thread = t.id;
-  head.append(node('b', wordText(t)), button('Close', () => closeWord(), 'close'));
-  const note =
-    problem ||
-    (answered
-      ? turn.unknown?.length
-        ? 'Not in this much of the book: ' + turn.unknown.join(', ') + '.'
-        : ''
+    // What the button under the answer does, and its name.
+    [name, act] = answered
+      ? ['Ask more', askMore]
       : waits
-        ? waiting(turn)
-        : turn
-          ? troubles(turn)
-          : !provider
-            ? 'Choose a model to look words up.'
-            : busy
-              ? 'Still answering your last question.'
-              : '');
-  if (answered) foot.append(button('Ask more', askMore));
-  else if (waits)
-    foot.append(
-      button('Stop', () => {
-        stopQuestion();
-        drawWord();
-      })
-    );
-  else if (!provider)
-    foot.append(
-      button('Choose a model', () => {
-        wordWaiting = t;
-        thread = t;
-        chooseModel();
-      })
-    );
-  else foot.append(button('Try again', lookUp));
-  // Moving the button under the keyboard would lose the reader's place.
-  const held = wordCard.contains(document.activeElement) && document.activeElement !== wordCard;
-  drawAnswer(box, turn?.answer || '');
-  const said = node('p', note, 'error');
+        ? ['Stop', stopWord]
+        : !provider
+          ? ['Choose a model', chooseForWord]
+          : [turn || problem || busy ? 'Try again' : 'Look up', lookUp],
+    note =
+      problem ||
+      (answered
+        ? turn.unknown?.length
+          ? 'Not in this much of the book: ' + turn.unknown.join(', ') + '.'
+          : ''
+        : waits
+          ? waiting(turn)
+          : turn
+            ? troubles(turn)
+            : !provider
+              ? 'Choose a model to look words up.'
+              : busy
+                ? 'Still answering your last question.'
+                : ''),
+    shown = t.id + name;
+  // The buttons stay put while the answer grows, so a click or the focus is never lost.
+  if (wordCard.dataset.shown !== shown) {
+    const held = wordCard.contains(document.activeElement) && document.activeElement !== wordCard,
+      closing = held && document.activeElement.closest('.head'),
+      head = node('div', '', 'head'),
+      foot = node('div', '', 'foot');
+    head.append(node('b', wordText(t)), button('Close', () => closeWord(), 'close'));
+    foot.append(button(name, act));
+    wordCard.replaceChildren(head, node('div', '', 'answer'), node('p', '', 'error'), foot);
+    wordCard.dataset.shown = shown;
+    if (held) (closing ? head.lastChild : foot.firstChild).focus({ preventScroll: true });
+  }
+  drawAnswer(wordCard.querySelector('.answer'), turn?.answer || '');
+  const said = wordCard.querySelector('.error');
+  said.textContent = note;
   said.hidden = !note;
-  wordCard.replaceChildren(head, box, said, foot);
-  if (held) foot.firstChild.focus({ preventScroll: true });
   if (answered || (!waits && note)) $('wordStatus').textContent = answered ? turn.answer : note;
   placeWord();
+}
+function stopWord() {
+  const turn = busy;
+  stopQuestion();
+  if (turn) refreshAsk(turn);
+  drawWord();
+}
+function chooseForWord() {
+  wordWaiting = thread = word;
+  chooseModel();
 }
 function askMore() {
   thread = word;
   closeWord(false);
   compose();
 }
-// The models were opened from a word. Go back to it instead of opening a discussion.
+// The models were opened from a word. Go back to it instead of opening a discussion. Only
+// a model picked here looks it up: another window's choice must never send this book's text.
 function resumeWord() {
-  const t = wordWaiting;
-  wordWaiting = null;
+  const t = wordWaiting,
+    picked = !!wordModel && isModel(wordModel, bookModel);
+  wordWaiting = wordModel = null;
   if (!t || thread !== t || t.turns.length || !passageLines(t)) return false;
   thread = null;
   closePanels();
   showWord(t);
-  if (provider) lookUp();
+  if (picked) lookUp();
   return true;
+}
+function dropWaiting() {
+  const t = wordWaiting;
+  wordWaiting = wordModel = null;
+  if (t && thread === t && !t.turns.length) thread = null;
+  forgetWord(t);
+}
+// Turning questions off or deleting them takes the card along.
+function dropWord() {
+  dropWaiting();
+  closeWord(false);
 }
 // Beside the line when the margin has room, otherwise under it or above it. The side
 // is chosen once, so the card never jumps while its answer arrives.
@@ -181,7 +210,7 @@ function placeWord() {
         : Math.max(top, Math.min(bottom - wordCard.offsetHeight, first.top - 18)) + 'px';
 }
 function installWords() {
-  tailButton('define', 'Define', define, 'Meta+Shift+J');
+  tailButton('define', 'Define', () => define(), 'Meta+Shift+J');
   view.addEventListener('mousedown', () => closeWord());
   view.addEventListener('scroll', placeWord, { passive: true });
   window.addEventListener('resize', placeWord);
@@ -192,7 +221,7 @@ function installWords() {
       if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        define();
+        define(true);
       } else if (e.key === 'Escape' && $('spoilers').matches(':popover-open')) {
         e.preventDefault();
         e.stopImmediatePropagation();

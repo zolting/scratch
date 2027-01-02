@@ -474,6 +474,7 @@ static void wordFlow(NSString *base,NSString *path) {
     check(r,@"(()=>{const c=wordCard.getBoundingClientRect(),q=interval(word.a,word.b).getBoundingClientRect();return wordSide==='beside'&&c.left>book.getBoundingClientRect().right-1&&c.top<q.bottom})()",@"the margin holds the card when it has room");
     js(r,@"receivePart({id:busy.id,text:'Trees with *thin* branches'});true");
     check(r,@"wordCard.querySelector('.answer em').textContent==='thin'",@"its answer arrives as it is written");
+    check(r,@"(()=>{const close=wordCard.querySelector('.head button');close.focus();receivePart({id:busy.id,text:' that bend'});return close.isConnected&&document.activeElement===close})()",@"the buttons stay put while it grows");
     [r answer:r.request result:@{@"answer":@"Trees with *thin* branches that grow near water.",@"sources":@[]}];
     check(r,@"!busy&&/near water/.test(card())&&/Ask more/.test(card())&&!/Stop/.test(card())&&/near water/.test($('wordStatus').textContent)",@"the card shows the answer");
     // Every size keeps the card in the window and off the word.
@@ -518,12 +519,36 @@ static void wordFlow(NSString *base,NSString *path) {
     check(r,@"!busy&&/Choose a model/.test(card())&&(press('Choose a model'),!ask.hidden&&askView==='models'&&!word)",@"a word asks for a model first");
     check(r,@"[...ask.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='Close').click();ask.hidden&&wordText(word)==='river'&&/Choose a model/.test(card())",@"closing the models returns to the word");
     js(r,@"press('Choose a model');receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});true");pump(.1);
+    check(r,@"ask.hidden&&!busy&&/Look up/.test(card())",@"a model chosen in another window sends nothing");
+    js(r,@"closeWord();useModel(null);choose('river');define();press('Choose a model');closePanels();true");pump(.1);
+    check(r,@"!wordWaiting&&(receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'}),!busy&&!word)",@"leaving the models forgets the word");
+    js(r,@"useModel(null);choose('river');define();press('Choose a model');[...ask.querySelectorAll('.models button')].find(b=>/Fixture/.test(b.textContent)).click();true");pump(.2);
     check(r,@"ask.hidden&&busy?.thread===word.id&&/Thinking/.test(card())",@"choosing one looks the word up");
     js(r,@"closeWord();stopQuestion();forgetWord(state.threads.at(-1));true");
     check(r,@"state.threads.length===2&&state.threads.every(t=>t.turns.length)",@"no empty thread remains");
+    // Only the lookup itself gives way, not a follow-up that happens to be a question mark.
+    js(r,@"choose('willows');define();askMore();thread.draft='?';sendQuestion();closePanels();choose('river');define();true");
+    check(r,@"busy?.question==='?'&&busy.thread!==word.id&&!word.turns.length",@"a follow-up is never dropped for a word");
+    js(r,@"closeWord();stopQuestion();thread=null;closePanels();choose('river');define();thread=word;compose();true");pump(.1);
+    check(r,@"!ask.hidden&&$('submitQuestion').textContent==='Stop'&&(choose('pasture'),define(),busy.thread===word.id&&!ask.hidden&&$('submitQuestion').textContent==='Send'&&/Stopped/.test(askBody.innerText))",@"an open discussion sees its question replaced");
+    // Turning questions off, or deleting them, takes the card along.
+    check(r,@"setDisabled(true);const off=!word&&wordCard.hidden&&!busy&&!CSS.highlights.has('defining');setDisabled(false);off",@"Disable Ask closes the card");
+    check(r,@"closePanels();thread=null;choose('willows');define();/near water/.test(card())&&($('clearThreads').click(),$('confirm').querySelector('button').click(),!word&&!state.threads.length)",@"deleting questions closes the card");
+    js(r,@"goPage(0);active=capture();true");
     // Answers see as far as the reader has read. A look ahead doesn't count.
     check(r,@"(()=>{const far=(...list)=>{state.coverage=list;return furthest()};return far()===0&&far([0,0,90])===90&&far([0,0,90],[0,50000,51000])===90&&far([0,0,90],[0,50000,56000])===56000&&far([0,0,90],[0,3000,3100])===3100&&far([0,40000,41000])===0})()",@"a place counts once it has been read");
     check(r,@"(()=>{goPage(1);settle();const end=endOf(visibleText().at(-1));state.coverage=[[0,0,end]];goPage(0);settle();active=capture();originPoint=null;const t={a:point(0,0),turns:[]},far=limitOf(t)===end&&pageEnd()<end;startReread();const back=limitOf(t)===pageEnd()&&furthest()===pageEnd(),undone=undoRemoval()&&limitOf(t)===end;return far&&back&&undone})()",@"a reread starts from this page, and can be undone");
+    js(r,@"closePanels();const end=doc.total;state.coverage=chapters.map((c,i)=>[i,0,c.text.length]);travel(point(chapters.length-1,0));visit(point(0,0));askHere(true);$('askScope').click();true");
+    check(r,@"!!originPoint&&limitOf(thread)===doc.total&&/Start a reread/.test($('spoilers').textContent)",@"a visit keeps the place read");
+    js(r,@"showLater=true;query='river';findHits();[...$('spoilers').querySelectorAll('button')].at(-1).click();true");
+    check(r,@"!originPoint&&!showLater&&limitOf(thread)===pageEnd()&&limitOf(thread)<doc.total&&hits.every(h=>chapters[h.i].start+h.b<=pageEnd())",@"a reread from a visit hides what came after");
+    key(r,@"z",6,NSEventModifierFlagCommand);
+    check(r,@"limitOf(thread)===doc.total&&$('spoilers').matches(':popover-open')",@"Command Z undoes a reread");
+    // A lookup cut short by closing the book is gone when it opens again.
+    js(r,@"query='';$('spoilers').hidePopover();closePanels();choose('river');define();true");pump(.3);
+    [r.window performClose:nil];pump(.4);
+    r=start(base,path);
+    check(r,@"!readOnly&&!state.threads.some(t=>t.word)",@"a word cut short leaves nothing behind");
     [r.window performClose:nil];pump(.3);
 }
 int main(int argc,char **argv) {

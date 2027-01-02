@@ -2193,10 +2193,10 @@ def book_prompt(wire):
     if (not isinstance(asked, dict) or set(asked) != {"rows", "older", "words", "more"}
             or any(type(asked[key]) is not int or asked[key] < 0 for key in ("older", "more"))):
         raise ValueError
-    for key, count in (("rows", BOOK_ASKED_LIST), ("words", BOOK_WORDS)):
+    for key, count, most in (("rows", BOOK_ASKED_LIST, 3 * KIB), ("words", BOOK_WORDS, 2 * KIB)):
         rows = asked[key]
         if (not isinstance(rows, list) or len(rows) > count or not all(isinstance(t, str) for t in rows)
-                or sum(map(size, rows)) > 4 * KIB):
+                or sum(map(size, rows)) > most):
             raise ValueError
     if not isinstance(question, str) or not question.strip() or size(question) > PROMPT:
         raise ValueError

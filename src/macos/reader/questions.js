@@ -69,7 +69,10 @@ function chooseModel(refresh = false) {
   results.className = 'models';
   const choices = () => Array.from(results.querySelectorAll('button'));
   const offer = (m, detail) => {
-    const b = button(m.name, () => send('selectModel', { provider: m.provider, model: m.model }));
+    const b = button(m.name, () => {
+      wordModel = m;
+      send('selectModel', { provider: m.provider, model: m.model });
+    });
     b.title = m.model;
     if (detail) b.append(node('small', detail));
     b.setAttribute('aria-label', [m.name, m.label, detail].filter((x, i, all) => x && all.indexOf(x) === i).join(', '));
@@ -155,6 +158,8 @@ function setupQuestions(model, disabled, models) {
             delete x.text;
           }
     }
+  // A word was still being looked up when the book closed.
+  if (!readOnly) state.threads = state.threads.filter((t) => !spent(t));
   $('forget').onclick = () =>
     confirmData(
       'Delete your place, highlights, notes and questions for this book? The EPUB file stays.',
@@ -166,6 +171,7 @@ function setupQuestions(model, disabled, models) {
   $('clearThreads').onclick = () =>
     confirmData('Delete every question and answer for this book?', () => {
       stopQuestion();
+      dropWord();
       thread = null;
       state.threads = [];
       state.generation++;
@@ -185,6 +191,7 @@ function setupQuestions(model, disabled, models) {
   };
   setDisabled = (value) => {
     stopQuestion();
+    dropWord();
     state.generation++;
     // Agents still being asked were stopped. Ask them all again next time.
     if (value && loadingModels) {
@@ -304,7 +311,7 @@ function askHere(fresh = false) {
     compose();
     return;
   }
-  state.threads = state.threads.filter((t) => t.draft || t.turns.length || t.saved);
+  state.threads = state.threads.filter((t) => t === word || (!spent(t) && (t.draft || t.turns.length || t.saved)));
   const matching = state.threads.filter((t) => same(t.a, a) && ((!s && !t.b) || same(s?.b, t.b))).reverse();
   thread = !fresh && (matching.find((t) => t.draft) || matching[0]);
   if (!thread) {
@@ -974,6 +981,12 @@ function finishQuestion({ id, response, error }) {
   if (word === from) drawWord();
   else forgetWord(from);
   if (ask.hidden) return;
+  refreshAsk(turn);
+  if (following && askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
+}
+// Draw an exchange again once it is over, with the buttons that go with it.
+function refreshAsk(turn) {
+  if (ask.hidden) return;
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
     if (old) {
@@ -983,7 +996,6 @@ function finishQuestion({ id, response, error }) {
   }
   drawComposer();
   fitAsk();
-  if (following && askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
 }
 // The answer grows below its question. The view moves only until that question
 // reaches the top, and not at all once the reader scrolls.
@@ -1167,7 +1179,8 @@ function drawComposer() {
   recipient.setAttribute('aria-label', provider ? 'Change model, ' + provider : 'Choose a model');
   $('askRoute').replaceChildren(recipient, spoilerChoice());
   $('askError').textContent = '';
-  const action = $('submitQuestion');
+  const action = $('submitQuestion'),
+    asked = busy?.id;
   action.textContent = here ? 'Stop' : !provider ? 'Choose model' : 'Send';
   action.title = here ? 'Stop' : action.textContent + ' · ⌘↩';
   action.onclick = (e) => {
@@ -1177,7 +1190,7 @@ function drawComposer() {
       sendQuestion();
       return;
     }
-    stopQuestion();
+    if (busy?.id === asked) stopQuestion();
     compose();
   };
   drawDraft();
@@ -1251,6 +1264,7 @@ function installComposer() {
     if (!ask.hidden) return;
     CSS.highlights?.delete('asking');
     $('spoilers').hidePopover();
+    dropWaiting();
   }).observe(ask, { attributeFilter: ['hidden'] });
 }
 // A new width moves the line being written. Keep it in view.

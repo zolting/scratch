@@ -596,6 +596,7 @@ let query = '',
   hits = [],
   hit = -1,
   showLater = false,
+  hitLimit = Infinity,
   drawHits = () => {};
 // A look at the last chapter isn't reading up to it. Past a gap, a few pages must be read
 // before they count.
@@ -626,12 +627,22 @@ function reached() {
 function startReread() {
   const before = state.coverage,
     end = pageEnd();
+  // Reading goes on from here, even if this page was only being visited.
+  if (originPoint) {
+    continueVisit();
+    active = capture();
+    settle(false);
+  }
   state.coverage = before
     .map(([i, a, b]) => [i, a, Math.min(b, end - chapters[i].start)])
     .filter(([, a, b]) => a < b);
+  // Matches found before could name what is hidden now.
+  showLater = false;
+  findHits();
   removals.push(() => {
     state.coverage = mergeRanges(before.concat(state.coverage));
     persist();
+    if ($('spoilers').matches(':popover-open')) drawSpoilers();
   });
   persist();
 }
@@ -641,7 +652,7 @@ function findHits() {
   let later = 0;
   if (!query.trim()) return later;
   const pattern = new RegExp(query.trim().replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'giu'),
-    limit = showLater ? Infinity : reached();
+    limit = (hitLimit = showLater ? Infinity : reached());
   for (const [i, c] of chapters.entries())
     for (const m of c.text.matchAll(pattern)) {
       if (c.start + m.index + m[0].length > limit) later++;
@@ -653,7 +664,7 @@ function findHits() {
 function hitRow(h, k) {
   const c = chapters[h.i],
     lo = Math.max(0, h.a - 44),
-    hi = Math.min(c.text.length, h.b + 64),
+    hi = Math.max(h.b, Math.min(c.text.length, h.b + 64, hitLimit - c.start)),
     before = spaced([h.i, lo, h.a]).replace(/\s+/g, ' '),
     after = spaced([h.i, h.b, hi]).replace(/\s+/g, ' '),
     row = listRow('', '', () => goHit(k));
@@ -762,7 +773,7 @@ document.addEventListener(
       e.preventDefault();
       resize({ '-': -1, 0: 0 }[e.key] ?? 1);
     }
-    if (e.metaKey && !e.shiftKey && e.key === 'z' && !e.target.closest('textarea,input') && undoRemoval())
+    if (e.metaKey && !e.shiftKey && e.key === 'z' && !e.target.closest('textarea,input:not([type=checkbox])') && undoRemoval())
       e.preventDefault();
   },
   true
@@ -853,9 +864,11 @@ function mergeRanges(list) {
 function cancelCoverage() {
   clearTimeout(coverageTimer);
 }
+// A panel beside the page leaves it readable. Any other hides part of it.
+const covered = () => openPanel() && !openPanel().classList.contains('docked');
 function armCoverage() {
   cancelCoverage();
-  if (originPoint || readOnly || startup || openPanel()) return;
+  if (originPoint || readOnly || startup || covered()) return;
   coverageTimer = setTimeout(() => {
     if (
       !document.hasFocus() ||
@@ -865,7 +878,7 @@ function armCoverage() {
       dirty ||
       readOnly ||
       $('zoom').open ||
-      openPanel()
+      covered()
     )
       return;
     state.coverage = mergeRanges(state.coverage.concat(visibleText()));

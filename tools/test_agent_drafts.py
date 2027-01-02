@@ -520,6 +520,12 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn("RECALL:", agent_drafts.book_prompt(json.dumps(wire)))
         before = agent_drafts.book_prompt(json.dumps(dict(wire, asked=dict(rows=["Who?"], older=0, words=[], more=0))))
         self.assertTrue("RECALL:" in before and "not listed" not in before and before.endswith("SEARCH: line, in English.\n"))
+        for key, count, most in (("rows", 40, 3072), ("words", 200, 2048)):
+            exact = ["é" * (most // 2 - 1), "é"]
+            lists = dict(rows=[], older=0, words=[], more=0)
+            agent_drafts.book_prompt(json.dumps(dict(wire, asked={**lists, key: exact})))
+            with self.assertRaises(ValueError):
+                agent_drafts.book_prompt(json.dumps(dict(wire, asked={**lists, key: exact + ["x"]})))
         looked = agent_drafts.book_prompt(json.dumps(dict(wire, asked=dict(rows=[], older=0, words=["bank"], more=3))))
         self.assertIn("RECALL: that question or word", looked)
         self.assertNotIn("older questions are not listed", looked)
