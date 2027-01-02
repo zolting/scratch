@@ -46,6 +46,9 @@ static NSString *tools=@"window.frame=()=>new Promise(r=>requestAnimationFrame((
     "window.spread=(n,len)=>{const out=[];for(let k=0;k<n;k++){const r=runs[Math.floor((k+.5)/n*runs.length)];let a=r.start,b=Math.min(r.start+len,r.start+r.t.length);while(offsetOf(point(r.i,a))===null)a++;while(offsetOf(point(r.i,b))===null)b++;if(a<b)out.push({id:newID(),a:point(r.i,a),b:point(r.i,b)})}return out};"
     "window.prose=r=>r.t.length>120&&!r.t.parentElement.closest('a,pre,table,h1,h2,h3,h4');"
     "window.goTo=(where)=>{const from=Math.floor(runs.length*where),r=runs.slice(from).find(prose)||runs.slice(0,from).findLast(prose);travel(point(r.i,r.start));return r};"
+    "window.lit=n=>{state.marks=n?spread(n,60).map(m=>({...m,kind:'Highlight',label:'x'})):[];paintMarks()};"
+    // Highlights may not slow an action much. The plain page sets the pace, since machines differ.
+    "window.slowed=async(n,act,undo)=>{const times=[];for(const k of [0,0,n]){lit(k);await frame();await frame();const t=performance.now();act();await frame();times.push(Math.round(performance.now()-t));if(k!==n)undo()}return times[2]<=3*Math.max(...times.slice(0,2))+100?'':times.join(' ')};"
     "window.calls=(name,f)=>{const old=window[name];let n=0;window[name]=function(...a){n++;return old.apply(this,a)};try{f()}finally{window[name]=old}return n};true";
 
 static SBReader *openBook(NSString *base,NSString *path) {
@@ -105,11 +108,11 @@ static void checks(NSString *base,NSString *dir) {
     expect(r,@"const out=[];for(const src of ['scratch-art://book/9999','scratch-art://book/0x1','scratch-art://other/0','scratch-art://book/dir/0','scratch-art://book/0?x=1','data:image/gif;base64,R0lGODlhAQABAAAAACw=','file:///etc/hosts']){const i=new Image();out.push(await new Promise(d=>{i.onload=()=>d(src);i.onerror=()=>d('');i.src=src}))}return out.join('')===''",@"no other image source resolves");
 
     // A zoomed figure covers the page but leaves it live. An inert book costs about
-    // 90 ms for every highlight on it.
-    expect(r,@"plain();const i=chapters.findIndex(c=>c.plate),img=chapters[i].plate;travel(point(i,0));await img.decode();state.marks=spread(20,60).map(m=>({...m,kind:'Highlight',label:'x'}));paintMarks();await frame();await frame();img.focus({preventScroll:true});const t=performance.now();img.click();await frame();const ms=performance.now()-t;if($('zoom').matches(':modal')||ms>500)return ms;const top=(x,y)=>document.elementFromPoint(x,y);if(top(4,4)!==$('zoom')||top(innerWidth-4,innerHeight-4)!==$('zoom')||!$('sheet').contains(top(innerWidth/2,innerHeight/2)))return 'uncovered';return document.activeElement===$('dismiss')",@"a zoomed figure opens at once over a highlighted book");
+    // 90 ms or more for every highlight on it.
+    expect(r,@"plain();const i=chapters.findIndex(c=>c.plate),img=chapters[i].plate;travel(point(i,0));await img.decode();img.focus({preventScroll:true});const slow=await slowed(20,()=>img.click(),unzoom);if($('zoom').matches(':modal')||slow)return slow||'modal';const top=(x,y)=>document.elementFromPoint(x,y);if(top(4,4)!==$('zoom')||top(innerWidth-4,innerHeight-4)!==$('zoom')||!$('sheet').contains(top(innerWidth/2,innerHeight/2)))return 'uncovered';return document.activeElement===$('dismiss')",@"a zoomed figure opens at once over a highlighted book");
     expect(r,@"const at=page,key=(key,o)=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...o})),inside=()=>$('zoom').contains(document.activeElement);key('Tab');if(!inside())return 'tab';key('Tab',{shiftKey:true});if(!inside())return 'back';view.focus();if(!inside())return 'focus';key('ArrowRight');key('PageDown');if(page!==at)return 'turned';const img=chapters[capture().i].plate;key('Escape');if($('zoom').open||document.activeElement!==img)return 'escape';img.click();$('zoom').click();const ok=!$('zoom').open&&page===at;plain();return ok",@"keys stay with a zoomed figure and closing returns to it");
 
-    expect(r,@"plain();change({...original,pages:false});goTo(.5);state.marks=spread(100,60).map(m=>({...m,kind:'Highlight',label:'x'}));paintMarks();await frame();await frame();const t=performance.now();$('caption').textContent='x';await frame();const ms=performance.now()-t;plain();return ms<500||ms",@"a change beside a highlighted book stays quick while scrolling");
+    expect(r,@"plain();change({...original,pages:false});goTo(.5);const slow=await slowed(100,()=>{$('caption').textContent='x'},()=>{$('caption').textContent=''});plain();return !slow||slow",@"a change beside a highlighted book stays quick while scrolling");
 
     // The docked question slides the page it is on.
     size(r,1200,760);
