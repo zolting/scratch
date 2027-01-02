@@ -91,11 +91,10 @@ function prepareBook() {
     return;
   }
   const left = unread(),
-    done = summaries(),
-    by = done.length ? state.map.provider : '';
+    done = summaries();
   if (!left.length) return;
   state.map = {
-    provider: !by || by.split(', ').includes(provider) ? by || provider : by + ', ' + provider,
+    provider: done.length ? state.map.provider : '',
     date: Date.now(),
     parts: done,
   };
@@ -115,6 +114,10 @@ function receiveSummary({ id, part, text }) {
   const p = preparing?.id === id && preparing.left.get(part);
   if (!p) return;
   preparing.left.delete(part);
+  // Everyone who wrote some of them is named.
+  const { by } = preparing,
+    names = state.map.provider.split(', ').filter(Boolean);
+  if (!names.includes(by)) state.map.provider = [...names, by].join(', ');
   state.map.parts.push([...p, text]);
   persist();
   drawMap();

@@ -455,12 +455,13 @@ static NSMutableSet<SBReader *> *readers;
         }];
 }
 - (void)presentationFailed {
-    if (_closed || _window.attachedSheet) return;
+    if (_closed) return;
     _locked=YES;
     [self cancel];
     [self stopQuestion];
     [self stopHelper:@"models"];
     [self stopHelper:@"prepare"];
+    if (_window.attachedSheet) return;
     NSAlert *alert=[NSAlert new];
     alert.messageText=@"The reading view stopped.";
     alert.informativeText=@"Reopen the book from Books to return to your last saved place.";

@@ -694,6 +694,8 @@ function nearby(asked, limit) {
       if (lo > at) gaps.push([at, lo]);
       at = Math.max(at, hi);
     }
+    // After turning back, that is further on.
+    if (limit > at) gaps.push([at, limit]);
     if (gaps.reduce((n, [lo, hi]) => n + hi - lo, 0) < 12000) for (const gap of gaps) take(...gap);
   }
   return { ranges: out, page: out.slice(0, count) };
