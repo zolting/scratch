@@ -227,6 +227,7 @@ function confirmData(label, action) {
   );
   box.scrollIntoView({ block: 'nearest' });
 }
+let drawPast = () => {};
 function threads() {
   const input = node('input'),
     list = node('div');
@@ -267,6 +268,7 @@ function threads() {
           if (busy?.thread === t.id) stopQuestion();
           state.threads = state.threads.filter((x) => x !== t);
           if (thread === t) thread = null;
+          if (word === t) closeWord(false);
           removals.push(() => {
             state.threads.push(t);
             persist();
@@ -280,6 +282,11 @@ function threads() {
     if (!list.children.length) list.append(node('p', typed ? 'No matches.' : 'No questions yet.', 'empty'));
   }
   input.oninput = draw;
+  drawPast = () => {
+    const held = list.contains(document.activeElement);
+    draw();
+    if (held) input.focus();
+  };
   input.setAttribute('aria-label', input.placeholder);
   askBody.replaceChildren(input, list);
   input.focus();
@@ -1028,6 +1035,8 @@ function stopQuestion() {
   busy = null;
   send('stop');
   persist();
+  // A word that waited for this question can be looked up now.
+  if (word && !word.turns.length) drawWord();
 }
 function askError(text) {
   $('askError').textContent = text;
@@ -1069,7 +1078,8 @@ function submit(t, words, sent) {
   turn.asked = f.asked.rows.length;
   if (f.asked.words.length) turn.words = f.asked.words.length;
   busy = turn;
-  following = true;
+  // A word looked up beside a discussion doesn't move it.
+  if (thread === t) following = true;
   t.turns.push(turn);
   sent?.();
   rememberModel();

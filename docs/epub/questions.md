@@ -20,7 +20,7 @@
 
 This setting limits the source text Scratch shares. It cannot measure comprehension or stop a model from knowing the book. It runs from the first page to the furthest place read, or to the end of the page on screen or of the question's own passage when that is later. Going back to an earlier chapter hides nothing. **Start a reread from this page** sets the furthest place back, and Cmd Z undoes it.
 
-A place counts as read after its page has stayed on screen for a moment. A look at the last chapter is not reading up to it: past a gap of more than 6,000 characters, as many must be read there before they count. Until then, leaving that place closes it again: the limit only reaches as far as the page while it is on screen. Find uses the same place to hold back later matches.
+A place counts as read after its page has stayed on screen for a moment. A look at the last chapter is not reading up to it: past a gap of more than 6,000 characters, as many must be read there before they count. Until then, leaving that place closes it again: the limit only reaches as far as the page while it is on screen, even when it is the place to go back to. Find uses the same place to hold back later matches.
 
 Earlier designs shared only pages proven read, asked for permission before using an unread selection and offered a review before sending. People asking about the page in front of them met a warning or an answer built from a few stray lines. Ending at a page is easy to predict and gives the model enough to answer well. The cost is that more of the book leaves the device with each question.
 

@@ -530,6 +530,16 @@ static void wordFlow(NSString *base,NSString *path) {
     check(r,@"!word&&state.threads.length===2&&(choose('record'),define(),/mark left/.test(card()))",@"an answer that arrives late is kept");
     check(r,@"closeWord();threads();const rows=askBody.innerText;closePanels();/willows/.test(rows)&&/record/.test(rows)&&/Word/.test(rows)&&!/\\?/.test(rows)",@"past questions name the words");
     check(r,@"(()=>{const list=wordList(Array.from({length:900},(_,k)=>({t:{a:point(0,k%90),b:point(0,k%90+9)}})));return list.words.length>20&&list.words.reduce((n,x)=>n+length8(x),0)<=2048&&list.words.length+list.more<=90})()",@"the word list stays short");
+    // The card and the list of past questions stay in step.
+    js(r,@"threads();choose('record');define();true");
+    check(r,@"/mark left/.test(card())&&(state.threads.find(t=>t.a.byte===word.a.byte&&t!==word)===undefined)&&([...askBody.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='Delete question'&&/record/.test(b.parentElement.textContent)).click(),!word&&wordCard.hidden)",@"deleting a word closes its card");
+    check(r,@"undoRemoval();closePanels();askHere(true);thread.draft='Why?';sendQuestion();following=false;choose('river');define();threads();state.threads.length===3",@"a word waits beside a question");
+    js(r,@"closePanels();choose('river');define();true");
+    check(r,@"/Waiting/.test(card())&&(stopQuestion(),!busy&&/Look up/.test(card())&&!following)",@"a stopped question frees the word that waited");
+    js(r,@"press('Look up');true");
+    check(r,@"busy?.thread===word.id&&!following&&(closeWord(),threads(),/river/.test(askBody.innerText))",@"looking up beside a discussion doesn't scroll it");pump(.1);
+    [r answer:r.request result:@{@"error":@"failed"}];
+    check(r,@"!/river/.test(askBody.innerText)&&(closePanels(),thread=null,state.threads=state.threads.filter(t=>t.word),state.threads.length===2)",@"a failed word leaves the list too");
     // Nothing is chosen for the reader. The word waits while they pick.
     js(r,@"useModel(null);choose('river');define();true");
     check(r,@"!busy&&/Choose a model/.test(card())&&(press('Choose a model'),!ask.hidden&&askView==='models'&&!word)",@"a word asks for a model first");
@@ -560,7 +570,8 @@ static void wordFlow(NSString *base,NSString *path) {
     js(r,@"showLater=true;query='river';findHits();[...$('spoilers').querySelectorAll('button')].at(-1).click();true");
     check(r,@"!originPoint&&!showLater&&limitOf(thread)===pageEnd()&&limitOf(thread)<doc.total&&hits.every(h=>chapters[h.i].start+h.b<=pageEnd())",@"a reread from a visit hides what came after");
     key(r,@"z",6,NSEventModifierFlagCommand);
-    check(r,@"limitOf(thread)===doc.total&&$('spoilers').matches(':popover-open')",@"Command Z undoes a reread");
+    check(r,@"limitOf(thread)===doc.total&&$('spoilers').matches(':popover-open')&&originPoint?.i===chapters.length-1",@"Command Z undoes a reread and its place");
+    check(r,@"(()=>{const keep=chapters.map(c=>c.start),total=doc.total;chapters.forEach((c,i)=>c.start+=i*9000);state.coverage=[[0,0,chapters[0].text.length]];const far=reached()===furthest()&&furthest()<9000;state.coverage.push([chapters.length-1,0,1]);const close=reached()===furthest();chapters.forEach((c,i)=>c.start=keep[i]);return far&&close})()",@"going back from a look ahead leaves it out");
     // A lookup cut short by closing the book is gone when it opens again.
     js(r,@"query='';$('spoilers').hidePopover();closePanels();choose('river');define();true");pump(.3);
     [r.window performClose:nil];pump(.4);

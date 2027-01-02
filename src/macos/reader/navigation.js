@@ -600,8 +600,8 @@ let query = '',
   drawHits = () => {};
 // A look at the last chapter isn't reading up to it. Past a gap, a few pages must be read
 // before they count.
+const enough = 6000;
 function furthest() {
-  const enough = 6000;
   let end = 0,
     last = 0,
     read = enough;
@@ -615,24 +615,25 @@ function furthest() {
 }
 // The furthest text reached by reading. Search holds back what comes after it.
 function reached() {
-  const here = originPoint || active,
-    page = originPoint ? null : visibleText().at(-1);
-  return Math.max(
-    furthest(),
-    chapters[here.i].start + offsetOf(here),
-    page ? chapters[page[0]].start + page[2] : 0
-  );
+  const end = furthest();
+  if (!originPoint) return Math.max(end, hereEnd());
+  // The place to go back to may itself be a jump ahead.
+  const from = chapters[originPoint.i].start + offsetOf(originPoint);
+  return from - end > enough ? end : Math.max(end, from);
 }
 // Reading again hides what comes after this page, until it is read once more.
 function startReread() {
-  const before = state.coverage;
+  const before = state.coverage,
+    origin = originPoint,
+    depth = historyStack.length;
   // Reading goes on from here, even if this page was only being visited.
   if (originPoint) {
     continueVisit();
     active = capture();
     settle(false);
   }
-  const end = hereEnd();
+  const end = hereEnd(),
+    from = active;
   state.coverage = before
     .map(([i, a, b]) => [i, a, Math.min(b, end - chapters[i].start)])
     .filter(([, a, b]) => a < b);
@@ -641,6 +642,13 @@ function startReread() {
   findHits();
   removals.push(() => {
     state.coverage = mergeRanges(before.concat(state.coverage));
+    // Unless reading has gone on, the page is only being visited again.
+    if (origin && !originPoint && same(active, from) && historyStack.length === depth) {
+      originPoint = origin;
+      settle(false);
+    }
+    findHits();
+    if (!nav.hidden) drawHits();
     persist();
     if ($('spoilers').matches(':popover-open')) drawSpoilers();
   });
@@ -710,7 +718,8 @@ function showFind() {
         : 'No matches';
     let chapter = '';
     for (const [k, h] of hits.entries()) {
-      const { title } = chapters[h.i];
+      // Several chapters can share a file, and a title ahead could give something away.
+      const title = chapterAt(h.i, h.a, hitLimit) || 'Part ' + (h.i + 1);
       if (title !== chapter) results.append(node('h3', (chapter = title)));
       h.row = hitRow(h, k);
       results.append(h.row);

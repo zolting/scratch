@@ -60,6 +60,7 @@ function forgetWord(t) {
   if (!t || t === word || t === thread || !spent(t)) return;
   state.threads = state.threads.filter((x) => x !== t);
   persist();
+  if (!ask.hidden && askView === 'threads') drawPast();
 }
 function lookUp() {
   const t = word;
