@@ -39,6 +39,7 @@ function receiveModel(model) {
     state.generation++;
     persist();
   }
+  if (resumeWord()) return;
   if (!ask.hidden && $('modelSearch')) compose();
   else if (askView === 'compose') drawComposer();
 }
@@ -175,6 +176,7 @@ function setupQuestions(model, disabled, models) {
   paths.ask = 'M3 4h18v13H10l-5 4v-4H3zM8 10h.1M12 10h.1M16 10h.1';
   const launch = tool('Ask · ⌘J', () => (ask.hidden ? askHere() : leaveAsk()), 'ask');
   panelTools.ask = launch;
+  installWords();
   tailButton('ask', 'Ask', () => askHere(), 'Meta+J');
   const enabled = () => {
     launch.hidden = !!state.disabled;
@@ -240,8 +242,8 @@ function threads() {
     const typed = input.value.trim().toLowerCase();
     let chapter = '';
     for (const t of [...state.threads].sort((x, y) => x.a.i - y.a.i || x.a.byte - y.a.byte)) {
-      const found = [...t.turns.map((x) => x.question), t.draft].find(
-        (q) => q.trim() && q.toLowerCase().includes(typed)
+      const found = [t.word && wordText(t), ...t.turns.map((x) => (x === lookedUp(t) ? '' : x.question)), t.draft].find(
+        (q) => q?.trim() && q.toLowerCase().includes(typed)
       );
       if (!found || (saved && !t.saved)) continue;
       const from = Math.max(0, found.toLowerCase().indexOf(typed) - 60),
@@ -249,7 +251,7 @@ function threads() {
         when = t.turns.length ? new Date(t.turns.at(-1).date).toLocaleDateString() : 'Draft';
       if (title !== chapter) list.append(node('h3', (chapter = title)));
       const words = (from ? '…' : '') + found.slice(from, from + 240),
-        row = listRow(words, when + (t.saved ? ' · Saved' : ''), () => {
+        row = listRow(words, when + (t.word && t.turns.length < 2 ? ' · Word' : '') + (t.saved ? ' · Saved' : ''), () => {
           thread = t;
           compose();
         });
@@ -489,16 +491,12 @@ function outgoing(f) {
     excerpts: passages(f.excerpts, f.limit),
   });
 }
-// "Here" runs to the end of the passage or of the page on screen, whichever is later.
+// Avoiding spoilers, a question sees the book up to the furthest place read, or to the end
+// of its passage or of the page on screen when that is later.
 function limitOf(t) {
   if (state.whole) return doc.total;
   const last = t.b || t.a;
-  // Looking something up elsewhere does not move the reader's own place.
-  return Math.max(
-    chapters[last.i].start + offsetOf(last),
-    pageEnd(),
-    originPoint ? chapters[originPoint.i].start + offsetOf(originPoint) : 0
-  );
+  return Math.max(chapters[last.i].start + offsetOf(last), pageEnd(), reached());
 }
 const endOf = ([i, , b]) => chapters[i].start + b;
 // Earlier exchanges go along unless they were sent with a later limit. An answer can
@@ -545,7 +543,8 @@ function remembered(f) {
 const shorten = (text, n) => (text.length > n ? text.slice(0, whole(text, n)).trimEnd() + '…' : text);
 // What was asked before, without the answers. A word's question is often just “meaning?”.
 function askedBefore(f) {
-  const all = remembered(f),
+  const before = remembered(f),
+    all = before.filter(({ t, turn }) => lookedUp(t) !== turn),
     rows = [];
   let bytes = 0;
   for (const { t, turn } of all) {
@@ -555,7 +554,7 @@ function askedBefore(f) {
     if (rows.length === 40 || bytes > askedLimit) break;
     rows.push(row);
   }
-  return { rows, older: all.length - rows.length };
+  return { rows, older: all.length - rows.length, ...wordList(before.filter((x) => !all.includes(x))) };
 }
 // The exchanges that best match what the model recalls and the reader's question. Words that are
 // common in the book, or in the exchanges, say little about which one is meant.
@@ -708,6 +707,7 @@ const contextLimit = 24576,
   passageLimit = 16384,
   historyLimit = 64000,
   askedLimit = 3072,
+  wordsLimit = 2048,
   wireLimit = 163840;
 // What goes with the question: the selection and the text around it. The model
 // asks for anything else, so a question that doesn't need the book stays small.
@@ -886,7 +886,7 @@ function searchAsked({ id, query }) {
   (busy.recalled ??= []).push(...found.map(({ turn }) => ({ turn: turn.id })));
   const asked = found.map(({ t, turn }) => ({
     where: whereIs([t.a.i, offsetOf(t.a), offsetOf(t.a) + 1], busy.limit),
-    question: shorten(turn.question, 500),
+    question: lookedUp(t) === turn ? '“' + wordText(t) + '”' : shorten(turn.question, 500),
     answer: turn.answer.slice(0, fitting(turn.answer, 2400)).trim(),
   }));
   send('found', { id, wire: JSON.stringify({ asked }), state: snapshot() });
@@ -970,6 +970,9 @@ function finishQuestion({ id, response, error }) {
               ? 'verified'
               : 'unsupported';
   persist();
+  const from = state.threads.find((t) => t.id === turn.thread);
+  if (word === from) drawWord();
+  else forgetWord(from);
   if (ask.hidden) return;
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
@@ -991,6 +994,7 @@ function receivePart({ id, text, reset }) {
   showProgress();
 }
 function showProgress() {
+  if (word?.id === busy.thread) drawWord();
   if (ask.hidden || askView !== 'compose' || thread?.id !== busy.thread) return;
   const section = $(busy.id);
   if (!section) return;
@@ -1008,26 +1012,6 @@ function stopQuestion() {
   busy = null;
   send('stop');
   persist();
-}
-function scopeMenu() {
-  const select = node('select');
-  select.id = 'askScope';
-  select.setAttribute('aria-label', 'Parts of the book to use');
-  for (const [value, name] of [
-    ['', 'Up to here'],
-    ['whole', 'Whole book'],
-  ]) {
-    const option = node('option', name);
-    option.value = value;
-    select.append(option);
-  }
-  select.value = state.whole ? 'whole' : '';
-  select.onchange = () => {
-    state.whole = !!select.value;
-    persist();
-    question.focus({ preventScroll: true });
-  };
-  return select;
 }
 function askError(text) {
   $('askError').textContent = text;
@@ -1051,28 +1035,33 @@ function sendQuestion(again = '') {
     return;
   }
   try {
-    const f = freeze(thread, words),
-      wire = outgoing(f);
-    if (length8(wire) > wireLimit) throw Error('That’s too much to send. Shorten the question or the selection.');
-    if (length8(JSON.stringify(state.threads)) + length8(wire) > 4194304)
-      throw Error('Questions for this book have run out of room. Delete some older ones to continue.');
-    const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
-    // Worked out again for each question, so not worth saving.
-    for (const key of ['chapters', 'context', 'language', 'page', 'written']) delete turn[key];
-    turn.asked = f.asked.rows.length;
-    busy = turn;
-    following = true;
-    thread.turns.push(turn);
-    if (!again) thread.draft = '';
-    rememberModel();
-    send('ask', { id: turn.id, wire, model: bookModel, state: snapshot() });
+    submit(thread, words, again ? null : () => (thread.draft = ''));
     compose();
   } catch (err) {
     askError(err.message);
   }
 }
+function submit(t, words, sent) {
+  const f = freeze(t, words),
+    wire = outgoing(f);
+  if (length8(wire) > wireLimit) throw Error('That’s too much to send. Shorten the question or the selection.');
+  if (length8(JSON.stringify(state.threads)) + length8(wire) > 4194304)
+    throw Error('Questions for this book have run out of room. Delete some older ones to continue.');
+  const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
+  // Worked out again for each question, so not worth saving.
+  for (const key of ['chapters', 'context', 'language', 'page', 'written']) delete turn[key];
+  turn.asked = f.asked.rows.length;
+  if (f.asked.words.length) turn.words = f.asked.words.length;
+  busy = turn;
+  following = true;
+  t.turns.push(turn);
+  sent?.();
+  rememberModel();
+  send('ask', { id: turn.id, wire, model: bookModel, state: snapshot() });
+}
 function showAsk(mode, title, controls) {
   cancelCoverage();
+  closeWord(false);
   const opening = ask.hidden;
   if (openPanel() !== ask) hidePanels();
   ask.hidden = false;
@@ -1118,6 +1107,7 @@ function showLatest() {
   if (last) askBody.scrollTop += last.firstChild.getBoundingClientRect().top - askBody.getBoundingClientRect().top - 4;
 }
 function compose(focus = true) {
+  if (resumeWord()) return;
   showAsk('compose', 'Ask', [
     moreMenu(),
     expandControl(ask, () => {
@@ -1175,7 +1165,7 @@ function drawComposer() {
   recipient.disabled = !!busy;
   recipient.title = provider;
   recipient.setAttribute('aria-label', provider ? 'Change model, ' + provider : 'Choose a model');
-  $('askRoute').replaceChildren(recipient, scopeMenu());
+  $('askRoute').replaceChildren(recipient, spoilerChoice());
   $('askError').textContent = '';
   const action = $('submitQuestion');
   action.textContent = here ? 'Stop' : !provider ? 'Choose model' : 'Send';
@@ -1258,7 +1248,9 @@ function installComposer() {
     showCaret();
   });
   new MutationObserver(() => {
-    if (ask.hidden) CSS.highlights?.delete('asking');
+    if (!ask.hidden) return;
+    CSS.highlights?.delete('asking');
+    $('spoilers').hidePopover();
   }).observe(ask, { attributeFilter: ['hidden'] });
 }
 // A new width moves the line being written. Keep it in view.
@@ -1442,10 +1434,18 @@ function drawAnswer(box, text) {
   box.hidden = !parts.length;
   return box;
 }
+const troubles = (turn) =>
+  ({
+    unsupported: 'No answer came back.',
+    interrupted: 'Stopped.',
+    unavailable: turn.answer ? 'The model stopped before it finished.' : 'The model didn’t answer.',
+    setup: 'Sign in to this agent again, or choose another model.',
+    unsaved: 'Couldn’t save, so nothing was sent.',
+  })[turn.status];
 function showTurn(turn, box = node('div', '', 'answer')) {
   const section = node('section');
   section.id = turn.id;
-  const asked = node('p', turn.question, 'asked');
+  const asked = node('p', lookedUp(thread) === turn ? 'Define' : turn.question, 'asked');
   asked.title = new Date(turn.date).toLocaleString();
   section.append(asked);
   if (turn.question.includes('\n') || turn.question.length > 160) {
@@ -1478,13 +1478,7 @@ function showTurn(turn, box = node('div', '', 'answer')) {
       'p',
       turn.status === 'sending'
         ? waiting(turn)
-        : {
-            unsupported: 'No answer came back.',
-            interrupted: 'Stopped.',
-            unavailable: turn.answer ? 'The model stopped before it finished.' : 'The model didn’t answer.',
-            setup: 'Sign in to this agent again, or choose another model.',
-            unsaved: 'Couldn’t save, so nothing was sent.',
-          }[turn.status],
+        : troubles(turn),
       'error'
     );
     note.hidden = !note.textContent;
@@ -1519,6 +1513,8 @@ function showTurn(turn, box = node('div', '', 'answer')) {
       // Questions go as a list. The model may then ask for a few of the answers.
       const { asked = 0, recalled = [] } = turn;
       if (asked) shared.append(node('small', asked === 1 ? 'One other question you asked' : 'A list of ' + asked + ' other questions you asked', 'aside'));
+      const { words = 0 } = turn;
+      if (words) shared.append(node('small', words === 1 ? 'One word you looked up' : 'A list of ' + words + ' words you looked up', 'aside'));
       if (recalled.length)
         shared.append(node('small', recalled.length === 1 ? 'One earlier answer' : recalled.length + ' earlier answers', 'aside'));
       // The words are the model's own. Up to here, they could name something still ahead.

@@ -47,7 +47,7 @@ function validateState() {
                 u.thread === t.id &&
                 typeof u.question === 'string' &&
                 (u.limit === undefined || Number.isSafeInteger(u.limit)) &&
-                (u.asked === undefined || Number.isSafeInteger(u.asked)) &&
+                [u.asked, u.words].every((n) => n === undefined || Number.isSafeInteger(n)) &&
                 (u.recalled === undefined || (Array.isArray(u.recalled) && u.recalled.every((x) => typeof x?.turn === 'string'))) &&
                 Array.isArray(u.excerpts) &&
                 u.excerpts.every(
@@ -597,16 +597,43 @@ let query = '',
   hit = -1,
   showLater = false,
   drawHits = () => {};
+// A look at the last chapter isn't reading up to it. Past a gap, a few pages must be read
+// before they count.
+function furthest() {
+  const enough = 6000;
+  let end = 0,
+    last = 0,
+    read = enough;
+  for (const [i, a, b] of state.coverage || []) {
+    if (chapters[i].start + a - last > enough) read = 0;
+    read += b - a;
+    last = chapters[i].start + b;
+    if (read >= enough) end = last;
+  }
+  return end;
+}
 // The furthest text reached by reading. Search holds back what comes after it.
 function reached() {
-  const [i, , b] = state.coverage.at(-1) || [0, 0, 0],
-    here = originPoint || active,
+  const here = originPoint || active,
     page = originPoint ? null : visibleText().at(-1);
   return Math.max(
-    chapters[i].start + b,
+    furthest(),
     chapters[here.i].start + offsetOf(here),
     page ? chapters[page[0]].start + page[2] : 0
   );
+}
+// Reading again hides what comes after this page, until it is read once more.
+function startReread() {
+  const before = state.coverage,
+    end = pageEnd();
+  state.coverage = before
+    .map(([i, a, b]) => [i, a, Math.min(b, end - chapters[i].start)])
+    .filter(([, a, b]) => a < b);
+  removals.push(() => {
+    state.coverage = mergeRanges(before.concat(state.coverage));
+    persist();
+  });
+  persist();
 }
 function findHits() {
   hits = [];

@@ -109,7 +109,7 @@ static void selectionTail(SBReader *r) {
     js(r,@"change({...prefs,pages:true,size:21,lead:1.5,theme:0});travel(point(0,0));showTarget({name:'River walks',status:5});true");
     check(r,@"pick('A river leaves','in the trees.')==='line'&&Math.abs(tailSpot.left-tailPage.last.right-4)<.1&&tailSpot.top>tailPage.first.bottom",@"tail continues a wrapped line");
     check(r,@"['above','below'].includes(pick('willows ran','long arc'))",@"tail leaves following words alone");
-    check(r,@"Array.from(tail.querySelectorAll('button:not([hidden])')).map(b=>b.getAttribute('aria-label')).join()==='Highlight,Note,Quote to River walks,Copy with source,Ask'",@"five named actions in order");
+    check(r,@"Array.from(tail.querySelectorAll('button:not([hidden])')).map(b=>b.getAttribute('aria-label')).join()==='Highlight,Note,Quote to River walks,Copy with source,Define,Ask'",@"six named actions in order");
     check(r,@"!tail.innerText.trim()",@"no permanent labels");
     // Keyboard focus names an action, keeps the selection and moves nothing.
     check(r,@"(()=>{pick('A river leaves','in the trees.');const text=getSelection().toString(),lefts=()=>Array.from(tail.querySelectorAll('button')).map(b=>b.getBoundingClientRect().left).join(),was=lefts(),list=tail.querySelectorAll('button');list[0].focus();list[0].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));list[1].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));return document.activeElement===quoteButton&&getSelection().toString()===text&&lefts()===was})()",@"keyboard keeps the selection");
@@ -332,7 +332,7 @@ static void questionFlow(NSString *base,NSString *path) {
     js(r,@"type(long,true);question.setSelectionRange(120,140);question.dispatchEvent(new Event('keyup'));window.safe=()=>question.value===long&&question.selectionStart===120&&question.selectionEnd===140&&thread.draft===long;true");
     check(r,@"safe()&&(threads(),compose(),safe())",@"questions and back");
     check(r,@"chooseModel();compose();safe()",@"models and back");
-    check(r,@"(()=>{const pick=v=>{$('askScope').value=v;$('askScope').onchange();return safe()&&!!state.whole===!!v&&document.activeElement===question};return pick('whole')&&pick('')})()",@"scope changes keep the draft");
+    check(r,@"(()=>{const box=$('spoilers'),flip=()=>box.querySelector('input').click();$('askScope').click();const open=box.matches(':popover-open')&&inside(box)&&box.contains(document.activeElement)&&/first \\d+% of the book/.test(box.textContent);flip();const all=state.whole&&/whole book/.test(box.textContent)&&$('askScope').textContent==='Spoilers allowed';flip();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));const ok=open&&all&&!state.whole&&$('askScope').textContent==='Avoid spoilers'&&!box.matches(':popover-open')&&!ask.hidden&&document.activeElement===$('askScope');question.focus();return ok&&safe()})()",@"the spoiler setting keeps the draft");
     check(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'A very long model name '.repeat(8)});compose();safe()&&inside($('modelChoice'))&&inside($('askScope'))&&inside($('submitQuestion'))",@"a long model name leaves room for the rest");
     js(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});ask.querySelector('#askBar button[aria-label^=Expand]').click();true");
     check(r,@"ask.classList.contains('full')&&safe()&&document.activeElement===question&&inside(ask)",@"expand keeps the caret");
@@ -369,7 +369,7 @@ static void questionFlow(NSString *base,NSString *path) {
     js(r,passages);
     check(r,@"state.threads.length===1&&state.threads[0].draft==='And next?'&&state.threads[0].turns[0].question.split('\\n\\n').length===2",@"draft survives closing the book");
     // Ask reads up to the page on screen unless the reader opens the whole book.
-    js(r,@"getSelection().removeAllRanges();state.whole=false;goPage(0);active=capture();askHere(true);window.ends=f=>Math.max(...f.excerpts.map(x=>endOf(x.range)));true");
+    js(r,@"getSelection().removeAllRanges();state.whole=false;state.coverage=[];goPage(0);active=capture();askHere(true);window.ends=f=>Math.max(...f.excerpts.map(x=>endOf(x.range)));true");
     check(r,@"ends(freeze(thread,'What happens with the map in October?'))<=limitOf(thread)&&limitOf(thread)<doc.total",@"nothing past this page is used");
     js(r,@"window.seek=(q,limit,taken=[])=>lookup(q,limit,taken),window.last=list=>Math.max(0,...list.map(endOf));true");
     check(r,@"(()=>{const here=limitOf(thread),near=seek('map October',here),all=seek('map October',doc.total);state.whole=true;const mode=freeze(thread,'Why?').mode,far=limitOf(thread);state.whole=false;return last(near)<=here&&last(all)>here&&mode==='whole'&&far===doc.total})()",@"a search stops at this page unless the whole book is chosen");
@@ -385,7 +385,7 @@ static void questionFlow(NSString *base,NSString *path) {
     check(r,@"(()=>{const u={status:'verified',route:modelKey(),generation:state.generation,mode:'here',history:[],excerpts:[{range:[0,0,20]}],limit:500};return !eligible(u,499)&&eligible(u,500)&&eligible({...u,limit:undefined},20)&&!eligible({...u,limit:undefined},19)&&!eligible({...u,limit:undefined,history:[{}]},20)})()",@"an answer from further on stays out, whatever it quotes");
     check(r,@"(()=>{const keep=headings;headings=[{at:0,end:3,i:0,title:'One',full:'One'},{at:chapters[1].start+900,end:chapters[1].start+903,i:1,title:'Two',full:'Two'}];const tail=chapterAt(1,0),next=chapterAt(1,900);headings=keep;return tail==='One'&&next==='Two'})()",@"text well before a heading keeps the chapter before it");
     check(r,@"(()=>{const keep=outline.slice(),old=headings;headings=null;outline.splice(0,outline.length,{title:'Mara dies',p:point(1,0),level:0},{title:'Arrival',p:point(0,0),level:1});const first=bookHeadings()[0].full;outline.splice(0,outline.length,...keep);headings=old;return first==='Arrival'&&titleEnd({text:'x Mara     dies. Then',start:100},2,'Mara dies')===115&&titleEnd({text:'Chapter 17 MARA DIES Then',start:0},0,'Mara dies')===20&&titleEnd({text:'SEVENTEEN Mara’s death. Then',start:0},0,\"Mara's death\")===22&&titleEnd({text:'SEVENTEEN '+'x'.repeat(900)+' Mara dies. Then',start:0},0,'17. Mara Dies')===920&&titleEnd({text:'In 1812 '+'x'.repeat(900)+' Then',start:0},0,'Mara Dies — Pt. 2')>400&&titleEnd({text:'SEVENTEEN '+'x'.repeat(900)+' Mara dies. Then',start:0},0,'Chapter XVII: Mara Dies')===920&&titleEnd({text:'SEVENTEEN '+'x'.repeat(900),start:0},0,'Chapter 17')>400&&titleEnd({text:'XVII',start:0},0,'Mara dies')===4})()",@"a heading never borrows the name of a part still ahead");
-    check(r,@"(()=>{const keep=chapters.slice(),seen=visibleText,c={...chapters[0],start:0,passages:null,breaks:[],links:[],text:'Mara walked by the river. '.repeat(1600)};chapters.splice(0,chapters.length,c);visibleText=()=>[[0,20000,29000]];const old=offsetOf;offsetOf=(p)=>p.at;const t={a:{i:0,at:0},b:{i:0,at:16200}},g=gather(t);c.text='Mara walked by the river. '.repeat(769)+'x'+'川'.repeat(3000)+'a'.repeat(6000);const mixed=gather(t),full=[];visibleText=()=>[[0,20000,22720],[1,0,1]];c.text=c.text.slice(0,20000)+'川'.repeat(2720);chapters.push({...c,start:c.text.length,text:'川'});for(let n=16100;n<16384;n+=40)full.push(...gather({a:t.a,b:{i:0,at:n}}).ranges);offsetOf=old;visibleText=seen;chapters.splice(0,chapters.length,...keep);return mixed.page.length===1&&full.every(([i,a,b])=>a<b)&&g.focus===1&&g.page.length===1&&g.page[0][1]===20000&&g.page[0][2]>25000&&g.ranges.reduce((n,x)=>n+x[2]-x[1],0)<=24576})()",@"a long selection still leaves room for the page");
+    check(r,@"(()=>{const keep=chapters.slice(),seen=visibleText,c={...chapters[0],start:0,passages:null,breaks:[],links:[],text:'Mara walked by the river. '.repeat(1600)};chapters.splice(0,chapters.length,c);visibleText=()=>[[0,20000,29000]];const old=offsetOf;offsetOf=(p)=>p.at||0;const t={a:{i:0,at:0},b:{i:0,at:16200}},g=gather(t);c.text='Mara walked by the river. '.repeat(769)+'x'+'川'.repeat(3000)+'a'.repeat(6000);const mixed=gather(t),full=[];visibleText=()=>[[0,20000,22720],[1,0,1]];c.text=c.text.slice(0,20000)+'川'.repeat(2720);chapters.push({...c,start:c.text.length,text:'川'});for(let n=16100;n<16384;n+=40)full.push(...gather({a:t.a,b:{i:0,at:n}}).ranges);offsetOf=old;visibleText=seen;chapters.splice(0,chapters.length,...keep);return mixed.page.length===1&&full.every(([i,a,b])=>a<b)&&g.focus===1&&g.page.length===1&&g.page[0][1]===20000&&g.page[0][2]>25000&&g.ranges.reduce((n,x)=>n+x[2]-x[1],0)<=24576})()",@"a long selection still leaves room for the page");
     // A one-chapter book made of these paragraphs, for one search.
     js(r,@"window.tide='The tide went out and nobody spoke of it again that day, though the lamp burned on. '.repeat(6);window.within=(parts,f)=>{const keep=chapters.slice(),c={...chapters[0],start:0,passages:null,links:[]},starts=[0];for(const p of parts)starts.push(starts.at(-1)+p.length);c.text=parts.join('');c.breaks=starts.slice(1,-1);chapters.splice(0,chapters.length,c);try{return f(c,(q,k,limit=c.text.length)=>lookup(q,limit,[]).some(x=>x[1]<=starts[k]&&x[2]>starts[k]))}finally{chapters.splice(0,chapters.length,...keep)}};true");
     // The first place a name comes up is always there, however often or seldom it does later.
@@ -458,6 +458,72 @@ static void questionFlow(NSString *base,NSString *path) {
     js(r,passages);
     check(r,@"(()=>{const t=state.threads.find(t=>t.turns.some(u=>u.searches));return !readOnly&&t.turns.length===3&&t.turns.every(u=>u.excerpts.every(x=>x.sum))})()",@"questions reopen by reference");
     check(r,@"(()=>{const x=state.threads.find(t=>t.turns.length).turns[0].excerpts[0],{sum}=x;x.text=extract(x.range);delete x.sum;validateState();const old=!readOnly;x.sum='0';delete x.text;const keep=state;validateState();const changed=readOnly;state=keep;readOnly=false;x.sum=sum;return old&&changed})()",@"older copies load, and changed text is noticed");
+    [r.window performClose:nil];pump(.3);
+}
+// A word is looked up beside its line, in a thread of its own.
+static void wordFlow(NSString *base,NSString *path) {
+    SBReader *r=start(base,path);
+    size(r,1400,860);
+    js(r,passages);
+    js(r,@"state.coverage=[];window.card=()=>wordCard.innerText;window.press=(name)=>[...wordCard.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')===name||b.textContent===name).click();window.choose=(w)=>pick(w,w);window.offers=()=>!tail.querySelector('[data-action=define]').hidden;goPage(0);active=capture();true");
+    check(r,@"choose('willows')!=='hidden'&&offers()&&(pick('A river leaves','in the trees.'),!offers())",@"a word can be defined, a passage can't");
+    js(r,@"choose('willows');tail.querySelector('[data-action=define]').click();true");pump(.1);
+    NSDictionary *wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    require([wire[@"question"] isEqual:@"?"] && [wire[@"context"] containsString:@"⟦willows⟧"] && [wire[@"asked"][@"words"] count]==0,@"Define asks what the word means here");
+    check(r,@"word&&ask.hidden&&tail.hidden&&inside(wordCard)&&/^willows/.test(card())&&/Thinking/.test(card())&&/Stop/.test(card())&&CSS.highlights.get('defining').size===1",@"a card opens by the word");
+    check(r,@"(()=>{const c=wordCard.getBoundingClientRect(),q=interval(word.a,word.b).getBoundingClientRect();return wordSide==='beside'&&c.left>book.getBoundingClientRect().right-1&&c.top<q.bottom})()",@"the margin holds the card when it has room");
+    js(r,@"receivePart({id:busy.id,text:'Trees with *thin* branches'});true");
+    check(r,@"wordCard.querySelector('.answer em').textContent==='thin'",@"its answer arrives as it is written");
+    [r answer:r.request result:@{@"answer":@"Trees with *thin* branches that grow near water.",@"sources":@[]}];
+    check(r,@"!busy&&/near water/.test(card())&&/Ask more/.test(card())&&!/Stop/.test(card())&&/near water/.test($('wordStatus').textContent)",@"the card shows the answer");
+    // Every size keeps the card in the window and off the word.
+    for (NSArray *s in @[@[@1400,@860],@[@1060,@800],@[@700,@600],@[@480,@360]]) {
+        size(r,[s[0] doubleValue],[s[1] doubleValue]);
+        for (NSNumber *type in @[@14,@21,@42]) {
+            check(r,[NSString stringWithFormat:@"change({...prefs,size:%@});travel(point(0,chapters[0].text.indexOf('willows')));closeWord();choose('willows');define();(()=>{const c=wordCard.getBoundingClientRect();return inside(wordCard)&&inside(wordCard.querySelector('.foot'))&&![...interval(word.a,word.b).getClientRects()].some(q=>overlaps(c,q))})()",type],[NSString stringWithFormat:@"card at %@ by %@, size %@",s[0],s[1],type]);
+        }
+    }
+    size(r,1400,860);
+    js(r,@"change({...prefs,size:21});travel(point(0,0));closeWord();true");
+    check(r,@"(()=>{choose('willows');define();const again=!busy&&/near water/.test(card())&&state.threads.length===1;press('Close');return again&&!word&&wordCard.hidden&&!CSS.highlights.has('defining')&&state.threads.length===1})()",@"a word looked up before answers at once");
+    key(r,@"\033",53,0);
+    js(r,@"choose('willows');define();true");
+    key(r,@"\033",53,0);
+    check(r,@"!word&&wordCard.hidden&&!!doc",@"Escape closes the card");
+    check(r,@"choose('willows');define();turn(1);settle();!word",@"turning the page closes it");
+    js(r,@"goPage(0);active=capture();choose('willows');define();press('Ask more');true");
+    check(r,@"!word&&!ask.hidden&&thread.word&&!busy&&document.activeElement===question&&/Define/.test(askBody.innerText)&&/near water/.test(askBody.innerText)",@"Ask more continues without asking again");
+    js(r,@"thread.draft='Why by a river?';sendQuestion();true");pump(.1);
+    wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    require([wire[@"history"] count]==1 && [[wire[@"history"] firstObject][@"answer"] containsString:@"near water"],@"the discussion knows the definition");
+    // A question being answered is never dropped for a word.
+    check(r,@"closePanels();choose('river');define();busy&&busy.question!=='?'&&/Still answering/.test(card())&&!word.turns.length",@"a word waits for a question");
+    [r answer:r.request result:@{@"answer":@"Their roots like wet soil.",@"sources":@[]}];
+    js(r,@"press('Try again');true");pump(.1);
+    check(r,@"busy?.question==='?'&&busy.thread===word.id&&busy.asked===1&&busy.words===1",@"then it can be looked up");
+    wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    require([wire[@"asked"][@"words"] isEqual:@[@"willows"]] && [wire[@"asked"][@"rows"] count]==1 && [[wire[@"asked"][@"rows"] firstObject] containsString:@"Why by a river?"],@"words go as a list apart from questions");
+    check(r,@"choose('record');define();state.threads.length===2&&busy.thread===word.id&&wordText(word)==='record'&&/Thinking/.test(card())",@"a second word replaces one still being looked up");
+    check(r,@"press('Stop');!busy&&/Stopped/.test(card())&&(press('Try again'),busy?.thread===word.id&&word.turns.length===1)",@"Stop, then try again");
+    pump(.1);
+    [r answer:r.request result:@{@"error":@"failed"}];
+    check(r,@"!busy&&/No answer came back/.test(card())&&(press('Close'),state.threads.length===1)",@"a failed word leaves nothing behind");
+    js(r,@"choose('record');define();closeWord();true");pump(.1);
+    [r answer:r.request result:@{@"answer":@"A mark left behind.",@"sources":@[]}];
+    check(r,@"!word&&state.threads.length===2&&(choose('record'),define(),/mark left/.test(card()))",@"an answer that arrives late is kept");
+    check(r,@"closeWord();threads();const rows=askBody.innerText;closePanels();/willows/.test(rows)&&/record/.test(rows)&&/Word/.test(rows)&&!/\\?/.test(rows)",@"past questions name the words");
+    check(r,@"(()=>{const list=wordList(Array.from({length:900},(_,k)=>({t:{a:point(0,k%90),b:point(0,k%90+9)}})));return list.words.length>20&&list.words.reduce((n,x)=>n+length8(x),0)<=2048&&list.words.length+list.more<=90})()",@"the word list stays short");
+    // Nothing is chosen for the reader. The word waits while they pick.
+    js(r,@"useModel(null);choose('river');define();true");
+    check(r,@"!busy&&/Choose a model/.test(card())&&(press('Choose a model'),!ask.hidden&&askView==='models'&&!word)",@"a word asks for a model first");
+    check(r,@"[...ask.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')==='Close').click();ask.hidden&&wordText(word)==='river'&&/Choose a model/.test(card())",@"closing the models returns to the word");
+    js(r,@"press('Choose a model');receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});true");pump(.1);
+    check(r,@"ask.hidden&&busy?.thread===word.id&&/Thinking/.test(card())",@"choosing one looks the word up");
+    js(r,@"closeWord();stopQuestion();forgetWord(state.threads.at(-1));true");
+    check(r,@"state.threads.length===2&&state.threads.every(t=>t.turns.length)",@"no empty thread remains");
+    // Answers see as far as the reader has read. A look ahead doesn't count.
+    check(r,@"(()=>{const far=(...list)=>{state.coverage=list;return furthest()};return far()===0&&far([0,0,90])===90&&far([0,0,90],[0,50000,51000])===90&&far([0,0,90],[0,50000,56000])===56000&&far([0,0,90],[0,3000,3100])===3100&&far([0,40000,41000])===0})()",@"a place counts once it has been read");
+    check(r,@"(()=>{goPage(1);settle();const end=endOf(visibleText().at(-1));state.coverage=[[0,0,end]];goPage(0);settle();active=capture();originPoint=null;const t={a:point(0,0),turns:[]},far=limitOf(t)===end&&pageEnd()<end;startReread();const back=limitOf(t)===pageEnd()&&furthest()===pageEnd(),undone=undoRemoval()&&limitOf(t)===end;return far&&back&&undone})()",@"a reread starts from this page, and can be undone");
     [r.window performClose:nil];pump(.3);
 }
 int main(int argc,char **argv) {
@@ -541,7 +607,7 @@ int main(int argc,char **argv) {
             require([js(demo,@"!getSelection().isCollapsed&&$('selection').hidden") boolValue],@"no selection menu during drag");
             js(demo,@"book.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));true");
             pump(.12);
-            require([js(demo,@"(()=>{const m=tail.getBoundingClientRect(),r=getSelection().getRangeAt(0).getClientRects()[0];return tail.dataset.place==='line'&&m.width===178&&m.height===32&&Math.abs(m.left-r.right-4)<1&&m.right<=innerWidth-8&&m.top<r.bottom&&m.bottom>r.top})()") boolValue],@"tail continues a finished line on release");
+            require([js(demo,@"(()=>{const m=tail.getBoundingClientRect(),r=getSelection().getRangeAt(0).getClientRects()[0];return tail.dataset.place==='line'&&m.width===210&&m.height===32&&Math.abs(m.left-r.right-4)<1&&m.right<=innerWidth-8&&m.top<r.bottom&&m.bottom>r.top})()") boolValue],@"tail continues a finished line on release");
             require([js(demo,@"(()=>{const text=chapters[0].text;for(let i=0;i+4<text.length;i+=4){const r=interval(point(0,i),point(0,i+4));if(!r)continue;const line=r.getBoundingClientRect();if(line.top<160||line.bottom>innerHeight-100)continue;book.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));getSelection().setBaseAndExtent(r.endContainer,r.endOffset,r.startContainer,r.startOffset);book.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));const m=tail.getBoundingClientRect();return m.width>0&&tail.dataset.place!=='line'&&!touches(m)&&(tail.dataset.place!=='above'||m.bottom<=tailPage.first.top)}return false})()") boolValue],@"reverse drag stays clear of the selection");
             require([js(demo,@"visit(point(2,0));turn(1);turn(-1);const adopted=!originPoint;visit(point(4,0));backOne();adopted&&!originPoint&&snapshot().anchor.i===2") boolValue],@"turning a page adopts the place, and back returns to it");
             require([js(demo,@"selectedRange({a:point(0,0),b:point(0,8)});editNote();let field=$('notes').querySelector('textarea');field.value='PRIVATE_NOTE';field.oninput();leaveNote();notebook();state.notes.length===1") boolValue],@"one annotation");
@@ -614,6 +680,7 @@ int main(int argc,char **argv) {
         if (runs(@"shelf")) {reset();bookshelf(base,[dir stringByAppendingPathComponent:@"cover.epub"],bend);}
         if (runs(@"panels")) {reset();panels(base,bend);}
         if (runs(@"ask")) {reset();questionFlow(base,bend);}
+        if (runs(@"words")) {reset();wordFlow(base,bend);}
         if (runs(@"model")) {reset();modelDefault(base,bend,[dir stringByAppendingPathComponent:@"two.epub"]);}
         NSLog(@"Reader OK");
     }

@@ -19,7 +19,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 | The gesture chooses the surface | **Define** opens the card, **Ask** opens the discussion. The model never picks. |
 | Scratch searches, not the provider | Providers stay tool-free. They ask in a line of text, at most three times. No MCP server: Codex could only use one with its command tools on, and a book is untrusted text. |
 | No passages chosen in advance | Ranking a French question against an English book found nothing useful, and scores could not tell a question about the book from a general one. |
-| Spoiler limit | It follows the furthest place read. Going back from page 200 to page 50 hides nothing. **Start a reread** sets it back. |
+| Spoiler limit | It follows the furthest place read. Going back from page 200 to page 50 hides nothing. **Start a reread** sets it back. A jump ahead counts only once a few pages have been read there, or one look at the last chapter would open the whole book for good. |
 | **Avoid spoilers** | Replaces “Up to here / Whole book”. On by default, remembered for each book. While it is on, web search is off. |
 | Index counts | Discussions and words are counted separately: “2 discussions · 9 words”. |
 | Scratch owns the history | A provider session may speed things up, but can always be rebuilt from what Scratch saved. |
@@ -30,7 +30,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 1. **Better answers in the current pane. Done.** Context for each question, book search, adaptive length, live text, history and storage by reference.
 2. **A sharper search. Done.** More text for each search, names that count for more, the first mention of each name, the book's language in the reminder, and a check before answering that sends small models back to search.
 3. **Search earlier questions. Done.** The model sees what was asked elsewhere in the book and can ask for the answers, with the same kind of request. Nothing past the spoiler limit, nothing deleted, and only answers from the same company.
-4. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**. Send looked-up words as a compact list, so “quiz me on my words” covers more than the forty latest questions.
+4. **Word card. Done.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**. Looked-up words go as a compact list, so “quiz me on my words” covers more than the forty latest questions.
 5. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
 6. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
 7. **Web search**, with **Avoid spoilers** off.
@@ -39,7 +39,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 
 ## Before building
 
-- **Step 4:** update the Paper screens. Show the opening gesture and close controls, replace the diagonal arrow with a labelled button, add an obvious way into the index, show the spoiler setting in the composer, and correct the counts in the index.
+- **Step 5:** the Paper screens are up to date: a labelled way into the index, “Full page” instead of the diagonal arrow, and discussions and words counted apart.
 - **Step 6:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
 
 ## What the measurements say
@@ -87,6 +87,8 @@ The small Codex model often takes “you” for the narrator and searches the bo
 | --- | --- | --- |
 | Claude Haiku | 9, 8, 3 | 9, 7, 4 |
 | Small Codex model | 12, 3, 5 | 10, 5, 5 |
+
+Step 4 was tried on eleven words and names in five books, with the same small Codex model, Haiku, Sonnet and DeepSeek Flash. All 44 definitions gave the sense the word has in its sentence, in 15 to 83 words and 2 to 13 seconds, and none needed a search. After one question in French, words in an English book were explained in French. “Quiz me on my words” always asked about a word from the list.
 
 - **Earlier answers only on request.** Sent along with every search, they made Haiku search less and repeat its old mistakes: 3 bad answers became 7.
 - **What didn't help the search:** exact phrases, spreading results over the chapters, word endings, the last mention of a name, the question's own words and the paragraphs around each match. Telling the model how many passages hold each word made Haiku's answers worse. None of it was kept. `READ:` wasn't built, since a second search finds the rest of a scene.
