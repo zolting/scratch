@@ -1672,6 +1672,8 @@ function fitAsk() {
   ask.style.top = docked
     ? Math.max(top, Math.min(innerHeight - bottom - ask.offsetHeight, !tall && passage ? passage.top - 50 : top)) + 'px'
     : '';
+  // An open menu goes where there is room now.
+  ask.querySelector('details.more[open]')?.ontoggle();
 }
 // Answers use a little Markdown. Everything becomes text in a known element, so
 // nothing a model writes can turn into markup.

@@ -102,7 +102,7 @@ function renderMargins() {
   if (margin) showBeside(items);
   else showPins(items, v);
   // An answer can arrive while the keyboard is on one of these.
-  if (held) [...root.children].find((b) => b.about === held)?.focus({ preventScroll: true });
+  if (held) [...root.querySelectorAll('button')].find((b) => b.about === held)?.focus({ preventScroll: true });
 }
 // A pin stands for the notes of a few lines, or for their questions. In a low window it
 // stands for more of them, so that every pin has room.
@@ -146,7 +146,7 @@ function showPins(items, v) {
 }
 function askLine() {
   const b = button('Ask about this page', () => askHere(true));
-  b.id = 'askLine';
+  b.id = b.about = 'askLine';
   b.title = 'Ask · ⌘J';
   b.prepend(icon('ask'));
   b.style.left = margin.left + 'px';
@@ -218,7 +218,12 @@ function showBeside(items) {
   if (!left.length || spot < 0) return;
   const more = node('div', '', 'others'),
     questions = left.filter((x) => x.m.turns).length,
-    add = (n, word, open) => n && more.append(button(n + ' more ' + word + (n === 1 ? '' : 's'), open));
+    add = (n, word, open) => {
+      if (!n) return;
+      const b = button(n + ' more ' + word + (n === 1 ? '' : 's'), open);
+      b.about = word;
+      more.append(b);
+    };
   add(left.length - questions, 'note', () => notebook(left.map((x) => x.m).filter((m) => !m.turns)));
   add(questions, 'question', () => showIndex());
   more.style.left = margin.left + 'px';
