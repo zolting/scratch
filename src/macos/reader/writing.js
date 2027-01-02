@@ -77,6 +77,7 @@ function strokeTop(line) {
 }
 let marginTop = 0;
 function renderMargins() {
+  freshContents();
   const root = $('margins'),
     edge = root.offsetTop,
     held = root.contains(document.activeElement) && document.activeElement.about;

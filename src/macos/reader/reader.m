@@ -291,6 +291,10 @@ static const unsigned char indexScript[] = {
 #embed "index.js"
 };
 
+static const unsigned char contentsScript[] = {
+#embed "contents.js"
+};
+
 static const unsigned char mapScript[] = {
 #embed "map.js"
 };
@@ -570,6 +574,7 @@ static NSDictionary *looks;
     html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* words */" withString:[[NSString alloc] initWithBytes:wordsScript length:sizeof(wordsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* index */" withString:[[NSString alloc] initWithBytes:indexScript length:sizeof(indexScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* contents */" withString:[[NSString alloc] initWithBytes:contentsScript length:sizeof(contentsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* map */" withString:[[NSString alloc] initWithBytes:mapScript length:sizeof(mapScript) encoding:NSUTF8StringEncoding]];
     [_web loadHTMLString:html baseURL:nil];
 #ifndef SCRATCH_BOOK_TEST
