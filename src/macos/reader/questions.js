@@ -514,7 +514,15 @@ function eligible(turn, limit = limitOf(thread)) {
 // Whether the company behind one model may see what was asked of another. OpenCode
 // reaches many companies, and its model names don't always say which.
 function sameCompany(a, b) {
-  const agent = (route) => typeof route === 'string' && /^\["(\w+)","[^"]*"\]$/.exec(route)?.[1];
+  // A damaged record names no company.
+  const agent = (route) => {
+    try {
+      const parts = JSON.parse(route);
+      return parts.length === 2 && parts.every((x) => typeof x === 'string') && parts[0];
+    } catch {
+      return false;
+    }
+  };
   return !!agent(a) && (a === b || (agent(a) === agent(b) && ['codex', 'claude', 'gemini'].includes(agent(a))));
 }
 // Exchanges from anywhere else in the book, newest first. Only the company that
