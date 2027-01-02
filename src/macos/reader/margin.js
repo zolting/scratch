@@ -17,14 +17,16 @@ const openMargin = () => document.querySelector('.companion:not([hidden])'),
   writingIn = (el) => !!el?.matches('textarea, input[type=search]'),
   stopsIn = (panel) => [...panel.querySelectorAll('button, input, textarea, summary')].filter((x) => x.getClientRects().length);
 
-// Which control had the keyboard, and the caret in a field. An answer that arrives since can
-// add controls before it, and a list is drawn again, so its name finds it then.
+// Which control had the keyboard, and the caret in a search. An answer that arrives since can
+// add controls before it, and a list is drawn again, so its name finds it then. The caret in a
+// note or a question stays with its text instead, in fieldPlaces. An older one brought back
+// over newer text would have the next key replace it.
 const nameOf = (el) => el.id || el.getAttribute('aria-label') || el.textContent,
   alike = (panel, name) => stopsIn(panel).filter((x) => nameOf(x) === name);
 function focusIn(panel, el = document.activeElement) {
   if (!panel.contains(el)) return null;
   const name = nameOf(el);
-  return { el, name, k: alike(panel, name).indexOf(el), caret: writingIn(el) ? [el.selectionStart, el.selectionEnd] : null };
+  return { el, name, k: alike(panel, name).indexOf(el), caret: el.matches('input[type=search]') ? [el.selectionStart, el.selectionEnd] : null };
 }
 function focusAgain(panel, held) {
   if (!held) {
@@ -41,6 +43,7 @@ function focusAgain(panel, held) {
 }
 // Everything needed to show the margin again as it is now.
 function marginPlace(focused) {
+  keepCaret();
   const panel = openMargin(),
     at = panel && (panel === ask ? askPlace() : notesPlace());
   return at && { ...at, panel, full: panel.classList.contains('full'), focus: focusIn(panel, focused) };
@@ -97,18 +100,14 @@ function closePanels() {
 // others are small enough to open over it.
 function glance(id) {
   cancelCoverage();
-  const was = cover;
-  let focus = was ? was.focus : document.activeElement;
+  const was = cover,
+    focus = was ? was.focus : document.activeElement;
   let place = marginPlace(focus) || was?.place;
   const held = place?.focus;
   if (id === 'nav') hidePanels();
   else {
     hideGlances();
-    // From here on a field keeps its own caret, and the reader can write in it meanwhile.
-    if (!openMargin() && canReopen(place)) {
-      reopen(place);
-      if (held) focus = document.activeElement;
-    }
+    if (!openMargin() && canReopen(place)) reopen(place, false);
     place = null;
   }
   cover = { place, focus, held };
@@ -126,7 +125,7 @@ function closeGlance(focus = true) {
     goneItems.clear();
     // The list this place was chosen from was wanted again, and is done with.
     const step = historyStack.at(-1);
-    if (step?.went?.list === navMode) step.went = null;
+    if (step?.went?.list === navMode && !was?.returned) step.went = null;
   }
   hideGlances();
   dock();
@@ -138,7 +137,7 @@ function closeGlance(focus = true) {
     if (!panel?.contains(document.activeElement)) {
       if (to?.isConnected && to !== document.body && to.getClientRects().length) to.focus({ preventScroll: true });
       // What is under it was drawn again since, when it took the place of Contents or Find.
-      else if (panel && was?.held) focusAgain(panel, { ...was.held, caret: null });
+      else if (panel && was?.held) focusAgain(panel, was.held);
       else view.focus({ preventScroll: true });
     }
   }
@@ -202,15 +201,13 @@ function bringBack(went) {
     markSeen = went.seen;
     openNav(went.list, went.top, markSeen);
     if (same) cover = went.cover;
-    return;
-  }
-  const { place, shut } = went,
-    now = marginPlace();
-  if (!same || !canReopen(place)) return;
-  if (!now) shut && reopen(place);
-  // It stayed open beside the page, so what was written there since has the newer caret.
-  else if (!shut && now.panel === place.panel && now.view === place.view && now.thread === place.thread && now.note === place.note)
-    reopen({ ...place, caret: now.caret, focus: now.focus || (place.focus && { ...place.focus, caret: null }) });
+    // An earlier step can still have a list of its own.
+    cover = { ...cover, returned: true };
+  } else if (same && canReopen(went.place) && (went.shut ? !openMargin() : openMargin() === went.place.panel && sameView(went.place))) reopen(went.place);
+}
+function sameView(place) {
+  const now = marginPlace();
+  return !!now && now.view === place.view && now.thread === place.thread && now.note === place.note;
 }
 
 // A full page gives the margin the whole window. The book's own tools leave with the book,

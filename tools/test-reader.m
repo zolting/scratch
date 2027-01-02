@@ -798,6 +798,16 @@ static void wayBack(NSString *base,NSString *path) {
     size(r,900,860);
     see(@"fresh();editNote(ms[1]);openNav('Marks');nav.querySelectorAll('.item')[12].firstChild.click();noteButton.click();press('Enter',{metaKey:true});backOne();const on=navMode==='Marks'&&!nav.hidden;press('Escape');on&&nav.hidden&&list.hidden",@"Marks brings no finished note back");
     see(@"fresh();openNav('Marks');nav.querySelectorAll('.item')[12].firstChild.click();notebook();backOne();const kept=nav.hidden&&!list.hidden;fresh();openNav('Marks');nav.querySelectorAll('.item')[12].firstChild.click();openNav('Marks');closeGlance();backOne();kept&&nav.hidden",@"Marks stays away once something else is open, or it was closed");
+    // Whatever was opened since, the newest caret is the one that comes back.
+    for(NSString *kind in @[@"note",@"draft"]) for(NSString *way in @[@"mark",@"track"]){
+        js(r,[NSString stringWithFormat:@"fresh();window.T=()=>%@;%@;T().focus();T().select();window.was=T().value;%@;%@.click();window.back0=T();T().focus();T().setSelectionRange(T().value.length,T().value.length);openNav('Find');backOne();%@true",
+            [kind isEqual:@"note"]?@"field()":@"question",[kind isEqual:@"note"]?@"editNote(ms[1])":@"A.draft='A draft kept';open(A)",
+            [way isEqual:@"mark"]?@"openNav('Marks');nav.querySelectorAll('.item')[12].firstChild.click();openNav('Find');press('Escape')":@"track(.6)",
+            [kind isEqual:@"note"]?@"noteButton":@"$('launch')",[way isEqual:@"mark"]?@"press('Escape');":@""]);
+        see(@"const f=T(),n=was.length;n>3&&f.value===was&&!openMargin()?.hidden&&document.activeElement===f&&f.selectionStart===n&&f.selectionEnd===n||[openMargin()?.id,document.activeElement.id,f?.selectionStart,f?.selectionEnd,n].join()",[NSString stringWithFormat:@"a %@ keeps its newest caret through Back from a %@",kind,way]);
+    }
+    js(r,@"A.draft='';true");
+    see(@"fresh();openNav('Marks');nav.querySelectorAll('.item')[12].firstChild.click();turn(1);openNav('Marks');nav.querySelectorAll('.item')[30].firstChild.click();backOne();const second=!nav.hidden;press('Escape');const shut=nav.hidden;backOne();second&&shut&&!nav.hidden&&navMode==='Marks'",@"closing one list on the way back leaves the one before");
     see(@"fresh();const row=k=>nav.querySelectorAll('.item')[k].firstChild;openNav('Marks');const name=row(12).textContent;row(12).click();openNav('Find');press('Escape');backOne();!nav.hidden&&navMode==='Marks'&&document.activeElement.textContent===name",@"closing Find leaves the way back to Marks");
     see(@"fresh();track(.6);editNote(ms[1]);openNav('Find');backOne();const moved=same(active,A.a)&&nav.classList.contains('slim');press('Escape');moved&&nav.hidden&&!list.hidden&&writing===ms[1]",@"Back under Find keeps the note it is over");
     see(@"fresh();track(.6);editNote(ms[1]);openNav('Find');const i=nav.querySelector('input');i.value='the';i.oninput();backOne();press('Enter');const at=active;press('Escape');const clear=nav.hidden&&list.hidden&&same(active,at);backOne();clear&&!list.hidden&&writing===ms[1]",@"a match found after that is not covered, and Back has the note");

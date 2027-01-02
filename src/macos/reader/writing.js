@@ -7,17 +7,15 @@ let writing,
 function notesPlace() {
   if ($('notes').dataset.gone) return null;
   const empty = !!writing && !writing.body.trim();
-  const field = $('notes').querySelector('textarea'),
-    caret = field && [field.selectionStart, field.selectionEnd];
-  return { view: writing ? 'note' : 'notebook', note: writing, fewNotes, notebookTop, top: $('notes').scrollTop, empty, caret };
+  return { view: writing ? 'note' : 'notebook', note: writing, fewNotes, notebookTop, top: $('notes').scrollTop, empty };
 }
 const canReopenNotes = ({ note, fewNotes: some }) =>
   note ? !note.body.trim() || state.notes.includes(note) : !some || some.some((m) => state.notes.includes(m));
-function reopenNotes({ note, fewNotes: some, notebookTop: listTop, top, full, caret }) {
+function reopenNotes({ note, fewNotes: some, notebookTop: listTop, top, full }) {
   if (note) {
     editNote(note, full);
     notebookTop = listTop;
-    $('notes').querySelector('textarea').setSelectionRange(...caret);
+    $('notes').querySelector('textarea').setSelectionRange(...fieldPlaces.get(note));
   } else notebook(some, top, null, full);
   $('notes').scrollTop = top;
 }
@@ -210,6 +208,7 @@ function editNote(existing, full = false) {
     warn('Select a shorter passage.');
     return;
   }
+  keepCaret();
   const m = existing || { id: newID(), a: s.a, b: s.b, text: s.text, body: '' };
   if ($('notes').hidden) notebookTop = null;
   else if (!writing && !$('notes').dataset.gone) notebookTop = $('notes').scrollTop;

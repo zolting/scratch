@@ -13,6 +13,12 @@ let askView = '',
   askHigh = false,
   fieldThread = null;
 const fieldPlaces = new WeakMap();
+// Called before a panel changes, so the newest caret is the one that comes back.
+function keepCaret() {
+  const field = writing && $('notes').querySelector('textarea');
+  if (field) fieldPlaces.set(writing, [field.selectionStart, field.selectionEnd]);
+  if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
+}
 let setDisabled = () => {};
 let bookModel = {},
   quickModels = [],
@@ -1459,6 +1465,7 @@ function drawComposer() {
   if (!thread) return;
   const here = busy?.thread === thread.id;
   if (fieldThread !== thread) {
+    keepCaret();
     fieldThread = thread;
     question.value = '';
   }
@@ -1516,19 +1523,16 @@ function installComposer() {
   for (const type of ['wheel', 'pointerdown', 'keydown'])
     askBody.addEventListener(type, () => (following = false), { passive: true });
   askBody.addEventListener('scroll', markOutline, { passive: true });
-  const keep = () => {
-    if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
-  };
   question.addEventListener('input', () => {
     thread.draft = question.value;
     $('askError').textContent = '';
     drawDraft();
     fitAsk();
     if (question.selectionEnd === question.value.length) showCaret();
-    keep();
+    keepCaret();
     saveDraft();
   });
-  for (const type of ['keyup', 'pointerup', 'blur']) question.addEventListener(type, keep);
+  for (const type of ['keyup', 'pointerup', 'blur']) question.addEventListener(type, keepCaret);
   question.addEventListener('paste', (e) => {
     const text = e.clipboardData?.getData('text/plain') || '',
       length = question.value.length - (question.selectionEnd - question.selectionStart) + text.length;
