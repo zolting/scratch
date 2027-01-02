@@ -1,6 +1,7 @@
 // Compile and run via tools/test-reader. Uses a private catalog and the real worker.
 #define SCRATCH_BOOK_TEST 1
 #import "../src/macos/reader/reader.m"
+#import <objc/runtime.h>
 void *blood_mac_nswindow(uint64_t host){return NULL;}
 
 BOOL scratch_book_event(NSWindow *origin,int64_t kind,int64_t ticket){return NO;}
@@ -25,10 +26,26 @@ static id js(SBReader *r, NSString *source) {
     for(int i=0;!done && i<300;i++)pump(.02);
     require(done,source); return result;
 }
+static void replace(Class type,SEL name,id block) {
+    Method method=class_getInstanceMethod(type,name);
+    if (method) class_replaceMethod(type,name,imp_implementationWithBlock(block),method_getTypeEncoding(method));
+}
+// Tests run while someone works on this Mac. Keep every window behind theirs and
+// never take the keyboard. macOS also activates a new app at its first window unless
+// its activation policy is Prohibited.
+static void stayBehind(void) {
+    for (NSString *name in @[@"orderFront:",@"makeKeyAndOrderFront:"])
+        replace(NSWindow.class,NSSelectorFromString(name),^(NSWindow *w,id sender){[w orderBack:sender];});
+    replace(NSWindow.class,@selector(orderFrontRegardless),^(NSWindow *w){[w orderBack:nil];});
+    replace(NSWindow.class,@selector(makeKeyWindow),^(NSWindow *w){});
+    replace(NSApplication.class,NSSelectorFromString(@"activate"),^(id app){});
+    replace(NSApplication.class,NSSelectorFromString(@"activateIgnoringOtherApps:"),^(id app,BOOL others){});
+}
 // Show a window without taking part in the desktop around it. It must not catch
 // the pointer, stop painting when covered or react when another app is focused.
 static void isolate(SBReader *r) {
-    r.window.alphaValue=.01;r.window.ignoresMouseEvents=YES;[r.window orderFront:nil];
+    r.window.alphaValue=.01;r.window.ignoresMouseEvents=YES;r.window.hasShadow=NO;
+    r.window.animationBehavior=NSWindowAnimationBehaviorNone;[r.window orderBack:nil];
     SEL occlusion=NSSelectorFromString(@"_setWindowOcclusionDetectionEnabled:");
     if ([r.web respondsToSelector:occlusion]) ((void (*)(id,SEL,BOOL))[r.web methodForSelector:occlusion])(r.web,occlusion,NO);
 }
@@ -393,7 +410,8 @@ static void questionFlow(NSString *base,NSString *path) {
 int main(int argc,char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        stayBehind();
         [NSApp finishLaunching];
         readers=[NSMutableSet set];
         recentModels=@[@{@"provider":@"fixture",@"label":@"Offline",@"model":@"fixture",@"name":@"Fixture"}];
