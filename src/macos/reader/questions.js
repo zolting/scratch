@@ -345,18 +345,26 @@ const sent = (range, limit) => length8(spaced(range)) + length8(whereIs(range, l
 // Each heading in Contents with its place in the whole book. One file often holds
 // several chapters, and a name like “Chapter 2” needs the part above it.
 let headings = null;
+// Where a title's own letters end in the book, which may space them differently.
+function titleEnd({ text, start }, from, title) {
+  let left = title.replace(/\s/g, '').length,
+    k = from;
+  while (left && k < text.length) if (/\S/.test(text[k++])) left--;
+  return start + k;
+}
 function bookHeadings() {
   if (headings) return headings;
   const above = [];
   headings = outline.map(({ title, p, level }) => {
     above.length = Math.min(above.length, level);
     const at = chapters[p.i].start + offsetOf(p),
-      parent = above.findLast((x) => x && x.at <= at)?.title;
-    above[level] = { title, at };
+      own = titleEnd(chapters[p.i], offsetOf(p), title),
+      { title: parent, end: partEnd = 0 } = above.findLast((x) => x && x.at <= at) || {};
+    above[level] = { title, at, end: own };
     return {
       at,
-      // Known once the page holds all of it.
-      end: at + title.length,
+      // Known once the page holds all of it, and of the part it names.
+      end: Math.max(own, partEnd),
       i: p.i,
       title: title.slice(0, 120),
       full: (parent && parent !== doc.title ? parent.slice(0, 60) + ' · ' : '') + title.slice(0, 120),
@@ -376,7 +384,7 @@ function chapterAt(i, offset, limit = Infinity) {
   // Contents may skip a file. It goes by its own first heading, or the one before it.
   const own = !headings.some((h) => h.i === i) && c.el.querySelector('h1,h2,h3,h4'),
     at = own ? offsetOf(toPoint(own, 0)) : 0;
-  return headings.some((h) => h.i === i) || at >= 200 || c.start + at + (own ? c.title.length : 0) > limit
+  return headings.some((h) => h.i === i) || at >= 200 || (own && titleEnd(c, at, c.title) > limit)
     ? found?.full || ''
     : c.title.slice(0, 180);
 }
@@ -588,8 +596,11 @@ function gather(t) {
     let n = sent(range, limit);
     // A long selection leaves less room. Keep the start of the page rather than none of it.
     if (shown && bytes + n > contextLimit) {
-      const [i, a, b] = range;
-      range = [i, a, whole(chapters[i].text, a + Math.floor(((b - a) * (contextLimit - bytes)) / n / 1.2))];
+      const [i, a, b] = range,
+        { text } = chapters[i],
+        fits = firstTrue(b - a, (k) => bytes + sent([i, a, a + k + 1], limit) > contextLimit);
+      range = [i, a, whole(text, a + fits)];
+      if (!text.slice(a, range[2]).trim()) continue;
       n = sent(range, limit);
     }
     if (picked.length === 14 || bytes + n > contextLimit) continue;
@@ -634,7 +645,7 @@ function lookup(query, limit, taken) {
         (n + 1.2 * (0.25 + (0.75 * p.length) / mean));
   }
   // Every word is common in the first few pages, so a weak match there still counts.
-  const enough = Math.min(0.5, Math.max(0, ...pool.map((p) => p.score)) / 2),
+  const enough = Math.min(0.5, pool.reduce((n, p) => Math.max(n, p.score), 0) / 2),
     best = pool
       .filter((p) => p.score > enough && !overlaps(taken, p.range))
       .sort((x, y) => y.score - x.score)

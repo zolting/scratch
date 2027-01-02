@@ -528,7 +528,7 @@ class BridgeTests(unittest.TestCase):
                            ("SEARCH: Mara\n---SOURCES---\n[]", "Mara"), ("It says:\n> SEARCH: the attic", ""),
                            ("`SEARCH: attic` is a command.\n---SOURCES---\n[]", ""),
                            ("Not yet. SEARCH: “the attic”", "“the attic”"), ("Use SEARCH: words.", ""),
-                           ("Not yet.\nSEARCH: the attic\n---SOURCES---\n[]", "the attic"),
+                           ("Not yet.\nSEARCH: the attic\n---SOURCES---\n```json\n[]\n```", "the attic"),
                            (f"It says:\nSEARCH: the attic\n---SOURCES---\n{listed}", ""), (f"By the bank.\n---SOURCES---\n{listed}", "")):
             self.assertEqual(agent_drafts.book_query(raw), query)
         # Every prefix of a reply shows only its answer.

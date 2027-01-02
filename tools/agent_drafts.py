@@ -2054,7 +2054,7 @@ def book_ask(text):
     sources: an answer that has some only quotes a book that holds such a line."""
     end = book_end(text)
     body = text[:end.start()] if end else text
-    sourced = end and re.search(r"\w", text[end.end():])
+    sourced = end and '"' in text[end.end():]
     for m in BOOK_SEARCH.finditer(body):
         if "`" in m[1]:
             continue    # `SEARCH: words` inside a sentence
@@ -2071,7 +2071,7 @@ def book_visible(text):
     if not book_end(text) and any(mark.startswith(word) for mark in ("SEARCH:", "SOURCES")):
         text = text[:start]
     cuts = [m.start() for m in (book_ask(text), book_end(text)) if m]
-    return text[:min(cuts, default=len(text))].rstrip()
+    return text[:min(cuts)].rstrip() if cuts else text
 
 
 class BookReply:
