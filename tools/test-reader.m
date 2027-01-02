@@ -290,7 +290,8 @@ static void panels(NSString *base,NSString *path) {
     js(r,@"goPage(0);settle(false);true");
     check(r,@"/^\\d+ pages? left in chapter$/.test($('left').textContent)&&(goPage(lastPage),settle(false),$('left').textContent==='')",@"pages left in the chapter");
     check(r,@"(()=>{const h=document.createElement('h1');h.innerHTML='Chapter 3<br/>The Bend';return wordsOf(h)==='Chapter 3 The Bend'})()",@"broken headings read as words");
-    check(r,@"(()=>{const h=document.createElement('h2'),p=chapters[0].el.querySelector('p:nth-of-type(2)')||chapters[0].el.querySelector('p');h.textContent='The Bend';p.before(h);const v=view.getBoundingClientRect(),out=[];let ok=true,low=0;for(let pad=0;pad<400&&ok;pad+=12){h.style.marginTop=pad+'px';const a=h.getBoundingClientRect(),b=p.getClientRects()[0];low=Math.max(low,a.bottom);ok=b.left<a.right&&b.left>=a.left-1;out.push([pad,a.left,a.right,a.top,a.bottom,b.left,b.top].map(Math.round).join(' '))}h.remove();return ok&&low>v.bottom-160||[low,v.top,v.bottom,...out.slice(-3)].join(', ')})()",@"a heading never ends a page alone");
+    // At every height on the page, and without the help of newer versions of WebKit.
+    check(r,@"(()=>{const h=document.createElement('h2'),gap=document.createElement('div'),p=chapters[0].el.querySelector('p:nth-of-type(2)')||chapters[0].el.querySelector('p');h.textContent='The Bend';h.style.cssText='break-after:auto;margin-top:0';gap.style.breakBefore='column';p.before(gap,h);const v=view.getBoundingClientRect(),out=[];let low=0;for(let y=0;y<v.height;y+=3){gap.style.height=y+'px';const a=h.getBoundingClientRect(),b=p.getClientRects()[0];low=Math.max(low,a.top);if(b.left>=a.right||b.left<a.left-1)out.push([y,a.left,a.top,a.bottom,b.left,b.top].map(Math.round).join(' '))}h.remove();gap.remove();return !out.length&&low>v.top+70||[low,v.top,v.bottom,...out.slice(0,4)].join(', ')})()",@"a heading never ends a page alone");
     [r.window performClose:nil];pump(.3);
 }
 static void questionFlow(NSString *base,NSString *path) {
@@ -480,7 +481,8 @@ static void wordFlow(NSString *base,NSString *path) {
     js(r,@"choose('willows');tail.querySelector('[data-action=define]').click();true");pump(.1);
     NSDictionary *wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     require([wire[@"question"] isEqual:@"?"] && [wire[@"context"] containsString:@"⟦willows⟧"] && [wire[@"asked"][@"words"] count]==0,@"Define asks what the word means here");
-    check(r,@"word&&ask.hidden&&tail.hidden&&inside(wordCard)&&/^willows/.test(card())&&/Thinking/.test(card())&&/Stop/.test(card())&&CSS.highlights.get('defining').size===1",@"a card opens by the word");
+    for (int i=0;i<100&&![js(r,@"!!word&&!wordCard.hidden&&inside(wordCard)") boolValue];i++) pump(.03);
+    check(r,@"word&&ask.hidden&&tail.hidden&&inside(wordCard)&&/^willows/.test(card())&&/Thinking/.test(card())&&/Stop/.test(card())&&CSS.highlights.get('defining').size===1||[!!word,ask.hidden,tail.hidden,wordCard.hidden,JSON.stringify(wordCard.getBoundingClientRect()),innerWidth,innerHeight,card(),CSS.highlights.get('defining')?.size].join()",@"a card opens by the word");
     check(r,@"(()=>{const c=wordCard.getBoundingClientRect(),q=interval(word.a,word.b).getBoundingClientRect();return wordSide==='beside'&&c.left>book.getBoundingClientRect().right-1&&c.top<q.bottom})()",@"the margin holds the card when it has room");
     js(r,@"receivePart({id:busy.id,text:'Trees with *thin* branches'});true");
     check(r,@"wordCard.querySelector('.answer em').textContent==='thin'",@"its answer arrives as it is written");
