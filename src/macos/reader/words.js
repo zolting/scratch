@@ -272,14 +272,20 @@ function spoilerChoice() {
   label();
   return b;
 }
-// Its foot stays over the button while its text changes.
+// Over its button, or under it when the button is near the top. That edge stays put
+// while the text changes.
 function placeSpoilers() {
-  const { style, offsetWidth } = $('spoilers'),
-    at = $('askScope').getBoundingClientRect(),
-    width = offsetWidth || Math.min(300, innerWidth - 24);
-  style.left = Math.max(12, Math.min(ask.getBoundingClientRect().right - width - 8, at.left)) + 'px';
-  style.bottom = innerHeight - at.top + 6 + 'px';
-  style.maxHeight = at.top - 18 + 'px';
+  const box = $('spoilers'),
+    at = $('askScope')?.getBoundingClientRect();
+  if (!at) return;
+  const width = box.offsetWidth || Math.min(300, innerWidth - 24),
+    over = at.top - 66,
+    under = innerHeight - at.bottom - 18,
+    above = over >= 180 || over >= under;
+  box.style.left = Math.max(12, Math.min(ask.getBoundingClientRect().right - width - 8, at.left)) + 'px';
+  box.style.top = above ? 'auto' : at.bottom + 6 + 'px';
+  box.style.bottom = above ? innerHeight - at.top + 6 + 'px' : 'auto';
+  box.style.maxHeight = (above ? over : under) + 'px';
 }
 function drawSpoilers() {
   const row = node('label'),
@@ -297,9 +303,9 @@ function drawSpoilers() {
     persist();
     $('askScope').label();
     drawSpoilers();
-    box.querySelector('input').focus();
   };
   row.append(node('span', 'Avoid spoilers'), input);
+  const held = box.contains(document.activeElement);
   box.replaceChildren(
     row,
     node(
@@ -316,8 +322,8 @@ function drawSpoilers() {
       button('Start a reread from this page', () => {
         startReread();
         drawSpoilers();
-        box.querySelector('input').focus();
       })
     );
+  if (held) input.focus();
   placeSpoilers();
 }

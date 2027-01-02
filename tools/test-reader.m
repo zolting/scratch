@@ -493,6 +493,9 @@ static void wordFlow(NSString *base,NSString *path) {
     size(r,1400,860);
     check(r,@"openNav('Find');!!word&&nav.classList.contains('docked')&&clear()",@"a docked panel moves the card along");
     js(r,@"closePanels();closeWord();true");
+    size(r,1500,860);
+    check(r,@"goPage(0);active=capture();choose('willows');define();const was=wordSide;togglePanel('type');const p=openPanel();was==='beside'&&!!word&&p.classList.contains('docked')&&clear()&&!overlaps(wordCard.getBoundingClientRect(),p.getBoundingClientRect())",@"a docked panel never lies under the card");
+    js(r,@"closePanels();closeWord();true");
     size(r,480,640);
     check(r,@"goPage(0);active=capture();choose('In April');define();openNav('Find');const gone=!word;closePanels();state.threads=state.threads.filter(t=>wordText(t)==='willows');stopQuestion();gone",@"a panel over the page closes the card");
     js(r,@"change({...prefs,pages:false});travel(point(0,0));choose('willows');define();view.scrollTop+=interval(word.a,word.b).getBoundingClientRect().top-100;true");pump(.1);
@@ -570,7 +573,8 @@ static void wordFlow(NSString *base,NSString *path) {
     js(r,@"showLater=true;query='river';findHits();[...$('spoilers').querySelectorAll('button')].at(-1).click();true");
     check(r,@"!originPoint&&!showLater&&limitOf(thread)===pageEnd()&&limitOf(thread)<doc.total&&hits.every(h=>chapters[h.i].start+h.b<=pageEnd())",@"a reread from a visit hides what came after");
     key(r,@"z",6,NSEventModifierFlagCommand);
-    check(r,@"limitOf(thread)===doc.total&&$('spoilers').matches(':popover-open')&&originPoint?.i===chapters.length-1",@"Command Z undoes a reread and its place");
+    check(r,@"limitOf(thread)===doc.total&&$('spoilers').matches(':popover-open')&&originPoint?.i===chapters.length-1&&document.activeElement===$('spoilers').querySelector('input')",@"Command Z undoes a reread and its place");
+    check(r,@"(()=>{const b=$('spoilers').getBoundingClientRect(),q=$('askScope').getBoundingClientRect();return inside($('spoilers'))&&b.top>=60&&!overlaps(b,q)&&$('spoilers').scrollHeight<=$('spoilers').clientHeight+1})()",@"the spoiler setting is whole and clear of its button");
     check(r,@"(()=>{const keep=chapters.map(c=>c.start),total=doc.total;chapters.forEach((c,i)=>c.start+=i*9000);state.coverage=[[0,0,chapters[0].text.length]];const far=reached()===furthest()&&furthest()<9000;state.coverage.push([chapters.length-1,0,1]);const close=reached()===furthest();chapters.forEach((c,i)=>c.start=keep[i]);return far&&close})()",@"going back from a look ahead leaves it out");
     // A lookup cut short by closing the book is gone when it opens again.
     js(r,@"query='';$('spoilers').hidePopover();closePanels();choose('river');define();true");pump(.3);
