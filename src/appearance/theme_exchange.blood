@@ -1,0 +1,393 @@
+namespace scratch
+
+/// Theme exchange. Version 2 is docs/themes/theme-v2.schema.json. The codec
+/// validates declarations and keeps them as authored. It never resolves a color.
+const THEME_FILE_LIMIT:u64 = 8192
+const THEME_P3_MAX:u64 = 0xFFFFFFFFFFFF
+/// Palette order, the same as the T_ constants in schemes.blood.
+const THEME_ROLES:[str;25] = [
+    r"$canvas", r"$side", r"$raised", r"$paper", r"$stroke", r"$text", r"$muted", r"$accent",
+    r"$solid", r"$active", r"$onActive", r"$code", r"$cursor", r"$selection", r"$onSelection",
+    r"$positive", r"$negative", r"$warning", r"$checked", r"$string", r"$keyword", r"$number",
+    r"$comment", r"$heading", r"$key",
+]
+const THEME_INKS:[str;24] = [
+    "fill", "text", "muted", "border", "accent", "mark", "rule", "caret", "selection",
+    "selectedText", "line", "link", "quote", "wash", "result", "error", "warning", "checked",
+    "string", "keyword", "number", "comment", "heading", "key",
+]
+const THEME_SURFACES:[str;6] = ["navigation", "page", "prose", "code", "math", "image"]
+const THEME_STATES:[str;10] = ["row", "rowInactive", "command", "commandInactive", "tool", "hover", "pressed", "focus", "tab", "check"]
+const THEME_FINISH:[str;11] = ["canvas", "strength", "ornaments", "amount", "twinkle", "seed", "edge", "controls", "sidebar", "tabs", "header"]
+
+priv struct ThemeBad { why:str }
+
+/// The palette index for a case-sensitive reference such as "$text".
+priv fn theme_role(key:str)->Option<u64> {
+    for i in 0..THEME_ROLES.len() {if THEME_ROLES[i]==key {return .Some(i)}}
+    .None
+}
+
+/// Keys come from an untrusted file and end up in a one-line message.
+priv fn theme_path(parent:str,key:str)->str {
+    let name=key.clone()
+    if name.len()>48 {
+        let cut=name.floor_char_boundary(48)
+        name="${name[0..cut]}…"
+    }
+    for i in 0..name.len() {if name.byte(i)<32 {name="(unprintable)";break}}
+    if parent.is_empty() {name} else {"$parent.$name"}
+}
+
+priv fn theme_list(names:[str])->str {
+    let out=""
+    for i in 0..names.len() {
+        if i>0 {out.push(", ")}
+        out.push(names[i])
+    }
+    out
+}
+
+/// Duplicate keys are ambiguous at any depth, including inside extensions.
+priv fn theme_unique(n:std.json.DocNode,path:str) fails {ThemeBad} {
+    if n.is_object() {
+        let seen:Set<str>=Set.new()
+        let it=n.fields()
+        while it.next(n) is .Some(f) {
+            let key=f.key_str()
+            let at=theme_path(path,key)
+            if !seen.insert(key) {fail ThemeBad {why:"$at appears more than once."}}
+            theme_unique(f.value,at)?
+        }
+    } else if n.is_array() {
+        let i:u64=0
+        let it=n.elems()
+        while it.next(n) is .Some(v) {
+            theme_unique(v,"$path[$i]")?
+            i+=1
+        }
+    }
+}
+
+priv fn theme_object(n:std.json.DocNode,path:str,keys:[str]) fails {ThemeBad} {
+    if !n.is_object() {fail ThemeBad {why:"$path must be an object."}}
+    let it=n.fields()
+    while it.next(n) is .Some(f) {
+        let key=f.key_str()
+        let known=for k in keys {if k==key {break true}} else {false}
+        if !known {fail ThemeBad {why:"${theme_path(path,key)} is not a recognized field."}}
+    }
+}
+
+priv fn theme_choice(n:std.json.DocNode,path:str,choices:[str])->str fails {ThemeBad} {
+    if n.as_str() is .Some(value) {
+        for c in choices {if c==value {return value.clone()}}
+    }
+    fail ThemeBad {why:"$path must be one of ${theme_list(choices)}."}
+}
+
+priv fn theme_number(n:std.json.DocNode,path:str,limit:u64)->u64 fails {ThemeBad} {
+    if n.as_u64() is .Some(value) && value<=limit {return value}
+    fail ThemeBad {why:"$path must be a whole number from 0 to $limit."}
+}
+
+priv fn theme_ink(n:std.json.DocNode,path:str)->str fails {ThemeBad} {
+    if n.as_u64() is .Some(value) && value<=THEME_P3_MAX {return "$value"}
+    if n.as_str() is .Some(value) {
+        if theme_role(value).is_some() {return std.json.encode(value)}
+        if value.len()==7 && value.byte(0)=='#' {
+            let hex=true
+            for i in 1..7 {if !is_hex_digit(value.byte(i)) {hex=false}}
+            if hex {return std.json.encode(value)}
+        }
+    }
+    fail ThemeBad {why:"$path must be #RRGGBB, a color reference such as $$text, or a 48-bit Display P3 number."}
+}
+
+/// Append a member to an object being written.
+priv fn theme_member(mut out:str,key:str,value:str) {
+    if out.len()>1 {out.push(",")}
+    out.push("\"$key\":")
+    out.push(value)
+}
+
+priv fn theme_inks(n:std.json.DocNode,path:str)->str fails {ThemeBad} {
+    theme_object(n,path,THEME_INKS)?
+    let out="{"
+    for key in THEME_INKS {
+        if n.get(key) is .Some(v) {theme_member(mut out,key,theme_ink(v,"$path.$key")?)}
+    }
+    out.push("}")
+    out
+}
+
+priv fn theme_surface(n:std.json.DocNode,path:str)->str fails {ThemeBad} {
+    theme_object(n,path,["mode","inks"])?
+    let out="{"
+    let custom=false
+    if n.get("mode") is .Some(v) {
+        let mode=theme_choice(v,"$path.mode",["Inherit","Tint","Inverse","Custom"])?
+        custom=mode=="Custom"
+        theme_member(mut out,"mode",std.json.encode(mode))
+    }
+    let filled=false
+    if n.get("inks") is .Some(v) {
+        theme_member(mut out,"inks",theme_inks(v,"$path.inks")?)
+        filled=v.get("fill").is_some()
+    }
+    if custom && !filled {fail ThemeBad {why:"$path.inks.fill is required when mode is Custom."}}
+    if !custom && filled {fail ThemeBad {why:"$path.inks.fill needs mode Custom."}}
+    out.push("}")
+    out
+}
+
+/// Canonical style text: schema key order and no spaces, with every authored
+/// field kept, including ones equal to a default.
+priv fn theme_style_node(n:std.json.DocNode,path:str)->str fails {ThemeBad} {
+    theme_object(n,path,["mark","row","tool","selection","writing","surfaces","states"])?
+    let out="{"
+    if n.get("mark") is .Some(v) {theme_member(mut out,"mark",std.json.encode(theme_choice(v,"$path.mark",["None","Slash","Bar","Dot","SplitSquare"])?))}
+    if n.get("row") is .Some(v) {theme_member(mut out,"row",std.json.encode(theme_choice(v,"$path.row",["Fill","Inset"])?))}
+    if n.get("tool") is .Some(v) {theme_member(mut out,"tool",std.json.encode(theme_choice(v,"$path.tool",["Fill","Outline","Underline"])?))}
+    if n.get("selection") is .Some(v) {theme_member(mut out,"selection",std.json.encode(theme_choice(v,"$path.selection",["Solid","Wash"])?))}
+    if n.get("writing") is .Some(v) {theme_member(mut out,"writing",std.json.encode(theme_choice(v,"$path.writing",["System","Sans","Serif","Mono"])?))}
+    if n.get("surfaces") is .Some(all) {
+        theme_object(all,"$path.surfaces",THEME_SURFACES)?
+        let part="{"
+        for key in THEME_SURFACES {
+            if all.get(key) is .Some(v) {theme_member(mut part,key,theme_surface(v,"$path.surfaces.$key")?)}
+        }
+        part.push("}")
+        theme_member(mut out,"surfaces",part)
+    }
+    if n.get("states") is .Some(all) {
+        theme_object(all,"$path.states",THEME_STATES)?
+        let part="{"
+        for key in THEME_STATES {
+            if all.get(key) is .Some(v) {theme_member(mut part,key,theme_inks(v,"$path.states.$key")?)}
+        }
+        part.push("}")
+        theme_member(mut out,"states",part)
+    }
+    out.push("}")
+    out
+}
+
+/// Drop whitespace between tokens. Numbers, escapes and member order stay
+/// exactly as written, since nothing here knows what an extension means.
+priv fn theme_compact(raw:[u8])->str {
+    let out=std.bytes.Bytes.with_capacity(raw.len())
+    let quoted=false
+    let escaped=false
+    for b in raw {
+        if quoted {
+            if escaped {escaped=false}
+            else if b==92 {escaped=true}
+            else if b==34 {quoted=false}
+        } else if b==34 {quoted=true}
+        else if b==32 || b==9 || b==10 || b==13 {continue}
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn theme_extension_key(key:str)->bool {
+    if key.is_empty() || key.len()>63 || key.byte(0)<'a' || key.byte(0)>'z' {return false}
+    for i in 1..key.len() {
+        let c=key.byte(i)
+        if !((c>='a' && c<='z') || (c>='0' && c<='9') || c=='.' || c=='-') {return false}
+    }
+    true
+}
+
+priv fn theme_extensions_node(n:std.json.DocNode,path:str)->str fails {ThemeBad} {
+    if !n.is_object() {fail ThemeBad {why:"$path must be an object."}}
+    if n.len()>16 {fail ThemeBad {why:"$path can have up to 16 entries."}}
+    let it=n.fields()
+    while it.next(n) is .Some(f) {
+        let key=f.key_str()
+        if !theme_extension_key(key) {
+            fail ThemeBad {why:"${theme_path(path,key)} must start with a lowercase letter and use only a–z, 0–9, dots and hyphens, up to 63 characters."}
+        }
+    }
+    let out=theme_compact(n.raw_bytes())
+    if out.len()>THEME_FILE_LIMIT {fail ThemeBad {why:"$path is larger than 8 KB."}}
+    out
+}
+
+priv fn theme_finish_node(n:std.json.DocNode)->Finish fails {ThemeBad} {
+    theme_object(n,"finish",THEME_FINISH)?
+    let f=Finish {}
+    if n.get("canvas") is .Some(v) {f.canvas=theme_choice(v,"finish.canvas",["Plain","Tide","Bloom","Grid","Dots","Lines","Weave","Silk","Prism"])?}
+    if n.get("strength") is .Some(v) {f.strength=theme_number(v,"finish.strength",100)?}
+    if n.get("ornaments") is .Some(v) {f.ornaments=theme_choice(v,"finish.ornaments",["Off","Stars","Confetti","Hearts","Glitter"])?}
+    if n.get("amount") is .Some(v) {f.amount=theme_number(v,"finish.amount",100)?}
+    if n.get("twinkle") is .Some(v) {
+        let .Some(on)=v.as_bool() else {fail ThemeBad {why:"finish.twinkle must be true or false."}}
+        f.twinkle=on
+    }
+    if n.get("seed") is .Some(v) {f.seed=theme_number(v,"finish.seed",9999)?}
+    if n.get("edge") is .Some(v) {f.edge=theme_choice(v,"finish.edge",["Soft","Flat","Ink","Neon"])?}
+    if n.get("controls") is .Some(v) {f.controls=theme_choice(v,"finish.controls",["Auto","Square","Soft","Round"])?}
+    if n.get("sidebar") is .Some(v) {f.sidebar=theme_choice(v,"finish.sidebar",["Auto","Plain","Tint","Ink","Gloss"])?}
+    if n.get("tabs") is .Some(v) {f.tabs=theme_choice(v,"finish.tabs",["Default","Square","Pill","Candy","Joined","Underline"])?}
+    if n.get("header") is .Some(v) {f.header=theme_choice(v,"finish.header",["Plain","Tint","Gloss","Stripe"])?}
+    f
+}
+
+priv fn theme_doc(raw:str)->std.json.Doc fails {ThemeBad} {
+    std.json.Doc.parse(raw) catch {
+        b => {
+            let at=b.location(std.bytes.of_str(raw))
+            fail ThemeBad {why:"This is not valid JSON. Check line ${at.line}, column ${at.column}."}
+        }
+    }
+}
+
+priv fn theme_preset(name:str) fails {ThemeBad} {
+    if name=="System" || !theme_names().contains(name) {fail ThemeBad {why:"preset must name a built-in theme other than System."}}
+}
+
+/// Versions 0 and 1 keep their forgiving reader. The empty style marks them
+/// as unmigrated.
+priv fn theme_legacy(raw:str)->LookFile fails {ThemeBad} {
+    let file:LookFile=std.json.decode(raw) catch {
+        b => {
+            let path=b.path() ?? ""
+            fail ThemeBad {why:if path.is_empty() {"This is not a Scratch theme."} else {"${theme_path("",path)} is missing or has the wrong type."}}
+        }
+    }
+    theme_preset(file.preset)?
+    if file.colors.len()!=25 {fail ThemeBad {why:"colors must have exactly 25 entries."}}
+    for i in 0..25 {
+        if file.colors[i]>THEME_P3_MAX {fail ThemeBad {why:"colors[$i] must be a whole number from 0 to $THEME_P3_MAX."}}
+    }
+    file.finish.style=""
+    file.finish.extensions=""
+    file.finish.photo=""
+    file
+}
+
+priv fn theme_read(raw:str)->LookFile fails {ThemeBad} {
+    if raw.len()>THEME_FILE_LIMIT {fail ThemeBad {why:"The theme file is larger than 8 KB."}}
+    let doc=theme_doc(raw)?
+    let root=doc.root()
+    if !root.is_object() {fail ThemeBad {why:"The theme file must contain one JSON object."}}
+    let version:u64=0
+    let versions:u64=0
+    let it=root.fields()
+    while it.next(root) is .Some(f) {
+        if !f.key_eq("version") {continue}
+        versions+=1
+        let .Some(n)=f.value.as_u64() else {fail ThemeBad {why:"version must be a whole number."}}
+        version=n
+    }
+    if versions>1 {fail ThemeBad {why:"version appears more than once."}}
+    if version>2 {fail ThemeBad {why:"version $version needs a newer Scratch version."}}
+    if version<2 {return theme_legacy(raw)?}
+    theme_unique(root,"")?
+    theme_object(root,"",["version","preset","colors","finish","style","extensions"])?
+    for key in ["preset","colors","finish","style"] {
+        if root.get(key).is_none() {fail ThemeBad {why:"$key is missing."}}
+    }
+    let file=LookFile {version:2,preset:"",colors:[]}
+    if root.get("preset") is .Some(v) {file.preset=v.as_str() ?? ""}
+    theme_preset(file.preset)?
+    if root.get("colors") is .Some(v) {
+        if !v.is_array() || v.len()!=25 {fail ThemeBad {why:"colors must have exactly 25 entries."}}
+        let item=v.elems()
+        while item.next(v) is .Some(c) {
+            let i=file.colors.len()
+            file.colors.push(theme_number(c,"colors[$i]",THEME_P3_MAX)?)
+        }
+    }
+    if root.get("finish") is .Some(v) {file.finish=theme_finish_node(v)?}
+    if root.get("style") is .Some(v) {file.finish.style=theme_style_node(v,"style")?}
+    if root.get("extensions") is .Some(v) {file.finish.extensions=theme_extensions_node(v,"extensions")?}
+    file
+}
+
+/// Read any supported theme file. A version 2 result always has a nonempty
+/// style. Older files leave it empty for the caller to migrate.
+priv fn theme_decode(raw:str)->Result<LookFile,str> {
+    match (try theme_read(raw)) {
+        .Ok(file) => .Ok(file.clone())
+        .Err(e) => .Err(e.why.clone())
+    }
+}
+
+priv fn theme_canonical(raw:str,extensions:bool)->str fails {ThemeBad} {
+    let name=if extensions {"extensions"} else {"style"}
+    let doc=theme_doc(raw)?
+    let root=doc.root()
+    theme_unique(root,name)?
+    if extensions {theme_extensions_node(root,name)?} else {theme_style_node(root,name)?}
+}
+
+/// Validate one Finish.style and return the text that settings and exports use.
+priv fn theme_style_text(raw:str)->Result<str,str> {
+    match (try theme_canonical(raw,false)) {
+        .Ok(text) => .Ok(text.clone())
+        .Err(e) => .Err(e.why.clone())
+    }
+}
+
+priv fn theme_extensions_text(raw:str)->Result<str,str> {
+    match (try theme_canonical(raw,true)) {
+        .Ok(text) => .Ok(text.clone())
+        .Err(e) => .Err(e.why.clone())
+    }
+}
+
+/// Write a theme file, compact and in a fixed order. Photos and shared layout
+/// stay out. The reader checks the result, so an export can always be imported.
+priv fn theme_encode(file:LookFile)->Result<str,str> {
+    if file.version>2 {return .Err("version ${file.version} is not supported.")}
+    let f=file.finish
+    if file.version<2 {
+        let old=file.clone()
+        old.finish=normalize_finish(f)
+        old.finish.style=""
+        old.finish.extensions=""
+        old.finish.photo=""
+        if old.finish.canvas=="Photo" {old.finish.canvas="Plain"}
+        let raw=std.json.encode(old)
+        if theme_decode(raw) is .Err(why) {return .Err(why.clone())}
+        return .Ok(raw)
+    }
+    let finish="{"
+    theme_member(mut finish,"canvas",std.json.encode(if f.canvas=="Photo" {"Plain"} else {f.canvas.clone()}))
+    theme_member(mut finish,"strength","${f.strength}")
+    theme_member(mut finish,"ornaments",std.json.encode(f.ornaments))
+    theme_member(mut finish,"amount","${f.amount}")
+    theme_member(mut finish,"twinkle",if f.twinkle {"true"} else {"false"})
+    theme_member(mut finish,"seed","${f.seed}")
+    theme_member(mut finish,"edge",std.json.encode(f.edge))
+    theme_member(mut finish,"controls",std.json.encode(f.controls))
+    theme_member(mut finish,"sidebar",std.json.encode(f.sidebar))
+    theme_member(mut finish,"tabs",std.json.encode(f.tabs))
+    theme_member(mut finish,"header",std.json.encode(f.header))
+    finish.push("}")
+    let style="{}"
+    if !f.style.is_empty() {
+        match theme_style_text(f.style) {
+            .Ok(text) => {style=text.clone()}
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    let out="{"
+    theme_member(mut out,"version","2")
+    theme_member(mut out,"preset",std.json.encode(file.preset))
+    theme_member(mut out,"colors",std.json.encode(file.colors))
+    theme_member(mut out,"finish",finish)
+    theme_member(mut out,"style",style)
+    if !f.extensions.is_empty() {
+        match theme_extensions_text(f.extensions) {
+            .Ok(text) => {theme_member(mut out,"extensions",text)}
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    out.push("}")
+    if theme_decode(out) is .Err(why) {return .Err(why.clone())}
+    .Ok(out)
+}

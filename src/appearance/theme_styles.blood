@@ -1,0 +1,256 @@
+namespace scratch
+
+/// Styles live beside the older settings fields, in a top-level `theme_styles`
+/// member. Scratch versions that predate it copy that member through untouched
+/// and keep reading a plain palette and finish. Each record names its owner
+/// and preset, so one left behind by an older version is ignored.
+const THEME_STYLES_VERSION:u64 = 1
+const THEME_SCOPES:[str;6] = ["current", "saved", "edits", "previous", "displaced", "paired"]
+
+priv struct ThemeRecord {
+    scope:str
+    owner:str
+    preset:str
+    tabs:str
+    style:str
+    extensions:str
+}
+
+priv fn theme_new_tabs(tabs:str)->bool {tabs=="Joined" || tabs=="Underline"}
+
+priv fn theme_has_style(f:Finish)->bool {
+    !f.style.is_empty() || !f.extensions.is_empty() || theme_new_tabs(f.tabs)
+}
+
+priv fn theme_record(scope:str,owner:str,preset:str,f:Finish)->ThemeRecord {
+    ThemeRecord {scope:scope.clone(),owner:owner.clone(),preset:preset.clone(),
+        tabs:if theme_new_tabs(f.tabs) {f.tabs.clone()} else {""},style:f.style.clone(),extensions:f.extensions.clone()}
+}
+
+/// Snapshots from before the library have no ID. A name cannot hold a line
+/// break, so the suffix keeps repeated names apart.
+priv fn theme_saved_key(looks:Vec<WorkspaceLook>,i:u64)->str {
+    if !looks[i].saved_id.is_empty() {return looks[i].saved_id.clone()}
+    let n:u64=1
+    for j in 0..i {if looks[j].saved_id.is_empty() && looks[j].name==looks[i].name {n+=1}}
+    if n==1 {"name:${looks[i].name}"} else {"name:${looks[i].name}\n$n"}
+}
+
+priv fn theme_previous_key(l:WorkspaceLook)->str {
+    if !l.theme_id.is_empty() {return l.theme_id.clone()}
+    if !l.saved_id.is_empty() {return l.saved_id.clone()}
+    l.name.clone()
+}
+
+priv fn theme_look_preset(l:WorkspaceLook)->str {
+    if l.personal is .Some(p) {p.preset.clone()} else {l.appearance.clone()}
+}
+
+/// An unassigned legacy file has an empty owner.
+priv fn theme_owner_preset(p:Settings,id:str)->str {
+    if id.is_empty() {p.appearance.clone()} else {studio_default(p,id).appearance.clone()}
+}
+
+/// A plain edit of a styled saved theme still needs a record. Without one,
+/// loading could not tell it from an edit made by an older Scratch version.
+priv fn theme_needs_record(p:Settings,id:str,f:Finish)->bool {
+    if theme_has_style(f) {return true}
+    if studio_library(p.looks,id) is .Some(i) {return theme_has_style(p.looks[i].finish)}
+    false
+}
+
+/// Every owner snapshot in settings that a legacy finish cannot express.
+priv fn theme_records(p:Settings)->Vec<ThemeRecord> {
+    let out:Vec<ThemeRecord>=[]
+    if theme_needs_record(p,p.theme_id,p.finish) {
+        out.push(theme_record("current",p.theme_id,theme_owner_preset(p,p.theme_id),p.finish))
+    }
+    for i in 0..p.looks.len() {
+        if theme_has_style(p.looks[i].finish) {
+            out.push(theme_record("saved",theme_saved_key(p.looks,i),p.looks[i].appearance,p.looks[i].finish))
+        }
+    }
+    for e in p.theme_edits {
+        if theme_needs_record(p,e.name,e.finish) {out.push(theme_record("edits",e.name,e.appearance,e.finish))}
+    }
+    if p.previous_look is .Some(l) {
+        if theme_has_style(l.finish) {out.push(theme_record("previous",theme_previous_key(l),theme_look_preset(l),l.finish))}
+        if l.displaced is .Some(e) && theme_has_style(e.finish) {
+            out.push(theme_record("displaced",e.id,theme_owner_preset(p,e.id),e.finish))
+        }
+        if l.paired is .Some(e) && theme_has_style(e.finish) {
+            out.push(theme_record("paired",e.id,theme_owner_preset(p,e.id),e.finish))
+        }
+    }
+    out
+}
+
+/// The member value, or an error if a style would not load again.
+priv fn theme_records_text(records:Vec<ThemeRecord>)->Result<str,str> {
+    let out="{"
+    theme_member(mut out,"version","$THEME_STYLES_VERSION")
+    for scope in THEME_SCOPES {
+        let part="{"
+        for r in records {
+            if r.scope!=scope {continue}
+            let entry="{"
+            theme_member(mut entry,"preset",std.json.encode(r.preset))
+            if !r.tabs.is_empty() {theme_member(mut entry,"tabs",std.json.encode(r.tabs))}
+            if !r.style.is_empty() {
+                match theme_style_text(r.style) {
+                    .Ok(text) => {theme_member(mut entry,"style",text)}
+                    .Err(why) => return .Err(why.clone())
+                }
+            }
+            if !r.extensions.is_empty() {
+                match theme_extensions_text(r.extensions) {
+                    .Ok(text) => {theme_member(mut entry,"extensions",text)}
+                    .Err(why) => return .Err(why.clone())
+                }
+            }
+            entry.push("}")
+            if part.len()>1 {part.push(",")}
+            part.push(std.json.encode(r.owner))
+            part.push(":")
+            part.push(entry)
+        }
+        part.push("}")
+        if part.len()>2 {theme_member(mut out,scope,part)}
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+priv fn theme_records_read(raw:str)->Vec<ThemeRecord> fails {ThemeBad} {
+    let doc=theme_doc(raw)?
+    let root=doc.root()
+    theme_unique(root,"theme_styles")?
+    theme_object(root,"theme_styles",["version","current","saved","edits","previous","displaced","paired"])?
+    let version=if root.get("version") is .Some(v) {v.as_u64() ?? 0} else {0}
+    if version!=THEME_STYLES_VERSION {fail ThemeBad {why:"theme_styles needs another Scratch version."}}
+    let out:Vec<ThemeRecord>=[]
+    for scope in THEME_SCOPES {
+        let .Some(all)=root.get(scope) else {continue}
+        if !all.is_object() {fail ThemeBad {why:"theme_styles.$scope must be an object."}}
+        let it=all.fields()
+        while it.next(all) is .Some(f) {
+            let n=f.value
+            let owner=f.key_str()
+            let at=theme_path("theme_styles.$scope",owner)
+            theme_object(n,at,["preset","tabs","style","extensions"])?
+            let r=ThemeRecord {scope:scope.clone(),owner,preset:"",tabs:"",style:"",extensions:""}
+            if n.get("preset") is .Some(v) {r.preset=v.as_str() ?? ""}
+            if r.preset.is_empty() {fail ThemeBad {why:"$at.preset must be a name."}}
+            if n.get("tabs") is .Some(v) {r.tabs=theme_choice(v,"$at.tabs",["Joined","Underline"])?}
+            if n.get("style") is .Some(v) {r.style=theme_style_node(v,"$at.style")?}
+            if n.get("extensions") is .Some(v) {r.extensions=theme_extensions_node(v,"$at.extensions")?}
+            out.push(move r)
+        }
+    }
+    out
+}
+
+/// None means the member came from another version or is damaged. Leave it be.
+/// The whole member must be valid, since saving replaces all of it.
+priv fn theme_styles_read(members:Vec<JsonMember>)->Option<Vec<ThemeRecord>> {
+    let found:Option<Vec<ThemeRecord>>=.None
+    for m in members {
+        if m.key!="theme_styles" {continue}
+        if found.is_some() {return .None}
+        match (try theme_records_read(m.value)) {
+            .Ok(records) => {found=.Some(records.clone())}
+            .Err(_) => return .None
+        }
+    }
+    if found.is_none() {return .Some([])}
+    found
+}
+
+/// Built-in themes carry their style in the app, so leaving one out of a
+/// save loses nothing.
+priv fn theme_record_stock(p:Settings,r:ThemeRecord)->bool {
+    if r.owner.is_empty() || r.scope=="saved" || !r.extensions.is_empty() || studio_library(p.looks,r.owner).is_some() {return false}
+    if studio_valid_id(r.owner).is_empty() {return false}
+    let stock=studio_default(p,r.owner).finish
+    if r.tabs!=(if theme_new_tabs(stock.tabs) {stock.tabs.clone()} else {""}) {return false}
+    if r.style==stock.style {return true}
+    if theme_style_text(r.style) is .Ok(a) && theme_style_text(stock.style) is .Ok(z) {return a==z}
+    false
+}
+
+/// What an older Scratch version can read.
+priv fn theme_plain(mut f:Finish) {
+    f.style=""
+    f.extensions=""
+    if theme_new_tabs(f.tabs) {f.tabs="Default"}
+}
+
+priv fn theme_project(mut p:Settings) {
+    theme_plain(mut p.finish)
+    for i in 0..p.looks.len() {theme_plain(mut p.looks[i].finish)}
+    for i in 0..p.theme_edits.len() {theme_plain(mut p.theme_edits[i].finish)}
+    let previous=p.previous_look.clone() ?? return
+    theme_plain(mut previous.finish)
+    if previous.displaced.clone() is .Some(e) {
+        let copy=e.clone()
+        theme_plain(mut copy.finish)
+        previous.displaced=.Some(move copy)
+    }
+    if previous.paired.clone() is .Some(e) {
+        let copy=e.clone()
+        theme_plain(mut copy.finish)
+        previous.paired=.Some(move copy)
+    }
+    p.previous_look=.Some(move previous)
+}
+
+/// Use the first scope that has this owner. An older version moves a theme
+/// between current and edits without moving its record.
+priv fn theme_restore(mut f:Finish,records:Vec<ThemeRecord>,scopes:Vec<str>,owner:str,preset:str) {
+    for scope in scopes {
+        for r in records {
+            if r.scope!=scope || r.owner!=owner || r.preset!=preset {continue}
+            f.style=r.style.clone()
+            f.extensions=r.extensions.clone()
+            // An older version may have picked another tab shape since.
+            if f.tabs=="Default" && !r.tabs.is_empty() {f.tabs=r.tabs.clone()}
+            return
+        }
+    }
+}
+
+/// Call after normalize_settings, once owners and presets are known to be valid.
+priv fn theme_styles_restore(mut p:Settings,members:Vec<JsonMember>) {
+    // Style text inside a legacy finish was never validated.
+    theme_project(mut p)
+    let records=theme_styles_read(members) ?? return
+    if records.is_empty() {return}
+    let owner=p.theme_id.clone()
+    let preset=theme_owner_preset(p,owner)
+    theme_restore(mut p.finish,records,["current","edits","saved"],owner,preset)
+    for i in 0..p.looks.len() {
+        let key=theme_saved_key(p.looks,i)
+        let base=p.looks[i].appearance.clone()
+        theme_restore(mut p.looks[i].finish,records,["saved"],key,base)
+    }
+    for i in 0..p.theme_edits.len() {
+        let key=p.theme_edits[i].name.clone()
+        let base=p.theme_edits[i].appearance.clone()
+        theme_restore(mut p.theme_edits[i].finish,records,["edits","current","saved"],key,base)
+    }
+    let previous=p.previous_look.clone() ?? return
+    let key=theme_previous_key(previous)
+    let base=theme_look_preset(previous)
+    theme_restore(mut previous.finish,records,["previous"],key,base)
+    if previous.displaced.clone() is .Some(e) {
+        let copy=e.clone()
+        theme_restore(mut copy.finish,records,["displaced"],e.id,theme_owner_preset(p,e.id))
+        previous.displaced=.Some(move copy)
+    }
+    if previous.paired.clone() is .Some(e) {
+        let copy=e.clone()
+        theme_restore(mut copy.finish,records,["paired"],e.id,theme_owner_preset(p,e.id))
+        previous.paired=.Some(move copy)
+    }
+    p.previous_look=.Some(move previous)
+}
