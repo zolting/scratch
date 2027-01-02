@@ -47,7 +47,7 @@ function validateState() {
                 u.thread === t.id &&
                 typeof u.question === 'string' &&
                 (u.limit === undefined || Number.isSafeInteger(u.limit)) &&
-                [u.asked, u.words].every((n) => n === undefined || Number.isSafeInteger(n)) &&
+                [u.asked, u.words, u.map].every((n) => n === undefined || Number.isSafeInteger(n)) &&
                 (u.recalled === undefined || (Array.isArray(u.recalled) && u.recalled.every((x) => typeof x?.turn === 'string'))) &&
                 Array.isArray(u.excerpts) &&
                 u.excerpts.every(
@@ -69,6 +69,20 @@ function validateState() {
         state[k] === undefined ||
         (Array.isArray(state[k]) && state[k].every((m) => m && valid(m.a) && (!m.b || valid(m.b))))
     ) &&
+    (state.map === undefined ||
+      (Array.isArray(state.map?.parts) &&
+        typeof state.map.provider === 'string' &&
+        Number.isSafeInteger(state.map.date) &&
+        state.map.parts.every(
+          (x) =>
+            Array.isArray(x) &&
+            x.length === 3 &&
+            [x[0], x[1]].every(Number.isSafeInteger) &&
+            x[0] >= 0 &&
+            x[0] < x[1] &&
+            x[1] <= doc.total &&
+            typeof x[2] === 'string'
+        ))) &&
     (!state.coverage ||
       (Array.isArray(state.coverage) &&
         state.coverage.every(

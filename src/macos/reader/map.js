@@ -1,0 +1,255 @@
+// A prepared book: an agent read all of it once and wrote a short summary of each part. Ask
+// sends the ones the reader has finished, so an answer can follow the book from its start.
+let preparing = null,
+  mapError = '',
+  bookParts = null;
+const mapLimit = 48 * 1024,
+  summaryLimit = 1200;
+// Parts follow the chapters. Short ones go together and long ones are split between
+// paragraphs, so that a book has about ninety at most.
+function mapParts() {
+  if (bookParts) return bookParts;
+  const size = Math.max(9000, Math.ceil(doc.total / 90)),
+    most = size * 1.25,
+    cuts = [...new Set([...chapters.map((c) => c.start), ...bookHeadings().map((h) => h.at)])].sort((x, y) => x - y);
+  bookParts = [];
+  let from = 0;
+  const cut = (at) => {
+    if (at > from) bookParts.push([from, at]);
+    from = at;
+  };
+  for (const [k, at] of cuts.entries()) {
+    const end = cuts[k + 1] ?? doc.total;
+    // A title page or a few lines go with what follows.
+    if (at - from >= size / 2 || (end - from > most && at - from > size / 6)) cut(at);
+    const pieces = Math.ceil((end - from) / most),
+      start = from;
+    for (let n = 1; n < pieces; n++) {
+      const near = Math.round(start + ((end - start) * n) / pieces),
+        c = chapters.findLast((x) => x.start <= near),
+        breaks = breaksOf(c),
+        next = c.start + breaks[firstTrue(breaks.length, (j) => c.start + breaks[j] >= near)];
+      cut(next < end ? next : c.start + whole(c.text, near - c.start));
+    }
+  }
+  cut(doc.total);
+  // A cover or a page of pictures has nothing to read.
+  bookParts = bookParts.filter(([a, b]) => chapters.some((c) => c.text.slice(Math.max(0, a - c.start), Math.max(0, b - c.start)).trim()));
+  return bookParts;
+}
+const partText = ([from, to]) =>
+  chapters
+    .map((c, i) => [i, Math.max(from, c.start) - c.start, Math.min(to, c.start + c.text.length) - c.start])
+    .filter(([, a, b]) => a < b)
+    .map(spaced)
+    .join('\n\n');
+// A part can begin in the middle of a scene. The lines before it say who is there.
+const partBefore = ([from]) => partText([Math.max(0, from - 2000), from]).replace(/^[\udc00-\udfff]/, '').trim() || 'This is the beginning.';
+// Where a part is, as excerpts say it.
+function partPlace([from]) {
+  const i = chapters.findLastIndex((c) => c.start <= from);
+  return whereIs([i, from - chapters[i].start], Infinity) || 'Part ' + (i + 1);
+}
+// Too short to need it, or too long for one sitting.
+const canPrepare = () => !readOnly && !state.disabled && doc.total < 5e6 && mapParts().length > 3;
+const summaries = () => state.map?.parts || [];
+// Another version may have split the book elsewhere. Those parts are read again.
+const unread = () => mapParts().filter(([from, to]) => !summaries().some((x) => x[0] === from && x[1] === to));
+const partsReady = () => mapParts().length - unread().length + ' of ' + mapParts().length + ' parts';
+// What was written about everything before this place. When that is too long, each
+// summary gives up its last sentences.
+function summariesUpTo(limit) {
+  const rows = summaries()
+    .filter(([, to, text]) => to <= limit && text)
+    .sort((x, y) => x[0] - y[0])
+    .map((x) => ({ where: partPlace(x), text: x[2] }));
+  for (let most = summaryLimit; most > 100 && rows.reduce((n, x) => n + length8(x.where) + length8(x.text), 0) > mapLimit; most -= 100)
+    for (const x of rows) {
+      const cut = x.text.slice(0, fitting(x.text, most)),
+        stop = Math.max(...['. ', '! ', '? ', '。'].map((end) => cut.lastIndexOf(end)));
+      if (cut.length < x.text.length) x.text = stop > cut.length / 2 ? cut.slice(0, stop + 1) : cut + '…';
+    }
+  return rows;
+}
+// Where the summaries stop, so that what was read since can go in full.
+const mapEnd = (limit) => summaries().reduce((n, [, to]) => (to <= limit ? Math.max(n, to) : n), 0);
+function prepareBook() {
+  if (preparing || !canPrepare()) return;
+  if (!provider) {
+    chooseModel();
+    return;
+  }
+  const left = unread(),
+    parts = mapParts();
+  if (!left.length) return;
+  state.map = {
+    provider,
+    date: Date.now(),
+    parts: summaries().filter(([from, to]) => parts.some((p) => p[0] === from && p[1] === to)),
+  };
+  mapError = '';
+  preparing = new Map(left.map((p, k) => ['p' + k, p]));
+  send('prepare', {
+    model: bookModel,
+    book: $('title').textContent.slice(0, 200),
+    parts: left.map((p, k) => JSON.stringify({ id: 'p' + k, where: partPlace(p), before: partBefore(p), text: partText(p) })),
+    state: snapshot(),
+  });
+  drawMap();
+}
+function receiveSummary({ part, text }) {
+  const p = preparing?.get(part);
+  if (!p) return;
+  preparing.delete(part);
+  state.map.parts.push([...p, text]);
+  persist();
+  drawMap();
+}
+function finishPreparing({ error }) {
+  if (!preparing) return;
+  preparing = null;
+  mapError = error;
+  drawMap();
+}
+function stopPreparing() {
+  if (!preparing) return;
+  preparing = null;
+  send('stopPreparing');
+  drawMap();
+}
+function dropMap() {
+  stopPreparing();
+  const old = state.map;
+  delete state.map;
+  mapError = '';
+  persist();
+  drawMap();
+  removals.push(() => {
+    if (preparing || state.map) return;
+    state.map = old;
+    persist();
+    drawMap();
+  });
+}
+// One line in the index, and in a discussion's menu, leads here.
+const mapName = () => (preparing ? 'Preparing this book' : unread().length ? 'Prepare this book' : 'Book summaries');
+function mapRow() {
+  const row = listRow(mapName(), '', () => {
+    mapTop = askBody.scrollTop;
+    showMap('index');
+  });
+  row.id = 'mapRow';
+  row.firstChild.classList.add('asked');
+  row.append(
+    node(
+      'small',
+      preparing
+        ? partsReady()
+        : !unread().length
+          ? 'Answers can follow the book from its start'
+          : summaries().length
+            ? 'Stopped at ' + partsReady()
+            : 'Let answers follow it from the start'
+    )
+  );
+  return row;
+}
+// Progress changes only what shows it, and never takes the focus or speaks up.
+function drawMap() {
+  if (ask.hidden) return;
+  const row = $('mapRow'),
+    item = $('mapItem');
+  if (item) item.textContent = mapName();
+  if (askView === 'map') fillMap();
+  else if (askView === 'index' && row) {
+    const held = document.activeElement === row,
+      now = mapRow();
+    row.replaceWith(now);
+    if (held) now.focus({ preventScroll: true });
+  }
+}
+// Where closing it goes back to.
+let mapFrom = 'index',
+  mapTop = 0;
+function showMap(from = mapFrom) {
+  mapFrom = from;
+  const back = button(from === 'index' ? 'All questions' : 'Back', leaveMap);
+  back.title = '';
+  back.id = 'leaveMap';
+  back.prepend(icon('prev'));
+  showAsk('map', back, [button('Close', leaveAsk, 'close')]);
+  askBody.replaceChildren(node('div', '', 'prepare'));
+  fillMap();
+  (askBody.querySelector('[data-act=go]') || back).focus({ preventScroll: true });
+}
+function leaveMap() {
+  if (mapFrom === 'compose' && thread) {
+    compose();
+    return;
+  }
+  showIndex();
+  askBody.scrollTop = mapTop;
+  ($('mapRow') || askBody).focus({ preventScroll: true });
+}
+function fillMap() {
+  const box = askBody.firstChild,
+    held = box.contains(document.activeElement) && document.activeElement.dataset.act,
+    left = unread().length,
+    some = summaries().length > 0,
+    act = (name, what, fn) => {
+      const b = button(name, fn);
+      b.dataset.act = what;
+      return b;
+    },
+    say = (text, kind = '') => box.append(node('p', text, kind)),
+    actions = node('div', '', 'actions');
+  box.replaceChildren(node('h2', mapName()));
+  if (preparing) {
+    say(state.map.provider + ' is reading the book. You can keep reading and asking: each summary is used as soon as it arrives.');
+    const bar = node('progress');
+    bar.max = mapParts().length;
+    bar.value = bar.max - left;
+    bar.setAttribute('aria-label', 'Parts read');
+    box.append(bar);
+    say(partsReady(), 'aside');
+    actions.append(act('Stop', 'go', stopPreparing));
+  } else if (!left) {
+    say('Answers can follow the book from its start, with a short summary of each part.');
+    say(state.map.provider + ' · ' + dayOf(state.map.date), 'aside');
+  } else {
+    if (mapError)
+      say(
+        mapError === 'setup'
+          ? 'Sign in to this agent again, or choose another model.'
+          : 'The agent stopped before the end. It may be offline or out of quota.',
+        'error'
+      );
+    say(
+      some
+        ? partsReady() + ' have a summary. Answers already use them.'
+        : 'An agent reads the whole book once and writes a short summary of each part. Answers can then follow it from the start, not only from the pages around you.'
+    );
+    if (provider)
+      say(
+        'This sends ' + (some ? 'the rest' : 'all of it') + ' to ' + bookModel.label + ' in ' + counted(left, 'request') + ', which count toward your usage.'
+      );
+  }
+  if (!state.whole) say('While you avoid spoilers, answers only use the summaries of what you’ve read.', 'aside');
+  if (!preparing && left) {
+    if (provider) {
+      const other = act(bookModel.name, 'model', () => chooseModel());
+      other.append(icon('down'));
+      other.title = provider;
+      other.setAttribute('aria-label', 'Change model, ' + provider);
+      other.disabled = !!busy;
+      actions.append(other);
+    }
+    const go = act(!provider ? 'Choose a model' : some ? 'Continue' : 'Prepare', 'go', prepareBook);
+    go.className = 'primary';
+    actions.append(go);
+  }
+  if (!preparing && some) actions.prepend(act('Delete summaries', 'delete', dropMap));
+  box.append(actions);
+  fitAsk();
+  if (held) (box.querySelector(`[data-act="${held}"]`) || box.querySelector('.actions button') || askBody).focus({ preventScroll: true });
+}

@@ -287,6 +287,10 @@ static const unsigned char indexScript[] = {
 #embed "index.js"
 };
 
+static const unsigned char mapScript[] = {
+#embed "map.js"
+};
+
 static NSString *workerPath(void) {
 #ifdef SCRATCH_BOOK_TEST
     return NSProcessInfo.processInfo.arguments[1];
@@ -296,7 +300,7 @@ static NSString *workerPath(void) {
 }
 
 // One request to a model, and one set of passages it asked for.
-static const NSUInteger wireLimit=163840;
+static const NSUInteger wireLimit=229376;
 
 static BOOL editionID(NSString *s) {
     return [s isKindOfClass:NSString.class] && s.length==64 &&
@@ -414,13 +418,16 @@ static NSMutableSet<SBReader *> *readers;
 @property(weak) NSWindow *origin;
 @property(strong) WKWebView *web;
 @property(strong) SBArt *art;
-@property(strong) NSTask *job,*answerJob,*catalogJob;
+@property(strong) NSTask *job;
+// The helpers at work for this book, by what they were asked: “models”, “ask” or “prepare”.
+@property(strong) NSMutableDictionary<NSString *,NSTask *> *helpers;
 @property(copy) NSDictionary *model;
 @property(copy) NSArray *catalogs;
 @property(copy) NSString *request;
 @property(strong) NSFileHandle *answerInput;
 #ifdef SCRATCH_BOOK_TEST
 @property(copy) NSString *captured;
+@property(copy) NSArray *parts;
 #endif
 @property(strong) SBStore *store;
 @property(copy) NSString *base, *file, *edition, *wanted;
@@ -521,6 +528,7 @@ static NSMutableSet<SBReader *> *readers;
 }
 - (void)show:(NSString *)path picker:(BOOL)picker {
     _ticket=++nextTicket;
+    self.helpers=[NSMutableDictionary dictionary];
     self.io=dispatch_queue_create("scratch.books.io",DISPATCH_QUEUE_SERIAL);
     self.store=[[SBStore alloc] initWithBase:_base];
     NSWindowStyleMask style=NSWindowStyleMaskTitled|NSWindowStyleMaskResizable|NSWindowStyleMaskClosable|
@@ -553,6 +561,7 @@ static NSMutableSet<SBReader *> *readers;
     html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* words */" withString:[[NSString alloc] initWithBytes:wordsScript length:sizeof(wordsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* index */" withString:[[NSString alloc] initWithBytes:indexScript length:sizeof(indexScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* map */" withString:[[NSString alloc] initWithBytes:mapScript length:sizeof(mapScript) encoding:NSUTF8StringEncoding]];
     [_web loadHTMLString:html baseURL:nil];
 #ifndef SCRATCH_BOOK_TEST
     [_window makeKeyAndOrderFront:nil];
@@ -695,8 +704,11 @@ static NSMutableSet<SBReader *> *readers;
 
 // Catalog requests have no book data. A send has only the chosen route and
 // the exact question, history and excerpts already frozen in the reader. Its
-// helper can then ask for passages, which the reader finds and sends back.
-- (void)bridge:(NSDictionary *)request catalog:(BOOL)catalog {
+// helper can then ask for passages, which the reader finds and sends back. Preparing
+// a book sends its parts after the request, each on its own line, as they are read.
+- (void)bridge:(NSDictionary *)request then:(NSArray<NSString *> *)parts {
+    NSString *op=request[@"op"];
+    BOOL catalog=[op isEqual:@"models"],preparing=[op isEqual:@"prepare"];
     char helper[PATH_MAX],python[PATH_MAX],*search=NULL;
     NSTask *task=[NSTask new];
     NSString *ticket=_request;
@@ -707,7 +719,7 @@ static NSMutableSet<SBReader *> *readers;
     void (^offer)(NSDictionary *)=^(NSDictionary *group){
         SBReader *reader=weakSelf;
         NSTask *current=weakTask;
-        if (!current || !reader || reader.closed || reader.catalogJob!=current) return;
+        if (!current || !reader || reader.closed || reader.helpers[op]!=current) return;
         reader.catalogs=replied ? [reader.catalogs ?: @[] arrayByAddingObject:group] : @[group];
         replied=YES;
         [reader emit:@"models" value:@{@"group":group}];
@@ -717,7 +729,14 @@ static NSMutableSet<SBReader *> *readers;
         SBReader *reader=weakSelf;
         NSTask *current=weakTask;
         if (catalog) {if ([reply[@"catalog"] isKindOfClass:NSDictionary.class]) offer(reply[@"catalog"]);return;}
-        if (!current || !reader || reader.closed || reader.answerJob!=current || ![ticket isEqual:reader.request]) return;
+        if (!current || !reader || reader.closed || reader.helpers[op]!=current) return;
+        if (preparing) {
+            if ([reply[@"summary"] isKindOfClass:NSString.class] && [reply[@"part"] isKindOfClass:NSString.class])
+                [reader emit:@"summary" value:@{@"part":reply[@"part"],@"text":reply[@"summary"]}];
+            else last=reply;
+            return;
+        }
+        if (![ticket isEqual:reader.request]) return;
         if ([reply[@"text"] isKindOfClass:NSString.class])
             [reader emit:@"part" value:@{@"id":ticket,@"text":reply[@"text"],@"reset":@([reply[@"reset"] isEqual:@YES])}];
         else if ([reply[@"search"] isKindOfClass:NSString.class])
@@ -729,22 +748,23 @@ static NSMutableSet<SBReader *> *readers;
     void (^finish)(NSDictionary *)=^(NSDictionary *reply){
         SBReader *reader=weakSelf;
         NSTask *current=weakTask;
-        if (!current || !reader || reader.closed) return;
-        if (catalog) {
-            if (reader.catalogJob!=current) return;
-            reader.catalogJob=nil;
+        if (!current || !reader || reader.closed || reader.helpers[op]!=current) return;
+        if (preparing) {
+            reader.helpers[op]=nil;
+            [reader emit:@"prepared" value:@{@"error":reply[@"response"] ? @"" : reply[@"error"] ?: @"unavailable"}];
+        } else if (catalog) {
+            reader.helpers[op]=nil;
             if (!replied) reader.catalogs=@[];
             [reader emit:@"models" value:@{@"done":@YES}];
         } else {
-            if (reader.answerJob!=current || ![ticket isEqual:reader.request]) return;
+            if (![ticket isEqual:reader.request]) return;
             if (reply[@"error"]) {
                 [reader stopQuestion];
                 [reader emit:@"answer" value:@{@"id":ticket,@"error":reply[@"error"]}];
             } else [reader answer:ticket result:reply[@"response"]];
         }
     };
-    if (catalog) _catalogJob=task;
-    else _answerJob=task;
+    _helpers[op]=task;
     if (!scratch_book_command(workerPath().fileSystemRepresentation,helper,python,&search)) {finish(nil);return;}
     NSString *path=[NSString stringWithUTF8String:helper];
     task.executableURL=[NSURL fileURLWithPath:*python ? [NSString stringWithUTF8String:python] : path];
@@ -766,27 +786,56 @@ static NSMutableSet<SBReader *> *readers;
     NSData *input=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     dispatch_semaphore_t gone=exitSignal(task);
     if (!input || ![task launchAndReturnError:nil]) {finish(nil);return;}
-    if (!catalog) _answerInput=in.fileHandleForWriting;
+    if (!catalog && !preparing) _answerInput=in.fileHandleForWriting;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         NSMutableData *line=[input mutableCopy];
         [line appendBytes:"\n" length:1];
         [in.fileHandleForWriting writeData:line error:nil];
         if (catalog) [in.fileHandleForWriting closeFile];
+        // The pipe holds little, so this waits for the helper. It must not hold up what comes back.
+        if (preparing) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+            for (NSString *part in parts)
+                if (![in.fileHandleForWriting writeData:[[part stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding] error:nil]) break;
+        });
         readLines(out,^(NSDictionary *reply){dispatch_async(dispatch_get_main_queue(),^{heard(reply);});});
         dispatch_semaphore_wait(gone,DISPATCH_TIME_FOREVER);
         BOOL clean=!task.terminationStatus;
         dispatch_async(dispatch_get_main_queue(),^{finish(clean ? last : nil);});
     });
     // The helper ends a silent or endless answer itself. This catches a stuck helper.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(catalog ? 25 : 630)*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(catalog ? 25 : preparing ? 7200 : 630)*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         SBReader *reader=weakSelf;
         NSTask *late=weakTask;
-        if (late && (reader.catalogJob==late || reader.answerJob==late)) {[reader stopTask:late];finish(nil);}
+        if (late && reader.helpers[op]==late) {[reader stopTask:late];finish(nil);}
     });
 }
 - (void)loadModels {
-    if (_catalogJob || _locked || !_edition || [NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]) return;
-    [self bridge:@{@"op":@"models"} catalog:YES];
+    if (_helpers[@"models"] || _locked || !_edition || [NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]) return;
+    [self bridge:@{@"op":@"models"} then:nil];
+}
+- (void)stopHelper:(NSString *)op {
+    [self stopTask:_helpers[op]];
+    _helpers[op]=nil;
+}
+// The whole book leaves, in parts, only once the record that it was sent is saved.
+- (void)prepare:(NSDictionary *)value {
+    if (![value isKindOfClass:NSDictionary.class] || _helpers[@"prepare"]) return;
+    NSString *book=value[@"book"];
+    NSArray *parts=value[@"parts"];
+    NSUInteger good=0;
+    for (NSString *part in [parts isKindOfClass:NSArray.class] ? parts : @[])
+        good+=[part isKindOfClass:NSString.class] && [part lengthOfBytesUsingEncoding:NSUTF8StringEncoding]<=4*wireLimit;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"] || !_model.count ||
+        ![value[@"model"] isEqual:_model] || _locked || !_edition || ![book isKindOfClass:NSString.class] ||
+        !good || good!=parts.count || ![self save:value[@"state"]]) {
+        [self emit:@"prepared" value:@{@"error":@"unavailable"}];return;
+    }
+    rememberModel(_model);
+#ifdef SCRATCH_BOOK_TEST
+    self.parts=parts;
+#else
+    [self bridge:@{@"op":@"prepare",@"provider":_model[@"provider"],@"model":_model[@"model"],@"book":book,@"parts":@(good)} then:parts];
+#endif
 }
 - (void)selectModel:(NSDictionary *)choice {
     if (![choice isKindOfClass:NSDictionary.class] || _locked || _request) return;
@@ -814,8 +863,7 @@ static NSMutableSet<SBReader *> *readers;
 }
 - (void)stopQuestion {
     _request=nil;
-    [self stopTask:_answerJob];
-    _answerJob=nil;
+    [self stopHelper:@"ask"];
     _answerInput=nil;
 }
 // Passages leave only for the question that asked, after the record of them is saved.
@@ -856,7 +904,7 @@ static NSMutableSet<SBReader *> *readers;
 #ifdef SCRATCH_BOOK_TEST
     self.captured=wire;
 #else
-    [self bridge:@{@"op":@"ask",@"provider":_model[@"provider"],@"model":_model[@"model"],@"wire":wire} catalog:NO];
+    [self bridge:@{@"op":@"ask",@"provider":_model[@"provider"],@"model":_model[@"model"],@"wire":wire} then:nil];
 #endif
 }
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)msg {
@@ -868,11 +916,12 @@ static NSMutableSet<SBReader *> *readers;
     else if ([op isEqual:@"disable"]) {
         [NSUserDefaults.standardUserDefaults setBool:[value boolValue] forKey:@"ScratchReaderAskDisabled"];
         for (SBReader *r in readers) {
-            if ([value boolValue]) {[r stopQuestion];[r stopTask:r.catalogJob];r.catalogJob=nil;}
+            if ([value boolValue]) {[r stopQuestion];[r stopHelper:@"models"];[r stopHelper:@"prepare"];}
             [r emit:@"disabled" value:value];
         }
     } else if ([op isEqual:@"forget"] && !_locked && _edition) {
         [self stopQuestion];
+        [self stopHelper:@"prepare"];
         __block BOOL ok;
         dispatch_sync(_io,^{
             NSString *tmp=[@"." stringByAppendingString:self.edition];
@@ -886,6 +935,8 @@ static NSMutableSet<SBReader *> *readers;
     } else if ([op isEqual:@"ask"]) [self ask:value];
     else if ([op isEqual:@"found"]) [self found:value];
     else if ([op isEqual:@"stop"]) [self stopQuestion];
+    else if ([op isEqual:@"prepare"]) [self prepare:value];
+    else if ([op isEqual:@"stopPreparing"]) [self stopHelper:@"prepare"];
     else if ([op isEqual:@"target"]) {
         if (!_quote) scratch_book_event(_origin,322,_ticket);
     } else if ([op isEqual:@"pair"]) [self pair];
@@ -951,7 +1002,8 @@ static NSMutableSet<SBReader *> *readers;
 }
 - (void)windowWillClose:(NSNotification *)note {
     [self stopQuestion];
-    [self stopTask:_catalogJob];_catalogJob=nil;
+    [self stopHelper:@"models"];
+    [self stopHelper:@"prepare"];
     _closed=YES;
     [self unpair];
     if (_returning && _origin.isVisible) [_origin makeKeyAndOrderFront:nil];

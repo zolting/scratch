@@ -23,6 +23,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 | **Avoid spoilers** | Replaces “Up to here / Whole book”. On by default, remembered for each book. While it is on, web search is off. |
 | Index counts | Discussions and words are counted separately: “2 discussions · 9 words”. |
 | Scratch owns the history | A provider session may speed things up, but can always be rebuilt from what Scratch saved. |
+| Book summaries | They hold nothing the reader wrote, so any model chosen later may receive them. Up to 48 KB go with a question. |
 | History budget | 64 KB per question, no limit on the number of exchanges. The latest always goes. |
 
 ## Steps
@@ -32,7 +33,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 3. **Search earlier questions. Done.** The model sees what was asked elsewhere in the book and can ask for the answers, with the same kind of request. Nothing past the spoiler limit, nothing deleted, and only answers from the same company.
 4. **Word card. Done.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**. Looked-up words go as a compact list, so “quiz me on my words” covers more than the forty latest questions.
 5. **Discussions and index. Done.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange. A question is about the book itself when it was asked from the index, since its wording can't tell.
-6. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
+6. **Book map. Done.** “Prepare this book” lets an agent read all of it once and write up to ninety words on each part, about ninety parts at most. It answers vague questions, guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each part is summarized alone, and only parts already read are used.
 7. **Web search**, with **Avoid spoilers** off.
 
 **Maybe: one live session per discussion.** Keep it while the model, limit and history stay the same, otherwise start again from saved history. It would keep found passages for the next follow-up. Starting fresh takes about 0.6 s with Claude and 1.1 s with Gemini, so speed alone is a small gain.
