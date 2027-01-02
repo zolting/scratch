@@ -14,10 +14,11 @@ let askView = '',
   fieldThread = null;
 const fieldPlaces = new WeakMap();
 // Called before a panel changes, so the newest caret is the one that comes back.
+// Only the caret: text that came back selected would be replaced by the next key.
 function keepCaret() {
   const field = writing && $('notes').querySelector('textarea');
-  if (field) fieldPlaces.set(writing, [field.selectionStart, field.selectionEnd]);
-  if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
+  if (field) fieldPlaces.set(writing, [field.selectionEnd, field.selectionEnd]);
+  if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionEnd, question.selectionEnd, question.scrollTop]);
 }
 let setDisabled = () => {};
 let bookModel = {},

@@ -29,10 +29,11 @@ function focusIn(panel, el = document.activeElement) {
   return { el, name, k: alike(panel, name).indexOf(el), caret: el.matches('input[type=search]') ? [el.selectionStart, el.selectionEnd] : null };
 }
 // The app gives the keyboard to something the reader did not just click. The next key must
-// not remove anything, so Delete gives way to its text, and selected text keeps its caret.
+// not remove anything, so Delete gives way to its text or its row, and selected text keeps
+// its caret.
 function handKeyboard(el) {
-  const text = el.matches('.danger') && el.closest('.companion')?.querySelector('textarea');
-  if (text && text.getClientRects().length) el = text;
+  const own = el.matches('.danger') ? el.closest('.companion')?.querySelector('textarea') : el.closest('.item')?.firstChild;
+  if (own && own.getClientRects().length) el = own;
   el.focus({ preventScroll: true });
   if (el.matches('textarea')) el.setSelectionRange(el.selectionEnd, el.selectionEnd);
 }
