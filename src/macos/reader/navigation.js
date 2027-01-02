@@ -408,7 +408,11 @@ function paintPassages(name, items) {
     if (ranges.has(item)) continue;
     const r = interval(item.a, item.b);
     ranges.set(item, r);
-    if (r) highlight.add(r);
+    if (!r) continue;
+    // While scrolling, WebKit skips sections off screen. It then searches past them
+    // for each highlight inside one whenever any text on the page changes.
+    for (const n of [r.startContainer, r.endContainer]) n.parentElement?.closest('.chunk')?.classList.add('kept');
+    highlight.add(r);
   }
   CSS.highlights.set(name, highlight);
 }
