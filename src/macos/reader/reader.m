@@ -423,7 +423,7 @@ static NSMutableSet<SBReader *> *readers;
 @property(strong) NSMutableDictionary<NSString *,NSTask *> *helpers;
 @property(copy) NSDictionary *model;
 @property(copy) NSArray *catalogs;
-@property(copy) NSString *request;
+@property(copy) NSString *request,*preparation;
 @property(strong) NSFileHandle *answerInput;
 #ifdef SCRATCH_BOOK_TEST
 @property(copy) NSString *captured;
@@ -459,6 +459,8 @@ static NSMutableSet<SBReader *> *readers;
     _locked=YES;
     [self cancel];
     [self stopQuestion];
+    [self stopHelper:@"models"];
+    [self stopHelper:@"prepare"];
     NSAlert *alert=[NSAlert new];
     alert.messageText=@"The reading view stopped.";
     alert.informativeText=@"Reopen the book from Books to return to your last saved place.";
@@ -711,7 +713,7 @@ static NSMutableSet<SBReader *> *readers;
     BOOL catalog=[op isEqual:@"models"],preparing=[op isEqual:@"prepare"];
     char helper[PATH_MAX],python[PATH_MAX],*search=NULL;
     NSTask *task=[NSTask new];
-    NSString *ticket=_request;
+    NSString *ticket=preparing ? _preparation : _request;
     // A reply or a deadline must not keep a closed reader and its book alive.
     __weak SBReader *weakSelf=self;
     __weak NSTask *weakTask=task;
@@ -732,7 +734,7 @@ static NSMutableSet<SBReader *> *readers;
         if (!current || !reader || reader.closed || reader.helpers[op]!=current) return;
         if (preparing) {
             if ([reply[@"summary"] isKindOfClass:NSString.class] && [reply[@"part"] isKindOfClass:NSString.class])
-                [reader emit:@"summary" value:@{@"part":reply[@"part"],@"text":reply[@"summary"]}];
+                [reader emit:@"summary" value:@{@"id":ticket,@"part":reply[@"part"],@"text":reply[@"summary"]}];
             else last=reply;
             return;
         }
@@ -751,7 +753,7 @@ static NSMutableSet<SBReader *> *readers;
         if (!current || !reader || reader.closed || reader.helpers[op]!=current) return;
         if (preparing) {
             reader.helpers[op]=nil;
-            [reader emit:@"prepared" value:@{@"error":reply[@"response"] ? @"" : reply[@"error"] ?: @"unavailable"}];
+            [reader emit:@"prepared" value:@{@"id":ticket,@"error":reply[@"response"] ? @"" : reply[@"error"] ?: @"unavailable"}];
         } else if (catalog) {
             reader.helpers[op]=nil;
             if (!replied) reader.catalogs=@[];
@@ -820,7 +822,8 @@ static NSMutableSet<SBReader *> *readers;
 // The whole book leaves, in parts, only once the record that it was sent is saved.
 - (void)prepare:(NSDictionary *)value {
     if (![value isKindOfClass:NSDictionary.class] || _helpers[@"prepare"]) return;
-    NSString *book=value[@"book"];
+    NSString *run=value[@"id"],*book=value[@"book"];
+    if (![run isKindOfClass:NSString.class]) return;
     NSArray *parts=value[@"parts"];
     NSUInteger good=0;
     for (NSString *part in [parts isKindOfClass:NSArray.class] ? parts : @[])
@@ -828,8 +831,9 @@ static NSMutableSet<SBReader *> *readers;
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"] || !_model.count ||
         ![value[@"model"] isEqual:_model] || _locked || !_edition || ![book isKindOfClass:NSString.class] ||
         !good || good!=parts.count || ![self save:value[@"state"]]) {
-        [self emit:@"prepared" value:@{@"error":@"unavailable"}];return;
+        [self emit:@"prepared" value:@{@"id":run,@"error":@"unavailable"}];return;
     }
+    _preparation=run;
     rememberModel(_model);
 #ifdef SCRATCH_BOOK_TEST
     self.parts=parts;

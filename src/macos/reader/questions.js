@@ -685,9 +685,17 @@ function nearby(asked, limit) {
     if (lo < page[0]) take(lo === from ? opening(lo, Math.min(hi, page[0])) : lo, Math.min(hi, page[0]));
     if (hi > page[1]) take(Math.max(lo, page[1]), hi);
   }
-  // In a prepared book, what was read since the last summary goes too, if there is room.
-  const told = mapEnd(limit);
-  if (!t.b && told && from - told < 12000) take(told, from);
+  // In a prepared book, whatever was read since the last summary goes too, if there is room.
+  const told = !t.b && mapEnd(limit);
+  if (told && out.length) {
+    const gaps = [];
+    let at = told;
+    for (const [lo, hi] of out.map(([i, x, y]) => [chapters[i].start + x, chapters[i].start + y]).sort((x, y) => x[0] - y[0])) {
+      if (lo > at) gaps.push([at, lo]);
+      at = Math.max(at, hi);
+    }
+    if (gaps.reduce((n, [lo, hi]) => n + hi - lo, 0) < 12000) for (const gap of gaps) take(...gap);
+  }
   return { ranges: out, page: out.slice(0, count) };
 }
 const contextLimit = 24576,

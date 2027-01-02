@@ -714,7 +714,7 @@ static void mapFlow(NSString *base,NSString *path) {
     check(r,@"(()=>{const p=mapParts(),said=p.map(partText);return canPrepare()&&p.length>40&&p.length<=130&&p[0][0]===0&&p.at(-1)[1]===doc.total&&p.every((x,k)=>x[0]<x[1]&&(!k||x[0]===p[k-1][1]))&&said.every(t=>t.trim()&&t.length<25000)&&said.join('').replace(/\\s/g,'')===chapters.map(c=>c.text).join('').replace(/\\s/g,'')&&p.every(x=>partPlace(x))})()",@"the parts hold all of the book once");
     // From the index, or from a discussion's menu.
     js(r,@"showIndex();$('mapRow').click();true");
-    check(r,@"askView==='map'&&document.activeElement.textContent==='Prepare'&&said().includes(mapParts().length+' requests')&&/only use the summaries of what you’ve read/.test(said())",@"what preparing means comes first");
+    check(r,@"askView==='map'&&document.activeElement.textContent==='Prepare'&&said().includes('about '+mapParts().length+' requests')&&/only use the summaries of what you’ve read/.test(said())",@"what preparing means comes first");
     js(r,@"askBody.querySelector('[data-act=model]').click();true");
     check(r,@"askView==='models'&&!!$('modelSearch')",@"another model can do it");
     key(r,@"\033",53,0);
@@ -725,12 +725,13 @@ static void mapFlow(NSString *base,NSString *path) {
     js(r,@"thread={id:newID(),a:point(20,0),draft:'',turns:[]};compose();$('mapItem').click();askBody.querySelector('.primary').click();true");pump(.1);
     require(r.parts.count==[js(r,@"mapParts().length") unsignedIntegerValue],@"every part leaves");
     require([r.record[@"state"][@"map"][@"provider"] length]>0,@"the record comes first");
-    check(r,@"preparing.size===mapParts().length&&document.activeElement.textContent==='Stop'&&/^Preparing this book/.test(said())",@"it says so, and can be stopped");
+    check(r,@"preparing.left.size===mapParts().length&&document.activeElement.textContent==='Stop'&&/^Preparing this book/.test(said())",@"it says so, and can be stopped");
     // They come in any order, and the last ones are ahead of the reader.
     NSUInteger all=r.parts.count;
-    for (NSUInteger k=all;k-->0;) if (k%2==0) [r emit:@"summary" value:@{@"part":[NSString stringWithFormat:@"p%lu",k],@"text":k==2 ? @"" : [NSString stringWithFormat:@"SUMMARY %lu.",k]}];
+    NSString *run=js(r,@"window.stop=askBody.querySelector('[data-act=go]');stop.focus();preparing.id");
+    for (NSUInteger k=all;k-->0;) if (k%2==0) [r emit:@"summary" value:@{@"id":run,@"part":[NSString stringWithFormat:@"p%lu",k],@"text":k==2 ? @"" : [NSString stringWithFormat:@"SUMMARY %lu.",k]}];
     pump(.1);
-    check(r,@"document.activeElement.textContent==='Stop'&&askBody.querySelector('progress').value===Math.ceil(mapParts().length/2)&&said().includes(partsReady())&&(leaveMap(),askView==='compose'&&$('mapItem').textContent==='Preparing this book')",@"progress keeps the keyboard where it is");
+    check(r,@"document.activeElement.textContent==='Stop'&&askBody.querySelector('progress').value===Math.ceil(mapParts().length/2)&&stop.isConnected&&said().includes(partsReady())&&(leaveMap(),askView==='compose'&&$('mapItem').textContent==='Preparing this book'&&$('mapItem').title==='Preparing this book')",@"progress keeps the keyboard where it is");
     check(r,@"asked('What happened so far?')",@"questions go on meanwhile");
     NSDictionary *(^sent)(void)=^{return (NSDictionary *)[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];};
     NSArray *rows=sent()[@"map"];
@@ -746,11 +747,15 @@ static void mapFlow(NSString *base,NSString *path) {
     require([sent()[@"map"] count]>rows.count && [r.captured containsString:[NSString stringWithFormat:@"SUMMARY %lu.",(all-1)/2*2]],@"all of them without the spoiler limit");
     js(r,@"stopQuestion();state.whole=false;showMap('index');askBody.querySelector('[data-act=go]').click();true");
     check(r,@"!preparing&&document.activeElement.textContent==='Continue'&&summaries().length===Math.ceil(mapParts().length/2)",@"stopping keeps what was done");
-    [r emit:@"summary" value:@{@"part":@"p1",@"text":@"LATE"}];
+    [r emit:@"summary" value:@{@"id":run,@"part":@"p1",@"text":@"LATE"}];
     check(r,@"!summaries().some(x=>x[2]==='LATE')",@"nothing arrives after that");
     js(r,@"askBody.querySelector('.primary').click();true");pump(.1);
     require(r.parts.count==all/2,@"only the rest is read");
-    [r emit:@"prepared" value:@{@"error":@"unavailable"}];
+    // The names of the parts start again. What the stopped run still had to say isn't about them.
+    [r emit:@"summary" value:@{@"id":run,@"part":@"p1",@"text":@"LATE"}];
+    [r emit:@"prepared" value:@{@"id":run,@"error":@""}];
+    check(r,@"!!preparing&&!summaries().some(x=>x[2]==='LATE')",@"nor after starting again");
+    [r emit:@"prepared" value:@{@"id":js(r,@"preparing.id"),@"error":@"unavailable"}];
     check(r,@"!preparing&&/offline or out of quota/.test(said())&&/Continue/.test(said())",@"a failure says what to do");
     // Closing the book keeps them. The agent's own helper does the rest.
     js(r,@"persist();true");pump(.5);
@@ -767,8 +772,10 @@ static void mapFlow(NSString *base,NSString *path) {
     check(r,@"(leaveMap(),$('mapRow')===$('mapRow').parentElement.lastChild)",@"a prepared book keeps its line out of the way");
     // Too many words for one question: each gives up its end, at a sentence.
     check(r,@"(()=>{const old=state.map;state.map={...old,parts:old.parts.map(([a,b])=>[a,b,'She went to the river — again. '.repeat(36)])};const rows=summariesUpTo(doc.total),n=rows.reduce((n,x)=>n+length8(x.where)+length8(x.text),0);state.map=old;return n<=mapLimit&&n>mapLimit/2&&rows.length===mapParts().length&&rows.every(x=>x.text.endsWith('again.'))})()",@"long summaries fit");
+    check(r,@"(()=>{const keep=chapters.slice(),keepDoc=doc,h=headings,old=state.map,out=[];const book=(cs,hs=[])=>{let at=0;chapters.splice(0,chapters.length,...cs.map(([text,breaks=[]])=>{const c={...keep[0],text,breaks,start:at,links:[],passages:null};at+=text.length;return c}));doc={...keepDoc,total:at};headings=hs;bookParts=null;return mapParts()};try{const giant=book([['word '.repeat(220000),[1000000]]]);out.push(giant.length>60&&giant.every(p=>partText(p).length<30000));const zh=book([['大字😀'.repeat(50000)]]);out.push(zh.every(p=>partText(p).isWellFormed()&&partBefore(p).isWellFormed()));const many=book(Array.from({length:180},()=>['a '.repeat(2250)]),Array.from({length:180},(_,k)=>({i:k,at:k*4500,end:k*4500,title:'章'.repeat(90),full:'章'.repeat(90)})));state.map={provider:'x',date:1,parts:many.map(([a,b])=>[a,b,'She went. '.repeat(45)])};const rows=summariesUpTo(doc.total);out.push(many.length<=200&&rows.length===many.length&&rows.reduce((n,x)=>n+length8(x.where)+length8(x.text),0)<=mapLimit&&rows.every(x=>/%\\)$/.test(x.where)));const late=book([['b '.repeat(40000)]],[{i:0,at:0,end:13000,title:'Mara Dies',full:'Mara Dies'}]);out.push(!partPlace(late[0],10000).includes('Mara')&&!partPlace(late[0]).includes('Mara')===late[0][1]<13000);state.map={provider:'x',date:1,parts:[[0,late[0][1],'A'],[0,late[0][1],'B'],[5,9000,'C']]};out.push(summaries().length===1&&unread().length===late.length-1&&mapEnd(doc.total)===late[0][1])}finally{chapters.splice(0,chapters.length,...keep);doc=keepDoc;headings=h;state.map=old;bookParts=null}return out.every(Boolean)||out.join()})()",@"odd books split well, and what is sent stays small and behind the limit");
+    check(r,@"(()=>{const t={id:'t',a:point(21,0),draft:'',turns:[]},bad=[];for(const at of [2600,4200,6100])for(const back of [0,1500,5000]){travel(point(21,at));t.a=point(21,Math.min(chapters[21].text.length-1,Math.max(0,at-back)));const limit=chapters[21].start+Math.min(chapters[21].text.length,at+900),keep=state.map;state.map={...keep,parts:keep.parts.filter(x=>x[1]<=chapters[21].start)};const {ranges}=nearby(t,limit),told=mapEnd(limit);state.map=keep;const list=ranges.map(([i,x,y])=>[chapters[i].start+x,chapters[i].start+y]).sort((x,y)=>x[0]-y[0]);if(list.some((x,k)=>k&&x[0]<list[k-1][1]))bad.push('twice '+at+' '+back);let end=told;for(const [x,y] of list){if(x>end&&partText([end,x]).trim())bad.push('gap '+at+' '+back);end=Math.max(end,y)}}return !bad.length||bad.join()})()",@"what was read since the last summary goes once and whole");
     js(r,@"showMap('index');for(const b of [askBody.querySelector('[data-act=delete]')]){b.focus();b.click()}true");
-    check(r,@"!state.map&&document.activeElement.dataset.act==='model'&&!summariesUpTo(doc.total).length",@"summaries can be deleted");
+    check(r,@"!state.map&&document.activeElement.id==='leaveMap'&&!summariesUpTo(doc.total).length",@"summaries can be deleted");
     key(r,@"z",6,NSEventModifierFlagCommand);
     check(r,@"!unread().length&&/^Book summaries/.test(said())",@"Command Z brings them back");
     js(r,@"dropMap();prepareBook();true");pump(.1);
