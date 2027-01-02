@@ -32,8 +32,8 @@ static NSData *drainPipe(NSPipe *pipe, NSUInteger limit) {
     }
 }
 
-// Each agent answers on its own line, in its own time. Pass on every complete one.
-static void readCatalogs(NSPipe *pipe, void (^found)(NSDictionary *)) {
+// The helper writes one JSON object per line. Pass on each as it arrives.
+static void readLines(NSPipe *pipe, void (^found)(NSDictionary *)) {
     NSMutableData *line=[NSMutableData data];
     NSUInteger total=0;
     int fd=pipe.fileHandleForReading.fileDescriptor;
@@ -48,8 +48,7 @@ static void readCatalogs(NSPipe *pipe, void (^found)(NSDictionary *)) {
             [line appendBytes:at length:(stop ?: end)-at];
             if (!stop) break;
             NSDictionary *reply=[NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
-            NSDictionary *group=[reply isKindOfClass:NSDictionary.class] ? reply[@"catalog"] : nil;
-            if ([group isKindOfClass:NSDictionary.class]) found(group);
+            if ([reply isKindOfClass:NSDictionary.class]) found(reply);
             line.length=0;
             at=stop+1;
         }
@@ -288,6 +287,9 @@ static NSString *workerPath(void) {
 #endif
 }
 
+// One request to a model, and one set of passages it asked for.
+static const NSUInteger wireLimit=163840;
+
 static BOOL editionID(NSString *s) {
     return [s isKindOfClass:NSString.class] && s.length==64 &&
         [s rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location==NSNotFound;
@@ -408,6 +410,7 @@ static NSMutableSet<SBReader *> *readers;
 @property(copy) NSDictionary *model;
 @property(copy) NSArray *catalogs;
 @property(copy) NSString *request;
+@property(strong) NSFileHandle *answerInput;
 #ifdef SCRATCH_BOOK_TEST
 @property(copy) NSString *captured;
 #endif
@@ -681,7 +684,8 @@ static NSMutableSet<SBReader *> *readers;
 }
 
 // Catalog requests have no book data. A send has only the chosen route and
-// the exact question, history and excerpts already frozen in the reader.
+// the exact question, history and excerpts already frozen in the reader. Its
+// helper can then ask for passages, which the reader finds and sends back.
 - (void)bridge:(NSDictionary *)request catalog:(BOOL)catalog {
     char helper[PATH_MAX],python[PATH_MAX],*search=NULL;
     NSTask *task=[NSTask new];
@@ -697,6 +701,18 @@ static NSMutableSet<SBReader *> *readers;
         reader.catalogs=replied ? [reader.catalogs ?: @[] arrayByAddingObject:group] : @[group];
         replied=YES;
         [reader emit:@"models" value:@{@"group":group}];
+    };
+    __block NSDictionary *last=nil;
+    void (^heard)(NSDictionary *)=^(NSDictionary *reply){
+        SBReader *reader=weakSelf;
+        NSTask *current=weakTask;
+        if (catalog) {if ([reply[@"catalog"] isKindOfClass:NSDictionary.class]) offer(reply[@"catalog"]);return;}
+        if (!current || !reader || reader.closed || reader.answerJob!=current || ![ticket isEqual:reader.request]) return;
+        if ([reply[@"text"] isKindOfClass:NSString.class])
+            [reader emit:@"part" value:@{@"id":ticket,@"text":reply[@"text"],@"reset":@([reply[@"reset"] isEqual:@YES])}];
+        else if ([reply[@"search"] isKindOfClass:NSString.class])
+            [reader emit:@"search" value:@{@"id":ticket,@"query":reply[@"search"]}];
+        else last=reply;
     };
     void (^finish)(NSDictionary *)=^(NSDictionary *reply){
         SBReader *reader=weakSelf;
@@ -738,17 +754,19 @@ static NSMutableSet<SBReader *> *readers;
     NSData *input=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     dispatch_semaphore_t gone=exitSignal(task);
     if (!input || ![task launchAndReturnError:nil]) {finish(nil);return;}
+    if (!catalog) _answerInput=in.fileHandleForWriting;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        [in.fileHandleForWriting writeData:input error:nil];
-        [in.fileHandleForWriting closeFile];
-        NSData *data=nil;
-        if (catalog) readCatalogs(out,^(NSDictionary *group){dispatch_async(dispatch_get_main_queue(),^{offer(group);});});
-        else data=drainPipe(out,262144);
+        NSMutableData *line=[input mutableCopy];
+        [line appendBytes:"\n" length:1];
+        [in.fileHandleForWriting writeData:line error:nil];
+        if (catalog) [in.fileHandleForWriting closeFile];
+        readLines(out,^(NSDictionary *reply){dispatch_async(dispatch_get_main_queue(),^{heard(reply);});});
         dispatch_semaphore_wait(gone,DISPATCH_TIME_FOREVER);
-        id reply=!task.terminationStatus && data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        dispatch_async(dispatch_get_main_queue(),^{finish([reply isKindOfClass:NSDictionary.class] ? reply : nil);});
+        BOOL clean=!task.terminationStatus;
+        dispatch_async(dispatch_get_main_queue(),^{finish(clean ? last : nil);});
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(catalog ? 25 : 160)*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+    // The helper ends a silent or endless answer itself. This catches a stuck helper.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(catalog ? 25 : 630)*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         SBReader *reader=weakSelf;
         NSTask *late=weakTask;
         if (late && (reader.catalogJob==late || reader.answerJob==late)) {[reader stopTask:late];finish(nil);}
@@ -786,6 +804,23 @@ static NSMutableSet<SBReader *> *readers;
     _request=nil;
     [self stopTask:_answerJob];
     _answerJob=nil;
+    _answerInput=nil;
+}
+// Passages leave only for the question that asked, after the record of them is saved.
+- (void)found:(NSDictionary *)value {
+    if (![value isKindOfClass:NSDictionary.class] || !_request || ![value[@"id"] isEqual:_request]) return;
+    NSString *wire=value[@"wire"],*ticket=_request;
+    if (![wire isKindOfClass:NSString.class] || [wire lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>wireLimit) return;
+    if (![self save:value[@"state"]]) {
+        [self stopQuestion];[self emit:@"answer" value:@{@"id":ticket,@"error":@"unavailable"}];return;
+    }
+#ifdef SCRATCH_BOOK_TEST
+    self.captured=wire;
+#endif
+    NSFileHandle *input=_answerInput;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        [input writeData:[[wire stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding] error:nil];
+    });
 }
 - (void)answer:(NSString *)ticket result:(id)result {
     if (_closed || ![ticket isEqual:_request]) return;
@@ -798,7 +833,7 @@ static NSMutableSet<SBReader *> *readers;
     if (![ticket isKindOfClass:NSString.class] || ![wire isKindOfClass:NSString.class]) return;
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"] || !_model.count ||
         ![value[@"model"] isEqual:_model] || _locked || !_edition || _request || !ticket.length ||
-        !wire.length || [wire lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>65536) {
+        !wire.length || [wire lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>wireLimit) {
         [self emit:@"answer" value:@{@"id":ticket,@"error":@"unavailable"}];return;
     }
     _request=ticket;
@@ -837,6 +872,7 @@ static NSMutableSet<SBReader *> *readers;
         if (ok) {_locked=YES;[_window close];}
         else [self emit:@"warning" value:@"Couldn’t remove the book data."];
     } else if ([op isEqual:@"ask"]) [self ask:value];
+    else if ([op isEqual:@"found"]) [self found:value];
     else if ([op isEqual:@"stop"]) [self stopQuestion];
     else if ([op isEqual:@"target"]) {
         if (!_quote) scratch_book_event(_origin,322,_ticket);

@@ -1,6 +1,7 @@
 // Compile and run via tools/test-reader. Uses a private catalog and the real worker.
 #define SCRATCH_BOOK_TEST 1
 #import "../src/macos/reader/reader.m"
+#import <objc/runtime.h>
 void *blood_mac_nswindow(uint64_t host){return NULL;}
 
 BOOL scratch_book_event(NSWindow *origin,int64_t kind,int64_t ticket){return NO;}
@@ -25,10 +26,26 @@ static id js(SBReader *r, NSString *source) {
     for(int i=0;!done && i<300;i++)pump(.02);
     require(done,source); return result;
 }
+static void replace(Class type,SEL name,id block) {
+    Method method=class_getInstanceMethod(type,name);
+    if (method) class_replaceMethod(type,name,imp_implementationWithBlock(block),method_getTypeEncoding(method));
+}
+// Tests run while someone works on this Mac. Keep every window behind theirs and
+// never take the keyboard. macOS also activates a new app at its first window unless
+// its activation policy is Prohibited.
+static void stayBehind(void) {
+    for (NSString *name in @[@"orderFront:",@"makeKeyAndOrderFront:"])
+        replace(NSWindow.class,NSSelectorFromString(name),^(NSWindow *w,id sender){[w orderBack:sender];});
+    replace(NSWindow.class,@selector(orderFrontRegardless),^(NSWindow *w){[w orderBack:nil];});
+    replace(NSWindow.class,@selector(makeKeyWindow),^(NSWindow *w){});
+    replace(NSApplication.class,NSSelectorFromString(@"activate"),^(id app){});
+    replace(NSApplication.class,NSSelectorFromString(@"activateIgnoringOtherApps:"),^(id app,BOOL others){});
+}
 // Show a window without taking part in the desktop around it. It must not catch
 // the pointer, stop painting when covered or react when another app is focused.
 static void isolate(SBReader *r) {
-    r.window.alphaValue=.01;r.window.ignoresMouseEvents=YES;[r.window orderFront:nil];
+    r.window.alphaValue=.01;r.window.ignoresMouseEvents=YES;r.window.hasShadow=NO;
+    r.window.animationBehavior=NSWindowAnimationBehaviorNone;[r.window orderBack:nil];
     SEL occlusion=NSSelectorFromString(@"_setWindowOcclusionDetectionEnabled:");
     if ([r.web respondsToSelector:occlusion]) ((void (*)(id,SEL,BOOL))[r.web methodForSelector:occlusion])(r.web,occlusion,NO);
 }
@@ -45,6 +62,11 @@ static SBReader *start(NSString *base,NSString *path) {
     require(r.record[@"state"][@"anchor"]!=nil,@"first presentation");
     settleFocus(r);
     return r;
+}
+// Saving and closing take longer on a busy machine. Wait for them, not for a fixed time.
+static void until(BOOL (^done)(void),NSString *what) {
+    for (int i=0;i<500 && !done();i++) pump(.02);
+    require(done(),what);
 }
 static void check(SBReader *r,NSString *source,NSString *what) { require([js(r,source) boolValue],what); }
 // AppKit can constrain a window to the runner's desktop. Test the requested
@@ -349,18 +371,72 @@ static void questionFlow(NSString *base,NSString *path) {
     // Ask reads up to the page on screen unless the reader opens the whole book.
     js(r,@"getSelection().removeAllRanges();state.whole=false;goPage(0);active=capture();askHere(true);window.ends=f=>Math.max(...f.excerpts.map(x=>endOf(x.range)));true");
     check(r,@"ends(freeze(thread,'What happens with the map in October?'))<=limitOf(thread)&&limitOf(thread)<doc.total",@"nothing past this page is used");
-    check(r,@"(()=>{state.whole=true;const f=freeze(thread,'What happens with the map in October?');state.whole=false;return f.mode==='whole'&&ends(f)>limitOf(thread)})()",@"the whole book is a choice");
-    check(r,@"(()=>{const f=freeze(thread,'willows river map field April October'),n=f.excerpts.reduce((n,x)=>n+length8(x.text),0),all=f.excerpts.map(x=>x.range);return n<=24576&&f.excerpts.length<=12&&f.excerpts.every(x=>extract(x.range)===x.text)&&all.every(([i,a,b],k)=>all.every(([j,c,d],m)=>k===m||i!==j||b<=c||d<=a))})()",@"excerpts are verbatim, bounded and never repeat");
+    js(r,@"window.seek=(q,limit,taken=[])=>lookup(q,limit,taken),window.last=list=>Math.max(0,...list.map(endOf));true");
+    check(r,@"(()=>{const here=limitOf(thread),near=seek('map October',here),all=seek('map October',doc.total);state.whole=true;const mode=freeze(thread,'Why?').mode,far=limitOf(thread);state.whole=false;return last(near)<=here&&last(all)>here&&mode==='whole'&&far===doc.total})()",@"a search stops at this page unless the whole book is chosen");
+    check(r,@"(()=>{const f=freeze(thread,'What happens with the map in October?'),words=f.excerpts.map(x=>extract(x.range)).join('').length;return words<=7200&&JSON.parse(outgoing(f)).chapters.every(t=>chapters.some(c=>c.title.startsWith(t)&&c.start<limitOf(thread)))})()",@"a question starts with the page, not the whole search");
+    check(r,@"(()=>{const taken=freeze(thread,'Why?').excerpts.map(x=>x.range),found=seek('willows river map field April October',doc.total,taken),all=[...taken,...found];return found.length>1&&found.length<=14&&found.reduce((n,x)=>n+length8(extract(x)),0)<=14336&&all.every(([i,a,b],k)=>all.every(([j,c,d],m)=>k===m||i!==j||b<=c||d<=a))&&!seek('zyzzyva',doc.total).length})()",@"found passages are bounded, new and never repeat");
+    // Each passage says where it comes from, and the page on screen is named.
+    check(r,@"(()=>{const w=JSON.parse(outgoing(freeze(thread,'Why?'))),ids=w.excerpts.map(x=>x.id);return w.page.length>0&&w.page.every(x=>ids.includes(x))&&!w.context&&w.excerpts.every(x=>/ \\(\\d+%\\)$/.test(x.where))&&w.chapter===chapterAt(active.i,offsetOf(active))})()",@"the page and every place are named");
+    check(r,@"(()=>{const keep=headings,c=chapters[0];headings=[{at:0,end:3,i:0,title:'One',full:'Part I · One'},{at:40,end:43,i:0,title:'Two',full:'Part I · Two'},{at:doc.total,end:doc.total+5,i:0,title:'Later',full:'Later'}];const ok=chapterAt(0,39)==='Part I · One'&&chapterAt(0,40)==='Part I · Two'&&chapterAt(1,0)===chapters[1].title&&chapterTitles(doc.total).join()==='One,Two';headings=Array.from({length:900},(_,k)=>({at:k,end:k,i:0,title:'Chapter '+k,full:''}));const list=chapterTitles(doc.total);headings=keep;return ok&&list[0]==='Chapter 0'&&list.length>200&&list.reduce((n,x)=>n+length8(x),0)<=4096})()",@"several chapters in one file keep their names");
+    check(r,@"(()=>{const c=chapters[0],k=c.text.indexOf(' ',200)+1,end=c.text.indexOf(' ',k),t={id:newID(),a:point(0,k),b:point(0,end),draft:'',turns:[]};state.threads.push(t);const w=JSON.parse(outgoing(freeze(t,'?'))),far=inContext(freeze(t,'?'),end);state.threads.pop();return w.focus.length===1&&w.page.length===0&&w.context.includes('⟦'+c.text.slice(k,end)+'⟧')&&w.context.length>200&&far.endsWith('⟧')})()",@"a selected word is shown in its sentence, within the limit");
+    check(r,@"(()=>{const keep=state.threads,u=(question,date)=>({question,date});state.threads=[];const none=readerLanguage('lead?'),own=readerLanguage('ça veut dire quoi ?');state.threads=[{turns:[u('Pourquoi est-ce que la rivière tourne ?',1),u('Qui est le capitaine dans ce chapitre ?',2)]}];const code=readerLanguage('lead?'),other=readerLanguage('What is this?');state.threads=keep;return none===navigator.language&&own==='fr'&&readerLanguage('佐伯って誰？')==='ja'&&readerLanguage('Tu es sûr ? On ne la reverra plus ?')==='fr'&&code==='fr'&&other==='en'})()",@"short questions follow the reader's language");
+    // Nothing names what is still ahead, and nothing that saw further comes back.
+    check(r,@"(()=>{const keep=headings,c=chapters[0];headings=[{at:40,end:49,i:0,title:'Mara dies',full:'Mara dies'}];const ahead=chapterAt(0,0,45)+whereIs([0,0,20],30)+chapterAt(0,44,45),reached=chapterAt(0,0,50);headings=[{at:0,end:3,i:0,title:'One',full:'One'},{at:chapters[1].start+40,end:chapters[1].start+49,i:1,title:'Mara dies',full:'Mara dies'}];const before=chapterAt(1,0,chapters[1].start+30);headings=keep;return ahead==='(0%)'&&reached==='Mara dies'&&before==='One'})()",@"a later heading never names an earlier page");
+    check(r,@"(()=>{const u={status:'verified',route:modelKey(),generation:state.generation,mode:'here',history:[],excerpts:[{range:[0,0,20]}],limit:500};return !eligible(u,499)&&eligible(u,500)&&eligible({...u,limit:undefined},20)&&!eligible({...u,limit:undefined},19)&&!eligible({...u,limit:undefined,history:[{}]},20)})()",@"an answer from further on stays out, whatever it quotes");
+    check(r,@"(()=>{const keep=headings;headings=[{at:0,end:3,i:0,title:'One',full:'One'},{at:chapters[1].start+900,end:chapters[1].start+903,i:1,title:'Two',full:'Two'}];const tail=chapterAt(1,0),next=chapterAt(1,900);headings=keep;return tail==='One'&&next==='Two'})()",@"text well before a heading keeps the chapter before it");
+    check(r,@"(()=>{const keep=outline.slice(),old=headings;headings=null;outline.splice(0,outline.length,{title:'Mara dies',p:point(1,0),level:0},{title:'Arrival',p:point(0,0),level:1});const first=bookHeadings()[0].full;outline.splice(0,outline.length,...keep);headings=old;return first==='Arrival'&&titleEnd({text:'x Mara     dies. Then',start:100},2,'Mara dies')===115&&titleEnd({text:'Chapter 17 MARA DIES Then',start:0},0,'Mara dies')===20&&titleEnd({text:'SEVENTEEN Mara’s death. Then',start:0},0,\"Mara's death\")===22&&titleEnd({text:'SEVENTEEN '+'x'.repeat(900)+' Mara dies. Then',start:0},0,'17. Mara Dies')===920&&titleEnd({text:'In 1812 '+'x'.repeat(900)+' Then',start:0},0,'Mara Dies — Pt. 2')>400&&titleEnd({text:'SEVENTEEN '+'x'.repeat(900)+' Mara dies. Then',start:0},0,'Chapter XVII: Mara Dies')===920&&titleEnd({text:'SEVENTEEN '+'x'.repeat(900),start:0},0,'Chapter 17')>400&&titleEnd({text:'XVII',start:0},0,'Mara dies')===4})()",@"a heading never borrows the name of a part still ahead");
+    check(r,@"(()=>{const keep=chapters.slice(),seen=visibleText,c={...chapters[0],start:0,passages:null,breaks:[],links:[],text:'Mara walked by the river. '.repeat(1600)};chapters.splice(0,chapters.length,c);visibleText=()=>[[0,20000,29000]];const old=offsetOf;offsetOf=(p)=>p.at;const t={a:{i:0,at:0},b:{i:0,at:16200}},g=gather(t);c.text='Mara walked by the river. '.repeat(769)+'x'+'川'.repeat(3000)+'a'.repeat(6000);const mixed=gather(t),full=[];visibleText=()=>[[0,20000,22720],[1,0,1]];c.text=c.text.slice(0,20000)+'川'.repeat(2720);chapters.push({...c,start:c.text.length,text:'川'});for(let n=16100;n<16384;n+=40)full.push(...gather({a:t.a,b:{i:0,at:n}}).ranges);offsetOf=old;visibleText=seen;chapters.splice(0,chapters.length,...keep);return mixed.page.length===1&&full.every(([i,a,b])=>a<b)&&g.focus===1&&g.page.length===1&&g.page[0][1]===20000&&g.page[0][2]>25000&&g.ranges.reduce((n,x)=>n+x[2]-x[1],0)<=24576})()",@"a long selection still leaves room for the page");
+    // The first pages repeat every name, and one character can be a word.
+    check(r,@"(()=>{const c={...chapters[0],start:0,passages:null,breaks:[],links:[]},keep=chapters.slice(),use=(text)=>{chapters.splice(0,chapters.length,{...c,text,passages:null})};use('Mara walked by the river. '.repeat(8));const few=seek('Mara',doc.total).length;use('父が土地を売った。'.repeat(60));const one=seek('父',doc.total).length;use('Jump here and read on.');chapters[0].links=[[0,9],[10,4]];const part=[mostlyLinks([0,0,12]),mostlyLinks([0,5,22])];chapters.splice(0,chapters.length,...keep);return few>0&&one>0&&part.join()==='true,false'})()",@"early pages, single characters and links that overlap a passage");
+    // A follow-up goes with the page on screen, wherever its first question was.
+    check(r,@"(()=>{const keep=thread.a;goPage(3);const seen=visibleText(),t={...thread,a:point(0,0),b:undefined},f=freeze(t,'And here?'),page=f.excerpts.filter(x=>f.page.includes(x.id)).map(x=>x.range),all=f.excerpts.map(x=>x.range);const ok=page.length>0&&page[0][0]===seen[0][0]&&page[0][1]===seen[0][1]&&page.at(-1)[2]===seen.at(-1)[2]&&all.some(x=>x[0]===0&&x[1]===0)&&all.every(([i,a,b],k)=>all.every(([j,c,d],m)=>k===m||i!==j||b<=c||d<=a))&&all.every((x,k)=>!k||endOf(all[k-1])<=endOf(x));goPage(0);return ok})()",@"a follow-up sends the page on screen and the first passage");
+    // Search copes with accents, ligatures and scripts without spaces.
+    check(r,@"terms('Micromégas œil').join()===terms('micromegas OEIL').join()&&terms('八十万円で売った').includes('十万')&&terms('父が土地').includes('土地')&&terms('a river').join()==='river'&&terms('ガラス').join()==='ガラ,ラス'",@"words match across spellings and scripts");
+    check(r,@"(()=>{const c=chapters[0],old=c.links,[i,a,b]=passagesOf(0)[0];c.links=[[a,b-a]];const skip=mostlyLinks([i,a,b]),none=!seek(c.text.slice(a,b),b).length;c.links=[];const read=!mostlyLinks([i,a,b]);c.links=old;return skip&&none&&read})()",@"contents pages are never searched");
     // Models straighten quotes and dashes. The book's own words still match.
     check(r,@"(()=>{const t='He said “the river’s edge — gone” twice.',at=q=>{const p=locate(t,q);return p&&t.slice(...p)};return at('\"the river\\'s  edge - gone\"')==='the river’s edge — gone'&&at('river’s edge')==='river’s edge'&&!at('the rivers edge')&&!at('…')&&!at('he')})()",@"quotes match through punctuation");
-    check(r,@"(()=>{const x=freeze(thread,'Where?').excerpts[0],turn={excerpts:[x]};return verify(turn,{answer:'It’s the author’s view.',sources:[{id:x.id,quote:'never in this book'},{id:'other',quote:x.text.trim().slice(0,30)},{id:x.id,quote:x.text.trim().slice(0,30)}]})&&turn.answer==='It’s the author’s view.'&&turn.sources.length===1&&interval(turn.sources[0].a,turn.sources[0].b).toString()===turn.sources[0].quote&&!verify(turn,{answer:' '})})()",@"an answer stands and only quotes from the book become links");
+    check(r,@"(()=>{const x=freeze(thread,'Where?').excerpts[0],turn={excerpts:[x]};x.text=extract(x.range);return verify(turn,{answer:'It’s the author’s view.',sources:[{id:x.id,quote:'never in this book'},{id:'other',quote:x.text.trim().slice(0,30)},{id:x.id,quote:x.text.trim().slice(0,30)}]})&&turn.answer==='It’s the author’s view.'&&turn.sources.length===1&&interval(turn.sources[0].a,turn.sources[0].b).toString()===turn.sources[0].quote&&!verify(turn,{answer:' '})})()",@"an answer stands and only quotes from the book become links");
     require(!r.captured,@"no surprise request");
+    // A long answer arrives under its question, then stays where it was read.
+    size(r,1024,720);
+    js(r,@"askHere(true);thread.draft='Why does the river bend?';compose();sendQuestion();window.part=(text,reset)=>receivePart({id:busy.id,text,reset});window.box=()=>$(busy.id).querySelector('.answer');window.row=()=>$(thread.turns.at(-1).id).firstChild.getBoundingClientRect().top-askBody.getBoundingClientRect().top;true");
+    check(r,@"/Thinking/.test(ask.textContent)&&box().hidden",@"waiting says so");
+    check(r,@"part('It **bends** because <img src=x onerror=alert(1)>');box().querySelector('strong').textContent==='bends'&&!box().querySelector('img')&&box().textContent.includes('<img')&&!/Thinking/.test(ask.innerText)",@"answer text never becomes markup");
+    check(r,@"(()=>{part('\\n\\n## The bank\\n\\n- soft *clay*\\n- roots\\n\\n3. third');const b=box();return b.querySelector('h4').textContent==='The bank'&&b.querySelectorAll('ul li').length===2&&b.querySelector('em').textContent==='clay'&&b.querySelector('ol').start===3})()",@"headings and lists are drawn");
+    check(r,@"(()=>{const d=t=>{const b=node('div');drawAnswer(b,t);return b},q=(t,s)=>d(t).querySelectorAll(s);const code=q('Look:\\n```js\\nconst a = *b*;\\n\\nrun();\\n```\\nDone.','pre'),table=q('| Who | What |\\n|---|:-:|\\n| Ann | **oak** |\\n| Bo | a\\\\|b |','td'),nest=d('1. one\\n   - a\\n   - b\\n2. two\\n   more\\n3. three');return code.length===1&&code[0].textContent==='const a = *b*;\\n\\nrun();'&&table.length===4&&!!table[1].querySelector('strong')&&table[3].textContent==='a|b'&&nest.querySelectorAll('ol').length===1&&nest.querySelector('ol').children.length===3&&nest.querySelectorAll('ol ul li').length===2&&/two\\nmore/.test(nest.textContent)})()",@"code, tables and nested lists are drawn");
+    check(r,@"(()=>{const d=t=>{const b=node('div');drawAnswer(b,t);return b};const v=d('> O Rose\\n> thou art sick\\n\\nUse `a*b*c` and [this](https://x.test).\\n\\n---');box().append(v);const two=getComputedStyle(v.querySelector('blockquote')).whiteSpace.includes('pre-line')||getComputedStyle(v.querySelector('blockquote')).whiteSpaceCollapse==='preserve-breaks';v.remove();return two&&v.querySelector('blockquote').textContent==='O Rose\\nthou art sick'&&v.querySelector('code').textContent==='a*b*c'&&!v.querySelector('a')&&/and this\\.$/.test(v.children[1].textContent)&&!/---/.test(v.textContent)})()",@"verse keeps its lines, and links and rules leave no trace");
+    check(r,@"(()=>{const first=box().firstChild;for(let i=0;i<60;i++)part('\\n\\nParagraph '+i+' '+'of the slow river '.repeat(12));return first===box().firstChild&&inside(ask)&&Math.abs(row()-4)<2&&askBody.scrollHeight>askBody.clientHeight*2})()",@"a growing answer keeps its question at the top");
+    check(r,@"(()=>{askBody.dispatchEvent(new WheelEvent('wheel'));askBody.scrollTop+=200;const at=askBody.scrollTop;part('\\n\\nMore.');return askBody.scrollTop===at})()",@"scrolling takes over");
+    [r answer:r.request result:@{@"answer":[@"" stringByPaddingToLength:30000 withString:@"The river bends slowly. Then it turns.\n\n" startingAtIndex:0],@"sources":@[]}];
+    check(r,@"!busy&&thread.turns[0].status==='verified'&&thread.turns[0].answer.length>29000",@"a long answer is kept whole");
+    check(r,@"(()=>{const h=JSON.parse(outgoing(freeze(thread,'And then?'))).history;return h.length===1&&h[0].answer===thread.turns[0].answer})()",@"a follow-up remembers a long answer");
+    check(r,@"(()=>{const one=thread.turns[0];for(let i=0;i<150;i++)thread.turns.push({...one,id:newID(),question:'Question '+i,answer:one.answer.slice(0,6000)});const f=freeze(thread,'And now?'),h=JSON.parse(outgoing(f)).history;return h.at(-1).question==='Question 149'&&h.length>=10&&h.reduce((n,x)=>n+length8(x.question+x.answer),0)<=64010&&length8(JSON.stringify(f))<4096&&length8(JSON.stringify(state.threads))<2097152})()",@"a hundred and fifty exchanges stay small");
+    check(r,@"(()=>{const u=thread.turns.at(-1),old=u.answer;u.answer='é'.repeat(32768)+'\\n\\n'+'é'.repeat(9000);const [{length}]=earlier(thread);u.answer='é'.repeat(20000)+'\\n\\n'+'é'.repeat(20000);const at=earlier(thread)[0].length;u.answer=old;thread.turns.length=1;return length<=32768&&length>30000&&at===20000})()",@"an oversized answer is cut between paragraphs");
+    // A stopped answer keeps what was written, and never counts as context.
+    js(r,@"thread.draft='Again?';compose();sendQuestion();part('Half an answer');true");
+    check(r,@"$('submitQuestion').click();thread.turns.at(-1).status==='interrupted'&&/Half an answer/.test(ask.innerText)&&/Stopped/.test(ask.innerText)&&freeze(thread,'?').history.length===1",@"Stop keeps the part already written");
+    // Names the model guessed for its search are pointed out.
+    js(r,@"thread.draft='Who drew it?';compose();sendQuestion();busy.limit=doc.total;searchBook({id:busy.id,query:'Zachary Quill map river October'});true");pump(.2);
+    NSDictionary *sent=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    require([sent[@"passages"] count]>0 && [r.record[@"state"][@"threads"] description].length,@"a search returns passages");
+    check(r,@"/Reading what it found/.test(ask.innerText)&&busy.searches.length===1&&busy.excerpts.every(x=>x.text===undefined)",@"the search is recorded and shown");
+    [r answer:r.request result:@{@"answer":@"Zachary drew the river map.",@"sources":@[@{@"id":[sent[@"passages"] firstObject][@"id"],@"quote":[[sent[@"passages"] firstObject][@"text"] substringToIndex:40]}]}];
+    check(r,@"thread.turns.at(-1).sources.length===1&&thread.turns.at(-1).unknown.join()==='Zachary'&&/Not in this much of the book: Zachary/.test(ask.innerText)",@"found words can be quoted, and a guessed name is flagged");
+    check(r,@"(()=>{const d=askBody.lastChild.querySelector('.shared');d.open=true;d.dispatchEvent(new Event('toggle'));return d.querySelectorAll('blockquote').length===thread.turns.at(-1).excerpts.length&&/Searched the book/.test(d.textContent)&&!/Zachary/.test(d.textContent)&&/earlier exchange/.test(d.textContent)})()",@"what was shared includes the search, without words that could spoil");
+    pump(.5);
+    [r.window performClose:nil];pump(.4);
+    // Passages saved with their words by an earlier version still open, and shrink.
+    r=start(base,path);
+    js(r,passages);
+    check(r,@"(()=>{const t=state.threads.find(t=>t.turns.some(u=>u.searches));return !readOnly&&t.turns.length===3&&t.turns.every(u=>u.excerpts.every(x=>x.sum))})()",@"questions reopen by reference");
+    check(r,@"(()=>{const x=state.threads.find(t=>t.turns.length).turns[0].excerpts[0],{sum}=x;x.text=extract(x.range);delete x.sum;validateState();const old=!readOnly;x.sum='0';delete x.text;const keep=state;validateState();const changed=readOnly;state=keep;readOnly=false;x.sum=sum;return old&&changed})()",@"older copies load, and changed text is noticed");
     [r.window performClose:nil];pump(.3);
 }
 int main(int argc,char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        stayBehind();
         [NSApp finishLaunching];
         readers=[NSMutableSet set];
         recentModels=@[@{@"provider":@"fixture",@"label":@"Offline",@"model":@"fixture",@"name":@"Fixture"}];
@@ -402,11 +478,9 @@ int main(int argc,char **argv) {
         require([js(r,@"(()=>{let last=Infinity;for(let i=lastPage;i>=0;i--){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x>=last)return false;last=x}return true})()") boolValue],@"every reverse turn retreats");
         check(r,@"(()=>{const last=lastPage;change({...prefs,pages:false});if(book.scrollHeight<=view.clientHeight)return false;change({...prefs,pages:true});goPage(lastPage);return lastPage===last&&capture().i===chapters.length-1})()",@"last page remains reachable after switching back from scroll");
         js(r,@"startup=false;change({...prefs,pages:false});restore(point(2,520));settle();true");
-        pump(.7);
-        require([r.record[@"state"][@"anchor"][@"byte"] intValue]>390,@"resume inside sentence");
-        require([r.record[@"state"][@"anchor"][@"i"] intValue]==2,@"cross chapter");
-        [r.window performClose:nil];pump(.4);
-        require(r.closed,@"close");
+        until(^{return (BOOL)([r.record[@"state"][@"anchor"][@"i"] intValue]==2 && [r.record[@"state"][@"anchor"][@"byte"] intValue]>390);},@"resume inside a sentence in another chapter");
+        [r.window performClose:nil];
+        until(^{return r.closed;},@"close");
         require([NSFileManager.defaultManager moveItemAtPath:file toPath:moved error:nil],@"move");
         SBReader *again=start(base,moved);
         require([again.record[@"state"][@"anchor"][@"i"] intValue]==2,@"resume");
@@ -456,6 +530,8 @@ int main(int argc,char **argv) {
             require(!demo.request && !demo.captured,@"writing never sends");
             require([js(demo,@"compose();sendQuestion();!!busy") boolValue],@"first ask");
             require(demo.captured.length && ![demo.captured containsString:@"Mara"] && ![demo.captured containsString:@"PRIVATE_NOTE"],@"bounded request");
+            js(demo,@"searchBook({id:busy.id,query:'Mara planted willows'});true");pump(.15);
+            require([demo.captured containsString:@"passages"] && ![demo.captured containsString:@"Mara"],@"a search stops at the limit");
             [demo answer:demo.request result:@{@"answer":@"Not supported",@"sources":@[]}];
             require([js(demo,@"thread.turns[0].status==='verified'&&!thread.turns[0].sources.length&&ask.textContent.includes('Not supported')") boolValue],@"an answer needs no quote");
             require([js(demo,@"state.whole=true;thread.draft='Who planted the willows?';sendQuestion();!!busy") boolValue],@"ask the whole book");
@@ -488,6 +564,11 @@ int main(int argc,char **argv) {
             [demo bridge:@{@"op":@"ask",@"provider":demo.model[@"provider"],@"model":demo.model[@"model"],@"wire":demo.captured} catalog:NO];
             for(int i=0;demo.request && i<200;i++)pump(.025);
             require([js(demo,@"thread.turns.at(-1).status==='verified'&&thread.turns.at(-1).answer==='By the bank.'") boolValue],@"mock answer through native bridge");
+            // The agent asks for more of the book, and the reader answers it.
+            require([js(demo,@"state.whole=true;thread.draft='look it up';sendQuestion();!!busy") boolValue],@"send a question that needs a search");
+            [demo bridge:@{@"op":@"ask",@"provider":demo.model[@"provider"],@"model":demo.model[@"model"],@"wire":demo.captured} catalog:NO];
+            for(int i=0;demo.request && i<200;i++)pump(.025);
+            require([js(demo,@"(()=>{state.whole=false;const u=thread.turns.at(-1);return u.status==='verified'&&u.answer==='Mara planted them.'&&u.searches.join()==='Mara willows'})()") boolValue],@"search through native bridge");
             js(demo,@"thread.saved=true;thread.draft='Unsent';persist();true");
             [demo.window performClose:nil];pump(.4);
             SBReader *reopened=start(base,[dir stringByAppendingPathComponent:name]);

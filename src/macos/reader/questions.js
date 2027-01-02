@@ -144,7 +144,16 @@ function setupQuestions(model, disabled, models) {
   state.threads ??= [];
   state.generation ??= 0;
   for (const t of state.threads)
-    for (const turn of t.turns) if (turn.status === 'sending') turn.status = 'interrupted';
+    for (const turn of t.turns) {
+      if (turn.status === 'sending') turn.status = 'interrupted';
+      // Earlier versions saved a copy of every passage. The book already has it.
+      if (!readOnly)
+        for (const x of turn.excerpts)
+          if (x.text !== undefined) {
+            x.sum = checksum(x.text);
+            delete x.text;
+          }
+    }
   $('forget').onclick = () =>
     confirmData(
       'Delete your place, highlights, notes and questions for this book? The EPUB file stays.',
@@ -315,44 +324,179 @@ function selectedSlices(t) {
   for (let i = t.a.i; i <= t.b.i; i++) {
     const a = i === t.a.i ? offsetOf(t.a) : 0,
       b = i === t.b.i ? offsetOf(t.b) : chapters[i].text.length;
-    if (a < b) list.push([i, a, b]);
+    if (chapters[i].text.slice(a, b).trim()) list.push([i, a, b]);
   }
   return list;
 }
 function extract([i, a, b]) {
   return chapters[i].text.slice(a, b);
 }
+// Saved with a range in place of its words, to notice if the text ever differs.
+function checksum(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36);
+}
+const excerpt = (range) => ({ id: newID(), range, sum: checksum(extract(range)) });
+const passages = (excerpts, limit) =>
+  excerpts.map(({ id, range }) => ({ id, where: whereIs(range, limit), text: spaced(range) }));
+// What a passage takes up in a request. Spacing out its blocks can double it.
+const sent = (range, limit) => length8(spaced(range)) + length8(whereIs(range, limit));
+// Each heading in Contents with its place in the whole book. One file often holds
+// several chapters, and a name like “Chapter 2” needs the part above it.
+let headings = null;
+const lettersOf = (s) => s.normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+// A chapter's letters alone, each with the place it ends. The last one is kept while
+// its headings are placed.
+let spelled = {};
+function spell(text) {
+  if (spelled.text === text) return spelled;
+  const parts = [],
+    places = [];
+  for (let k = 0; k < text.length; k++)
+    for (const x of lettersOf(text[k])) {
+      parts.push(x);
+      places.push(k + 1);
+    }
+  return (spelled = { text, letters: parts.join(''), places });
+}
+// Where a title ends in the book, which may space, punctuate or number it
+// differently, or put an epigraph first. When the book never spells it out, wait for
+// some of the text after its place.
+function titleEnd({ text, start }, from, title) {
+  const { letters, places } = spell(text),
+    first = firstTrue(places.length, (k) => places[k] > from);
+  // “Chapter 17: Mara Dies” may have its number spelled out. A few letters alone would
+  // match anywhere.
+  const named = lettersOf(title.replace(/^(?:\p{L}+\s+)?(?:\d+|[IVXLC]+)\s*[.:)–—-]\s*/u, ''));
+  for (const wanted of [lettersOf(title), named.length > 3 ? named : '']) {
+    const at = wanted ? letters.indexOf(wanted, first) : -1;
+    if (at >= 0) return start + places[at + wanted.length - 1];
+  }
+  return start + (places[Math.min(first + title.length + 400, places.length) - 1] ?? from);
+}
+function bookHeadings() {
+  if (headings) return headings;
+  const above = [];
+  headings = outline.map(({ title, p, level }) => {
+    above.length = Math.min(above.length, level);
+    const at = chapters[p.i].start + offsetOf(p),
+      own = titleEnd(chapters[p.i], offsetOf(p), title),
+      { title: parent, end: partEnd = 0 } = above.findLast((x) => x && x.at <= at) || {};
+    above[level] = { title, at, end: own };
+    return {
+      at,
+      // Known once the page holds all of it, and of the part it names.
+      end: Math.max(own, partEnd),
+      i: p.i,
+      title: title.slice(0, 120),
+      full: (parent && parent !== doc.title ? parent.slice(0, 60) + ' · ' : '') + title.slice(0, 120),
+    };
+  });
+  spelled = {};
+  return headings.sort((x, y) => x.at - y.at);
+}
+function chapterAt(i, offset, limit = Infinity) {
+  const list = bookHeadings().filter((h) => h.end <= limit),
+    c = chapters[i],
+    k = firstTrue(list.length, (j) => list[j].at > c.start + offset),
+    found = list[k - 1];
+  if (found?.i === i) return found.full;
+  // What comes well before a file's first heading belongs to the chapter before.
+  const next = list[k];
+  if (next?.i === i && next.at < c.start + 200) return next.full;
+  // Contents may skip a file. It goes by its own first heading, or the one before it.
+  const own = !headings.some((h) => h.i === i) && c.el.querySelector('h1,h2,h3,h4'),
+    at = own ? offsetOf(toPoint(own, 0)) : 0;
+  return headings.some((h) => h.i === i) || at >= 200 || (own && titleEnd(c, at, c.title) > limit)
+    ? found?.full || ''
+    : c.title.slice(0, 180);
+}
+const whereIs = ([i, a], limit) =>
+  `${chapterAt(i, a, limit)} (${Math.round((100 * (chapters[i].start + a)) / doc.total)}%)`.trim();
+// A selected word alone could be any of several on the page. Show it in its sentence.
+function inContext(f, limit) {
+  const x = f.focus.length === 1 && f.excerpts.find((e) => e.id === f.focus[0]);
+  if (!x || x.range[2] - x.range[1] > 400) return '';
+  const [i, a, b] = x.range,
+    { text, start } = chapters[i],
+    from = whole(text, Math.max(0, a - 240)),
+    to = whole(text, Math.min(text.length, limit - start, b + 240)),
+    gap = (at) => (breaksOf(chapters[i]).includes(at) ? '\n' : '');
+  return (
+    (from < a ? spaced([i, from, a]) + gap(a) : '') +
+    '⟦' +
+    spaced(x.range) +
+    '⟧' +
+    (b < to ? gap(b) + spaced([i, b, to]) : '')
+  );
+}
+// “lead?” could be in any language. This question tells which, or else earlier
+// ones. Only a code for it leaves this Mac.
+const commonWords = {
+  en: 'the of is and what why how who does did this that it was he she they in to mean here',
+  fr: 'le les des du est et que qui quoi pourquoi comment dans pas pour ce ça une il elle où ici au veut dire sens tu ne on vous je cette avec traduis',
+  es: 'el los las del es y qué que quién por cómo en no para este una se',
+  de: 'der die das ist und was warum wie wer nicht ein eine zu den von er sie',
+  it: 'il gli del della è e che chi perché come non per questo una di',
+  pt: 'o os do da é e que quem por como não para este uma em',
+};
+function readerLanguage(question) {
+  const clear = (texts) => {
+    const words = texts.flatMap((x) => x.toLowerCase().match(/\p{L}+/gu) || []),
+      [first, second] = Object.entries(commonWords)
+        .map(([code, list]) => [words.filter((w) => list.split(' ').includes(w)).length, code])
+        .sort((x, y) => y[0] - x[0]);
+    return first[0] > second[0] && first[1];
+  };
+  // Some scripts name their language.
+  const script = { ja: /[\p{sc=Hiragana}\p{sc=Katakana}]/u, ko: /\p{sc=Hangul}/u, zh: /\p{sc=Han}/u },
+    written = Object.keys(script).find((code) => script[code].test(question));
+  if (written) return written;
+  const asked = state.threads.flatMap((t) => t.turns).sort((x, y) => y.date - x.date);
+  return clear([question]) || clear(asked.slice(0, 20).map((u) => u.question)) || navigator.language;
+}
 function outgoing(f) {
+  const turns = state.threads.find((t) => t.id === f.thread).turns;
   return JSON.stringify({
-    book: f.book || '',
+    book: f.book,
+    chapter: f.chapter,
+    chapters: f.chapters,
     scope: f.mode === 'whole' ? 'whole' : 'here',
     question: f.question,
-    history: f.history,
-    focus: f.focus || [],
-    excerpts: f.excerpts.map(({ id, text, range }) => ({ id, text: f.book ? spaced(range) : text })),
+    language: f.language,
+    history: f.history.map(({ turn, length }) => {
+      const { question, answer } = turns.find((u) => u.id === turn);
+      return { question, answer: length < answer.length ? answer.slice(0, length).trimEnd() + '\n\n[…]' : answer };
+    }),
+    focus: f.focus,
+    context: f.context,
+    page: f.page,
+    excerpts: passages(f.excerpts, f.limit),
   });
 }
 // "Here" runs to the end of the passage or of the page on screen, whichever is later.
 function limitOf(t) {
   if (state.whole) return doc.total;
-  const last = t.b || t.a,
-    page = visibleText().at(-1);
+  const last = t.b || t.a;
   // Looking something up elsewhere does not move the reader's own place.
   return Math.max(
     chapters[last.i].start + offsetOf(last),
-    page ? chapters[page[0]].start + page[2] : 0,
+    pageEnd(),
     originPoint ? chapters[originPoint.i].start + offsetOf(originPoint) : 0
   );
 }
 const endOf = ([i, , b]) => chapters[i].start + b;
-// Earlier exchanges go along unless they hold text past the current limit.
+// Earlier exchanges go along unless they were sent with a later limit. An answer can
+// repeat anything it was shown, and so can the ones after it. Older versions didn't
+// save the limit, so what those follow-ups saw is unknown.
 function eligible(turn, limit = limitOf(thread)) {
   return (
     turn.status === 'verified' &&
     turn.route === modelKey() &&
     turn.generation === state.generation &&
     (state.whole || turn.mode !== 'whole') &&
-    turn.excerpts.every((x) => endOf(x.range) <= limit)
+    (turn.limit ?? (turn.history.length ? doc.total : Math.max(...turn.excerpts.map((x) => endOf(x.range))))) <= limit
   );
 }
 // Whole paragraphs, with short neighbors joined and long ones split by sentence.
@@ -380,111 +524,238 @@ function passagesOf(i) {
 function whole(text, at) {
   return at < text.length && /[\uDC00-\uDFFF]/.test(text[at]) ? at - 1 : at;
 }
+// Chinese, Japanese and Thai don't put spaces between words. Pairs of characters
+// stand in for them.
+const unspaced = '[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}ー]',
+  wordParts = new RegExp(unspaced + '+|(?:(?!' + unspaced + ')[\\p{L}\\p{M}\\p{N}])+', 'gu'),
+  unspacedStart = new RegExp('^' + unspaced, 'u');
 function terms(s) {
-  return (s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || []).map((w) =>
-    w.length > 4 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w
-  );
+  const out = [],
+    // Accents and ligatures are often typed without, or differ between editions.
+    plain = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
+  for (const w of plain.match(wordParts) || []) {
+    if (unspacedStart.test(w)) {
+      const c = [...w];
+      if (c.length === 1) out.push(w);
+      for (let k = 1; k < c.length; k++) out.push(c[k - 1] + c[k]);
+    } else if (w.length > 1) out.push(w.length > 4 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w);
+  }
+  return out;
 }
-// The pages around the passage, back first, up to the limit.
+// Contents pages and indexes name what comes later and say nothing about it.
+function mostlyLinks([i, a, b]) {
+  const c = chapters[i];
+  c.links ??= [...c.el.querySelectorAll('a[data-ref]')]
+    .filter((x) => !isCall(x) && x.textContent.trim())
+    .map((x) => [offsetOf(toPoint(x, 0)), x.textContent.length]);
+  let linked = 0;
+  // Links come in order and never nest, so at most one reaches in from before.
+  for (let k = Math.max(0, firstTrue(c.links.length, (j) => c.links[j][0] >= a) - 1); c.links[k]?.[0] < b; k++)
+    linked += Math.max(0, Math.min(b, c.links[k][0] + c.links[k][1]) - Math.max(a, c.links[k][0]));
+  return linked > c.text.slice(a, b).trim().length / 2;
+}
+// Where the page on screen ends.
+function pageEnd() {
+  const page = visibleText().at(-1);
+  return page ? chapters[page[0]].start + page[2] : 0;
+}
+// The page on screen and the text around the passage, up to the limit, most useful
+// first. A selection speaks for itself, unless the reader has turned the page since.
 function nearby(t, limit) {
   const a = chapters[t.a.i].start + offsetOf(t.a),
     b = t.b ? chapters[t.b.i].start + offsetOf(t.b) : a,
+    seen = visibleText(),
+    top = seen.length ? chapters[seen[0][0]].start + seen[0][1] : 0,
+    end = Math.min(limit, pageEnd(), top + 6000),
+    page = t.b && a < end && b > top ? [b, b] : [top, end],
     out = [];
-  const take = (from, to, back) => {
-    // The side nearest the passage is kept when there is too much.
+  const take = (from, to) => {
     for (const [i, c] of chapters.entries()) {
       const lo = Math.max(from, c.start) - c.start,
         hi = Math.min(to, c.start + c.text.length) - c.start;
       if (lo >= hi) continue;
-      const list = breaksOf(c),
-        start = back && lo ? list[firstTrue(list.length, (j) => list[j] >= lo)] ?? lo : lo;
-      const range = [i, whole(c.text, Math.min(start, hi)), whole(c.text, hi)];
+      const range = [i, whole(c.text, lo), whole(c.text, hi)];
       if (c.text.slice(range[1], range[2]).trim()) out.push(range);
     }
   };
-  take(Math.max(0, a - 7000), a, true);
-  take(b, Math.min(limit, b + 3500), false);
-  return out;
+  // Start with a whole paragraph when one begins soon enough.
+  const opening = (from, to) => {
+    const c = chapters.findLast((x) => x.start <= from),
+      list = breaksOf(c),
+      next = list[firstTrue(list.length, (j) => c.start + list[j] >= from)];
+    return from > c.start && c.start + next < to ? c.start + next : from;
+  };
+  take(...page);
+  const count = out.length,
+    from = Math.max(0, a - 3500),
+    to = Math.min(limit, b + 3500);
+  // The same text never goes twice.
+  for (const [lo, hi] of [
+    [from, a],
+    [b, to],
+  ]) {
+    if (lo < page[0]) take(lo === from ? opening(lo, Math.min(hi, page[0])) : lo, Math.min(hi, page[0]));
+    if (hi > page[1]) take(Math.max(lo, page[1]), hi);
+  }
+  return { ranges: out, page: out.slice(0, count) };
 }
 const contextLimit = 24576,
-  passageLimit = 16384;
-// Everything the model will see. Text past the limit is never even scored.
-function gather(t, question) {
-  const limit = limitOf(t),
-    selected = selectedSlices(t),
+  searchLimit = 14336,
+  passageLimit = 16384,
+  historyLimit = 64000,
+  wireLimit = 163840;
+// What goes with the question: the selection and the text around it. The model
+// asks for anything else, so a question that doesn't need the book stays small.
+function gather(t) {
+  const selected = selectedSlices(t),
+    limit = limitOf(t),
+    around = nearby(t, limit),
     picked = [];
   let bytes = 0;
-  const overlapsPicked = ([i, a, b]) => picked.some(([j, x, y]) => i === j && a < y && x < b);
-  const add = (range) => {
-    const n = length8(extract(range));
-    if (picked.length === 12 || bytes + n > contextLimit) return false;
+  if (selected.reduce((n, x) => n + length8(spaced(x)), 0) > passageLimit || selected.length > 6)
+    throw Error('Select a shorter passage.');
+  const page = [];
+  for (let range of [...selected, ...around.ranges]) {
+    const shown = around.page.includes(range);
+    let n = sent(range, limit);
+    // A long selection leaves less room. Keep the start of the page rather than none of it.
+    if (shown && bytes + n > contextLimit) {
+      const [i, a, b] = range,
+        { text } = chapters[i],
+        fits = firstTrue(b - a, (k) => bytes + sent([i, a, a + k + 1], limit) > contextLimit);
+      range = [i, a, whole(text, a + fits)];
+      if (!text.slice(a, range[2]).trim()) continue;
+      n = sent(range, limit);
+    }
+    if (picked.length === 14 || bytes + n > contextLimit) continue;
     bytes += n;
     picked.push(range);
-    return true;
-  };
-  if (selected.reduce((n, x) => n + length8(extract(x)), 0) > passageLimit || selected.length > 6)
-    throw Error('Select a shorter passage.');
-  for (const range of selected) add(range);
-  for (const range of nearby(t, limit)) add(range);
-  const last = t.turns.findLast((u) => u.status === 'verified'),
-    wanted = new Map();
-  for (const [text, weight] of [
-    [question, 1],
-    [last?.question || '', 0.5],
-    [selected.map(extract).join(' ').slice(0, 2000), 0.25],
-  ])
-    for (const w of terms(text)) wanted.set(w, Math.max(wanted.get(w) || 0, weight));
-  // Rank by the words that set a paragraph apart, so common ones count for little.
-  const pool = [],
+    if (shown) page.push(range);
+  }
+  if (!picked.length) throw Error('There’s no text here to ask about yet.');
+  const rest = picked.splice(selected.length).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  return { ranges: [...picked, ...rest], focus: selected.length, page };
+}
+// The passages that best match a search, in reading order. Text past the limit
+// is never even scored. What the model already has is left out.
+function lookup(query, limit, taken) {
+  const wanted = new Set(terms(query)),
+    // One Chinese or Japanese character can be a word, and the text only has pairs.
+    alone = [...wanted].filter((w) => [...w].length === 1),
+    overlaps = (list, [i, a, b]) => list.some(([j, x, y]) => i === j && a < y && x < b),
+    pool = [],
     spread = new Map();
   for (const [i, c] of chapters.entries()) {
     if (c.start >= limit) break;
     for (const [, a, end] of passagesOf(i)) {
       const b = whole(c.text, Math.min(end, limit - c.start));
-      if (a >= b || overlapsPicked([i, a, b])) continue;
+      if (a >= b || mostlyLinks([i, a, b])) continue;
       const counts = new Map(),
-        words = terms(c.text.slice(a, b));
+        text = spaced([i, a, b]),
+        words = terms(text);
       for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
+      for (const w of alone) if (text.includes(w)) counts.set(w, text.split(w).length - 1);
       for (const w of counts.keys()) spread.set(w, (spread.get(w) || 0) + 1);
-      pool.push({ range: [i, a, b], counts, length: words.length });
+      pool.push({ range: [i, a, b], counts, length: words.length, k: pool.length });
     }
   }
   const mean = pool.reduce((n, p) => n + p.length, 0) / (pool.length || 1);
+  // Rank by the words that set a paragraph apart, so common ones count for little.
   for (const p of pool) {
     p.score = 0;
     for (const [w, n] of p.counts)
       p.score +=
-        (wanted.get(w) * Math.log(1 + (pool.length - spread.get(w) + 0.5) / (spread.get(w) + 0.5)) * n * 2.2) /
+        (Math.log(1 + (pool.length - spread.get(w) + 0.5) / (spread.get(w) + 0.5)) * n * 2.2) /
         (n + 1.2 * (0.25 + (0.75 * p.length) / mean));
   }
-  for (const p of pool.filter((x) => x.score > 0.5).sort((x, y) => y.score - x.score).slice(0, 24)) add(p.range);
-  if (!picked.length) throw Error('There’s no text here to ask about yet.');
-  return { ranges: picked, focus: selected.length };
+  // Every word is common in the first few pages, so a weak match there still counts.
+  const enough = Math.min(0.5, pool.reduce((n, p) => Math.max(n, p.score), 0) / 2),
+    best = pool
+      .filter((p) => p.score > enough && !overlaps(taken, p.range))
+      .sort((x, y) => y.score - x.score)
+      .slice(0, 12),
+    found = [];
+  let bytes = 0;
+  const add = (p) => {
+    const n = sent(p.range, limit);
+    if (found.length === 14 || (found.length && bytes + n > searchLimit) || overlaps([...taken, ...found], p.range)) return;
+    bytes += n;
+    found.push(p.range);
+  };
+  for (const [k, p] of best.entries()) {
+    add(p);
+    // The best match may say “he”. The paragraph before it often says who.
+    const before = !k && pool[p.k - 1];
+    if (before && before.range[0] === p.range[0]) add(before);
+  }
+  return found.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+}
+// As much of a text as fits, ending with a whole paragraph unless that loses too much.
+function fitting(text, bytes) {
+  if (length8(text) <= bytes) return text.length;
+  const end = whole(text, new TextDecoder().decode(new TextEncoder().encode(text).slice(0, Math.max(0, bytes - 3))).length - 1),
+    stop = text.lastIndexOf('\n\n', end);
+  return stop > end / 2 ? stop : Math.max(0, end);
+}
+// Earlier exchanges, newest first until the room runs out. The latest always
+// goes. Each is kept as a reference, since the thread already holds its words.
+function earlier(t) {
+  const limit = limitOf(t),
+    rows = [];
+  let left = historyLimit;
+  for (const turn of t.turns.slice().reverse()) {
+    if (!eligible(turn, limit)) continue;
+    left -= length8(turn.question);
+    const length = fitting(turn.answer, left);
+    if (length < 1) break;
+    left -= length8(turn.answer.slice(0, length));
+    rows.unshift({ turn: turn.id, length });
+    if (length < turn.answer.length) break;
+  }
+  return rows;
+}
+// The chapters a question about the whole book may name. Later titles can give
+// the story away.
+function chapterTitles(limit) {
+  let titles = bookHeadings()
+    .filter((h, k, all) => h.end <= limit && h.title && h.title !== all[k - 1]?.title)
+    .map((h) => h.title);
+  // A long list loses every other title rather than the start of the book.
+  while (titles.reduce((n, x) => n + length8(x), 0) > 4096) titles = titles.filter((_, k) => k % 2 === 0);
+  return titles;
 }
 function freeze(t, question) {
-  const { ranges, focus } = gather(t, question),
-    excerpts = ranges.map((range) => ({ id: newID(), text: extract(range), range })),
-    history = [];
-  let used = 0;
-  for (const turn of t.turns.slice().reverse()) {
-    if (!eligible(turn, limitOf(t))) continue;
-    const pair = { question: turn.question, answer: turn.answer };
-    used += length8(JSON.stringify(pair));
-    if (used > 8192 || history.length === 4) break;
-    history.unshift(pair);
-  }
-  return {
-    book: [$('title').textContent, doc.author].filter(Boolean).join(' by ').slice(0, 200),
-    question,
-    excerpts,
-    focus: excerpts.slice(0, focus).map((x) => x.id),
-    history,
-    mode: state.whole ? 'whole' : 'here',
-    provider,
-    route: modelKey(),
-    generation: state.generation,
-    thread: t.id,
-  };
+  const { ranges, focus, page } = gather(t),
+    excerpts = ranges.map(excerpt),
+    limit = limitOf(t),
+    f = {
+      book: [$('title').textContent, doc.author].filter(Boolean).join(' by ').slice(0, 200),
+      limit,
+      chapter: chapterAt(t.a.i, offsetOf(t.a), limit),
+      chapters: t.b ? [] : chapterTitles(limit),
+      question,
+      language: readerLanguage(question),
+      excerpts,
+      focus: excerpts.slice(0, focus).map((x) => x.id),
+      page: excerpts.filter((x) => page.includes(x.range)).map((x) => x.id),
+      history: earlier(t),
+      mode: state.whole ? 'whole' : 'here',
+      provider,
+      route: modelKey(),
+      generation: state.generation,
+      thread: t.id,
+    };
+  return { ...f, context: inContext(f, limit) };
+}
+// The model asks for passages by their words. What it gets is found here, kept
+// to the limit this question was sent with and recorded before it leaves.
+function searchBook({ id, query }) {
+  if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  const found = lookup(query, busy.limit, busy.excerpts.map((x) => x.range)).map(excerpt);
+  (busy.searches ??= []).push(query);
+  busy.excerpts.push(...found);
+  send('found', { id, wire: JSON.stringify({ passages: passages(found, busy.limit) }), state: snapshot() });
+  showProgress();
 }
 // Models straighten quotes and dashes and collapse spaces. Match through that
 // and point at the book's own characters.
@@ -511,16 +782,41 @@ function verify(turn, result) {
   const sources = [];
   for (const src of Array.isArray(result.sources) ? result.sources.slice(0, 6) : []) {
     const item = turn.excerpts.find((e) => e.id === src?.id),
-      found = item && typeof src.quote === 'string' && locate(item.text, src.quote);
+      text = item && extract(item.range),
+      found = item && typeof src.quote === 'string' && locate(text, src.quote);
     if (!found) continue;
     const [i, a] = item.range,
-      quote = item.text.slice(...found);
+      quote = text.slice(...found);
     if (!sources.some((x) => x.quote === quote))
       sources.push({ quote, a: point(i, a + found[0]), b: point(i, a + found[1]) });
   }
-  turn.answer = result.answer.trim().slice(0, 32768);
+  turn.answer = result.answer.trim();
   turn.sources = sources;
+  turn.unknown = guesses(turn);
   return true;
+}
+// A model can take a name from memory, search for it, then trust its own search.
+// Point out the ones this much of the book never mentions.
+function guesses(turn) {
+  const names = new Set(
+      ((turn.searches || []).join(' ').match(/(?<![\p{L}\p{N}])\p{Lu}[\p{L}’'-]{2,}/gu) || []).map((name) =>
+        name.replace(/[’'](?:s?$)/, '')
+      )
+    ),
+    said = (text, name) =>
+      new RegExp('(?<![\\p{L}\\p{N}])' + name.replace(/[’']/g, "[’']") + '(?![\\p{L}\\p{N}])', 'u').test(text),
+    asked = [turn.book, turn.question].join(' '),
+    read = names.size
+      ? chapters
+          .filter((c) => c.start < turn.limit)
+          .map((c, i) => spaced([i, 0, Math.min(c.text.length, turn.limit - c.start)]))
+      : [];
+  return [...names].filter(
+    (name) =>
+      said(turn.answer, name) &&
+      !said(asked, name) &&
+      !read.some((text) => said(text, name))
+  );
 }
 function finishQuestion({ id, response, error }) {
   if (!busy || busy.id !== id || busy.generation !== state.generation) return;
@@ -543,14 +839,34 @@ function finishQuestion({ id, response, error }) {
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
     if (old) {
-      old.replaceWith(showTurn(turn));
+      old.replaceWith(showTurn(turn, old.querySelector('.answer')));
       $('askStatus').textContent = turn.status === 'verified' ? 'Answer ready' : 'No answer';
     }
   }
   drawComposer();
   fitAsk();
-  if (askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
+  if (following && askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
 }
+// The answer grows below its question. The view moves only until that question
+// reaches the top, and not at all once the reader scrolls.
+let following = true;
+function receivePart({ id, text, reset }) {
+  if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  busy.answer = (reset ? '' : busy.answer || '') + text;
+  showProgress();
+}
+function showProgress() {
+  if (ask.hidden || askView !== 'compose' || thread?.id !== busy.thread) return;
+  const section = $(busy.id);
+  if (!section) return;
+  drawAnswer(section.querySelector('.answer'), busy.answer || '');
+  const wait = section.querySelector('.error');
+  wait.textContent = waiting(busy);
+  wait.hidden = !wait.textContent;
+  fitAsk();
+  if (following && thread.turns.at(-1) === busy) showLatest();
+}
+const waiting = (turn) => (turn.answer ? '' : turn.searches ? 'Reading what it found in the book…' : 'Thinking…');
 function stopQuestion() {
   if (!busy) return;
   busy.status = 'interrupted';
@@ -602,11 +918,14 @@ function sendQuestion(again = '') {
   try {
     const f = freeze(thread, words),
       wire = outgoing(f);
-    if (length8(wire) > 65536) throw Error('That’s too much to send. Shorten the question or the selection.');
+    if (length8(wire) > wireLimit) throw Error('That’s too much to send. Shorten the question or the selection.');
     if (length8(JSON.stringify(state.threads)) + length8(wire) > 4194304)
       throw Error('Questions for this book have run out of room. Delete some older ones to continue.');
     const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
+    // Worked out again for each question, so not worth saving.
+    for (const key of ['chapters', 'context', 'language', 'page']) delete turn[key];
     busy = turn;
+    following = true;
     thread.turns.push(turn);
     if (!again) thread.draft = '';
     rememberModel();
@@ -749,6 +1068,8 @@ function drawDraft() {
 }
 function installComposer() {
   paths.more = 'M5 12h.1M12 12h.1M19 12h.1';
+  for (const type of ['wheel', 'pointerdown', 'keydown'])
+    askBody.addEventListener(type, () => (following = false), { passive: true });
   const keep = () => {
     if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
   };
@@ -859,7 +1180,133 @@ function fitAsk() {
     ? Math.max(top, Math.min(innerHeight - bottom - ask.offsetHeight, passage ? passage.top - 14 : top)) + 'px'
     : '';
 }
-function showTurn(turn) {
+// Answers use a little Markdown. Everything becomes text in a known element, so
+// nothing a model writes can turn into markup.
+function inline(el, text) {
+  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\s](?:[^*\n]*[^*\s])?\*|\[[^\]\n]+\]\([^)\s]+\))/)) {
+    const [, name, mark, n] =
+      (/^`.+`$/.test(part) && [0, 'code', part, 1]) ||
+      (/^\*\*.+\*\*$/.test(part) && [0, 'strong', part, 2]) ||
+      (/^\*.+\*$/.test(part) && [0, 'em', part, 1]) ||
+      [];
+    // A link keeps its words. Nothing in an answer leads out of the book.
+    el.append(name ? node(name, mark.slice(n, -n)) : part.replace(/^\[([^\]\n]+)\]\([^)\s]+\)$/, '$1'));
+  }
+  return el;
+}
+const fenced = /^\s*(`{3,}|~{3,})/;
+// Blank lines divide an answer, except inside a code block.
+function partsOf(text) {
+  const parts = [];
+  let part = [],
+    fence = '';
+  const end = () => {
+    if (part.length) parts.push(part.join('\n'));
+    part = [];
+  };
+  for (const line of text.split('\n')) {
+    const mark = line.match(fenced)?.[1];
+    if (!line.trim() && !fence) {
+      end();
+      continue;
+    }
+    part.push(line);
+    if (mark && !fence) fence = mark;
+    else if (mark && line.trim().startsWith(fence)) fence = '';
+  }
+  end();
+  return parts;
+}
+function drawTable(rows) {
+  const table = node('table'),
+    cells = (row) => row.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/);
+  for (const [k, row] of rows.entries()) {
+    if (k === 1) continue;
+    const tr = node('tr');
+    for (const cell of cells(row)) tr.append(inline(node(k ? 'td' : 'th'), cell.trim().replace(/\\\|/g, '|')));
+    table.append(tr);
+  }
+  const box = node('div', '', 'table');
+  box.append(table);
+  return box;
+}
+function drawPart(text) {
+  const part = node('div'),
+    lines = text.split('\n');
+  let lists = [],
+    plain = [];
+  const rest = () => {
+    if (plain.length) part.append(inline(node('p'), plain.join('\n')));
+    plain = [];
+  };
+  // The lines from k on that pass a test.
+  const run = (k, test) => {
+    let n = k;
+    while (n < lines.length && test(lines[n])) n++;
+    return lines.slice(k, n);
+  };
+  for (let k = 0; k < lines.length; k++) {
+    const line = lines[k],
+      heading = line.match(/^ {0,3}#{1,6} +(.+?)[ #]*$/),
+      item = line.match(/^(\s*)(?:[-*•]|(\d{1,3})[.)]) +(.+)$/),
+      fence = line.match(fenced)?.[1],
+      rule = /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line);
+    if (!item && !rule && lists.length && /^\s{2,}\S/.test(line)) {
+      inline(lists.at(-1).list.lastChild, '\n' + line.trim());
+      continue;
+    }
+    if (!item || rule) lists = [];
+    if (fence) {
+      rest();
+      const code = run(k + 1, (x) => !x.trim().startsWith(fence));
+      part.append(node('pre', code.join('\n')));
+      k += code.length + 1;
+    } else if (rule) rest();
+    else if (heading) {
+      rest();
+      part.append(inline(node('h4'), heading[1].replace(/\*\*/g, '')));
+    } else if (item) {
+      rest();
+      const [, { length: depth }, number, words] = item,
+        kind = number ? 'OL' : 'UL';
+      while (lists.length > 1 && depth < lists.at(-1).depth) lists.pop();
+      const top = lists.at(-1);
+      if (!top || depth > top.depth + 1 || top.list.nodeName !== kind) {
+        const list = node(kind.toLowerCase()),
+          inner = top && depth > top.depth + 1;
+        if (number) list.start = +number;
+        if (top && !inner) lists.pop();
+        (inner ? top.list.lastChild : lists.at(-1)?.list.lastChild || part).append(list);
+        lists.push({ list, depth });
+      }
+      lists.at(-1).list.append(inline(node('li'), words));
+    } else if (/^\s*>/.test(line)) {
+      rest();
+      const quoted = run(k, (x) => /^\s*>/.test(x));
+      part.append(inline(node('blockquote'), quoted.map((x) => x.replace(/^\s*> ?/, '')).join('\n').trim()));
+      k += quoted.length - 1;
+    } else if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s|:-]+\|\s*$/.test(lines[k + 1] || '')) {
+      rest();
+      const rows = run(k, (x) => /^\s*\|/.test(x));
+      part.append(drawTable(rows));
+      k += rows.length - 1;
+    } else if (line.trim()) plain.push(line);
+  }
+  rest();
+  return part;
+}
+// Only what changed is drawn again, so a selection in an earlier paragraph
+// survives while the rest arrives.
+function drawAnswer(box, text) {
+  const parts = partsOf(text);
+  let k = 0;
+  while (k < parts.length && box.children[k]?.source === parts[k]) k++;
+  while (box.children.length > k) box.lastChild.remove();
+  for (; k < parts.length; k++) box.append(Object.assign(drawPart(parts[k]), { source: parts[k] }));
+  box.hidden = !parts.length;
+  return box;
+}
+function showTurn(turn, box = node('div', '', 'answer')) {
   const section = node('section');
   section.id = turn.id;
   const asked = node('p', turn.question, 'asked');
@@ -874,31 +1321,38 @@ function showTurn(turn) {
     });
     section.append(more);
   }
+  section.append(drawAnswer(box, turn.answer || ''));
   if (turn.status === 'verified') {
-    for (const part of turn.answer.split(/\n\s*\n/)) section.append(node('p', part, 'answer'));
+    if (turn.unknown?.length)
+      section.append(
+        node('p', 'Not in this much of the book: ' + turn.unknown.join(', ') + '. The model may be relying on memory.', 'error')
+      );
     for (const src of turn.sources) {
-      const row = listRow(src.quote.replace(/\s+/g, ' '), '', () =>
+      // A quotation can run from a heading into its text. Keep them apart.
+      const words = spaced([src.a.i, offsetOf(src.a), offsetOf(src.b)]).replace(/\s+/g, ' ');
+      const row = listRow(words, '', () =>
         visit(src.a, src.b, { trail: 'ask', keep: true })
       );
       row.firstChild.classList.add('quoted');
-      row.setAttribute('aria-label', 'Show in book: ' + src.quote);
+      row.setAttribute('aria-label', 'Show in book: ' + words);
       section.append(row);
     }
   } else {
-    section.append(
-      node(
-        'p',
-        {
-          sending: 'Thinking…',
-          unsupported: 'No answer came back.',
-          interrupted: 'Stopped.',
-          unavailable: 'The model didn’t answer.',
-          setup: 'Sign in to this agent again, or choose another model.',
-          unsaved: 'Couldn’t save, so nothing was sent.',
-        }[turn.status],
-        'error'
-      )
+    const note = node(
+      'p',
+      turn.status === 'sending'
+        ? waiting(turn)
+        : {
+            unsupported: 'No answer came back.',
+            interrupted: 'Stopped.',
+            unavailable: turn.answer ? 'The model stopped before it finished.' : 'The model didn’t answer.',
+            setup: 'Sign in to this agent again, or choose another model.',
+            unsaved: 'Couldn’t save, so nothing was sent.',
+          }[turn.status],
+      'error'
     );
+    note.hidden = !note.textContent;
+    section.append(note);
     if (turn.status !== 'sending')
       section.append(
         button('Try again', () => {
@@ -920,7 +1374,21 @@ function showTurn(turn) {
   if (turn.status === 'sending') return section;
   const shared = node('details', '', 'shared');
   shared.append(node('summary', 'What was shared'), node('small', turn.provider));
-  for (const x of turn.excerpts) shared.append(node('blockquote', x.text.trim()));
+  // Long threads hold many of these. Read the passages only when one opens.
+  shared.addEventListener(
+    'toggle',
+    () => {
+      const n = turn.history.length;
+      if (n) shared.append(node('small', n === 1 ? 'One earlier exchange' : n + ' earlier exchanges', 'aside'));
+      // The words are the model's own. Up to here, they could name something still ahead.
+      if (turn.searches)
+        shared.append(
+          node('small', 'Searched the book' + (turn.mode === 'whole' ? ' for ' + turn.searches.join(' · ') : ''), 'aside')
+        );
+      for (const x of turn.excerpts) shared.append(node('blockquote', spaced(x.range).trim()));
+    },
+    { once: true }
+  );
   section.append(shared);
   return section;
 }

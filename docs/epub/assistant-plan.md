@@ -1,0 +1,72 @@
+# Book assistant: plan and decisions
+
+[Overview](README.md) · [Ask about a book](questions.md)
+
+Where the redesign of Ask is going, what is settled and what comes next. [questions.md](questions.md) describes what ships. Update this page when a step lands or a decision changes.
+
+Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z88TCPCGBSCCN0W/Pa15) in Paper.
+
+## The idea
+
+**One memory, not one thread.** A word gets a small card beside its line. A real question gets a discussion next to the page. Every question about the book can be found again in one index, by chapter. The model decides whether to use the page, search the book or rely on what it knows.
+
+## Settled
+
+| Decision | Detail |
+| --- | --- |
+| Length follows the question | A sentence for a word, up to about fifteen paragraphs when the question needs them. |
+| Language | Answer in the language of the question. Search in the language of the book. |
+| The gesture chooses the surface | **Define** opens the card, **Ask** opens the discussion. The model never picks. |
+| Scratch searches, not the provider | Providers stay tool-free. They ask in a line of text, at most three times. No MCP server: Codex could only use one with its command tools on, and a book is untrusted text. |
+| No passages chosen in advance | Ranking a French question against an English book found nothing useful, and scores could not tell a question about the book from a general one. |
+| Spoiler limit | It follows the furthest place read. Going back from page 200 to page 50 hides nothing. **Start a reread** sets it back. |
+| **Avoid spoilers** | Replaces “Up to here / Whole book”. On by default, remembered for each book. While it is on, web search is off. |
+| Index counts | Discussions and words are counted separately: “2 discussions · 9 words”. |
+| Scratch owns the history | A provider session may speed things up, but can always be rebuilt from what Scratch saved. |
+| History budget | 64 KB per question, no limit on the number of exchanges. The latest always goes. |
+
+## Steps
+
+1. **Better answers in the current pane.** Context for each question, book search, adaptive length, live text, history and storage by reference.
+2. **A sharper search.** Words in quotes match exactly. Every result says how many passages match, how they spread over the chapters, and always includes the first one. `READ:` opens the text around a passage or the start of a chapter. Tell the model which language the book is in, and push for a second search on lists and counts, since small models stop after one. No regular expressions.
+3. **Search earlier questions.** The model can look through past exchanges about this book, from any discussion, with the same kind of request. Never return text past the spoiler limit or anything deleted. Words are chosen when searching, so nothing is labelled in advance. If that misses too much, compare meaning on the Mac.
+4. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**.
+5. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
+6. **Book map, optional.** “Prepare this book” lets an agent read all of it once and keep a few lines for each chapter: summary, people and their other names, places, themes. It guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each chapter is summarized alone, and only chapters already reached are used.
+7. **Web search**, with **Avoid spoilers** off.
+
+**Maybe: one live session per discussion.** Keep it while the model, limit and history stay the same, otherwise start again from saved history. It would keep found passages for the next follow-up. Starting fresh takes about 0.6 s with Claude and 1.1 s with Gemini, so speed alone is a small gain.
+
+## Before building
+
+- **Step 2:** ask the 66 regression questions again with a strong and a small model. Keep only what helps.
+- **Step 4:** update the Paper screens. Show the opening gesture and close controls, replace the diagonal arrow with a labelled button, add an obvious way into the index, show the spoiler setting in the composer, and correct the counts in the index.
+- **Step 6:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
+
+## What the measurements say
+
+Facts in the book's text were altered, so a right answer had to come from the page and not from memory. Small samples, two books.
+
+| | Right answers |
+| --- | --- |
+| Passages ranked in advance, English questions | 3 of 5 |
+| Passages ranked in advance, French questions on an English book | 0 of 5 |
+| One search allowed | 5 of 10 |
+| Two searches allowed | 8 of 10 |
+| Step 1 with Codex, Gemini, Claude and a small OpenCode model | 9, 9, 8 and 6 of 9 |
+
+None of the four searched the book for a general question, and none revealed the ending when asked about it from an early chapter.
+
+A stress test then collected about 840 answers on twelve books and a few made to break things. Its worst cases, 66 questions with follow-ups, were asked again after the fixes and graded by another agent:
+
+| | Good | Acceptable | Bad |
+| --- | --- | --- | --- |
+| Claude Sonnet | 59 | 7 | 0 |
+| Codex | 53 | 9 | 4 |
+| Claude Haiku | 28 | 20 | 18 |
+| Small Codex model | 25 | 22 | 19 |
+
+- **Small models** do well with words and the page, and poorly with memory and lists. Suggest a stronger model where models are chosen.
+- **Order matters.** Small models follow what they read last. The reminder to search comes after everything else, or they stop searching.
+- **“Summarize the story so far”** still fails: word matching can't choose what matters. The book map must solve it. It would also have answered about 12 of 14 questions whose passages were missed.
+- **Spoilers also come from tone.** Praise for a right theory, or “I can't say without spoiling it”, gives the answer away. Say that the book hasn't settled it.

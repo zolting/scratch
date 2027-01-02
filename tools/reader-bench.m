@@ -3,7 +3,6 @@
 #define main reader_tests
 #import "test-reader.m"
 #undef main
-#import <objc/runtime.h>
 #import <libproc.h>
 #import <sys/resource.h>
 
@@ -272,7 +271,8 @@ static BOOL timings(NSString *base,NSArray<NSString *> *books,double limit) {
 int main(int argc,char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        stayBehind();
         [NSApp finishLaunching];
         // Events and focus reach the test window without activating it.
         for (NSString *name in @[@"isKeyWindow",@"isMainWindow"])

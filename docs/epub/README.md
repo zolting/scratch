@@ -12,6 +12,7 @@ Baseline `57167ee` on `dev`, Blood 0.0.30. The [current app guide](../blood-ui.m
 | --- | --- |
 | [Reader and writing](reader.md) | Opening, typography, navigation, selection, layout, controls and accessibility |
 | [Ask about a book](questions.md) | Spoiler boundary, optional sharing controls, retrieval, citations, history and failure behavior |
+| [Book assistant plan](assistant-plan.md) | Decisions and next steps for the redesign of Ask |
 | [Implementation](engineering.md) | Integration points, formats, ownership, positions, persistence, workers and recovery |
 | [Delivery and acceptance](delivery.md) | Ordered checkpoints, user stories, fixtures, usability trials, performance and release gates |
 | [C0 results](foundations.md) | Measured container costs, selection and accessibility findings, and provider eligibility |
