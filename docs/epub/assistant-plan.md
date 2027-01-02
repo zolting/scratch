@@ -38,10 +38,6 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 
 **Maybe: one live session per discussion.** Keep it while the model, limit and history stay the same, otherwise start again from saved history. It would keep found passages for the next follow-up. Starting fresh takes about 0.6 s with Claude and 1.1 s with Gemini, so speed alone is a small gain.
 
-## Before building
-
-- **Step 6:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
-
 ## What the measurements say
 
 Facts in the book's text were altered, so a right answer had to come from the page and not from memory. Small samples, two books.
@@ -92,9 +88,20 @@ Step 4 was tried on thirteen words and names in five books, with the small Codex
 
 Step 5 needs no model. With 1,000 questions and words in *Moby-Dick*, the index opens in 0.09 s and a search takes at most 0.06 s for each key.
 
+Step 6 was compared before it was built, and again as it ships. Two novels were prepared, and the same questions asked in the middle of them with and without the summaries. Another model graded the answers blind, out of ten, against the text read so far:
+
+| | Without | With | Better with, without |
+| --- | --- | --- | --- |
+| Small Codex model, 18 vague questions | 3.7 | 5.4 | 14, 4 |
+| Claude Sonnet, the same | 6.6 | 7.9 | 16, 2 |
+| Small Codex model, 16 ordinary questions | 5.1 | 6.1 | 10, 6 |
+| Claude Sonnet, the same | 7.4 | 7.8 | 9, 6 |
+
+Errors of fact fell from 32 to 22 in those 68 pairs. The first prompts let the model lean on a summary for exact words and sums, and ordinary questions gained nothing. Now it must search for those. A part now comes with the end of the one before it, so that “he” has a name. In 39 parts of one novel, the small Codex model's errors went from 24 to 10. Haiku made about 30 either way, mostly mixing up who did what. Preparing took 14 seconds for *Hamlet*, in 25 parts, and two to three minutes for a novel in about 80.
+
 - **Earlier answers only on request.** Sent along with every search, they made Haiku search less and repeat its old mistakes: 3 bad answers became 7.
 - **What didn't help the search:** exact phrases, spreading results over the chapters, word endings, the last mention of a name, the question's own words and the paragraphs around each match. Telling the model how many passages hold each word made Haiku's answers worse. None of it was kept. `READ:` wasn't built, since a second search finds the rest of a scene.
 - **Small models** do well with words and the page, and poorly with memory and lists. Suggest a stronger model where models are chosen.
 - **Order matters.** Small models follow what they read last. The reminder to search comes after everything else, or they stop searching.
-- **“Summarize the story so far”** still fails: word matching can't choose what matters. The book map must solve it. It would also have answered about 12 of 14 questions whose passages were missed.
+- **“Summarize the story so far”** fails without the book's summaries: word matching can't choose what matters.
 - **Spoilers also come from tone.** Praise for a right theory, or “I can't say without spoiling it”, gives the answer away. Say that the book hasn't settled it.
