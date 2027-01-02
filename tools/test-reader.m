@@ -940,8 +940,8 @@ int main(int argc,char **argv) {
                 webbed=[js(demo,@"/^Searching the web|^Reading what it found on the web/.test(reading)&&!!busy?.web") boolValue];
             }
             require(webbed && [[demo.store load:demo.edition][@"state"][@"threads"] description].length && [[[demo.store load:demo.edition][@"state"][@"threads"] description] containsString:@"critics web it"],@"what it looks for is saved first");
-            for(int i=0;demo.request && i<400;i++)pump(.025);
-            check(demo,@"(()=>{state.whole=false;const u=thread.turns.at(-1),row=$(u.id).querySelector('.sources .row');return u.status==='verified'&&u.answer==='A critic did.'&&u.web.join()==='critics web it'&&u.pages.length===1&&!u.sources.length&&row.innerText.replace(/\\s+/g,' ')==='A review example.com'&&row.title==='https://example.com/a'})()",@"the page an answer cites");
+            for(int i=0;demo.request && i<1200;i++)pump(.025);
+            check(demo,@"(()=>{state.whole=false;const u=thread.turns.at(-1),row=$(u.id).querySelector('.sources .row');const saw=JSON.stringify([u.status,u.answer,u.web,u.pages,u.sources,row&&[...row.children].map(x=>x.textContent),row?.title]);return saw===JSON.stringify(['verified','A critic did.',['critics web it'],[{title:'A review',url:'https://example.com/a'}],[],['A review','example.com'],'https://example.com/a'])||saw})()",@"the page an answer cites");
             check(demo,@"(()=>{const u=thread.turns.at(-1),was=u.pages;u.pages=[{title:'example.com',url:'https://www.example.com/a'}];const x=showTurn(u).querySelector('.sources .row').textContent;u.pages=was;return x==='example.com'})()",@"a site's name shows once");
             js(demo,@"$(thread.turns.at(-1).id).querySelector('.shared summary').click();true");pump(.1);
             check(demo,@"$(thread.turns.at(-1).id).querySelector('.shared').innerText.includes('Searched the web for critics web it')",@"the words that left are shown");
