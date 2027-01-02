@@ -2056,6 +2056,8 @@ BOOK_LINE = 4 * BOOK_WIRE
 BOOK_PACE = 1 / 15
 # Small models may ask right after a sentence, on the same line.
 BOOK_SEARCH = re.compile(r"(?:^|(?<=[.!?…] ))[ \t*_`-]*(SEARCH|RECALL):[ \t*_`]*(.*?)[ \t*_`]*$", re.M)
+BOOK_START = re.compile(r"(?<=[.!?…]) [ \t*_`-]*(?:%s)$" % "|".join(
+    word[:n] for word in ("SEARCH", "RECALL") for n in range(1, 7)))
 BOOK_SOURCES = re.compile(r"(?:^[ \t*_`#>-]*(?:SOURCES|--[ \t]*(?i:sources))|---SOURCES---)[ \t*_`:-]*(?=\[|$)", re.M)
 BOOK_LIST = re.compile(r"\s*(?:```\w*\s*)?(?:\[\s*(?:[\]{\"]|$)|$)")
 
@@ -2080,7 +2082,7 @@ def book_ask(text):
     body = text[:end.start()] if end else text
     sourced = end and '"' in text[end.end():]
     for m in BOOK_SEARCH.finditer(body):
-        if "`" in m[2] or book_quoted(text, m.end()):
+        if "`" in text[m.start():m.start(1)] and "`" in m[2] or book_quoted(text, m.end()):
             continue    # `SEARCH: words` inside a sentence, or the book's own
         if not body[:m.start()].strip() or not sourced and not body[m.end():].strip():
             return m
@@ -2096,6 +2098,8 @@ def book_visible(text):
     # The last line may be the start of one. Wait until it can't be.
     if not book_end(text) and any(mark.startswith(word) for mark in ("SEARCH:", "RECALL:", "SOURCES")):
         text = text[:start]
+    # Or a sentence may come before it on the same line.
+    text = BOOK_START.sub("", text)
     cuts = [m.start() for m in (book_ask(text), book_end(text)) if m]
     return text[:min(cuts)].rstrip() if cuts else text
 
@@ -2211,8 +2215,9 @@ def book_query(raw):
 
 
 def book_reply(raw):
-    end = book_end(raw)
-    answer = (raw[:end.start()] if end else raw).strip()
+    # A request that names nothing to find is no part of the answer.
+    ask, end = book_ask(raw), book_end(raw)
+    answer = raw[:min([len(raw)] + [m.start() for m in (ask, end) if m])].strip()
     if not answer:
         raise ValueError
     sources = []

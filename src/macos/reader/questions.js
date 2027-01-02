@@ -434,7 +434,7 @@ function inContext(f, limit) {
 // “lead?” could be in any language. This question tells which, or else earlier
 // ones. Only a code for it leaves this Mac.
 const commonWords = {
-  en: 'the of is and what why how who does did this that it was he she they in to mean here on you your me my about',
+  en: 'the of is and what why how who does did this that it was he she they in to mean here you your my about',
   fr: 'le les des du est et que qui quoi pourquoi comment dans pas pour ce ça une il elle où ici au veut dire sens tu ne on vous je cette avec traduis',
   es: 'el los las del es y qué que quién por cómo en no para este una se',
   de: 'der die das ist und was warum wie wer nicht ein eine zu den von er sie',
@@ -511,10 +511,11 @@ const allowed = (turn, limit, whole) =>
 function eligible(turn, limit = limitOf(thread)) {
   return turn.route === modelKey() && turn.generation === state.generation && allowed(turn, limit, state.whole);
 }
-// One agent can reach several companies, named in its models: “openai/…”.
-function maker(route) {
-  const [agent, model = ''] = JSON.parse(route || '[]');
-  return agent + ' ' + (model.includes('/') ? model.split('/')[0] : '');
+// Whether the company behind one model may see what was asked of another. OpenCode
+// reaches many companies, and its model names don't always say which.
+function sameCompany(a, b) {
+  const agent = (route) => /^\["(codex|claude|gemini)",/.exec(route)?.[1];
+  return !!a && (a === b || (!!agent(a) && agent(a) === agent(b)));
 }
 // Exchanges from anywhere else in the book, newest first. Only the company that
 // answered them may see them again.
@@ -523,8 +524,13 @@ function remembered(f) {
   return state.threads
     .flatMap((t) => t.turns.map((turn) => ({ t, turn })))
     .filter(
-      ({ turn }) =>
-        !sent.has(turn.id) && turn.id !== f.id && maker(turn.route) === maker(f.route) && allowed(turn, f.limit, f.mode === 'whole')
+      ({ t, turn }) =>
+        !sent.has(turn.id) &&
+        turn.id !== f.id &&
+        sameCompany(turn.route, f.route) &&
+        allowed(turn, f.limit, f.mode === 'whole') &&
+        // Older versions could leave part of a selection out of what they sent.
+        chapters[(t.b || t.a).i].start + offsetOf(t.b || t.a) <= f.limit
     )
     .sort((x, y) => y.turn.date - x.turn.date);
 }
@@ -548,21 +554,23 @@ function askedBefore(f) {
 function recall(query, f) {
   const before = remembered(f);
   if (!before.length) return [];
-  const plainWords = new Set(Object.values(commonWords).flatMap(terms)),
+  const plainWords = new Set([...Object.values(commonWords), 'on me'].flatMap(terms)),
     telling = (text) => terms(text).filter((w) => !plainWords.has(w)),
-    wanted = new Set(telling(query + ' ' + f.question)),
     rows = before.map(({ t, turn }) => {
       const said = telling(turn.answer);
       return { turn, t, asked: new Set(telling(turn.question + ' ' + selectedSlices(t).map(extract).join(' '))), said: new Set(said), length: said.length };
     }),
+    // “What did you compare her to?”: a word no exchange holds tells nothing.
+    wanted = new Set(telling(query + ' ' + f.question).filter((w) => rows.some((r) => r.asked.has(w) || r.said.has(w)))),
     mean = rows.reduce((n, r) => n + r.length, 0) / rows.length,
     seen = new Map();
+  if (!wanted.size) return [];
   let all = 0;
   for (const [i, c] of chapters.entries()) {
     if (c.start >= f.limit) break;
     for (const range of passagesOf(i, f.limit)) {
       all++;
-      for (const w of new Set(terms(extract(range)))) if (wanted.has(w)) seen.set(w, (seen.get(w) || 0) + 1);
+      for (const w of new Set(terms(spaced(range)))) if (wanted.has(w)) seen.set(w, (seen.get(w) || 0) + 1);
     }
   }
   const weight = new Map(
@@ -577,7 +585,7 @@ function recall(query, f) {
     const share = 1 / (0.5 + (0.5 * r.length) / (mean || 1));
     r.score = [...wanted].reduce((n, w) => n + (r.asked.has(w) ? 2 : r.said.has(w) ? share : 0) * weight.get(w), 0);
   }
-  const clear = 0.8 * Math.max(0, ...telling(f.question).map((w) => weight.get(w))),
+  const clear = 0.8 * Math.max(0, ...telling(f.question).map((w) => weight.get(w) || 0)),
     top = Math.max(...rows.map((r) => r.score));
   return rows
     .filter((r) => r.score > 0 && r.score >= Math.max(clear, top / 2))
@@ -851,8 +859,10 @@ function freeze(t, question) {
 }
 // The model asks for passages by their words. What it gets is found here, kept
 // to the limit this question was sent with and recorded before it leaves.
+let reading = '';
 function searchBook({ id, query }) {
   if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  reading = 'Reading what it found in the book…';
   const found = lookup(query, busy.limit, busy.excerpts.map((x) => x.range)).map(excerpt);
   (busy.searches ??= []).push(query);
   busy.excerpts.push(...found);
@@ -863,6 +873,7 @@ function searchBook({ id, query }) {
 // search, a mistake in one would spread to the next.
 function searchAsked({ id, query }) {
   if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  reading = 'Reading what you asked before…';
   const found = recall(query, busy);
   (busy.recalled ??= []).push(...found.map(({ turn }) => ({ turn: turn.id })));
   const asked = found.map(({ t, turn }) => ({
@@ -982,7 +993,7 @@ function showProgress() {
   fitAsk();
   if (following && thread.turns.at(-1) === busy) showLatest();
 }
-const waiting = (turn) => (turn.answer ? '' : turn.searches ? 'Reading what it found in the book…' : turn.recalled ? 'Reading what you asked before…' : 'Thinking…');
+const waiting = (turn) => (turn.answer ? '' : turn.searches || turn.recalled ? reading : 'Thinking…');
 function stopQuestion() {
   if (!busy) return;
   busy.status = 'interrupted';
@@ -1497,11 +1508,11 @@ function showTurn(turn, box = node('div', '', 'answer')) {
     () => {
       const n = turn.history.length;
       if (n) shared.append(node('small', n === 1 ? 'One earlier exchange' : n + ' earlier exchanges', 'aside'));
-      // Questions from other discussions go as a list, and a few with their answers.
+      // Questions go as a list. The model may then ask for a few of the answers.
       const { asked = 0, recalled = [] } = turn;
-      if (asked) shared.append(node('small', asked === 1 ? 'One other question, without its answer' : asked + ' other questions, without their answers', 'aside'));
+      if (asked) shared.append(node('small', asked === 1 ? 'One other question you asked' : 'A list of ' + asked + ' other questions you asked', 'aside'));
       if (recalled.length)
-        shared.append(node('small', recalled.length === 1 ? 'One other question with its answer' : recalled.length + ' other questions with their answers', 'aside'));
+        shared.append(node('small', recalled.length === 1 ? 'One earlier answer' : recalled.length + ' earlier answers', 'aside'));
       // The words are the model's own. Up to here, they could name something still ahead.
       if (turn.searches)
         shared.append(

@@ -573,9 +573,13 @@ class BridgeTests(unittest.TestCase):
                            (f"It says:\nSEARCH: the attic\n---SOURCES---\n{listed}", ""), (f"By the bank.\n---SOURCES---\n{listed}", "")):
             self.assertEqual(agent_drafts.book_query(raw), ("search", query) if query else ("", ""))
         self.assertEqual(agent_drafts.book_query("**RECALL:** “meaning?”"), ("recall", "“meaning?”"))
+        self.assertEqual(agent_drafts.book_query("RECALL: What is `Mara` here?"), ("recall", "What is `Mara` here?"))
+        self.assertEqual(agent_drafts.book_reply("By the bank.\nSEARCH:")["answer"], "By the bank.")
+        with self.assertRaises(ValueError):
+            agent_drafts.book_reply("RECALL:")
         # Every prefix of a reply shows only its answer.
         for raw, answer in ((f"By the bank.\n\n- One\n---SOURCES---\n{listed}", "By the bank.\n\n- One"),
-                            ("SEARCH: Mara", ""), ("RECALL: Mara", ""), ("Hm.\nSEARCH: Mara", "Hm."), ("SEARCH: Mara\n---SOURCES---\n[]", ""),
+                            ("SEARCH: Mara", ""), ("RECALL: Mara", ""), ("Hm. RECA", "Hm."), ("Hm. SEARCH:", "Hm."), ("Hm. So", "Hm. So"), ("Hm.\nSEARCH: Mara", "Hm."), ("SEARCH: Mara\n---SOURCES---\n[]", ""),
                             ("Hm.\nSEARCH: Mara\n---SOURCES---\n[]", "Hm."),
                             ("Hm.\nSEARCH: Mara\n--- Sources ---\n[]", "Hm."),
                             ("Hm.\nSEARCH: Mara\n**--- Sources ---**\n[]", "Hm."),

@@ -73,7 +73,15 @@ Step 2 was tuned without a model, on the searches recorded for 365 of those answ
 | Claude Haiku | 13 → 18 | 6 → 5 | 7 → 3 |
 | Small Codex model | 14 → 14 | 4 → 6 | 8 → 6 |
 
-Step 3 was tried on a full book with up to 80 earlier exchanges holding details no model could guess. All three models returned the planted facts, 14 times out of 15 when the question was too old to be listed. A false claim planted about the book wasn't repeated. Without a model, the right exchange ranked first 40 times out of 40. On 20 ordinary questions nothing was recalled, and blind grades stayed within noise:
+Step 3 was tried on a full book with earlier exchanges holding details no model could guess. “What did you compare him to?” and three questions like it were asked again and again:
+
+| | Found its earlier answer |
+| --- | --- |
+| Claude Sonnet | 12 of 12 |
+| Claude Haiku | 12 of 12 |
+| Small Codex model | 8 of 16 |
+
+The small Codex model often takes “you” for the narrator and searches the book instead. Two other wordings didn't help. A false claim planted about the book wasn't repeated. Without a model, the right exchange ranked first 40 times out of 40. On 20 ordinary questions nothing was recalled, and blind grades stayed within noise:
 
 | Good, acceptable, bad | No history | Full history |
 | --- | --- | --- |
