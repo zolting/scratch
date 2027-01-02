@@ -324,7 +324,7 @@ function selectedSlices(t) {
   for (let i = t.a.i; i <= t.b.i; i++) {
     const a = i === t.a.i ? offsetOf(t.a) : 0,
       b = i === t.b.i ? offsetOf(t.b) : chapters[i].text.length;
-    if (a < b) list.push([i, a, b]);
+    if (chapters[i].text.slice(a, b).trim()) list.push([i, a, b]);
   }
   return list;
 }
@@ -350,10 +350,13 @@ function bookHeadings() {
   const above = [];
   headings = outline.map(({ title, p, level }) => {
     above.length = Math.min(above.length, level);
-    const parent = above.findLast(Boolean);
-    above[level] = title;
+    const at = chapters[p.i].start + offsetOf(p),
+      parent = above.findLast((x) => x && x.at <= at)?.title;
+    above[level] = { title, at };
     return {
-      at: chapters[p.i].start + offsetOf(p),
+      at,
+      // Known once the page holds all of it.
+      end: at + title.length,
       i: p.i,
       title: title.slice(0, 120),
       full: (parent && parent !== doc.title ? parent.slice(0, 60) + ' · ' : '') + title.slice(0, 120),
@@ -361,17 +364,21 @@ function bookHeadings() {
   });
   return headings.sort((x, y) => x.at - y.at);
 }
-function chapterAt(i, offset, limit) {
-  const list = bookHeadings(),
-    k = firstTrue(list.length, (j) => list[j].at > chapters[i].start + offset),
+function chapterAt(i, offset, limit = Infinity) {
+  const list = bookHeadings().filter((h) => h.end <= limit),
+    c = chapters[i],
+    k = firstTrue(list.length, (j) => list[j].at > c.start + offset),
     found = list[k - 1];
   if (found?.i === i) return found.full;
-  // A file is named after its first heading, which may still be ahead of the reader.
-  const c = chapters[i],
-    next = list[k]?.i === i && list[k],
-    heading = !next && c.el.querySelector('h1,h2,h3,h4'),
-    at = next ? next.at : heading ? c.start + offsetOf(toPoint(heading, 0)) : 0;
-  return at >= limit ? found?.full || '' : next ? next.full : c.title.slice(0, 180);
+  // What comes well before a file's first heading belongs to the chapter before.
+  const next = list[k];
+  if (next?.i === i && next.at < c.start + 200) return next.full;
+  // Contents may skip a file. It goes by its own first heading, or the one before it.
+  const own = !headings.some((h) => h.i === i) && c.el.querySelector('h1,h2,h3,h4'),
+    at = own ? offsetOf(toPoint(own, 0)) : 0;
+  return headings.some((h) => h.i === i) || at >= 200 || c.start + at + (own ? c.title.length : 0) > limit
+    ? found?.full || ''
+    : c.title.slice(0, 180);
 }
 const whereIs = ([i, a], limit) =>
   `${chapterAt(i, a, limit)} (${Math.round((100 * (chapters[i].start + a)) / doc.total)}%)`.trim();
@@ -382,8 +389,15 @@ function inContext(f, limit) {
   const [i, a, b] = x.range,
     { text, start } = chapters[i],
     from = whole(text, Math.max(0, a - 240)),
-    to = whole(text, Math.min(text.length, limit - start, b + 240));
-  return (from < a ? spaced([i, from, a]) : '') + '⟦' + spaced(x.range) + '⟧' + (b < to ? spaced([i, b, to]) : '');
+    to = whole(text, Math.min(text.length, limit - start, b + 240)),
+    gap = (at) => (breaksOf(chapters[i]).includes(at) ? '\n' : '');
+  return (
+    (from < a ? spaced([i, from, a]) + gap(a) : '') +
+    '⟦' +
+    spaced(x.range) +
+    '⟧' +
+    (b < to ? gap(b) + spaced([i, b, to]) : '')
+  );
 }
 // “lead?” could be in any language. This question tells which, or else earlier
 // ones. Only a code for it leaves this Mac.
@@ -442,14 +456,15 @@ function limitOf(t) {
 }
 const endOf = ([i, , b]) => chapters[i].start + b;
 // Earlier exchanges go along unless they were sent with a later limit. An answer can
-// repeat anything it was shown, and so can the ones after it.
+// repeat anything it was shown, and so can the ones after it. Older versions didn't
+// save the limit, so what those follow-ups saw is unknown.
 function eligible(turn, limit = limitOf(thread)) {
   return (
     turn.status === 'verified' &&
     turn.route === modelKey() &&
     turn.generation === state.generation &&
     (state.whole || turn.mode !== 'whole') &&
-    (turn.limit ?? Math.max(...turn.excerpts.map((x) => endOf(x.range)))) <= limit
+    (turn.limit ?? (turn.history.length ? doc.total : Math.max(...turn.excerpts.map((x) => endOf(x.range))))) <= limit
   );
 }
 // Whole paragraphs, with short neighbors joined and long ones split by sentence.
@@ -485,7 +500,7 @@ const unspaced = '[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}ー]',
 function terms(s) {
   const out = [],
     // Accents and ligatures are often typed without, or differ between editions.
-    plain = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae');
+    plain = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
   for (const w of plain.match(wordParts) || []) {
     if (unspacedStart.test(w)) {
       const c = [...w];
@@ -502,7 +517,9 @@ function mostlyLinks([i, a, b]) {
     .filter((x) => !isCall(x) && x.textContent.trim())
     .map((x) => [offsetOf(toPoint(x, 0)), x.textContent.length]);
   let linked = 0;
-  for (const [at, n] of c.links) if (at >= a && at < b) linked += n;
+  // Links come in order and never nest, so at most one reaches in from before.
+  for (let k = Math.max(0, firstTrue(c.links.length, (j) => c.links[j][0] >= a) - 1); c.links[k]?.[0] < b; k++)
+    linked += Math.max(0, Math.min(b, c.links[k][0] + c.links[k][1]) - Math.max(a, c.links[k][0]));
   return linked > c.text.slice(a, b).trim().length / 2;
 }
 // Where the page on screen ends.
@@ -565,20 +582,31 @@ function gather(t) {
   let bytes = 0;
   if (selected.reduce((n, x) => n + length8(spaced(x)), 0) > passageLimit || selected.length > 6)
     throw Error('Select a shorter passage.');
-  for (const range of [...selected, ...around.ranges]) {
-    const n = sent(range, limit);
+  const page = [];
+  for (let range of [...selected, ...around.ranges]) {
+    const shown = around.page.includes(range);
+    let n = sent(range, limit);
+    // A long selection leaves less room. Keep the start of the page rather than none of it.
+    if (shown && bytes + n > contextLimit) {
+      const [i, a, b] = range;
+      range = [i, a, whole(chapters[i].text, a + Math.floor(((b - a) * (contextLimit - bytes)) / n / 1.2))];
+      n = sent(range, limit);
+    }
     if (picked.length === 14 || bytes + n > contextLimit) continue;
     bytes += n;
     picked.push(range);
+    if (shown) page.push(range);
   }
   if (!picked.length) throw Error('There’s no text here to ask about yet.');
   const rest = picked.splice(selected.length).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-  return { ranges: [...picked, ...rest], focus: selected.length, page: around.page };
+  return { ranges: [...picked, ...rest], focus: selected.length, page };
 }
 // The passages that best match a search, in reading order. Text past the limit
 // is never even scored. What the model already has is left out.
 function lookup(query, limit, taken) {
   const wanted = new Set(terms(query)),
+    // One Chinese or Japanese character can be a word, and the text only has pairs.
+    alone = [...wanted].filter((w) => [...w].length === 1),
     overlaps = (list, [i, a, b]) => list.some(([j, x, y]) => i === j && a < y && x < b),
     pool = [],
     spread = new Map();
@@ -588,8 +616,10 @@ function lookup(query, limit, taken) {
       const b = whole(c.text, Math.min(end, limit - c.start));
       if (a >= b || mostlyLinks([i, a, b])) continue;
       const counts = new Map(),
-        words = terms(spaced([i, a, b]));
+        text = spaced([i, a, b]),
+        words = terms(text);
       for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
+      for (const w of alone) if (text.includes(w)) counts.set(w, text.split(w).length - 1);
       for (const w of counts.keys()) spread.set(w, (spread.get(w) || 0) + 1);
       pool.push({ range: [i, a, b], counts, length: words.length, k: pool.length });
     }
@@ -603,8 +633,10 @@ function lookup(query, limit, taken) {
         (Math.log(1 + (pool.length - spread.get(w) + 0.5) / (spread.get(w) + 0.5)) * n * 2.2) /
         (n + 1.2 * (0.25 + (0.75 * p.length) / mean));
   }
-  const best = pool
-      .filter((p) => p.score > 0.5 && !overlaps(taken, p.range))
+  // Every word is common in the first few pages, so a weak match there still counts.
+  const enough = Math.min(0.5, Math.max(0, ...pool.map((p) => p.score)) / 2),
+    best = pool
+      .filter((p) => p.score > enough && !overlaps(taken, p.range))
       .sort((x, y) => y.score - x.score)
       .slice(0, 12),
     found = [];
@@ -651,7 +683,7 @@ function earlier(t) {
 // the story away.
 function chapterTitles(limit) {
   let titles = bookHeadings()
-    .filter((h, k, all) => h.at < limit && h.title && h.title !== all[k - 1]?.title)
+    .filter((h, k, all) => h.end <= limit && h.title && h.title !== all[k - 1]?.title)
     .map((h) => h.title);
   // A long list loses every other title rather than the start of the book.
   while (titles.reduce((n, x) => n + length8(x), 0) > 4096) titles = titles.filter((_, k) => k % 2 === 0);

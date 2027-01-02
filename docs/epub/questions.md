@@ -17,7 +17,7 @@
 
 ## Up to here
 
-This setting limits the source text Scratch shares. It cannot measure comprehension or stop a model from knowing the book. It runs from the first page to the end of the page on screen, or to the end of the selection when that is later. Looking something up in an earlier chapter does not move it back.
+This setting limits the source text Scratch shares. It cannot measure comprehension or stop a model from knowing the book. It runs from the first page to the end of the page on screen, or to the place of the question when that is later: the end of its selection, or where it was first asked. Looking something up in an earlier chapter does not move it back.
 
 Earlier designs shared only pages proven read, asked for permission before using an unread selection and offered a review before sending. People asking about the page in front of them met a warning or an answer built from a few stray lines. A page boundary is easy to predict and gives the model enough to answer well. The cost is that more of the book leaves the device with each question.
 

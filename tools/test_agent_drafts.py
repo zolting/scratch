@@ -513,6 +513,9 @@ class BridgeTests(unittest.TestCase):
                 (f"It ends with:\nSOURCES\nA list.\n\nSo it does.\n---SOURCES---\n{listed}",
                  ("It ends with:\nSOURCES\nA list.\n\nSo it does.", sources)),
                 ("It reads:\nSEARCH: the attic\nThat is a note.", ("It reads:\nSEARCH: the attic\nThat is a note.", [])),
+                (f"One.\n\n## Sources\nOld.\n\nSOURCES\n[a link](x)\n\nTwo.\n---SOURCES---\n{listed}",
+                 ("One.\n\n## Sources\nOld.\n\nSOURCES\n[a link](x)\n\nTwo.", sources)),
+                ("One.\n\nSOURCES\n[a link](x)\n\nTwo.", ("One.\n\nSOURCES\n[a link](x)\n\nTwo.", [])),
                 ("It says:\n> ---SOURCES---\nThat ends it.", ("It says:\n> ---SOURCES---\nThat ends it.", [])),
                 (f"It says:\n> SEARCH: the attic\n---SOURCES---\n{listed}", ("It says:\n> SEARCH: the attic", sources))):
             self.assertEqual(agent_drafts.book_reply(raw), dict(answer=expected[0], sources=expected[1]))
@@ -523,6 +526,7 @@ class BridgeTests(unittest.TestCase):
                            ("I’ll look.\n\nSEARCH: Mara\n", "Mara"), ("They kept up the search: nothing.", ""),
                            ("SEARCH: " + "é" * 400, "é" * 200), ("It reads:\nSEARCH: the attic\nA note.", ""),
                            ("SEARCH: Mara\n---SOURCES---\n[]", "Mara"), ("It says:\n> SEARCH: the attic", ""),
+                           ("`SEARCH: attic` is a command.\n---SOURCES---\n[]", ""),
                            ("It says:\nSEARCH: the attic\n---SOURCES---\n[]", ""), (f"By the bank.\n---SOURCES---\n{listed}", "")):
             self.assertEqual(agent_drafts.book_query(raw), query)
         # Every prefix of a reply shows only its answer.
