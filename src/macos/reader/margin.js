@@ -25,6 +25,8 @@ const nameOf = (el) => el.id || el.getAttribute('aria-label') || el.textContent,
   alike = (panel, name) => stopsIn(panel).filter((x) => nameOf(x) === name);
 function focusIn(panel, el = document.activeElement) {
   if (!panel.contains(el)) return null;
+  // Nothing comes back with Delete under the next key.
+  if (el.matches('.danger')) el = panel.querySelector('textarea') || el;
   const name = nameOf(el);
   return { el, name, k: alike(panel, name).indexOf(el), caret: el.matches('input[type=search]') ? [el.selectionStart, el.selectionEnd] : null };
 }
@@ -203,11 +205,15 @@ function bringBack(went) {
     if (same) cover = went.cover;
     // An earlier step can still have a list of its own.
     cover = { ...cover, returned: true };
-  } else if (same && canReopen(went.place) && (went.shut ? !openMargin() : openMargin() === went.place.panel && sameView(went.place))) reopen(went.place);
-}
-function sameView(place) {
-  const now = marginPlace();
-  return !!now && now.view === place.view && now.thread === place.thread && now.note === place.note;
+    return;
+  }
+  const { place, shut } = went,
+    now = marginPlace();
+  if (!same || !canReopen(place)) return;
+  if (!now) shut && reopen(place);
+  // It stayed open beside the page. Whatever has the keyboard in it now keeps it.
+  else if (!shut && now.panel === place.panel && now.view === place.view && now.thread === place.thread && now.note === place.note)
+    reopen({ ...place, focus: now.focus || place.focus });
 }
 
 // A full page gives the margin the whole window. The book's own tools leave with the book,
