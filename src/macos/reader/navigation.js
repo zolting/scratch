@@ -851,9 +851,12 @@ function trimHits(both = false) {
   if (showLater || (both ? Math.abs(less) : less) <= enough) return;
   if (nav.hidden || navMode !== 'Find') findHits();
   else {
-    const held = focusIn(nav);
+    const held = focusIn(nav),
+      was = hits.find((h) => h.row.contains(document.activeElement));
     drawHits();
-    if (held && !nav.contains(document.activeElement)) (alike(nav, held.name)[held.k] || nav.querySelector('input')).focus({ preventScroll: true });
+    // The words around a match can grow or shrink with what the search may show.
+    const row = was && hits.find((h) => h.i === was.i && h.a === was.a)?.row;
+    if (held && !nav.contains(document.activeElement)) (row || alike(nav, held.name)[held.k] || nav.querySelector('input')).focus({ preventScroll: true });
   }
 }
 // The first step goes to the nearest match from here, not the top of the book.

@@ -97,14 +97,18 @@ function closePanels() {
 // others are small enough to open over it.
 function glance(id) {
   cancelCoverage();
-  const was = cover,
-    focus = was ? was.focus : document.activeElement;
+  const was = cover;
+  let focus = was ? was.focus : document.activeElement;
   let place = marginPlace(focus) || was?.place;
   const held = place?.focus;
   if (id === 'nav') hidePanels();
   else {
     hideGlances();
-    if (!openMargin() && canReopen(place)) reopen(place, false);
+    // From here on a field keeps its own caret, and the reader can write in it meanwhile.
+    if (!openMargin() && canReopen(place)) {
+      reopen(place);
+      if (held) focus = document.activeElement;
+    }
     place = null;
   }
   cover = { place, focus, held };
@@ -122,7 +126,7 @@ function closeGlance(focus = true) {
     goneItems.clear();
     // The list this place was chosen from was wanted again, and is done with.
     const step = historyStack.at(-1);
-    if (step?.went?.list) step.went = null;
+    if (step?.went?.list === navMode) step.went = null;
   }
   hideGlances();
   dock();
@@ -130,10 +134,13 @@ function closeGlance(focus = true) {
   else if (focus) {
     const to = was?.focus,
       panel = openMargin();
-    if (to?.isConnected && to !== document.body && to.getClientRects().length) to.focus({ preventScroll: true });
-    // What is under it was drawn again since, when it took the place of Contents or Find.
-    else if (panel && was?.held) focusAgain(panel, was.held);
-    else view.focus({ preventScroll: true });
+    // The reader may be writing there already.
+    if (!panel?.contains(document.activeElement)) {
+      if (to?.isConnected && to !== document.body && to.getClientRects().length) to.focus({ preventScroll: true });
+      // What is under it was drawn again since, when it took the place of Contents or Find.
+      else if (panel && was?.held) focusAgain(panel, { ...was.held, caret: null });
+      else view.focus({ preventScroll: true });
+    }
   }
   syncTools();
   if (type && typeSelection) {
@@ -195,11 +202,15 @@ function bringBack(went) {
     markSeen = went.seen;
     openNav(went.list, went.top, markSeen);
     if (same) cover = went.cover;
-  } else if (same && canReopen(went.place) && (went.shut ? !openMargin() : openMargin() === went.place.panel && sameView(went.place))) reopen(went.place);
-}
-function sameView(place) {
-  const now = marginPlace();
-  return !!now && now.view === place.view && now.thread === place.thread && now.note === place.note;
+    return;
+  }
+  const { place, shut } = went,
+    now = marginPlace();
+  if (!same || !canReopen(place)) return;
+  if (!now) shut && reopen(place);
+  // It stayed open beside the page, so what was written there since has the newer caret.
+  else if (!shut && now.panel === place.panel && now.view === place.view && now.thread === place.thread && now.note === place.note)
+    reopen({ ...place, caret: now.caret, focus: now.focus || (place.focus && { ...place.focus, caret: null }) });
 }
 
 // A full page gives the margin the whole window. The book's own tools leave with the book,
