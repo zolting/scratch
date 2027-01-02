@@ -4,7 +4,7 @@
 
 ## Start and return
 
-**File → Open Book…**, the command palette, dropping one EPUB on the window and **References → Books** reach the same opener. A drop on an editor must never paste binary text. The first three enter the reader. Opening from References keeps the note primary. Recent books live under Books in the switcher, searchable by title and author. Show cover or typographic fallback, author, chapter and progress. The last active book comes first. Preserve access to Open Book when the list is empty.
+**File → Open Book…**, the command palette, dropping one EPUB on the window and **References → Books** reach the same opener. A drop on an editor must never paste binary text. The first three enter the reader. Opening from References keeps the note primary. Recent books live under Books in the switcher, searchable by title and author. The last active book leads, in a band tinted from its cover, with the passage where reading stopped. Others show cover or cloth fallback, author and progress. Preserve access to Open Book when the list is empty.
 
 A new book starts at its body landmark or first readable section. Its cover and front matter stay accessible through Contents. A returning book opens at the saved text, with its previous flow and reading settings. While opening, keep the originating note visible, offer Cancel for a slow open and publish a recent entry only after a successful first view. Restore the previous note and caret on Back or failed open. No empty note, provider login, onboarding tour or permanent bookshelf sidebar.
 
@@ -12,15 +12,14 @@ A new book starts at its body landmark or first readable section. Its cover and 
 
 | Action | Visible location | Resume after closing | Available to Ask |
 | --- | --- | --- | --- |
-| Turn or scroll normally | Next text | Settled reading anchor | Earned text and the current reading context under [coverage rules](questions.md#read-so-far) |
+| Turn or scroll normally | Next text | Settled reading anchor | Everything [up to here](questions.md#up-to-here) |
 | Change type, resize or switch flow | Same sentence, reflowed | Same logical point | No expansion from reflow |
 | Peek at a note, image, link or citation | Preview over or beside the page | Unchanged | Unchanged |
-| Visit a Find hit, TOC entry, bookmark or full citation | Temporary location with **Back to [chapter]** | Previous reading anchor | Unchanged |
-| **Read from here** or begin deliberate sustained reading at the destination | New reading location, retain Back | Newly settled anchor | Only newly encountered text, never skipped pages |
-| Back from a visit | Prior passage and focus | Restore that reading position | No new coverage |
-| **Mark read through here** | Unchanged | Unchanged | Explicitly include earlier text through the chosen boundary |
+| Visit a Find hit, TOC entry, bookmark or full citation | Temporary location with **Back to [chapter]** in the footer | Previous reading anchor | Up to the page on screen |
+| Turn a page at the destination | New reading location, retain Back | Newly settled anchor | Up to the page on screen |
+| Back from a visit | Prior passage and focus | Restore that reading position | Up to that page |
 
-Nested visits push a bounded stack of locations with focus and selection. **Back** unwinds one level. **Return to reading** goes directly to the saved origin. Escape closes one open surface or clears selection. It never silently commits a jump or turns a page. If a temporary destination is still visible at quit, resume at the saved anchor. Jump history is separate from note Undo.
+Nested visits push a bounded stack of locations with focus and selection. **Back** unwinds one level. Steps through matches or citations share one level. The way back sits in the footer, never over the text, and leaves after ten turns. Cmd [ still works. Escape closes one open surface or clears selection. It never silently commits a jump or turns a page. If a temporary destination is still visible at quit, resume at the saved anchor. Jump history is separate from note Undo.
 
 ## Read comfortably for an hour
 
@@ -34,9 +33,9 @@ Nested visits push a bounded stack of locations with focus and selection. **Back
 
 ## Navigate and find
 
-**Contents** shows nested sections, current section, bookmarks and highlights. Fall back to headings or numbered sections. Anchor a bookmark to the selection or first visible line. Bookmarks, highlights and questions have different shapes and labels. Removing a highlight must not delete an attached note. Offer Undo for destructive mark edits.
+**Contents** shows nested sections, current section, bookmarks and highlights. Fall back to headings or numbered sections. Anchor a bookmark to the selection or first visible line. Bookmarks, highlights and questions have different shapes and labels. Removing a highlight must not delete an attached note. Cmd Z restores a removed mark, note or question.
 
-**Find** searches the complete local index across inline markup, case and equivalent Unicode forms. Group hits in spine order with chapter, highlighted phrase and surrounding words. Label partial counts while indexing. Find next/previous traverses only visible results. If the reader hasn't visited a range, show a collapsed count such as “2 matches in unread sections”. Reveal those snippets only on request. Keep this choice for the current search session. Revealing snippets never grants model access. Whole-book search is available with Ask disabled.
+**Find** searches the complete local index across inline markup, case and equivalent Unicode forms. Group hits in spine order with chapter, highlighted phrase and surrounding words. Label partial counts while indexing. Find next/previous traverses only visible results. Hold back matches past the furthest page reached in one row such as “Show 2 later in the book”. Keep this choice for the current search session. Revealing snippets never grants model access. Whole-book search is available with Ask disabled.
 
 **Footnotes** open as short scrollable previews in the free margin, anchored beside the calling line. Show a backlink and an explicit way to visit the full note. A broken link leaves the page intact. **Figures** support zoom, caption and accessible description. Escape or Back restores the calling text and focus. **Citations** reveal evidence inside the answer first. If already visible, mark it on the page without covering it. A separate action visits the chapter. These rules supersede the overlapping preview and later-chapter snippets in the Paper studies.
 
@@ -58,9 +57,11 @@ The toolbar is a small tail on the selection, in a slightly deeper tone of the s
 
 With an active selection in book text, typing printable text starts a margin draft at that range, preserving the first character. Space remains a page command outside an editor. Handle IME composition as one input, never as shortcuts. Provide a visible Note action for dictation and keyboard users. Escape commits a nonempty draft locally, discards an empty one and restores the passage. A failed save retains the draft and recovery controls. Undo removes an accidental new annotation. Typing with no selection never edits the book or silently sends a question.
 
-**Book ⇄ Note** trades visual emphasis. In Book the author's words lead. In Note a reading notebook lists the reader's annotations, each beside its source. Both views edit the same annotation by ID. A regular Scratch note is a separate destination. **Add to River walks** copies a cited snapshot. Edits to the copy never change the annotation or vice versa. Reordering writing must never reorder the book.
+**Book ⇄ Note** trades visual emphasis. In Book the author's words lead. In Note the notebook lists the reader's annotations, each beside its source. Both views edit the same annotation by ID. A regular Scratch note is a separate destination. **Add to River walks** copies a cited snapshot. Edits to the copy never change the annotation or vice versa. Reordering writing must never reorder the book.
 
 **Quote** names the destination before insertion. Use the last explicitly chosen compatible note and caret for this book, or the note that opened References. With no target, ask once for an existing note or a new one. Revalidate the note ID, block UID, empty caret selection, revision and write access at commit. If anything changed, keep the selected passage and offer **Choose insertion point** or **Copy with source**. Do not overwrite a selection or silently append elsewhere. Insert as one undoable edit, preserve focus on the reading side for repeated captures, and return the writing caret immediately after the citation when switching back.
+
+**Success stays quiet.** A mark, note or quote shows in the page or its margin. Nothing floats over the text to confirm it. Only a failure shows a message, and one that needs action stays until dismissed.
 
 The label carries author, title, section and paragraph or print label. The citation opens the exact passage. A missing file leaves the quotation readable and offers Locate. A paraphrase saved from Ask is labeled as an answer with source links, never typeset as the author's quotation.
 
@@ -78,6 +79,6 @@ Use the platform command modifier (Command on macOS, Ctrl on Linux). Scope comma
 | Reader paired with note | F6 | Transfer focus. In the existing reference search preserve its documented behavior. |
 | Composer | Return, Cmd Return, Escape | Newline, send, dismiss while retaining the draft. Return never sends, whatever the length. IME confirmation always wins. |
 | Model picker | Return, Up / Down | Choose the first match, move through models. Choosing never sends. |
-| Any reader surface | Escape | Close the top layer first. Back and Return to reading are separate named commands. |
+| Any reader surface | Escape | Close the top layer first. Back is a separate command. |
 
 Every action, including changing sheet height, undo, navigation and returning to a source, needs a focusable alternative. Expose ordered headings, paragraphs, lists, table relationships, figures, note references and back links to assistive technology across virtual page boundaries. Announce page position and answer completion once when relevant. Never announce every streaming token. Require visible focus, shape plus color, 24 pt minimum targets, 4.5:1 normal text contrast and 3:1 meaningful icon contrast. Validate with actual VoiceOver and Orca users or operators, including keyboard-only selection and 200% reading size. Missing host semantics are a release blocker for the affected workflow.

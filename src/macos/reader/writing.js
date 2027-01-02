@@ -1,15 +1,29 @@
 let writing, pendingCitation;
 function leaveNote() {
+  const m = writing,
+    kept = m?.body.trim();
+  closePanels();
+  // An abandoned note hands its passage back. A finished one is done.
+  if (m && !kept) selectedRange(m);
+}
+function dropEmptyNote() {
   const m = writing;
   writing = null;
-  closePanels();
-  if (!m) return;
-  if (!m.body.trim()) {
-    state.notes = state.notes.filter((n) => n !== m);
+  if (!m || m.body.trim()) return;
+  state.notes = state.notes.filter((n) => n !== m);
+  persist();
+  paintNotes();
+}
+function removeNote(m) {
+  state.notes = state.notes.filter((n) => n !== m);
+  removals.push(() => {
+    state.notes.push(m);
     persist();
     paintNotes();
-  }
-  selectedRange(m);
+    if (!$('notes').hidden && !writing) notebook();
+  });
+  persist();
+  paintNotes();
 }
 // Where each note sits in the book. Notes never move once written.
 const noteSpans = new WeakMap();
@@ -51,7 +65,7 @@ function renderMargins() {
     );
     b.className = 'pin';
     b.style.top = y + 'px';
-    b.style.left = Math.round(v.left + (view.clientWidth + book.clientWidth) / 2 + 6) + 'px';
+    b.style.left = Math.round(v.left + slid + (view.clientWidth + book.clientWidth) / 2 + 6) + 'px';
     if (notes.length === 1) b.replaceChildren(icon('notes'));
     else b.textContent = notes.length > 99 ? '99+' : notes.length;
     root.append(b);
@@ -62,18 +76,16 @@ let targetName = '',
   noteButton;
 function setupWriting() {
   paths.pair = 'M3 4h18v16H3zM11 4v16';
-  const pair = tool('Read beside note · F6 to switch', () => send('pair'), 'pair');
+  const pair = tool('Read beside your note · F6 switches', () => send('pair'), 'pair');
   pair.id = 'pair';
   state.notes ??= [];
   state.citations ??= [];
   paths.notes = 'M5 3h15v18H5zM3 8h4M3 16h4M11 8h5M11 12h4';
-  noteButton = tool('Reading notebook', () => notebook(), 'notes');
+  noteButton = tool('Notebook', () => ($('notes').hidden ? notebook() : leaveNote()), 'notes');
+  panelTools.notes = noteButton;
   tailButton('note', 'Note', () => editNote());
   quoteButton = tailButton('quote', 'Choose insertion point', () => quote(false), 'Meta+Enter');
   tailButton('copy', 'Copy with source', () => quote(true));
-  $('warning').addEventListener('click', () => {
-    $('warning').hidden = true;
-  });
   send('target');
   paintNotes();
 }
@@ -87,89 +99,87 @@ function showTarget({ name, status }) {
   quoteButton.setAttribute('aria-label', name ? 'Quote to ' + name : 'Choose insertion point');
   describeTail();
   if (status === 7) {
+    landQuote();
+    $('said').textContent = 'Quoted in ' + name;
     getSelection().removeAllRanges();
-    receive('warning', 'Quoted in ' + name + '.');
   }
-  if (status === 9)
-    receive('warning', 'The destination changed. Check the insertion point before quoting again.');
+  if (status === 9) warn('The note changed, so nothing was inserted. Check the insertion point and quote again.');
 }
 function paintNotes() {
   paintPassages('annotated', state.notes);
   renderMargins();
-  noteButton.title = state.notes.length ? 'Reading notebook · ' + state.notes.length : 'Reading notebook';
 }
 function showNotes(title) {
+  const notes = $('notes');
   closePanels();
-  $('notes').hidden = false;
+  notes.hidden = false;
   quiet(false);
   const bar = node('div', '', 'bar');
-  bar.append(
-    node('h2', title),
-    button('Expand', () => $('notes').classList.toggle('full')),
-    button('Close', leaveNote, 'close')
-  );
-  $('notes').replaceChildren(bar);
-  $('notes').scrollTop = 0;
+  bar.append(node('h2', title), expandControl(notes), button('Close', leaveNote, 'close'));
+  notes.replaceChildren(bar);
+  notes.scrollTop = 0;
+  dock();
+  syncTools();
 }
 function notebook(subset = state.notes) {
-  writing = null;
-  showNotes('Reading notebook');
+  showNotes('Notebook');
   const list = $('notes');
-  if (!state.notes.length) list.append(node('p', 'Select a passage and choose Note to write in the margin.'));
+  if (!subset.length)
+    list.append(node('p', 'Select a passage and choose Note, or just start typing.', 'empty'));
   for (const m of [...subset].sort((x, y) => x.a.i - y.a.i || x.a.byte - y.a.byte)) {
-    const line = listRow(m.body || 'Unfinished note', chapters[m.a.i].title, () => editNote(m));
-    list.append(
-      node('blockquote', m.text),
-      line,
-      button('Show passage', () => visit(m.a, m.b))
+    const entry = node('div', '', 'entry'),
+      quoted = listRow(m.text.replace(/\s+/g, ' '), '', () => visit(m.a, m.b, { trail: 'notes', keep: true }));
+    quoted.firstChild.classList.add('quoted');
+    quoted.setAttribute('aria-label', 'Show in book: ' + m.text.slice(0, 200));
+    entry.append(
+      quoted,
+      listItem(listRow(m.body, chapters[m.a.i].title, () => editNote(m)), 'Delete note', () => {
+        removeNote(m);
+        notebook(subset === state.notes ? state.notes : subset.filter((n) => state.notes.includes(n)));
+      })
     );
+    list.append(entry);
   }
-  list.querySelector('button').focus();
+  (list.querySelector('.row') || list.querySelector('button')).focus({ preventScroll: true });
 }
 function editNote(existing) {
   if (readOnly) return;
   const s = selection();
   if (!existing && (!s || s.text.length > 32000)) {
-    receive('warning', 'Select a shorter passage.');
+    warn('Select a shorter passage.');
     return;
   }
   const m = existing || { id: newID(), a: s.a, b: s.b, text: s.text, body: '' };
+  showNotes('Note');
   writing = m;
   if (!existing) state.notes.push(m);
   getSelection().removeAllRanges();
-  showNotes('Margin note');
   paintNotes();
-  const field = node('textarea');
+  const field = node('textarea'),
+    foot = node('div', '', 'foot'),
+    remove = button('Delete', () => {
+      removeNote(m);
+      writing = null;
+      closePanels();
+    });
   field.value = m.body;
-  field.placeholder = 'Write a thought…';
-  field.setAttribute('aria-label', 'Margin note');
+  field.placeholder = 'Write a note…';
+  field.setAttribute('aria-label', 'Note');
   field.oninput = () => {
     m.body = field.value;
+    remove.hidden = !m.body.trim();
     saveDraft();
   };
-  const del = button('Delete', () => {
-    state.notes = state.notes.filter((n) => n !== m);
-    persist();
-    paintNotes();
-    notebook();
-    $('warning').hidden = false;
-    $('warning').replaceChildren(
-      node('span', 'Note deleted '),
-      button('Undo', () => {
-        state.notes.push(m);
-        paintNotes();
-        persist();
-        notebook();
-      })
-    );
-  });
-  $('notes').append(
-    node('blockquote', m.text),
-    field,
-    button('Notebook', () => notebook()),
-    button('Show passage', () => visit(m.a, m.b)),
-    del
-  );
+  field.onkeydown = (e) => {
+    if (e.key !== 'Enter' || !e.metaKey || e.isComposing) return;
+    e.preventDefault();
+    leaveNote();
+  };
+  remove.className = 'danger';
+  remove.hidden = !m.body.trim();
+  foot.id = 'noteFoot';
+  foot.append(button('All notes', () => notebook()), remove);
+  $('notes').append(node('blockquote', m.text), field, foot);
   field.focus();
   field.setSelectionRange(field.value.length, field.value.length);
 }
@@ -181,7 +191,7 @@ function quote(copy) {
     return;
   }
   if (s.text.length > 32000) {
-    receive('warning', 'Select a shorter passage.');
+    warn('Select a shorter passage.');
     return;
   }
   const c = chapters[s.a.i],
@@ -204,7 +214,7 @@ function quote(copy) {
 function openCitation(link) {
   const m = state.citations.find((c) => c.id === link.split('/')[2]);
   if (!m) {
-    receive('warning', 'The saved source is unavailable. The quotation is unchanged.');
+    warn('The passage behind this quote can’t be found.');
     return;
   }
   visit(m.a, m.b);

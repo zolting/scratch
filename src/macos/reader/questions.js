@@ -1,17 +1,14 @@
 // The provider sees only the final serialized message. Coordinates, catalog,
-// notes, paths, and hidden context stay in the reader.
-let exceptionThread = null;
+// notes and paths stay in the reader.
 let provider = '',
   thread = null,
-  busy = null,
-  review = null,
-  scopeUndo = null;
+  busy = null;
 const ask = $('ask'),
   askBody = $('askBody'),
   question = $('question'),
   questionLimit = 8192;
 // One field serves every draft, so the caret, undo and paragraphs survive a
-// trip through review, models, scope or reading.
+// trip through models, past questions or reading.
 let askView = '',
   askHigh = false,
   fieldThread = null;
@@ -40,7 +37,6 @@ function receiveModel(model) {
   rememberModel();
   if (old !== modelKey()) {
     state.generation++;
-    review = null;
     persist();
   }
   if (!ask.hidden && $('modelSearch')) compose();
@@ -64,13 +60,10 @@ function chooseModel(refresh = false) {
   }
   const search = node('input'),
     results = node('div');
-  showAsk('models', 'Choose a model', [
-    button('Refresh', () => chooseModel(true)),
-    button('Back to question', () => compose(), 'back'),
-  ]);
+  showAsk('models', 'Model', [button('Refresh', () => chooseModel(true)), button('Close', () => compose(), 'close')]);
   search.id = 'modelSearch';
   search.type = 'search';
-  search.placeholder = 'Search models or providers';
+  search.placeholder = 'Search models';
   search.setAttribute('aria-label', search.placeholder);
   results.className = 'models';
   const choices = () => Array.from(results.querySelectorAll('button'));
@@ -117,7 +110,7 @@ function chooseModel(refresh = false) {
         ? ''
         : typed()
           ? 'No matching models.'
-          : 'Install and sign in to an agent supported by Scratch, then refresh.';
+          : 'No agents found. Install Codex, Claude, OpenCode or Gemini, sign in, then refresh.';
     status.hidden = !status.textContent;
     results.append(status);
   };
@@ -136,11 +129,8 @@ function chooseModel(refresh = false) {
     if (held) choices().find((b) => b.getAttribute('aria-label') === held)?.focus();
   };
   askBody.replaceChildren(
-    node(
-      'p',
-      'Used for every book until you change it. Sending shares your question, excerpts and included exchanges with the provider.'
-    ),
     search,
+    node('small', 'The model sees your questions and the parts of the book they’re about.', 'aside'),
     results
   );
   search.oninput();
@@ -157,16 +147,16 @@ function setupQuestions(model, disabled, models) {
     for (const turn of t.turns) if (turn.status === 'sending') turn.status = 'interrupted';
   $('forget').onclick = () =>
     confirmData(
-      'Remove the saved position, notes, citation links and conversations? The original EPUB and copied text will stay.',
+      'Delete your place, highlights, notes and questions for this book? The EPUB file stays.',
       () => {
         stopQuestion();
         send('forget');
       }
     );
   $('clearThreads').onclick = () =>
-    confirmData('Permanently delete all questions and answers for this edition?', () => {
+    confirmData('Delete every question and answer for this book?', () => {
       stopQuestion();
-      thread = review = null;
+      thread = null;
       state.threads = [];
       state.generation++;
       persist();
@@ -174,7 +164,8 @@ function setupQuestions(model, disabled, models) {
     });
   if (readOnly) return;
   paths.ask = 'M3 4h18v13H10l-5 4v-4H3zM8 10h.1M12 10h.1M16 10h.1';
-  const launch = tool('Ask about this book', () => askHere(), 'ask');
+  const launch = tool('Ask · ⌘J', () => (ask.hidden ? askHere() : leaveAsk()), 'ask');
+  panelTools.ask = launch;
   tailButton('ask', 'Ask', () => askHere(), 'Meta+J');
   const enabled = () => {
     launch.hidden = !!state.disabled;
@@ -183,8 +174,6 @@ function setupQuestions(model, disabled, models) {
   };
   setDisabled = (value) => {
     stopQuestion();
-    review = null;
-    exceptionThread = null;
     state.generation++;
     // Agents still being asked were stopped. Ask them all again next time.
     if (value && loadingModels) {
@@ -215,70 +204,66 @@ function confirmData(label, action) {
   const box = $('confirm');
   box.replaceChildren(
     node('p', label),
-    button('Cancel', () => box.replaceChildren()),
-    button('Delete', action)
+    Object.assign(button('Delete', action), { className: 'danger' }),
+    button('Cancel', () => box.replaceChildren())
   );
+  box.scrollIntoView({ block: 'nearest' });
 }
 function threads() {
-  review = null;
   const input = node('input'),
     list = node('div');
   let saved = false;
-  showAsk('threads', 'Questions', [
-    ...(thread ? [button('Back to question', () => compose(), 'back')] : []),
-    button('Close', leaveAsk, 'close'),
+  showAsk('threads', 'Past questions', [
+    button('Saved', () => {
+      saved = !saved;
+      filter.setAttribute('aria-pressed', saved);
+      draw();
+    }),
+    button('Close', () => (thread ? compose() : leaveAsk()), 'close'),
   ]);
+  const filter = $('askBar').querySelector('button');
+  filter.setAttribute('aria-pressed', false);
+  filter.hidden = !state.threads.some((t) => t.saved);
   input.placeholder = 'Search questions';
   input.type = 'search';
-  const filter = button('Saved', () => {
-    saved = !saved;
-    filter.setAttribute('aria-pressed', saved);
-    draw();
-  });
   function draw() {
     list.replaceChildren();
+    const typed = input.value.trim().toLowerCase();
+    let chapter = '';
     for (const t of [...state.threads].sort((x, y) => x.a.i - y.a.i || x.a.byte - y.a.byte)) {
-      const questions = [...t.turns.map((x) => x.question), t.draft].filter(Boolean);
-      if (
-        !questions.length ||
-        (saved && !t.saved) ||
-        !questions.some((q) => q.toLowerCase().includes(input.value.toLowerCase()))
-      )
-        continue;
-      const found = questions.find((q) => q.toLowerCase().includes(input.value.toLowerCase())),
-        from = Math.max(0, found.toLowerCase().indexOf(input.value.toLowerCase()) - 60);
-      const match = found.length > 180 ? (from ? '…' : '') + found.slice(from, from + 180) + '…' : found;
-      const when = t.turns.length ? ' · ' + new Date(t.turns.at(-1).date).toLocaleDateString() : ' · Draft';
-      list.append(
-        listRow(match, chapters[t.a.i].title + when + (t.saved ? ' · Saved' : ''), () => {
+      const found = [...t.turns.map((x) => x.question), t.draft].find(
+        (q) => q.trim() && q.toLowerCase().includes(typed)
+      );
+      if (!found || (saved && !t.saved)) continue;
+      const from = Math.max(0, found.toLowerCase().indexOf(typed) - 60),
+        { title } = chapters[t.a.i],
+        when = t.turns.length ? new Date(t.turns.at(-1).date).toLocaleDateString() : 'Draft';
+      if (title !== chapter) list.append(node('h3', (chapter = title)));
+      const words = (from ? '…' : '') + found.slice(from, from + 240),
+        row = listRow(words, when + (t.saved ? ' · Saved' : ''), () => {
           thread = t;
-          exceptionThread = null;
           compose();
+        });
+      list.append(
+        listItem(row, 'Delete question', () => {
+          if (busy?.thread === t.id) stopQuestion();
+          state.threads = state.threads.filter((x) => x !== t);
+          if (thread === t) thread = null;
+          removals.push(() => {
+            state.threads.push(t);
+            persist();
+            if (!ask.hidden && askView === 'threads') threads();
+          });
+          persist();
+          draw();
         })
       );
-      const remove = button('Delete thread…', () => {
-        remove.replaceWith(
-          button('Confirm deletion', () => {
-            if (busy?.thread === t.id) stopQuestion();
-            state.threads = state.threads.filter((x) => x !== t);
-            if (thread === t) thread = null;
-            persist();
-            draw();
-          })
-        );
-      });
-      list.append(remove);
     }
-    if (!list.children.length) list.append(node('p', 'No matching questions.'));
+    if (!list.children.length) list.append(node('p', typed ? 'No matches.' : 'No questions yet.', 'empty'));
   }
   input.oninput = draw;
   input.setAttribute('aria-label', input.placeholder);
-  askBody.replaceChildren(
-    input,
-    filter,
-    button('Ask from here', () => askHere(true)),
-    list
-  );
+  askBody.replaceChildren(input, list);
   input.focus();
   draw();
 }
@@ -315,7 +300,6 @@ function askHere(fresh = false) {
     thread = { id: newID(), a, b: s?.b, draft: '', turns: [] };
     state.threads.push(thread);
   }
-  exceptionThread = s ? thread.id : null;
   getSelection().removeAllRanges();
   compose();
 }
@@ -338,134 +322,203 @@ function selectedSlices(t) {
 function extract([i, a, b]) {
   return chapters[i].text.slice(a, b);
 }
-function terms(s) {
-  return new Set(s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || []);
-}
-function covered(range) {
-  return state.coverage.some(([i, a, b]) => i === range[0] && a <= range[1] && b >= range[2]);
-}
 function outgoing(f) {
   return JSON.stringify({
+    book: f.book || '',
+    scope: f.mode === 'whole' ? 'whole' : 'here',
     question: f.question,
     history: f.history,
-    excerpts: f.excerpts.map(({ id, text }) => ({ id, text })),
+    focus: f.focus || [],
+    excerpts: f.excerpts.map(({ id, text, range }) => ({ id, text: f.book ? spaced(range) : text })),
   });
 }
-function eligible(turn) {
-  if (turn.exception || (!state.whole && !turn.excerpts.every((x) => covered(x.range)))) return false;
+// "Here" runs to the end of the passage or of the page on screen, whichever is later.
+function limitOf(t) {
+  if (state.whole) return doc.total;
+  const last = t.b || t.a,
+    page = visibleText().at(-1);
+  // Looking something up elsewhere does not move the reader's own place.
+  return Math.max(
+    chapters[last.i].start + offsetOf(last),
+    page ? chapters[page[0]].start + page[2] : 0,
+    originPoint ? chapters[originPoint.i].start + offsetOf(originPoint) : 0
+  );
+}
+const endOf = ([i, , b]) => chapters[i].start + b;
+// Earlier exchanges go along unless they hold text past the current limit.
+function eligible(turn, limit = limitOf(thread)) {
   return (
     turn.status === 'verified' &&
     turn.route === modelKey() &&
     turn.generation === state.generation &&
-    turn.mode !== 'selection'
+    (state.whole || turn.mode !== 'whole') &&
+    turn.excerpts.every((x) => endOf(x.range) <= limit)
   );
 }
-function freeze(t, mode) {
-  const question = t.draft.trim();
-  if (!question) throw Error('Write a question first.');
-  if (length8(question) > questionLimit) throw Error(draftLimit(question));
-  const selected = selectedSlices(t).filter(
-    (range) => mode === 'selection' || mode === 'whole' || exceptionThread === t.id || covered(range)
+// Whole paragraphs, with short neighbors joined and long ones split by sentence.
+function passagesOf(i) {
+  const c = chapters[i];
+  if (c.passages) return c.passages;
+  const ends = [...breaksOf(c), c.text.length];
+  c.passages = [];
+  let from = 0;
+  for (const [k, end] of ends.entries()) {
+    if (end - from < 400 && k < ends.length - 1) continue;
+    while (end - from > 1600) {
+      const stops = [...c.text.slice(from + 600, from + 1400).matchAll(/[.!?…]["”’)]*\s/g)],
+        last = stops.at(-1),
+        to = last ? from + 600 + last.index + last[0].length : whole(c.text, from + 1400);
+      c.passages.push([i, from, to]);
+      from = to;
+    }
+    if (c.text.slice(from, end).trim()) c.passages.push([i, from, end]);
+    from = end;
+  }
+  return c.passages;
+}
+// Never cut a character in half.
+function whole(text, at) {
+  return at < text.length && /[\uDC00-\uDFFF]/.test(text[at]) ? at - 1 : at;
+}
+function terms(s) {
+  return (s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || []).map((w) =>
+    w.length > 4 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w
   );
-  if (mode === 'selection' && !selected.length) throw Error('Select a passage first.');
-  const pinned = selected.map((range) => ({ range, text: extract(range) }));
-  let bytes = pinned.reduce((n, x) => n + length8(x.text), 0);
-  if (bytes > 16384 || pinned.length > 6) throw Error('Select a shorter passage. Nothing has been sent.');
-  const list = pinned.slice(),
-    history = [];
-  if (mode !== 'selection') {
-    let used = 0;
-    for (const turn of t.turns.slice().reverse()) {
-      if (!eligible(turn)) continue;
-      const pair = { question: turn.question, answer: turn.answer };
-      used += length8(JSON.stringify(pair));
-      if (used > 8192 || history.length === 4) break;
-      history.unshift(pair);
+}
+// The pages around the passage, back first, up to the limit.
+function nearby(t, limit) {
+  const a = chapters[t.a.i].start + offsetOf(t.a),
+    b = t.b ? chapters[t.b.i].start + offsetOf(t.b) : a,
+    out = [];
+  const take = (from, to, back) => {
+    // The side nearest the passage is kept when there is too much.
+    for (const [i, c] of chapters.entries()) {
+      const lo = Math.max(from, c.start) - c.start,
+        hi = Math.min(to, c.start + c.text.length) - c.start;
+      if (lo >= hi) continue;
+      const list = breaksOf(c),
+        start = back && lo ? list[firstTrue(list.length, (j) => list[j] >= lo)] ?? lo : lo;
+      const range = [i, whole(c.text, Math.min(start, hi)), whole(c.text, hi)];
+      if (c.text.slice(range[1], range[2]).trim()) out.push(range);
     }
-    const anchorOffset = offsetOf(t.a);
-    const words = terms(question + ' ' + history.map((h) => h.question).join(' '));
-    const ranges = mode === 'whole' ? chapters.map((c, i) => [i, 0, c.text.length]) : state.coverage;
-    const candidates = [];
-    for (const [i, lo, hi] of ranges) {
-      // Clip before tokenization. Never score text outside an eligible range.
-      const chunk = extract([i, lo, hi]);
-      for (const m of chunk.matchAll(/[^.!?\n]{1,480}[.!?\n]?|[.!?]/gu)) {
-        const text = m[0],
-          start = lo + m.index,
-          end = start + text.length;
-        if (!text.trim() || selected.some(([j, a, b]) => i === j && a < end && start < b)) continue;
-        const focal = i === t.a.i && start <= anchorOffset && end > anchorOffset;
-        let score = focal ? 2 : 0;
-        for (const w of terms(text)) if (words.has(w)) score += 1;
-        if (!score || text.trim().length < 4) continue;
-        candidates.push({ range: [i, start, end], text, score });
-        candidates.sort((x, y) => y.score - x.score);
-        if (candidates.length > 12) candidates.pop();
-      }
-    }
-    for (const c of candidates) {
-      if (list.length === 6) break;
-      if (list.some((x) => x.text === c.text) || bytes + length8(c.text) > 16384) continue;
-      bytes += length8(c.text);
-      list.push(c);
+  };
+  take(Math.max(0, a - 7000), a, true);
+  take(b, Math.min(limit, b + 3500), false);
+  return out;
+}
+const contextLimit = 24576,
+  passageLimit = 16384;
+// Everything the model will see. Text past the limit is never even scored.
+function gather(t, question) {
+  const limit = limitOf(t),
+    selected = selectedSlices(t),
+    picked = [];
+  let bytes = 0;
+  const overlapsPicked = ([i, a, b]) => picked.some(([j, x, y]) => i === j && a < y && x < b);
+  const add = (range) => {
+    const n = length8(extract(range));
+    if (picked.length === 12 || bytes + n > contextLimit) return false;
+    bytes += n;
+    picked.push(range);
+    return true;
+  };
+  if (selected.reduce((n, x) => n + length8(extract(x)), 0) > passageLimit || selected.length > 6)
+    throw Error('Select a shorter passage.');
+  for (const range of selected) add(range);
+  for (const range of nearby(t, limit)) add(range);
+  const last = t.turns.findLast((u) => u.status === 'verified'),
+    wanted = new Map();
+  for (const [text, weight] of [
+    [question, 1],
+    [last?.question || '', 0.5],
+    [selected.map(extract).join(' ').slice(0, 2000), 0.25],
+  ])
+    for (const w of terms(text)) wanted.set(w, Math.max(wanted.get(w) || 0, weight));
+  // Rank by the words that set a paragraph apart, so common ones count for little.
+  const pool = [],
+    spread = new Map();
+  for (const [i, c] of chapters.entries()) {
+    if (c.start >= limit) break;
+    for (const [, a, end] of passagesOf(i)) {
+      const b = whole(c.text, Math.min(end, limit - c.start));
+      if (a >= b || overlapsPicked([i, a, b])) continue;
+      const counts = new Map(),
+        words = terms(c.text.slice(a, b));
+      for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
+      for (const w of counts.keys()) spread.set(w, (spread.get(w) || 0) + 1);
+      pool.push({ range: [i, a, b], counts, length: words.length });
     }
   }
-  if (!list.length) throw Error('No matching passages in this scope. Select text or read a little further.');
-  const excerpts = list.map(({ text, range }) => ({ id: newID(), text, range }));
+  const mean = pool.reduce((n, p) => n + p.length, 0) / (pool.length || 1);
+  for (const p of pool) {
+    p.score = 0;
+    for (const [w, n] of p.counts)
+      p.score +=
+        (wanted.get(w) * Math.log(1 + (pool.length - spread.get(w) + 0.5) / (spread.get(w) + 0.5)) * n * 2.2) /
+        (n + 1.2 * (0.25 + (0.75 * p.length) / mean));
+  }
+  for (const p of pool.filter((x) => x.score > 0.5).sort((x, y) => y.score - x.score).slice(0, 24)) add(p.range);
+  if (!picked.length) throw Error('There’s no text here to ask about yet.');
+  return { ranges: picked, focus: selected.length };
+}
+function freeze(t, question) {
+  const { ranges, focus } = gather(t, question),
+    excerpts = ranges.map((range) => ({ id: newID(), text: extract(range), range })),
+    history = [];
+  let used = 0;
+  for (const turn of t.turns.slice().reverse()) {
+    if (!eligible(turn, limitOf(t))) continue;
+    const pair = { question: turn.question, answer: turn.answer };
+    used += length8(JSON.stringify(pair));
+    if (used > 8192 || history.length === 4) break;
+    history.unshift(pair);
+  }
   return {
+    book: [$('title').textContent, doc.author].filter(Boolean).join(' by ').slice(0, 200),
     question,
     excerpts,
+    focus: excerpts.slice(0, focus).map((x) => x.id),
     history,
-    mode,
+    mode: state.whole ? 'whole' : 'here',
     provider,
     route: modelKey(),
     generation: state.generation,
     thread: t.id,
   };
 }
-function seal(f) {
-  if (
-    f.thread !== thread.id ||
-    f.route !== modelKey() ||
-    f.generation !== state.generation ||
-    thread.draft.trim() !== f.question
-  )
-    throw Error('This review is out of date. Review again.');
-  if (!f.excerpts.length) throw Error('Keep at least one excerpt.');
-  const wire = outgoing(f);
-  if (length8(wire) > 65536) throw Error('This message is too long. Shorten the question or selection.');
-  return wire;
-}
-function verify(turn, result) {
-  if (
-    !result ||
-    typeof result.answer !== 'string' ||
-    !result.answer.trim() ||
-    /["“”‘’«»\[\]]|\b(?:chapter|page|section|paragraph)\s*\d/i.test(result.answer) ||
-    !Array.isArray(result.sources) ||
-    !result.sources.length ||
-    result.sources.length > 6 ||
-    length8(JSON.stringify(result)) > 65536
-  )
-    return false;
-  const sources = [];
-  for (const src of result.sources) {
-    const item = turn.excerpts.find((e) => e.id === src?.id);
-    if (
-      !item ||
-      typeof src.quote !== 'string' ||
-      src.quote.trim().length < 4 ||
-      !/[\p{L}\p{N}]/u.test(src.quote) ||
-      /[\uD800-\uDFFF]/u.test(src.quote) ||
-      sources.some((x) => x.quote === src.quote)
-    )
-      return false;
-    const off = item.text.indexOf(src.quote);
-    if (off < 0) return false;
-    const [i, a] = item.range;
-    sources.push({ quote: src.quote, a: point(i, a + off), b: point(i, a + off + src.quote.length) });
+// Models straighten quotes and dashes and collapse spaces. Match through that
+// and point at the book's own characters.
+function plainText(text) {
+  const same = { '‘': "'", '’': "'", '“': '"', '”': '"', '–': '-', '—': '-' };
+  let out = '';
+  const places = [];
+  for (let i = 0; i < text.length; i++) {
+    if (/\s/.test(text[i])) continue;
+    out += same[text[i]] || text[i];
+    places.push(i);
   }
-  turn.answer = result.answer;
+  return { out, places };
+}
+function locate(text, quote) {
+  const source = plainText(text),
+    wanted = plainText(quote.replace(/^[\s"“”'‘’…]+|[\s"“”'‘’…]+$/g, '')).out,
+    k = wanted.length < 4 || !/[\p{L}\p{N}]/u.test(wanted) ? -1 : source.out.indexOf(wanted);
+  return k < 0 ? null : [source.places[k], source.places[k + wanted.length - 1] + 1];
+}
+// An answer stands on its own. A quote becomes a link only when the book has it.
+function verify(turn, result) {
+  if (!result || typeof result.answer !== 'string' || !result.answer.trim()) return false;
+  const sources = [];
+  for (const src of Array.isArray(result.sources) ? result.sources.slice(0, 6) : []) {
+    const item = turn.excerpts.find((e) => e.id === src?.id),
+      found = item && typeof src.quote === 'string' && locate(item.text, src.quote);
+    if (!found) continue;
+    const [i, a] = item.range,
+      quote = item.text.slice(...found);
+    if (!sources.some((x) => x.quote === quote))
+      sources.push({ quote, a: point(i, a + found[0]), b: point(i, a + found[1]) });
+  }
+  turn.answer = result.answer.trim().slice(0, 32768);
   turn.sources = sources;
   return true;
 }
@@ -496,6 +549,7 @@ function finishQuestion({ id, response, error }) {
   }
   drawComposer();
   fitAsk();
+  if (askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
 }
 function stopQuestion() {
   if (!busy) return;
@@ -504,156 +558,70 @@ function stopQuestion() {
   send('stop');
   persist();
 }
-function invalidate() {
-  stopQuestion();
-  exceptionThread = null;
-  state.generation++;
-  review = null;
-  persist();
-  compose();
-}
-function hasGaps() {
-  let i = 0,
-    x = 0;
-  for (const [j, a, b] of state.coverage) {
-    while (i < j && x === chapters[i].text.length) {
-      i++;
-      x = 0;
-    }
-    if (j !== i || x !== a) return true;
-    x = b;
-  }
-  return false;
-}
 function scopeMenu() {
-  const d = node('details');
-  d.id = 'askScope';
-  const label = node(
-    'summary',
-    state.whole ? 'Whole book · spoilers possible' : hasGaps() ? 'Pages visited' : 'Read so far'
-  );
-  label.append(icon('down'));
-  d.append(label);
-  d.ontoggle = fitAsk;
-  d.append(
-    node(
-      'p',
-      'Only relevant excerpts from settled reading pages and this selection are included. Jumps alone add nothing.'
-    )
-  );
-  d.append(
-    button(state.whole ? 'Use pages visited' : 'Include whole book · may spoil later chapters', () => {
-      state.whole = !state.whole;
-      invalidate();
-    })
-  );
-  d.append(
-    button('Mark read through ' + chapters[active.i].title, () => {
-      scopeUndo = state.coverage;
-      state.whole = false;
-      const visible = visibleText().at(-1),
-        last = visible?.[0] ?? active.i,
-        end = visible?.[2] ?? offsetOf(active);
-      state.coverage = mergeRanges([
-        ...state.coverage,
-        ...chapters
-          .slice(0, last + 1)
-          .map((c, i) => [i, 0, i === last ? end : c.text.length])
-          .filter((x) => x[2]),
-      ]);
-      invalidate();
-    }),
-    button('Reset pages visited', () => {
-      scopeUndo = state.coverage;
-      state.whole = false;
-      state.coverage = [];
-      invalidate();
-    })
-  );
-  if (thread.b) d.append(button('Send the selection only…', () => reviewQuestion('selection')));
-  if (scopeUndo)
-    d.append(
-      button('Undo coverage change', () => {
-        state.coverage = scopeUndo;
-        scopeUndo = null;
-        invalidate();
-      })
-    );
-  return d;
+  const select = node('select');
+  select.id = 'askScope';
+  select.setAttribute('aria-label', 'Parts of the book to use');
+  for (const [value, name] of [
+    ['', 'Up to here'],
+    ['whole', 'Whole book'],
+  ]) {
+    const option = node('option', name);
+    option.value = value;
+    select.append(option);
+  }
+  select.value = state.whole ? 'whole' : '';
+  select.onchange = () => {
+    state.whole = !!select.value;
+    persist();
+    question.focus({ preventScroll: true });
+  };
+  return select;
 }
-function sendQuestion() {
+function askError(text) {
+  $('askError').textContent = text;
+  fitAsk();
+}
+// A retry sends its own question and leaves the draft alone.
+function sendQuestion(again = '') {
   if (!thread || state.disabled || readOnly) return;
   if (busy) {
-    $('askError').textContent = 'Still answering. Your draft is kept.';
+    askError('Still answering. Your draft is kept.');
     return;
   }
   if (!provider) {
     chooseModel();
     return;
   }
-  if (!review && thread.reviewed) {
-    reviewQuestion(thread.reviewMode === 'selection' ? 'selection' : state.whole ? 'whole' : 'visited');
+  const words = again || thread.draft.trim();
+  if (!words) return;
+  if (length8(words) > questionLimit) {
+    askError(draftLimit(words));
     return;
   }
   try {
-    const f = review || freeze(thread, state.whole ? 'whole' : 'visited'),
-      wire = seal(f);
+    const f = freeze(thread, words),
+      wire = outgoing(f);
+    if (length8(wire) > 65536) throw Error('That’s too much to send. Shorten the question or the selection.');
     if (length8(JSON.stringify(state.threads)) + length8(wire) > 4194304)
-      throw Error('Conversation storage is full. Delete an older conversation to continue.');
-    const turn = {
-      ...f,
-      id: newID(),
-      date: Date.now(),
-      status: 'sending',
-      exception: f.mode !== 'whole' && f.excerpts.some((x) => !covered(x.range)),
-    };
-    exceptionThread = null;
-    thread.reviewed = false;
-    delete thread.reviewMode;
-    delete thread.removed;
-    delete thread.omitHistory;
+      throw Error('Questions for this book have run out of room. Delete some older ones to continue.');
+    const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
     busy = turn;
     thread.turns.push(turn);
-    thread.draft = '';
-    review = null;
+    if (!again) thread.draft = '';
     rememberModel();
     send('ask', { id: turn.id, wire, model: bookModel, state: snapshot() });
     compose();
-    $(turn.id)?.scrollIntoView({ block: 'start' });
   } catch (err) {
-    $('askError').textContent = err.message;
-    fitAsk();
-  }
-}
-function reviewQuestion(mode) {
-  if (busy) {
-    $('askError').textContent = 'Still answering. Your draft is kept.';
-    return;
-  }
-  if (!provider) {
-    chooseModel();
-    return;
-  }
-  try {
-    review = freeze(thread, mode);
-    thread.reviewed = true;
-    thread.reviewMode = mode;
-    review.excerpts = review.excerpts.filter(
-      (x) => !thread.removed?.some(([i, a, b]) => x.range[0] === i && x.range[1] < b && x.range[2] > a)
-    );
-    if (thread.omitHistory) review.history = [];
-    persist();
-    compose(false, true);
-  } catch (err) {
-    $('askError').textContent = err.message;
-    fitAsk();
+    askError(err.message);
   }
 }
 function showAsk(mode, title, controls) {
   cancelCoverage();
   const opening = ask.hidden;
-  for (const n of document.querySelectorAll('.panel')) n.hidden = n !== ask;
+  if (openPanel() !== ask) hidePanels();
   ask.hidden = false;
+  syncTools();
   ask.dataset.view = askView = mode;
   quiet(false);
   if (opening) {
@@ -668,23 +636,6 @@ function showAsk(mode, title, controls) {
   drawHighlight('asking', thread?.b ? [interval(thread.a, thread.b)] : []);
   fitAsk();
 }
-function expandControl() {
-  const b = button('Expand', () => {
-    ask.classList.toggle('full');
-    label();
-    fitAsk();
-    showCaret();
-    if (askView === 'compose') question.focus();
-  }, 'expand');
-  const label = () => {
-    const full = ask.classList.contains('full');
-    b.title = full ? 'Return to the page' : 'Expand to write or read';
-    b.setAttribute('aria-label', b.title);
-    b.replaceChildren(icon(full ? 'shrink' : 'expand'));
-  };
-  label();
-  return b;
-}
 function moreMenu() {
   const d = node('details', '', 'more'),
     label = node('summary');
@@ -698,88 +649,39 @@ function moreMenu() {
   });
   const list = node('div');
   list.append(
+    button('New question', () => askHere(true)),
+    button('Past questions', threads),
     save,
-    button('Show passage', () => visit(thread.a, thread.b)),
-    button('Ask from this page', () => askHere(true))
+    button('Show in book', () => visit(thread.a, thread.b, { trail: 'ask', keep: true }))
   );
   d.append(label, list);
   return d;
 }
-// Selected text is shared on its own terms. Say so before anything is sent.
-function passageNote() {
-  const slices = selectedSlices(thread);
-  if (slices.length > 6 || slices.reduce((n, x) => n + length8(extract(x)), 0) > 16384)
-    return 'This passage is too long to send. Select a shorter one.';
-  if (state.whole || slices.every(covered)) return '';
-  return exceptionThread === thread.id
-    ? 'Outside your read pages. Only this selection is added, for this question.'
-    : 'Outside your read pages, so it won’t be sent. Select it again to include it.';
+// Start at the latest question, so a long answer reads from its first line.
+function showLatest() {
+  const last = thread.turns.length && $(thread.turns.at(-1).id);
+  if (last) askBody.scrollTop += last.firstChild.getBoundingClientRect().top - askBody.getBoundingClientRect().top - 4;
 }
-function compose(focus = true, reviewing = false) {
-  if (!reviewing) review = null;
-  if (review) {
-    showAsk('review', 'Review', [expandControl(), button('Close', leaveAsk, 'close')]);
-    const f = review;
-    askBody.append(
-      node('small', provider + ' receives exactly this.'),
-      node('h3', 'Question'),
-      node('p', f.question),
-      node('h3', f.excerpts.length === 1 ? '1 excerpt' : f.excerpts.length + ' excerpts')
-    );
-    for (const x of f.excerpts)
-      askBody.append(
-        node('blockquote', x.text),
-        button('Remove excerpt', () => {
-          (thread.removed ??= []).push(x.range);
-          thread.omitHistory = true;
-          f.excerpts = f.excerpts.filter((y) => x !== y);
-          f.history = [];
-          persist();
-          compose(false, true);
-        })
-      );
-    if (f.history.length) askBody.append(node('h3', 'Earlier exchanges'));
-    for (const h of f.history)
-      askBody.append(
-        node('p', h.question + '\n' + h.answer),
-        button('Remove exchange', () => {
-          thread.omitHistory = true;
-          f.history = [];
-          persist();
-          compose(false, true);
-        })
-      );
-    if (thread.removed?.length || thread.omitHistory)
-      askBody.append(
-        button('Restore removed context', () => {
-          thread.removed = [];
-          thread.omitHistory = false;
-          reviewQuestion(f.mode);
-        })
-      );
-    askBody.scrollTop = 0;
-  } else {
-    showAsk('compose', 'Ask', [
-      button('Questions', threads, 'contents'),
-      moreMenu(),
-      expandControl(),
-      button('Close · Esc keeps your draft', leaveAsk, 'close'),
-    ]);
-    if (thread.b) {
-      const quote = node('blockquote', selectedSlices(thread).map(extract).join(' ').slice(0, 600)),
-        note = passageNote();
-      quote.id = 'askPassage';
-      askBody.append(quote);
-      if (note) askBody.append(node('small', note, 'caution'));
-    }
-    for (const turn of thread.turns) askBody.append(showTurn(turn));
-    askBody.scrollTop = askBody.scrollHeight;
+function compose(focus = true) {
+  showAsk('compose', 'Ask', [
+    moreMenu(),
+    expandControl(ask, () => {
+      fitAsk();
+      showCaret();
+      if (askView === 'compose') question.focus();
+    }),
+    button('Close', leaveAsk, 'close'),
+  ]);
+  if (thread.b) {
+    const quote = node('blockquote', selectedSlices(thread).map(spaced).join(' ').replace(/\s+/g, ' ').slice(0, 600));
+    quote.id = 'askPassage';
+    askBody.append(quote);
   }
+  for (const turn of thread.turns) askBody.append(showTurn(turn));
   drawComposer();
   fitAsk();
-  // A held Return must never reach Send, so review starts on its text.
-  if (review) askBody.focus({ preventScroll: true });
-  else if (focus) question.focus({ preventScroll: true });
+  showLatest();
+  if (focus) question.focus({ preventScroll: true });
 }
 // The limit is UTF-8 bytes, so accents, CJK and emoji use it up faster than a
 // character count suggests. Report size. Never understate what is over, or
@@ -787,7 +689,8 @@ function compose(focus = true, reviewing = false) {
 function draftLimit(text) {
   const left = questionLimit - length8(text),
     kb = (n) => (n / 1024).toFixed(1) + ' KB';
-  if (left < 0) return 'Too long to send: ' + kb(Math.ceil(-left / 102.4) * 102.4) + ' over the 8 KB limit. The whole draft is kept.';
+  if (left < 0)
+    return 'Too long to send: ' + kb(Math.ceil(-left / 102.4) * 102.4) + ' over the 8 KB limit. The whole draft is kept.';
   if (left >= 820) return '';
   return left < 103 ? 'Almost at the 8 KB limit.' : kb(Math.floor(left / 102.4) * 102.4) + ' left of 8 KB.';
 }
@@ -803,44 +706,25 @@ function drawComposer() {
     const place = fieldPlaces.get(thread) || [thread.draft.length, thread.draft.length, 0];
     question.setSelectionRange(place[0], place[1]);
   }
-  question.placeholder = thread.turns.length ? 'Ask a follow-up…' : 'Ask about this passage…';
+  question.placeholder = thread.turns.length
+    ? 'Ask a follow-up…'
+    : thread.b
+      ? 'Ask about this passage…'
+      : 'Ask about this book…';
   question.setAttribute('aria-label', question.placeholder);
   const recipient = button(provider || 'Choose a model', () => chooseModel());
-  recipient.replaceChildren(node('span', provider || 'Choose a model'), icon('down'));
+  recipient.replaceChildren(node('span', bookModel.name || 'Choose a model'), icon('down'));
   recipient.id = 'modelChoice';
   // The main button already asks for the first choice.
   recipient.hidden = !provider;
   recipient.disabled = !!busy;
-  recipient.title = provider ? 'Change model · ' + bookModel.model : 'Choose a model';
+  recipient.title = provider;
   recipient.setAttribute('aria-label', provider ? 'Change model, ' + provider : 'Choose a model');
-  const check = button('Review', () =>
-    review ? compose() : reviewQuestion(state.whole ? 'whole' : 'visited')
-  );
-  check.id = 'reviewQuestion';
-  check.textContent = review ? 'Edit question' : 'Review';
-  check.title = review ? 'Return to your draft' : 'Review exactly what will be sent';
-  check.setAttribute('aria-label', check.title);
-  check.hidden = !provider || (thread.reviewed && !review);
   $('askRoute').replaceChildren(recipient, scopeMenu());
-  const starred = quickModels.some((m) => m.favorite && isModel(m, bookModel)) ? 'Your favorite from Agents. ' : '';
-  $('askShares').textContent = provider
-    ? starred + (thread.turns.some(eligible)
-      ? 'The model gets your question, matching excerpts and earlier exchanges.'
-      : 'The model gets your question and matching excerpts.')
-    : 'Choose a model once for all your books. Nothing is shared until you send.';
   $('askError').textContent = '';
   const action = $('submitQuestion');
-  action.before(check);
-  for (const old of document.querySelectorAll('#reviewQuestion')) if (old !== check) old.remove();
-  action.textContent = here
-    ? 'Stop'
-    : busy
-      ? 'Waiting…'
-      : !provider
-        ? 'Choose model'
-        : thread.reviewed && !review
-          ? 'Review first'
-          : 'Send';
+  action.textContent = here ? 'Stop' : !provider ? 'Choose model' : 'Send';
+  action.title = here ? 'Stop' : action.textContent + ' · ⌘↩';
   action.onclick = (e) => {
     // The second click of a double-click lands on Stop. It was meant for Send.
     if (here && e.detail > 1) return;
@@ -856,27 +740,15 @@ function drawComposer() {
 // Everything that changes with each keystroke.
 function drawDraft() {
   const text = thread.draft.trim(),
-    here = busy?.thread === thread.id,
-    verb = !provider ? 'choose model' : thread.reviewed ? 'review' : 'send';
-  const hint = here
-    ? 'You can write your next question'
-    : review
-      ? '⌘↩ send'
-      : '⌘↩ ' + verb + ' · ↩ new line';
-  if ($('askHint').textContent !== hint) $('askHint').textContent = hint;
+    here = busy?.thread === thread.id;
   const limit = text ? draftLimit(text) : '';
   if ($('askLimit').textContent !== limit) $('askLimit').textContent = limit;
   const over = length8(text) > questionLimit;
   $('askLimit').classList.toggle('over', over);
-  $('submitQuestion').disabled = !here && (!!busy || (!!provider && !review && (!text || over)));
-  $('reviewQuestion').disabled = !review && (!!busy || !text || over);
+  $('submitQuestion').disabled = !here && (!!busy || (!!provider && (!text || over)));
 }
 function installComposer() {
-  Object.assign(paths, {
-    expand: 'M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7',
-    shrink: 'M19 11h-6V5M13 11l7-7M5 13h6v6M11 13l-7 7',
-    more: 'M5 12h.1M12 12h.1M19 12h.1',
-  });
+  paths.more = 'M5 12h.1M12 12h.1M19 12h.1';
   const keep = () => {
     if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
   };
@@ -899,22 +771,21 @@ function installComposer() {
     $('askError').textContent = 'That text is too long for a question. Nothing was pasted.';
     fitAsk();
   });
-  // Return always starts a new line. Only Command Return submits, and one press
-  // takes one step, so it can't pass through a review it has just opened.
+  // Return always starts a new line. Only Command Return submits.
   ask.addEventListener('keydown', (e) => {
     if (
       e.key === 'Enter' &&
       e.metaKey &&
       !(e.shiftKey || e.altKey || e.ctrlKey) &&
-      (e.target === question || askView === 'review')
+      e.target === question
     ) {
       // WebKit reports the Return that confirms an IME choice as key code 229.
       if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
-      if (!e.repeat && (review || thread.draft.trim())) sendQuestion();
+      if (!e.repeat && thread.draft.trim()) sendQuestion();
       return;
     }
-    const open = ask.querySelector('details.more[open], #askScope[open]');
+    const open = ask.querySelector('details.more[open]');
     if (e.key !== 'Escape' || e.isComposing || !open) return;
     e.stopPropagation();
     e.preventDefault();
@@ -947,15 +818,12 @@ function showCaret() {
 function fitAsk() {
   if (ask.hidden) return;
   const full = ask.classList.contains('full'),
-    docked = !full && innerWidth >= book.clientWidth + 424,
+    docked = dock(),
     passage = thread && passageLines(thread),
-    gutter = (view.clientWidth - book.clientWidth) / 2,
     top = 60,
-    bottom = docked || full ? 54 : 10,
+    bottom = 54,
     room = innerHeight - top - bottom;
-  ask.classList.toggle('docked', docked);
   ask.classList.toggle('high', !docked && !full && askHigh);
-  book.style.setProperty('--slide', Math.min(0, Math.max(24 - gutter, gutter - 400)) + 'px');
   const beside = !passage
     ? 0
     : docked
@@ -982,7 +850,8 @@ function fitAsk() {
   const read = askBody.scrollTop,
     written = question.scrollTop;
   if (docked || full) size(room, !beside);
-  else if (!beside || !size(Math.min(room, beside), false)) size(Math.min(room, Math.max(innerHeight * 0.78, 300)), true);
+  else if (!beside || !size(Math.min(room, beside), false))
+    size(Math.min(room, Math.max(innerHeight * 0.78, 300)), true);
   if (full) ask.style.height = room + 'px';
   askBody.scrollTop = read;
   question.scrollTop = written;
@@ -993,8 +862,8 @@ function fitAsk() {
 function showTurn(turn) {
   const section = node('section');
   section.id = turn.id;
-  section.append(node('small', new Date(turn.date).toLocaleString()));
   const asked = node('p', turn.question, 'asked');
+  asked.title = new Date(turn.date).toLocaleString();
   section.append(asked);
   if (turn.question.includes('\n') || turn.question.length > 160) {
     asked.classList.add('long');
@@ -1006,72 +875,52 @@ function showTurn(turn) {
     section.append(more);
   }
   if (turn.status === 'verified') {
-    const box = node('div');
-    box.append(node('p', turn.answer, 'answer'));
+    for (const part of turn.answer.split(/\n\s*\n/)) section.append(node('p', part, 'answer'));
     for (const src of turn.sources) {
-      const detail = node('details');
-      detail.append(node('summary', '“' + src.quote + '”'));
-      const excerpt = turn.excerpts.find((x) => x.range[0] === src.a.i && x.text.includes(src.quote));
-      if (excerpt) detail.append(node('blockquote', excerpt.text));
-      detail.append(button('Show in book', () => visit(src.a, src.b)));
-      box.append(detail);
+      const row = listRow(src.quote.replace(/\s+/g, ' '), '', () =>
+        visit(src.a, src.b, { trail: 'ask', keep: true })
+      );
+      row.firstChild.classList.add('quoted');
+      row.setAttribute('aria-label', 'Show in book: ' + src.quote);
+      section.append(row);
     }
-    if (
-      !state.whole &&
-      (turn.mode === 'whole' || !turn.excerpts.every((x) => covered(x.range))) &&
-      turn.generation !== state.generation
-    ) {
-      const d = node('details');
-      d.append(node('summary', 'Earlier scope · reveal'), box);
-      section.append(d);
-    } else section.append(box);
-  } else
+  } else {
     section.append(
       node(
         'p',
         {
-          sending: 'Reading excerpts…',
-          unsupported: 'I couldn’t verify that in the supplied passages.',
-          interrupted: 'Interrupted. Delivery uncertain.',
-          unavailable: 'Model unavailable or timed out. Delivery uncertain.',
-          setup: 'Check your agent sign-in or choose another model. Nothing was sent.',
-          unsaved: 'Couldn’t save. Nothing was sent.',
+          sending: 'Thinking…',
+          unsupported: 'No answer came back.',
+          interrupted: 'Stopped.',
+          unavailable: 'The model didn’t answer.',
+          setup: 'Sign in to this agent again, or choose another model.',
+          unsaved: 'Couldn’t save, so nothing was sent.',
         }[turn.status],
         'error'
       )
     );
-  const shared = node('details');
-  shared.append(
-    node('summary', 'What was shared'),
-    node('small', turn.provider),
-    node('pre', outgoing(turn))
-  );
+    if (turn.status !== 'sending')
+      section.append(
+        button('Try again', () => {
+          if (busy) {
+            askError('Still answering another question.');
+            return;
+          }
+          thread.turns = thread.turns.filter((t) => t !== turn);
+          sendQuestion(turn.question);
+          if (!busy) {
+            thread.turns.push(turn);
+            const { textContent } = $('askError');
+            compose();
+            if (textContent) askError(textContent);
+          }
+        })
+      );
+  }
+  if (turn.status === 'sending') return section;
+  const shared = node('details', '', 'shared');
+  shared.append(node('summary', 'What was shared'), node('small', turn.provider));
+  for (const x of turn.excerpts) shared.append(node('blockquote', x.text.trim()));
   section.append(shared);
-  if (['setup', 'unavailable', 'interrupted', 'unsaved'].includes(turn.status))
-    section.append(
-      button('Retry…', () => {
-        if (thread.draft) {
-          $('askError').textContent = 'Send or clear your current draft first.';
-          fitAsk();
-          return;
-        }
-        thread.draft = turn.question;
-        thread.reviewed = true;
-        thread.reviewMode = turn.mode;
-        compose();
-        persist();
-      })
-    );
-  if (turn.status !== 'sending')
-    section.append(
-      button('Ask again from here', () => {
-        const original = turn.question;
-        askHere(true);
-        thread.draft = original;
-        thread.saved = true;
-        persist();
-        compose();
-      })
-    );
   return section;
 }
