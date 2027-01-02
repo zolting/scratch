@@ -127,8 +127,8 @@ static void selectionTail(SBReader *r) {
     check(r,@"(()=>{const name='<b>Projects</b> / River restoration / Field notebook for the long October walk, second draft';showTarget({name,status:5});tailHover=quoteButton;describeTail();return tailLabel.hidden&&tailTip.textContent.startsWith('Quote to '+name)&&!tailTip.querySelector('b')&&inside(tailTip)&&!touches(tailTip.getBoundingClientRect())})()",@"a long destination is shown in full as text");
     check(r,@"showTarget({name:'',status:5});tailHover=quoteButton;describeTail();const none=quoteButton.getAttribute('aria-label')==='Choose insertion point'&&tailTrace.hidden;tailHover=null;none",@"no destination, no quote preview");
     check(r,@"(()=>{setDisabled(true);placeTail();const four=tail.getBoundingClientRect().width===146;setDisabled(false);placeTail();return four&&tail.getBoundingClientRect().width===178})()",@"Ask off leaves four actions");
-    js(r,@"window.dispatchEvent(new PointerEvent('pointercancel'));true");
-    check(r,@"tail.hidden&&!getSelection().isCollapsed",@"cancel hides the tail only");
+    // In one go: a selection event still on its way would place it again.
+    check(r,@"window.dispatchEvent(new PointerEvent('pointercancel'));tail.hidden&&!getSelection().isCollapsed",@"cancel hides the tail only");
     js(r,@"pick('A river leaves','in the trees.');window.dispatchEvent(new Event('blur'));window.left=tail.hidden;window.dispatchEvent(new Event('focus'));true");pump(.15);
     check(r,@"left&&!tail.hidden&&getSelection().toString().startsWith('A river')",@"the tail returns with its window");
     js(r,@"pick('A river leaves','in the trees.');change({...prefs,size:30});true");pump(.15);
