@@ -377,7 +377,7 @@ function placeTrace(key) {
   tailTrace.replaceChildren(tailIcon(key));
   tailTrace.hidden = false;
   tailTrace.style.left =
-    Math.round(Math.max(4, v.left + (view.clientWidth - book.clientWidth) / 2 - 35)) + 'px';
+    Math.round(Math.max(4, v.left + (view.offsetWidth - book.clientWidth) / 2 - 35)) + 'px';
   tailTrace.style.top = Math.round((first.top + first.bottom) / 2 - 10) + 'px';
 }
 // The quote arrived. Its mark stays in the margin for a moment, off the text.

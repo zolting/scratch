@@ -190,6 +190,8 @@ function clearFound() {
   for (const name of ['found', 'shown']) CSS.highlights?.delete(name);
   syncSolid();
 }
+// What was asked about a passage shows beside it, unless Ask is off.
+const askedPassages = () => (state.disabled ? [] : (state.threads || []).filter((t) => t.b && t.turns.length && !lookedUp(t)));
 // One passage at a time is solid: the one just shown, or else the one being asked or written
 // about, which goes pale meanwhile.
 function syncSolid() {
@@ -205,7 +207,7 @@ function syncSolid() {
     if (shownAt && row.spot && same(row.spot, shownAt)) row.setAttribute('aria-current', true);
     else row.removeAttribute('aria-current');
   // Older questions keep their passages too.
-  paintPassages('asked', (state.threads || []).filter((t) => t.b && t.turns.length && !lookedUp(t)));
+  paintPassages('asked', askedPassages());
 }
 function travel(p, sel, keep = false, back = false) {
   finishLayout();
@@ -485,17 +487,22 @@ function paintPassages(name, items) {
   if (!CSS.highlights) return;
   const { highlight, ranges } = (painted[name] ??= { highlight: new Highlight(), ranges: new Map() }),
     wanted = new Set(items);
+  let changed = !CSS.highlights.has(name);
   for (const [item, r] of ranges) {
     if (wanted.has(item)) continue;
     if (r) highlight.delete(r);
     ranges.delete(item);
+    changed = true;
   }
   for (const item of wanted) {
     if (ranges.has(item)) continue;
     const r = interval(item.a, item.b);
     ranges.set(item, r);
     if (r) highlight.add(r);
+    changed = true;
   }
+  // Every page turn comes by here. Most leave the same passages painted.
+  if (!changed) return;
   keepPainted();
   CSS.highlights.set(name, highlight);
 }

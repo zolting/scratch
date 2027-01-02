@@ -240,7 +240,10 @@ function fillPage(on) {
       drawOutline();
       showCaret();
     }
-  } else panel.scrollTop = held;
+  } else {
+    fitNote();
+    panel.scrollTop = held;
+  }
 }
 function labelPage(panel) {
   for (const b of panel.querySelectorAll('.fill')) {

@@ -84,7 +84,7 @@ function renderMargins() {
   marginTop = view.scrollTop;
   if (startup) return;
   // With a margin of their own, past questions show beside their passages too.
-  const asked = margin ? (state.threads || []).filter((t) => t.b && t.turns.length && !lookedUp(t)) : [];
+  const asked = margin ? askedPassages() : [];
   if (margin && !readOnly && !state.disabled) root.append(askLine());
   if (!state.notes.length && !asked.length) return;
   const shown = shownSpan();
@@ -113,7 +113,7 @@ function renderMargins() {
     );
     b.className = 'pin';
     b.style.top = y + 'px';
-    b.style.left = Math.round(v.left + (view.clientWidth + book.clientWidth) / 2 + 6) + 'px';
+    b.style.left = Math.round(v.left + (view.offsetWidth + book.clientWidth) / 2 + 6) + 'px';
     if (notes.length === 1) b.replaceChildren(icon('notes'));
     else b.textContent = notes.length > 99 ? '99+' : notes.length;
     root.append(b);
@@ -179,8 +179,11 @@ function showBeside(items) {
   }
   for (const x of lists.flat()) x.row.style.top = Math.round(x.top) + 'px';
   if (!left.length) return;
-  const more = button(left.length + ' more', () => (left.some((m) => m.turns) ? showIndex() : notebook(left)));
-  more.className = 'others';
+  const more = node('div', '', 'others'),
+    questions = left.filter((m) => m.turns).length,
+    add = (n, word, open) => n && more.append(button(n + ' more ' + word + (n === 1 ? '' : 's'), open));
+  add(left.length - questions, 'note', () => notebook(left.filter((m) => !m.turns)));
+  add(questions, 'question', () => showIndex());
   more.style.left = margin.left + 'px';
   more.style.top = foot - 28 + 'px';
   root.append(more);
@@ -205,8 +208,13 @@ function fitNote() {
   field.style.height = '';
   notes.style.top = '';
   if (!beside) return;
+  // It stops at the height of the window, and the text scrolls inside. Its buttons stay.
+  const read = field.scrollTop;
   field.style.height = 'auto';
-  field.style.height = field.scrollHeight + 'px';
+  const all = field.scrollHeight;
+  field.style.height = '0';
+  field.style.height = Math.min(all, innerHeight - 72 - notes.offsetHeight) + 'px';
+  field.scrollTop = read;
   // The stroke starts where the one on the page does. The words are level with the line's.
   const top = line ? strokeTop(line) : 60;
   notes.style.setProperty('--lift', (line ? Math.max(4, line.top + line.height / 2 - 10.5 - top) : 5) + 'px');
@@ -220,6 +228,7 @@ function setupWriting() {
   const pair = tool('Read beside your note · F6 switches', () => send('pair'), 'pair');
   pair.id = 'pair';
   state.notes ??= [];
+  for (const m of state.notes) if (typeof m.body !== 'string') m.body = '';
   state.citations ??= [];
   paths.notes = 'M5 3h15v18H5zM3 8h4M3 16h4M11 8h5M11 12h4';
   noteButton = tool('Notebook', () => toggleMargin($('notes'), leaveNote, () => notebook()), 'notes');

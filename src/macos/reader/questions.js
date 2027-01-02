@@ -231,6 +231,9 @@ function setupQuestions(model, disabled, models) {
     }
     state.disabled = value;
     enabled();
+    syncSolid();
+    renderMargins();
+    drawTrack();
     persist();
     if (value && (!ask.hidden || cover?.place?.panel === ask)) closePanels();
   };
@@ -398,8 +401,13 @@ function bookHeadings() {
   spelled = {};
   return headings.sort((x, y) => x.at - y.at);
 }
+function opensHere([from, to]) {
+  const list = bookHeadings(),
+    k = firstTrue(list.length, (j) => list[j].at >= from);
+  return k < list.length && list[k].at < to;
+}
 function chapterAt(i, offset, limit = Infinity) {
-  const list = bookHeadings().filter((h) => h.end <= limit),
+  const list = limit === Infinity ? bookHeadings() : bookHeadings().filter((h) => h.end <= limit),
     c = chapters[i],
     k = firstTrue(list.length, (j) => list[j].at > c.start + offset),
     found = list[k - 1];
