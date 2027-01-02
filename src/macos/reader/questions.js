@@ -441,14 +441,16 @@ const commonWords = {
   it: 'il gli del della è e che chi perché come non per questo una di',
   pt: 'o os do da é e que quem por como não para este uma em',
 };
-function languageOf(texts) {
+// The lead is the share of words that must set a language apart from the next one.
+function languageOf(texts, lead = 0) {
   // Some scripts name their language, unless they are only quoted in another one.
-  const count = (script) => texts[0]?.match(script)?.length || 0,
+  const count = (script) => texts.join(' ').match(script)?.length || 0,
     kana = count(/[\p{sc=Hiragana}\p{sc=Katakana}]/gu),
     hangul = count(/\p{sc=Hangul}/gu),
     han = count(/\p{sc=Han}/gu),
     others = count(/(?:(?![\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Han}])\p{L})+/gu);
-  if (kana + hangul + han > others) return hangul > kana + han ? 'ko' : kana > han / 10 ? 'ja' : 'zh';
+  const written = hangul > kana + han ? 'ko' : kana > han / 10 ? 'ja' : 'zh';
+  if (kana + hangul + han > 4 * others) return written;
   const words = texts.flatMap((x) => x.toLowerCase().match(/\p{L}+/gu) || []),
     [first, second] = Object.entries(commonWords)
       .map(([code, list]) => {
@@ -456,15 +458,16 @@ function languageOf(texts) {
         return [words.filter((w) => known.has(w)).length, code];
       })
       .sort((x, y) => y[0] - x[0]);
-  return first[0] > second[0] ? first[1] : '';
+  return first[0] - second[0] > lead * words.length ? first[1] : kana + hangul + han > others ? written : '';
 }
 function readerLanguage(question) {
   const asked = state.threads.flatMap((t) => t.turns).sort((x, y) => y.date - x.date);
   return languageOf([question]) || languageOf(asked.slice(0, 20).map((u) => u.question)) || navigator.language;
 }
 // What the model's search words should be in. The start is often a licence or a
-// preface in another language, so look where the reader is.
-const bookLanguage = (ranges) => languageOf([ranges.map(extract).join(' ')]);
+// preface in another language, so look where the reader is. A Dutch or Latin page has
+// a few English or French words, so a language not listed above stays unnamed.
+const bookLanguage = (ranges) => languageOf(ranges.map(extract), 0.09);
 function outgoing(f) {
   const turns = state.threads.find((t) => t.id === f.thread).turns;
   return JSON.stringify({
@@ -542,11 +545,11 @@ function whole(text, at) {
 const unspaced = '[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}ー]',
   wordParts = new RegExp(unspaced + '+|(?:(?!' + unspaced + ')[\\p{L}\\p{M}\\p{N}])+', 'gu'),
   unspacedStart = new RegExp('^' + unspaced, 'u');
+// Accents and ligatures are often typed without, or differ between editions.
+const folded = (s) => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
 function terms(s) {
-  const out = [],
-    // Accents and ligatures are often typed without, or differ between editions.
-    plain = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFKC').toLowerCase().replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/ß/g, 'ss');
-  for (const w of plain.match(wordParts) || []) {
+  const out = [];
+  for (const w of folded(s).match(wordParts) || []) {
     if (unspacedStart.test(w)) {
       const c = [...w];
       if (c.length === 1) out.push(w);
@@ -653,12 +656,11 @@ function gather(t) {
 // never even scored. What the model already has is left out.
 function lookup(query, limit, taken) {
   const wanted = new Set(terms(query)),
-    parts = query.match(wordParts) || [],
     // The text only has pairs of Chinese or Japanese characters. Look for the words
     // themselves too, since one may be a single character or a longer name.
-    unspacedWords = new Set(parts.filter((w) => unspacedStart.test(w))),
+    unspacedWords = new Set((folded(query).match(wordParts) || []).filter((w) => unspacedStart.test(w))),
     // Names start with a capital. Scripts without spaces have none to tell them by.
-    names = new Set([...unspacedWords, ...parts.filter((w) => /^\p{Lu}/u.test(w)).flatMap(terms)]),
+    names = new Set([...unspacedWords, ...(query.match(wordParts) || []).filter((w) => /^\p{Lu}/u.test(w)).flatMap(terms)]),
     overlaps = (list, [i, a, b]) => list.some(([j, x, y]) => i === j && a < y && x < b),
     pool = [],
     seen = new Map();
@@ -669,9 +671,10 @@ function lookup(query, limit, taken) {
       const counts = new Map(),
         text = spaced(range),
         words = terms(text),
+        same = unspacedWords.size ? folded(text) : '',
         p = { range, counts, length: words.length, k: pool.length };
       for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
-      for (const w of unspacedWords) if (text.includes(w)) counts.set(w, text.split(w).length - 1);
+      for (const w of unspacedWords) if (same.includes(w)) counts.set(w, same.split(w).length - 1);
       for (const w of counts.keys()) {
         const s = seen.get(w);
         seen.set(w, { n: (s?.n || 0) + 1, first: s?.first || p });
@@ -708,11 +711,11 @@ function lookup(query, limit, taken) {
     // The best match may say “he”. The paragraph before it often says who.
     const before = pool[best[0].k - 1];
     if (before?.range[0] === best[0].range[0]) add(before);
-    // A name is explained where it first comes up, which ranking alone can miss.
-    const known = [...names].filter((w) => seen.has(w));
-    for (const w of known.sort((x, y) => seen.get(x).n - seen.get(y).n).slice(0, 4)) add(seen.get(w).first);
-    best.forEach(add);
   }
+  // A name is explained where it first comes up, which ranking alone can miss.
+  const known = [...names].filter((w) => seen.has(w));
+  for (const w of known.sort((x, y) => seen.get(x).n - seen.get(y).n).slice(0, 4)) add(seen.get(w).first);
+  best.forEach(add);
   return found.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
 }
 // As much of a text as fits, ending with a whole paragraph unless that loses too much.

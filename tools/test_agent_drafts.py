@@ -470,8 +470,10 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("No searches are left", str(self.log(name, "prompt")[-1]))
         self.assertIn("response", replies[-1])
         row = dict(id="b1", where="May", text="x")
+        full = [dict(row, id=f"b{i}", text="x" * 1000) for i in range(24)]
+        self.assertIn("response", self.book(full, more[0], more[1], **route, wire=wire)[-1])
         for bad in ([dict(row, path="/private")], [row] * 2, [dict(id="b1", text="x")],
-                    [dict(row, text="x" * (agent_drafts.BOOK_TEXT + 1))]):
+                    [dict(row, text="x" * (agent_drafts.BOOK_TEXT + 1))], [dict(row, id=f"b{i}") for i in range(25)]):
             self.assertEqual(self.book(bad, **route, wire=wire)[-1], {"error": "invalid"})
 
     def test_book_waits_for_writing_but_not_for_silence(self):
