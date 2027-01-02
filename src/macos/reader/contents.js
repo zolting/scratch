@@ -27,7 +27,8 @@ function drawContents() {
   head.append(node('small', 'Pages'));
   nav.append(head);
   parts = outlineSpans().map(({ item, from, to }) => {
-    const row = listRow(item.title, '', () => visit(item.p, null, { stay: true })),
+    // The start of the chapter being read is only a look. The place in it stays saved.
+    const row = listRow(item.title, '', () => visit(item.p, null, { stay: !row.matches('[aria-current]') })),
       part = { item, from, to, row, reach: node('span', '', 'reach'), count: node('small'), left: node('div', '', 'leavings'), all: false },
       el = node('section', '', 'stretch');
     row.style.setProperty('--level', item.level);
@@ -101,18 +102,21 @@ function freshContents() {
       ...seen.map(([a, b]) => {
         const i = spot(a, b < to - 1 ? 'read short' : 'read');
         i.style.width = ((b - a) / size) * 100 + '%';
+        // The tick already ends it.
+        if (part === now && Math.abs(b - here) < longest * 0.02) i.classList.remove('short');
         return i;
       }),
       ...(part === now ? [spot(here, 'here')] : [])
     );
-    count.textContent = part === now ? (ahead > 0 ? ahead + ' left' : '') : pages > 0 ? pages : '';
+    count.textContent = part === now ? (ahead > 0 ? ahead + ' left' : last == null ? '' : 'last page') : pages > 0 ? pages : '';
+    row.classList.toggle('bare', reach.hidden && !count.textContent);
     if (part === now) row.setAttribute('aria-current', true);
     else row.removeAttribute('aria-current');
     row.setAttribute(
       'aria-label',
       [
         item.title,
-        part === now ? ahead > 0 && counted(ahead, 'page') + ' left' : pages > 0 && counted(pages, 'page'),
+        part === now ? last != null && (ahead > 0 ? counted(ahead, 'page') + ' left of ' + pages : 'last page') : pages > 0 && counted(pages, 'page'),
         sum && Math.max(1, Math.round((sum / size) * 100)) + '% read',
       ]
         .filter(Boolean)
@@ -168,9 +172,14 @@ function stepContents(e) {
   const now = document.activeElement,
     own = parts.find((x) => x.row === now || x.left.contains(now)),
     left = [...nav.querySelectorAll('.leavings button')],
+    down = { ArrowDown: 1, ArrowUp: -1 }[e.key],
     inside = own && own.row !== now;
   let to = null;
-  if (inside && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) to = left[left.indexOf(now) + (e.key === 'ArrowDown' ? 1 : -1)] || now;
+  // In one column, they are all one list.
+  if (own && down && nav.classList.contains('alone')) {
+    const all = [...nav.querySelectorAll('.stretch button')];
+    to = all[all.indexOf(now) + down] || now;
+  } else if (inside && down) to = left[left.indexOf(now) + down] || now;
   else if (inside && e.key === 'ArrowLeft') to = own.row;
   else if (own && !inside && e.key === 'ArrowRight') to = own.left.firstChild;
   else return false;

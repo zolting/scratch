@@ -306,7 +306,7 @@ function syncNavigation() {
     const [title, here] = [prev.p, active].map((p) => chapterAt(p.i, offsetOf(p)) || chapters[p.i].title),
       name = title === here ? 'Back' : 'Back to ' + title;
     back.replaceChildren(node('span', '← ' + name));
-    back.title = name + ' · ⌘[';
+    back.title = [name, prev.words, '⌘['].filter(Boolean).join(' · ');
     if (prev.words) back.append(node('em', prev.words));
   }
   const marked = !!pageBookmark();

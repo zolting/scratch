@@ -59,16 +59,16 @@ The book is always underneath.
 | --- | --- |
 | Turn a page | No, it is reading |
 | Find, a mark, a note's passage, a cited passage, a link, the progress bar | Yes. The saved place waits until a page is turned there |
-| Contents | No. The new place is saved at once |
+| Contents | No. The new place is saved at once. Only the start of the chapter being read is a visit, so the place in it stays saved |
 
-Every one of them but a page turn can be undone with **Back to [chapter]** in the footer for ten turns, with the first words of the page that was left, and with ⌘[ for good. Steps through one search, one list of marks or one discussion's passages share a single way back. A new search or another discussion starts its own.
+Every one of them but a page turn can be undone with **Back to [chapter]** in the footer for ten turns, with the first words of the page that was left and nothing from below it, and with ⌘[ for good. Steps through one search, one list of marks or one discussion's passages share a single way back. A new search or another discussion starts its own.
 
 ## Keys
 
 | Key | Page | Writing field | Lists |
 | --- | --- | --- | --- |
 | Escape | Clears the selection, or takes one step down | One step down | One step down |
-| ← → | Turn in Pages | Move the caret | In Contents, go between a chapter and what was left in it |
+| ← → | Turn in Pages | Move the caret | In Contents, go between a chapter and what was left in it. In a narrow window ↑ and ↓ go through both |
 | ↑ ↓ | Scroll in Scroll | Move the caret | Move from row to row |
 | Page Up, Page Down | Turn | Turn when it is empty | Scroll the list |
 | Space | Turn | Type | Press the row |
