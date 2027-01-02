@@ -1,17 +1,24 @@
 let writing,
   pendingCitation,
-  // The notes in the Notebook when it isn't all of them, and how far down it was left.
+  // The notes in the Notebook when it isn't all of them, and how far down it was left, if
+  // the open note came from it.
   fewNotes = null,
-  notebookTop = 0;
+  notebookTop = null;
 function notesPlace() {
   if ($('notes').dataset.gone) return null;
   const empty = !!writing && !writing.body.trim();
-  return { view: writing ? 'note' : 'notebook', note: writing, fewNotes, top: $('notes').scrollTop, empty };
+  const field = $('notes').querySelector('textarea'),
+    caret = field && [field.selectionStart, field.selectionEnd];
+  return { view: writing ? 'note' : 'notebook', note: writing, fewNotes, notebookTop, top: $('notes').scrollTop, empty, caret };
 }
-const canReopenNotes = ({ note }) => !note || !note.body.trim() || state.notes.includes(note);
-function reopenNotes({ note, fewNotes: some, top, full }) {
-  if (note) editNote(note, full);
-  else notebook(some, top, null, full);
+const canReopenNotes = ({ note, fewNotes: some }) =>
+  note ? !note.body.trim() || state.notes.includes(note) : !some || some.some((m) => state.notes.includes(m));
+function reopenNotes({ note, fewNotes: some, notebookTop: listTop, top, full, caret }) {
+  if (note) {
+    editNote(note, full);
+    notebookTop = listTop;
+    $('notes').querySelector('textarea').setSelectionRange(...caret);
+  } else notebook(some, top, null, full);
   $('notes').scrollTop = top;
 }
 function leaveNote() {
@@ -132,6 +139,7 @@ function paintNotes() {
 }
 function showNotes(title, up, full) {
   const notes = $('notes');
+  marginTurn++;
   if (notes.hidden) hidePanels();
   else {
     hideGlances();
@@ -180,12 +188,12 @@ function notebook(some = null, top = null, held = null, full = false) {
     list.append(entry);
     rows.set(m, held === m ? entry.querySelector('.item .row') : quoted);
   }
-  const first = held || (shown.length ? nearest(shown) : null),
+  const first = rows.has(held) ? held : shown.length ? nearest(shown) : null,
     row = rows.get(first) || list.querySelector('button');
-  if (top === null && rows.get(first)) list.scrollTop = row.closest('.entry').offsetTop - list.firstChild.offsetHeight;
+  if ((top === null || (held && !rows.has(held))) && rows.get(first)) list.scrollTop = row.closest('.entry').offsetTop - list.firstChild.offsetHeight;
   else list.scrollTop = top || 0;
   row.focus({ preventScroll: true });
-  if (held && rows.get(held)) row.scrollIntoView({ block: 'nearest' });
+  if (rows.has(held)) row.scrollIntoView({ block: 'nearest' });
 }
 // A note deleted from its own card leaves one line in its place.
 function showDeleted(m) {
@@ -203,7 +211,8 @@ function editNote(existing, full = false) {
     return;
   }
   const m = existing || { id: newID(), a: s.a, b: s.b, text: s.text, body: '' };
-  if (!$('notes').hidden && !writing && !$('notes').dataset.gone) notebookTop = $('notes').scrollTop;
+  if ($('notes').hidden) notebookTop = null;
+  else if (!writing && !$('notes').dataset.gone) notebookTop = $('notes').scrollTop;
   showNotes('Note', allNotes(m), full);
   goneItems.clear();
   writing = m;

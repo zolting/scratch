@@ -2,17 +2,19 @@
 
 [Overview](README.md) · [Reader contract](reader.md) · [Questions](questions.md)
 
-Every place in the reader, every way in and out of it, and the rules they share. `tools/test-reader` checks them in its `around` part.
+Every place in the reader, every way in and out of it, and the rules they share. `tools/test-reader` checks them in its `around` and `back` parts.
 
 ## Rules
 
-**One ladder.** Full page, beside the page, page. Escape goes down exactly one step and never closes two things.
+**One ladder.** Full page, beside the page, page. Escape goes down exactly one step and never closes two things. It starts with what has the keyboard: on the page, a selection goes before the margin does. A click on the page also closes one thing at a time.
 
 **The margin stays as it was left.** It holds a discussion, the questions, a note or the Notebook. Its button hides it and shows it again, with the same thing at the same line. **All questions** and **All notes** are one step further. This lasts while the book is open. A note finished with ⌘↩ is done, so its button goes to the Notebook.
 
-**A glance gives the margin back.** Aa and footnotes open over it. Contents, Find and Marks take the other side of the page, so the margin waits for them. Closing any of them uncovers what was there, with the caret where it was.
+**A glance gives the margin back.** Aa and footnotes open over it. Contents, Find and Marks take the other side of the page, so the margin waits for them. Closing any of them uncovers what was there, with the caret where it was, even if an answer arrived meanwhile. The margin's own button does the same. Only an open Aa or footnote goes first.
 
-**The page and the margin move apart.** Back moves the book and nothing else. There are two exceptions, where the visit itself had to move the margin: a narrow window that closed it, and a full page that gave way to the book. Back then returns both, at the same line. What the reader closed since stays closed. ⌘] goes forward until the next visit.
+**The page and the margin move apart.** Back moves the book and nothing else. There are two exceptions, where the visit itself had to move the margin: a narrow window that closed it, and a full page that gave way to the book. Back then returns both, at the same line. Once the reader has opened or closed something else there, it stays as they left it. ⌘] goes forward until the next visit, and closes a sheet over the page as the visit did.
+
+**Back restores the saved place too.** Each step remembers whether the reader was reading there or only looking. Going back to a look keeps the place saved before it, so neither the bookmark nor the spoiler limit moves.
 
 **One way up, in one place.** At most one back arrow is on screen and it says where it goes. Beside the page it leads to the Scratch note, by its title, and the margin has **All questions** or **All notes** as plain words. On a full page the book's tools leave, the arrow goes up inside the margin, and **Show the page** is at the right, where **Full page** was. × closes the margin and nothing else, so a full page has none.
 
@@ -35,7 +37,7 @@ The book is always underneath.
 | **Books** (shelf) | Open a book from Scratch | A book, Escape, the arrow |
 | **Page** | A book, or closing anything | The arrow closes the window |
 | **Contents** | Toolbar, chapter name in the footer | A choice, ×, Escape, the button again |
-| **Find**, **Marks** | ⌘F, toolbar, tabs | ×, Escape, the button again |
+| **Find**, **Marks** | ⌘F, toolbar, tabs | ×, Escape, the button again. Marks goes by the Contents button |
 | **Aa** | Toolbar | ×, Escape, the button again |
 | **Footnote** | Its number in the text | ×, Escape, a click on the page, **Go to footnote** |
 | **Word card** | **Define**, ⇧⌘J | ×, Escape, a click on the page, a page turn, **Ask more** |
@@ -55,7 +57,7 @@ The book is always underneath.
 | Find, a mark, a note's passage, a cited passage, a link, the progress bar | Yes. The saved place waits until a page is turned there |
 | Contents | No. The new place is saved at once |
 
-Every one of them but a page turn can be undone with **Back to [chapter]** in the footer for ten turns, and with ⌘[ for good. Steps through one search, one list of marks or one discussion's passages share a single way back.
+Every one of them but a page turn can be undone with **Back to [chapter]** in the footer for ten turns, and with ⌘[ for good. Steps through one search, one list of marks or one discussion's passages share a single way back. A new search or another discussion starts its own.
 
 ## Keys
 

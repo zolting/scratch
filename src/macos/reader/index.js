@@ -63,12 +63,13 @@ function indexGroupsOf(list) {
   if (about.length) groups.unshift({ title: chapterOf(about[0]), list: about });
   return groups;
 }
+function goneQuestion(t) {
+  const row = goneRow(t, 'Question deleted');
+  row.dataset.thread = t.id;
+  return row;
+}
 function questionRow(t) {
-  if (goneItems.has(t)) {
-    const row = goneRow(t, 'Question deleted');
-    row.dataset.thread = t.id;
-    return row;
-  }
+  if (goneItems.has(t)) return goneQuestion(t);
   const first = t.turns[0],
     last = t.turns.at(-1),
     more = t.turns.length - 1,
@@ -125,7 +126,9 @@ function groupBox(group, open) {
   } else head.append(node('span', words.slice(0, 20).join(', '), 'gist'));
   head.onclick = () => indexGroups.set(key, !box.open);
   box.dataset.group = key;
-  box.open = talks.length < rows.length || (indexGroups.get(key) ?? open);
+  // One with something to undo is open, and stays so once it is undone.
+  if (talks.length < rows.length) indexGroups.set(key, true);
+  box.open = indexGroups.get(key) ?? open;
   box.append(head, ...rows.map(questionRow));
   if (words.length) box.append(terms);
   return box;
@@ -170,6 +173,7 @@ function findWords(text, words, out = folded(text)) {
   return null;
 }
 function foundRow({ t, turn, name, text, said }, words) {
+  if (goneItems.has(t)) return goneQuestion(t);
   const row = listRow(name, '', () => openQuestion(t, turn, words)),
     more = t.turns.length - 1,
     found = findWords(text, words, said),
@@ -187,6 +191,7 @@ function foundRow({ t, turn, name, text, said }, words) {
   }
   row.append(node('small', notes.join(' · ')));
   row.dataset.turn = turn?.id || t.id;
+  row.dataset.of = t.id;
   return row;
 }
 function searchIndex(typed) {
@@ -198,13 +203,16 @@ function searchIndex(typed) {
     found = [];
   // An accent alone leaves nothing to look for.
   if (!each.length) return [found, each];
-  for (const t of state.threads) {
+  for (const t of [...state.threads, ...goneItems.keys()]) {
     if (indexSaved && !t.saved) continue;
+    const from = found.length;
     for (const turn of t.turns) {
       const x = searchText(t, turn);
       if (fits(x.all)) found.push({ ...x, t, turn, date: turn.date });
     }
-    if (t.draft.trim() && fits(folded(t.draft))) found.push({ t, name: t.draft.trim(), text: '', date: Infinity });
+    // One line stands for all of a deleted one.
+    if (goneItems.has(t)) found.splice(from, Infinity, ...found.slice(from).sort((x, y) => y.date - x.date).slice(0, 1));
+    else if (t.draft.trim() && fits(folded(t.draft))) found.push({ t, name: t.draft.trim(), text: '', date: Infinity });
   }
   return [found.sort((x, y) => y.date - x.date), words];
 }
@@ -276,7 +284,8 @@ function showIndex(back = false, place = null) {
     list.replaceChildren();
     if (typed) {
       const [found, words] = searchIndex(typed);
-      status.textContent = found.length ? counted(found.length, 'match').replace('matchs', 'matches') : 'No matches';
+      const { length } = found.filter((x) => !goneItems.has(x.t));
+      status.textContent = length ? counted(length, 'match').replace('matchs', 'matches') : 'No matches';
       for (const x of found.slice(0, 200)) list.append(foundRow(x, words));
       if (found.length > 200) list.append(node('p', 'Only the latest 200 are shown.', 'empty'));
     } else {
@@ -301,7 +310,8 @@ function showIndex(back = false, place = null) {
     if (!owner) return;
     const now = [...list.querySelectorAll('[data-thread],[data-group],[data-turn]')].find((x) =>
       ['thread', 'group', 'turn'].every((name) => x.dataset[name] === owner.dataset[name])
-    );
+      // A question just brought back to a search.
+    ) || list.querySelector(`[data-of="${owner.dataset.thread}"]`);
     (now?.matches('button') ? now : now?.querySelector('summary') || now?.querySelectorAll('button')[k] || now?.querySelector('button') || input).focus({ preventScroll: true });
   };
   drawIndex();

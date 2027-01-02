@@ -1,7 +1,8 @@
 // A look elsewhere keeps the saved reading place until a page is turned there.
 let sinceJump = 0,
-  originDepth = 0,
   originPoint = null,
+  // What the latest visit was a step of.
+  trailNow = '',
   historyStack = [],
   forwardStack = [],
   outline = [],
@@ -143,9 +144,9 @@ function selectedRange(sel) {
   }
 }
 // `stay` makes the destination the new reading place at once. Steps along one
-// `trail`, such as search matches, share a single way back. `keep` leaves the list they
-// come from open.
-function visit(p, b, { stay = false, trail = '', keep = false, forward = false } = {}) {
+// `trail`, such as the matches of one search, share a single way back. `keep` leaves the
+// list they come from open.
+function visit(p, b, { stay = false, trail = '', keep = false } = {}) {
   if (!p || offsetOf(p) === null) {
     warn('That place isn’t in this book.');
     return;
@@ -153,40 +154,37 @@ function visit(p, b, { stay = false, trail = '', keep = false, forward = false }
   clearTimeout(saveTimer);
   cancelCoverage();
   if (dirty) active = capture();
-  const last = historyStack.at(-1);
-  if (!forward) forwardStack = [];
-  if (forward || !trail || last?.trail !== trail || sinceJump) {
-    if (!originPoint) {
-      originPoint = active;
-      originDepth = historyStack.length;
-    }
-    if (historyStack.length >= 32) {
-      historyStack.splice(originDepth === 0 ? 1 : 0, 1);
-      originDepth = Math.max(0, originDepth - 1);
-    }
-    historyStack.push({ p: active, sel: selection(), trail });
-  }
+  forwardStack = [];
+  if (!trail || trail !== trailNow || sinceJump || !originPoint) leaveHere({ trail });
+  originPoint = stay ? null : originPoint || active;
+  trailNow = trail;
   sinceJump = 0;
-  const step = historyStack.at(-1),
-    went = travel(p, null, keep);
-  Object.assign(step, { to: p, b, stay, went: went || step.went });
-  if (stay) {
-    originPoint = null;
-    settle(false);
-    armCoverage();
-  }
-  const r = b && interval(p, b);
-  if (r && CSS.highlights) CSS.highlights.set(trail === 'find' ? 'found' : 'shown', new Highlight(r));
+  const step = historyStack.at(-1);
+  step.went = travel(p, null, keep) || step.went;
+  Object.assign(step, { to: p, b });
+  if (stay) armCoverage();
+  showPassage(step);
+}
+// Each step back knows the place that was saved when it was left, which is none when the
+// reader was reading there.
+function leaveHere(step) {
+  // The way back to the saved place is never the one to go.
+  if (historyStack.length >= 32) historyStack.splice(originPoint && historyStack[0].p === originPoint ? 1 : 0, 1);
+  historyStack.push({ ...step, p: active, origin: originPoint, sel: selection() });
+}
+function showPassage({ to, b, trail }) {
+  const r = b && interval(to, b);
+  if (r && CSS.highlights) CSS.highlights.set(trail.startsWith('find') ? 'found' : 'shown', new Highlight(r));
 }
 function clearFound() {
   for (const name of ['found', 'shown']) CSS.highlights?.delete(name);
 }
-function travel(p, sel, keep = false) {
+function travel(p, sel, keep = false, back = false) {
   finishLayout();
   clearTimeout(saveTimer);
   cancelCoverage();
   // Clearing the selection would take the caret out of a field being written in.
-  const went = makeWay(keep),
+  const went = makeWay(keep, back),
     writes = writingIn(document.activeElement);
   if (!writes) getSelection().removeAllRanges();
   // A citation can arrive while a figure is open. Returning to it would turn the page back.
@@ -209,16 +207,28 @@ function backOne() {
   const prior = historyStack.pop();
   if (!prior) return;
   if (dirty) active = capture();
-  forwardStack.push({ ...prior, p: active });
-  if (historyStack.length <= originDepth) originPoint = null;
+  forwardStack.push({ ...prior, p: active, origin: originPoint });
+  originPoint = prior.origin;
+  trailNow = '';
   sinceJump = 0;
-  travel(prior.p, prior.sel, true);
+  travel(prior.p, prior.sel, true, true);
+  if (!originPoint) armCoverage();
   bringBack(prior.went);
 }
 // Back again to where Back was pressed, marked as it was if that is still the same place.
 function forwardOne() {
   const next = forwardStack.pop();
-  if (next) visit(next.p, same(next.p, next.to) ? next.b : null, { trail: next.trail, stay: next.stay, keep: true, forward: true });
+  if (!next) return;
+  clearTimeout(saveTimer);
+  if (dirty) active = capture();
+  leaveHere(next);
+  originPoint = next.origin;
+  trailNow = next.trail;
+  sinceJump = 0;
+  const step = historyStack.at(-1);
+  step.went = travel(next.p, null, true);
+  if (!originPoint) armCoverage();
+  if (same(next.p, next.to)) showPassage(step);
 }
 // A place counts as on the page when its first character is in view.
 function onPage(p) {
@@ -560,10 +570,13 @@ function listItem(row, label, action) {
   item.append(row, button(label, action, 'close'));
   return item;
 }
+// Contents stands for Marks too, which has no button of its own.
 function toggleNav(mode) {
-  if (!nav.hidden && navMode === mode) closeGlance();
+  if (!nav.hidden && (navMode === mode || (mode === 'Contents' && navMode === 'Marks'))) closeGlance();
   else openNav(mode);
 }
+// The mark last gone to, for the way back to its row.
+let markSeen = null;
 // Marks open at this chapter, or where the list was before one was removed.
 function openNav(mode, top = null, held = null) {
   const bar = node('div', '', 'bar'),
@@ -615,13 +628,16 @@ function openNav(mode, top = null, held = null) {
       rows.set(m, row.lastChild);
       continue;
     }
-    const row = listRow(m.label, '', () => visit(m.a, m.b, { trail: 'marks', keep: true }));
+    const row = listRow(m.label, '', () => {
+      markSeen = m;
+      visit(m.a, m.b, { trail: 'marks', keep: true });
+    });
     if (m.kind === 'Highlight') row.firstChild.classList.add('quoted');
     else row.append(node('small', 'Bookmark'));
     nav.append(listItem(row, 'Remove ' + m.kind.toLowerCase(), () => removeMark(m)));
     rows.set(m, row);
   }
-  const first = held || nearest(marks),
+  const first = rows.has(held) ? held : nearest(marks),
     row = rows.get(first) || nav.querySelector('button');
   if (top === null && rows.get(first)) row.scrollIntoView({ block: 'center' });
   else nav.scrollTop = top || 0;
@@ -735,7 +751,7 @@ function hitRow(h, k) {
 function goHit(k) {
   hit = k;
   const h = hits[k];
-  visit(point(h.i, h.a), point(h.i, h.b), { trail: 'find', keep: true });
+  visit(point(h.i, h.a), point(h.i, h.b), { trail: 'find ' + query.trim(), keep: true });
   for (const [j, row] of hits.entries()) {
     if (j === k) row.row?.setAttribute('aria-current', true);
     else row.row?.removeAttribute('aria-current');

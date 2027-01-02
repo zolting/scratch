@@ -240,7 +240,7 @@ function installWords() {
         e.stopImmediatePropagation();
         $('spoilers').hidePopover();
         $('askScope')?.focus();
-      } else if (e.key === 'Escape' && word && !ask.contains(e.target)) {
+      } else if (e.key === 'Escape' && word && ![openMargin(), openGlance()].some((panel) => panel?.contains(e.target))) {
         e.preventDefault();
         e.stopImmediatePropagation();
         closeWord();

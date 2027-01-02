@@ -6,6 +6,8 @@ const leftAt = {};
 let cover = null;
 // The way up from what the margin shows, as a name and an action.
 let marginUp = null;
+// Counts what the reader opened and closed, so that Back never undoes it.
+let marginTurn = 0;
 const openMargin = () => document.querySelector('.companion:not([hidden])'),
   openGlance = () => document.querySelector('.glance:not([hidden])'),
   onFullPage = () => !!openMargin()?.classList.contains('full'),
@@ -15,38 +17,48 @@ const openMargin = () => document.querySelector('.companion:not([hidden])'),
   writingIn = (el) => !!el?.matches('textarea, input[type=search]'),
   stopsIn = (panel) => [...panel.querySelectorAll('button, input, textarea, summary')].filter((x) => x.getClientRects().length);
 
-// Which control had the keyboard, and the caret in a field.
-function focusIn(panel) {
-  const el = document.activeElement;
+// Which control had the keyboard, and the caret in a field. An answer that arrives since can
+// add controls before it, and a list is drawn again, so its name finds it then.
+const nameOf = (el) => el.id || el.getAttribute('aria-label') || el.textContent,
+  alike = (panel, name) => stopsIn(panel).filter((x) => nameOf(x) === name);
+function focusIn(panel, el = document.activeElement) {
   if (!panel.contains(el)) return null;
-  return { k: stopsIn(panel).indexOf(el), caret: writingIn(el) ? [el.selectionStart, el.selectionEnd] : null };
+  const name = nameOf(el);
+  return { el, name, k: alike(panel, name).indexOf(el), caret: writingIn(el) ? [el.selectionStart, el.selectionEnd] : null };
 }
 function focusAgain(panel, held) {
-  const el = held && stopsIn(panel)[held.k];
-  if (!el) {
-    (held && panel === ask ? askBody : view).focus({ preventScroll: true });
+  if (!held) {
+    view.focus({ preventScroll: true });
     return;
   }
-  el.focus({ preventScroll: true });
-  if (held.caret && writingIn(el)) el.setSelectionRange(...held.caret);
+  const el = panel.contains(held.el) && held.el.getClientRects().length ? held.el : held.name && alike(panel, held.name)[held.k];
+  if (el) {
+    el.focus({ preventScroll: true });
+    if (held.caret && writingIn(el)) el.setSelectionRange(...held.caret);
+  } else if (panel === ask && askView === 'compose') question.focus({ preventScroll: true });
+  // Anything else gave the keyboard to one of its own as it opened.
+  else if (!panel.contains(document.activeElement)) (panel === ask ? askBody : view).focus({ preventScroll: true });
 }
 // Everything needed to show the margin again as it is now.
-function marginPlace() {
+function marginPlace(focused) {
   const panel = openMargin(),
     at = panel && (panel === ask ? askPlace() : notesPlace());
-  return at && { ...at, panel, full: panel.classList.contains('full'), focus: focusIn(panel) };
+  return at && { ...at, panel, full: panel.classList.contains('full'), focus: focusIn(panel, focused) };
 }
 const canReopen = (place) => !!place && (place.panel === ask ? canReopenAsk(place) : canReopenNotes(place));
 function reopen(place, focus = true) {
+  const turn = marginTurn;
   if (place.panel === ask) reopenAsk(place);
   else reopenNotes(place);
+  marginTurn = turn;
   focusAgain(place.panel, focus ? place.focus : null);
 }
 // The button of a panel hides it, and shows it again with the same thing at the same line.
 function toggleMargin(panel, leave, open) {
   const place = leftAt[panel.id];
-  if (!panel.hidden) leave();
-  else if (canReopen(place) && !place.empty) reopen({ ...place, focus: place.focus || { k: -1 } });
+  // What is over it goes first.
+  if (!panel.hidden) openGlance() ? closeGlance() : leave();
+  else if (canReopen(place) && !place.empty) reopen({ ...place, focus: place.focus || {} });
   else open();
 }
 
@@ -58,8 +70,12 @@ function hideGlances() {
 }
 // Every way out of a panel passes here, so an empty note never stays behind.
 function hidePanels() {
-  const place = marginPlace();
-  if (place) leftAt[place.panel.id] = place;
+  const panel = openMargin(),
+    place = marginPlace();
+  // The models are only a step inside a discussion. A deleted note has nothing to return to.
+  if (place?.view === 'models') leftAt.ask = place.from ? { ...place.from, panel, full: place.full } : leftAt.ask;
+  else if (place) leftAt[panel.id] = place;
+  else if (panel) delete leftAt[panel.id];
   hideGlances();
   goneItems.clear();
   for (const n of document.querySelectorAll('.companion')) n.hidden = true;
@@ -68,6 +84,7 @@ function hidePanels() {
   syncTools();
 }
 function closePanels() {
+  marginTurn++;
   hidePanels();
   view.focus({ preventScroll: true });
 }
@@ -77,7 +94,7 @@ function glance(id) {
   cancelCoverage();
   const was = cover,
     focus = was ? was.focus : document.activeElement;
-  let place = marginPlace() || was?.place;
+  let place = marginPlace(focus) || was?.place;
   if (id === 'nav') hidePanels();
   else {
     hideGlances();
@@ -94,8 +111,9 @@ function glance(id) {
 function closeGlance(focus = true) {
   const was = cover,
     type = !$('type').hidden;
+  // A list that stays open beside it keeps its own.
+  if (!nav.hidden) goneItems.clear();
   hideGlances();
-  goneItems.clear();
   dock();
   if (canReopen(was?.place)) reopen(was.place, focus);
   else if (focus) {
@@ -109,8 +127,9 @@ function closeGlance(focus = true) {
   }
 }
 // The book is about to move. What hides the page makes way, and what stands beside it
-// stays. Returns what had to go, for the way back.
-function makeWay(keep) {
+// stays. Returns what had to go, for the way back. Back itself moves the book and nothing
+// else, even under a sheet in a narrow window.
+function makeWay(keep, back) {
   let went = null;
   const over = openGlance();
   if (over === nav && keep) {
@@ -120,44 +139,47 @@ function makeWay(keep) {
       dock();
       nav.querySelector('input').focus({ preventScroll: true });
       // What was under the list would cover the match. It waits for Back.
-      if (canReopen(cover.place)) went = { place: cover.place, shut: true };
+      if (canReopen(cover.place)) went = { place: cover.place, shut: true, turn: marginTurn };
       cover = { place: null, focus: null };
       return went;
     }
     went = { marks: nav.scrollTop, cover };
-    closePanels();
+    hidePanels();
+    view.focus({ preventScroll: true });
     return went;
   }
+  const was = over && cover;
   if (over) {
-    const was = cover;
     hideGlances();
     dock();
     if (canReopen(was?.place)) reopen(was.place, false);
     syncTools();
   }
   const place = marginPlace();
-  if (place?.full) {
+  // It keeps the caret it had under what was over it.
+  if (place) place.focus ||= was?.place?.focus;
+  if (onFullPage()) {
     fillPage(false);
-    went = { place, shut: false };
+    if (place) went = { place };
   }
   const panel = openMargin();
-  if (panel && !asideOf(panel)) {
+  if (panel && !asideOf(panel) && !back) {
     hidePanels();
-    went = { place, shut: true };
+    if (place) went = { place, shut: true, turn: marginTurn };
   }
   return went;
 }
-// On the way back, what made way returns. What the reader closed since stays closed.
+// On the way back, what made way returns, unless the reader opened or closed something since.
 function bringBack(went) {
   if (!went) return;
   if (went.marks !== undefined) {
-    openNav('Marks', went.marks);
+    openNav('Marks', went.marks, markSeen);
     cover = went.cover;
-  } else if (canReopen(went.place) && (went.shut || (openMargin() === went.place.panel && sameView(went.place)))) reopen(went.place);
+  } else if (canReopen(went.place) && (went.shut ? !openMargin() && went.turn === marginTurn : openMargin() === went.place.panel && sameView(went.place))) reopen(went.place);
 }
 function sameView(place) {
   const now = marginPlace();
-  return now.view === place.view && now.thread === place.thread && now.note === place.note;
+  return !!now && now.view === place.view && now.thread === place.thread && now.note === place.note;
 }
 
 // A full page gives the margin the whole window. The book's own tools leave with the book,
@@ -230,9 +252,8 @@ function stepOut() {
 function nextSurface() {
   const panel = openMargin();
   if (panel && !panel.contains(document.activeElement)) {
-    (panel.querySelector('textarea:not([hidden])') || stopsIn(panel).find((x) => x.matches('input, .row')) || stopsIn(panel)[0]).focus({
-      preventScroll: true,
-    });
+    const stops = stopsIn(panel);
+    (stops.find((x) => x.matches('textarea')) || stops.find((x) => x.matches('input, .row')) || stops[0]).focus({ preventScroll: true });
     return;
   }
   // The page has the keyboard when the reader comes back.
@@ -252,7 +273,8 @@ function undoRemoval(restore = removals.at(-1)) {
 }
 function goneRow(item, text) {
   const row = node('div', '', 'gone'),
-    b = button('Undo', () => undoRemoval(goneItems.get(item)));
+    restore = goneItems.get(item),
+    b = button('Undo', () => undoRemoval(restore));
   b.title = 'Undo · ⌘Z';
   row.append(node('span', text), b);
   return row;
@@ -267,4 +289,6 @@ function stepRows(panel, e) {
     to = i < 0 ? (step > 0 ? rows[0] : null) : rows[i + step] || (step < 0 ? panel.querySelector('input') : null);
   e.preventDefault();
   to?.focus();
+  // Focus alone can leave a row half under the bar.
+  to?.scrollIntoView({ block: 'nearest' });
 }

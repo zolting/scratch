@@ -56,11 +56,11 @@ function receiveModels({ group, done }) {
 }
 let leaveModels = () => compose(),
   modelsFrom = null;
-function chooseModel(refresh = false) {
+function chooseModel(refresh = false, place = null) {
   if (busy || state.disabled || readOnly) return;
   // Back to where it was opened from.
   if (!refresh) {
-    const from = (modelsFrom = !ask.hidden && !wordWaiting ? askPlace() : null);
+    const from = (modelsFrom = place ? place.from : !ask.hidden && !wordWaiting ? askPlace() : null);
     leaveModels =
       from?.view === 'map' ? () => showMap() : () => compose(true, from?.view === 'compose' ? { ...from, full: onFullPage() } : null);
   }
@@ -71,7 +71,7 @@ function chooseModel(refresh = false) {
   }
   const search = node('input'),
     results = node('div');
-  showAsk('models', marginTitle('Model', ['Back', () => leaveModels()]), [button('Refresh', () => chooseModel(true)), closeControl(leaveAsk)]);
+  showAsk('models', marginTitle('Model', ['Back', () => leaveModels()]), [button('Refresh', () => chooseModel(true)), askControl(), closeControl(leaveAsk)], place);
   search.id = 'modelSearch';
   search.type = 'search';
   search.placeholder = 'Search models';
@@ -147,8 +147,10 @@ function chooseModel(refresh = false) {
     node('small', 'The model sees your questions and the parts of the book they’re about.', 'aside'),
     results
   );
+  if (place) search.value = place.typed;
   search.oninput();
   search.focus();
+  if (place) askBody.scrollTop = place.top;
 }
 function setupQuestions(model, disabled, models) {
   state.disabled = !!disabled;
@@ -265,7 +267,9 @@ function passageLines(t) {
 // Without a selection, return to the question already open or still on this page.
 function resumable(s) {
   if (s || !thread || !state.threads.includes(thread)) return false;
-  return (!ask.hidden && askView !== 'index') || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : !thread.about && same(thread.a, active));
+  // It may be waiting under Contents, Find or Marks.
+  const under = cover?.place;
+  return (!ask.hidden && askView !== 'index') || (under?.view === 'compose' && under.thread === thread) || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : !thread.about && same(thread.a, active));
 }
 function askHere(fresh = false) {
   if (readOnly || state.disabled) return;
@@ -1142,8 +1146,9 @@ function submit(t, words, sent) {
   send('ask', { id: turn.id, wire, model: bookModel, state: snapshot() });
 }
 function askPlace() {
-  if (wordWaiting || (askView === 'compose' && !thread)) return null;
-  if (askView === 'models') return modelsFrom;
+  if (askView === 'models')
+    return { view: 'models', thread, from: modelsFrom, word: wordWaiting, typed: $('modelSearch').value, top: askBody.scrollTop };
+  if (askView === 'compose' && !thread) return null;
   return {
     view: askView,
     thread: askView === 'compose' ? thread : null,
@@ -1154,10 +1159,16 @@ function askPlace() {
     top: askBody.scrollTop,
   };
 }
-const canReopenAsk = ({ view, thread: t }) =>
-  !state.disabled && (view === 'compose' ? state.threads.includes(t) : view === 'map' || state.threads.some(indexed) || !!state.map);
+const canReopenAsk = ({ view, thread: t, word: w }) =>
+  !state.disabled && (view === 'models' ? !busy && (!!w || state.threads.includes(t)) : view === 'compose' ? state.threads.includes(t) : view === 'map' || state.threads.some(indexed) || !!state.map);
 function reopenAsk(place) {
-  if (place.view === 'map') showMap(place.from, place);
+  if (place.view === 'models') {
+    thread = place.thread;
+    // A word without an answer leaves with its card. It is still waiting here.
+    if (place.word && !state.threads.includes(place.word)) state.threads.push(place.word);
+    wordWaiting = place.word;
+    chooseModel(false, place);
+  } else if (place.view === 'map') showMap(place.from, place);
   else if (place.view === 'index') showIndex(true, place);
   else {
     thread = place.thread;
@@ -1183,6 +1194,7 @@ function holdReading(held) {
 function showAsk(mode, title, controls, place = null) {
   cancelCoverage();
   closeWord(false);
+  marginTurn++;
   const opening = ask.hidden;
   if (opening) hidePanels();
   else {
@@ -1256,7 +1268,7 @@ function askControl() {
   return b;
 }
 function showInBook(a, b) {
-  visit(a, b, { trail: 'ask' });
+  visit(a, b, { trail: 'ask ' + thread?.id });
 }
 // The start of an exchange goes to the top, so a long answer reads from its first line.
 function showTurnTop(id) {
