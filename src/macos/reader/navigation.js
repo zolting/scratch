@@ -1,5 +1,5 @@
-// A visit changes the visible anchor, never the saved reading anchor.
-let visitedAt = 0,
+// A look elsewhere keeps the saved reading place until a page is turned there.
+let sinceJump = 0,
   originDepth = 0,
   originPoint = null,
   historyStack = [],
@@ -7,7 +7,9 @@ let visitedAt = 0,
   peekStack = [],
   coverageTimer,
   bookmark,
-  removed;
+  navMode = '';
+// The latest removals, newest last. Command Z puts one back where it was.
+const removals = [];
 const extras = new Map(),
   nav = $('nav');
 Object.assign(paths, {
@@ -115,80 +117,104 @@ function selectedRange(sel) {
   }
 }
 function closePanels() {
-  for (const n of document.querySelectorAll('.panel')) n.hidden = true;
-  $('aa').setAttribute('aria-pressed', false);
+  hidePanels();
   view.focus({ preventScroll: true });
 }
-function visit(p, b) {
+function undoRemoval() {
+  const restore = removals.pop();
+  if (restore) restore();
+  return !!restore;
+}
+// `stay` makes the destination the new reading place at once. Steps along one
+// `trail`, such as search matches, share a single way back.
+function visit(p, b, { stay = false, trail = '', keep = false } = {}) {
   if (!p || offsetOf(p) === null) {
-    receive('warning', 'This location is unavailable.');
+    warn('That place isn’t in this book.');
     return;
   }
   clearTimeout(saveTimer);
   cancelCoverage();
   if (dirty) active = capture();
-  if (!originPoint) {
-    originPoint = active;
-    originDepth = historyStack.length;
+  const last = historyStack.at(-1);
+  if (!trail || last?.trail !== trail || sinceJump) {
+    if (!originPoint) {
+      originPoint = active;
+      originDepth = historyStack.length;
+    }
+    if (historyStack.length >= 32) {
+      historyStack.splice(originDepth === 0 ? 1 : 0, 1);
+      originDepth = Math.max(0, originDepth - 1);
+    }
+    historyStack.push({ p: active, sel: selection(), question: !ask.hidden ? thread : null, trail });
   }
-  visitedAt = performance.now();
-  if (historyStack.length >= 32) {
-    historyStack.splice(originDepth === 0 ? 1 : 0, 1);
-    originDepth = Math.max(0, originDepth - 1);
+  sinceJump = 0;
+  travel(p, null, keep);
+  if (stay) {
+    originPoint = null;
+    settle(false);
+    armCoverage();
   }
-  historyStack.push({ p: active, sel: selection(), question: !ask.hidden ? thread : null });
-  travel(p);
   const r = b && interval(p, b);
-  if (r && CSS.highlights) CSS.highlights.set('found', new Highlight(r));
+  if (r && CSS.highlights) CSS.highlights.set(trail === 'find' ? 'found' : 'shown', new Highlight(r));
 }
-function travel(p, sel) {
+function clearFound() {
+  for (const name of ['found', 'shown']) CSS.highlights?.delete(name);
+}
+function travel(p, sel, keep = false) {
   finishLayout();
   clearTimeout(saveTimer);
   cancelCoverage();
   getSelection().removeAllRanges();
-  closePanels();
-  CSS.highlights?.delete('found');
+  if (!keep || !openPanel()?.classList.contains('docked')) closePanels();
+  clearFound();
   active = p;
   restore(p);
   settle(false);
   selectedRange(sel);
 }
+// Turning a page means reading here.
 function continueVisit() {
-  if (originPoint && performance.now() - visitedAt >= 2000) originPoint = null;
+  originPoint = null;
+  clearFound();
 }
 function backOne() {
   const prior = historyStack.pop();
   if (!prior) return;
   if (historyStack.length <= originDepth) originPoint = null;
+  sinceJump = 0;
   travel(prior.p, prior.sel);
   if (prior.question && state.threads.includes(prior.question) && !state.disabled) {
     thread = prior.question;
     compose();
   }
 }
-function returnHome() {
-  const dest = originPoint,
-    sel = historyStack[originDepth]?.sel,
-    question = historyStack[originDepth]?.question;
-  originPoint = null;
-  historyStack = [];
-  if (dest) travel(dest, sel);
-  else closePanels();
-  if (question && state.threads.includes(question) && !state.disabled) {
-    thread = question;
-    compose();
-  }
+// A place counts as on the page when its first character is in view.
+function onPage(p) {
+  if (Math.abs(p.i - active.i) > 1) return false;
+  const start = at(p),
+    r = new Range();
+  if (!start || start[0].nodeType !== 3) return same(p, active);
+  r.setStart(...start);
+  r.setEnd(start[0], Math.min(start[0].length, start[1] + 1));
+  const v = view.getBoundingClientRect(),
+    q = r.getClientRects()[0];
+  return q ? q.right > v.left && q.left < v.right && q.bottom > v.top && q.top < v.bottom : same(p, active);
 }
+const pageBookmark = () => state.marks.find((m) => m.kind === 'Bookmark' && (same(m.a, active) || onPage(m.a)));
 function syncNavigation() {
-  const prev = historyStack.at(-1);
-  $('visit').hidden = !prev;
-  if (prev) $('undoJump').textContent = '← ' + chapters[prev.p.i].title.slice(0, 22);
-  $('return').hidden = !originPoint || historyStack.length < 2;
-  $('adopt').hidden = !originPoint;
-  bookmark.setAttribute(
-    'aria-pressed',
-    state.marks.some((m) => m.kind === 'Bookmark' && same(m.a, active))
-  );
+  const prev = historyStack.at(-1),
+    back = $('jumpBack');
+  // The way back steps aside once the reader has moved on. Command [ still works.
+  back.hidden = !prev || sinceJump >= 10 || onPage(prev.p);
+  if (!back.hidden) {
+    const title = chapters[prev.p.i].title;
+    back.textContent = '← ' + (title === chapters[active.i].title ? 'Back' : 'Back to ' + title);
+    back.title = back.textContent.slice(2) + ' · ⌘[';
+  }
+  const marked = !!pageBookmark();
+  bookmark.setAttribute('aria-pressed', marked);
+  bookmark.title = (marked ? 'Remove bookmark' : 'Bookmark this page') + ' · ⌘D';
+  bookmark.setAttribute('aria-label', marked ? 'Remove bookmark' : 'Bookmark this page');
 }
 function resolve(link, path, index) {
   const ref = resource(link, path);
@@ -202,24 +228,33 @@ function resolve(link, path, index) {
   if (!dest) return null;
   return { dest, path: ref.path, p: i < 0 ? null : toPoint(dest, 0) };
 }
+// Older books mark a note call only by raising a short label.
+function isCall(a) {
+  return (
+    /noteref/.test(a.dataset.type || '') ||
+    (/^[[(]?(\d{1,4}|[*†‡§]{1,3}|[a-z])[\])]?$/i.test(a.textContent.trim()) &&
+      !!(a.closest('sup') || a.querySelector('sup')))
+  );
+}
 function wireLinks(el, path, index) {
   for (const a of el.querySelectorAll('a[data-ref]')) {
     a.tabIndex = 0;
     a.setAttribute('role', 'link');
+    if (isCall(a)) a.classList.add('call');
     a.onclick = (e) => {
       e.preventDefault();
       const d = resolve(a.dataset.ref, path, index);
       if (!d) {
-        receive('warning', 'This destination is unavailable offline.');
+        warn('This link’s destination isn’t in the book.');
         return;
       }
-      if (d.p && !/noteref/.test(a.dataset.type || '')) {
-        visit(d.p);
+      if (d.p && !isCall(a)) {
+        visit(d.p, null, { stay: !!a.closest('.entry') });
         return;
       }
       if ($('peek').hidden) peekStack = [];
       peekStack.push(d);
-      showPeek();
+      showPeek(a);
     };
     a.onkeydown = (e) => {
       if (e.key === 'Enter') {
@@ -229,8 +264,11 @@ function wireLinks(el, path, index) {
     };
   }
 }
-function showPeek() {
-  const d = peekStack.at(-1);
+let peekCall = null;
+// A note opens beside its number, below the line when there is room.
+function showPeek(call) {
+  const d = peekStack.at(-1),
+    peek = $('peek');
   if (!d) {
     closePanels();
     return;
@@ -238,10 +276,40 @@ function showPeek() {
   const copy = (d.dest.closest('p,aside,li') || d.dest).cloneNode(true);
   wireLinks(copy, d.path, d.p?.i);
   $('preview').replaceChildren(copy);
-  $('peekBack').hidden = peekStack.length < 2;
-  if ($('peek').hidden) togglePanel('peek');
-  $('peek').scrollTop = 0;
-  $('peekClose').focus();
+  $('peekBar').replaceChildren(
+    ...(peekStack.length > 1
+      ? [
+          button('Back', () => {
+            peekStack.pop();
+            showPeek();
+          }, 'back'),
+        ]
+      : []),
+    node('h2', 'Note'),
+    ...(d.p ? [button('Go to note', () => visit(d.p))] : []),
+    button('Close', closePeek, 'close')
+  );
+  if (peek.hidden) {
+    peekCall = call;
+    togglePanel('peek');
+    const line = call?.getClientRects()[0];
+    if (line) {
+      const { offsetWidth: w, offsetHeight: h } = peek,
+        below = line.bottom + 8,
+        foot = innerHeight - 54,
+        under = below + h <= foot || line.top - 68 < foot - below;
+      peek.style.inset = 'auto';
+      peek.style.left = Math.max(12, Math.min(innerWidth - w - 12, line.left - 40)) + 'px';
+      peek.style.top = Math.max(60, under ? Math.min(below, foot - h) : line.top - h - 8) + 'px';
+    } else peek.removeAttribute('style');
+  }
+  peek.scrollTop = 0;
+  $('peekBar').lastChild.focus();
+}
+function closePeek() {
+  const call = peekCall;
+  closePanels();
+  if (call?.isConnected && onPage(toPoint(call, 0))) call.focus({ preventScroll: true });
 }
 function setupNavigation() {
   for (const s of doc.extras) {
@@ -263,8 +331,9 @@ function setupNavigation() {
         if (parent.matches('ol,[data-ncx="navpoint"]')) level++;
       outline.push({
         title:
-          (ncx ? link.querySelector('[data-ncx="navlabel"]') : link)?.textContent.trim() ||
-          chapters[p.i].title,
+          wordsOf((ncx ? link.querySelector('[data-ncx="navlabel"]') : link) || node('a')) ||
+          chapters[p.i].title ||
+          'Section ' + (p.i + 1),
         p,
         level: Math.min(5, Math.max(0, level - (ncx ? 0 : 1))),
       });
@@ -274,34 +343,49 @@ function setupNavigation() {
   if (!outline.length)
     for (const [i, c] of chapters.entries()) {
       const headings = c.el.querySelectorAll('h1,h2,h3,h4,h5,h6');
-      if (!headings.length) outline.push({ title: c.title, p: point(i, 0), level: 0 });
+      if (!headings.length) outline.push({ title: 'Section ' + (i + 1), p: point(i, 0), level: 0 });
       for (const h of headings)
-        outline.push({ title: h.textContent, p: toPoint(h, 0), level: +h.tagName[1] - 1 });
+        outline.push({ title: wordsOf(h), p: toPoint(h, 0), level: +h.tagName[1] - 1 });
     }
+  // Name each section as Contents does. A chapter split across files keeps its name.
+  let name = '';
+  const listed = new Map();
+  for (const item of outline) if (!listed.has(item.p.i)) listed.set(item.p.i, item.title);
+  for (const [i, c] of chapters.entries()) c.title = name = listed.get(i) || c.title || name || 'Section ' + (i + 1);
   state.marks ??= [];
   state.coverage ??= [];
-  const contents = button('Contents', () => openNav('Contents'), 'contents');
-  $('back').after(contents);
-  const find = tool('Find in book', () => openNav('Find'), 'find');
+  const contents = button('Contents', () => toggleNav('Contents'), 'contents');
+  $('lead').append(contents);
+  const find = tool('Find in book · ⌘F', () => toggleNav('Find'), 'find');
   $('aa').before(find);
-  bookmark = tool('Bookmark this passage', () => mark('Bookmark'), 'bookmark');
+  bookmark = tool('Bookmark this page', () => mark('Bookmark'), 'bookmark');
+  bookmark.id = 'bookmark';
+  Object.assign(panelTools, { contents, find, type: $('aa') });
   $('section').disabled = false;
   $('section').onclick = contents.onclick;
-  $('undoJump').onclick = backOne;
-  $('return').onclick = returnHome;
-  $('adopt').onclick = () => {
-    originPoint = null;
-    settle(false);
-    armCoverage();
-  };
-  $('peekBack').onclick = () => {
-    peekStack.pop();
-    showPeek();
-  };
-  $('peekClose').onclick = closePanels;
+  $('jumpBack').onclick = backOne;
   tailButton('highlight', 'Highlight', () => mark('Highlight'));
   installSelectionMenu();
+  view.addEventListener('click', pickPassage);
   paintMarks();
+}
+// A click on a saved passage picks it up: a note opens, a highlight is selected
+// so its actions are at hand.
+function pickPassage(e) {
+  if (!getSelection().isCollapsed || e.target.closest('a,img') || e.detail > 1) return;
+  const hit = (name) => {
+    for (const [item, r] of painted[name]?.ranges || [])
+      if (r && Math.abs(item.a.i - active.i) < 2)
+        for (const q of r.getClientRects())
+          if (e.clientX >= q.left && e.clientX <= q.right && e.clientY >= q.top && e.clientY <= q.bottom) return item;
+  };
+  const note = hit('annotated');
+  if (note) {
+    editNote(note);
+    return;
+  }
+  const marked = hit('marked');
+  if (marked) selectedRange(marked);
 }
 function drawHighlight(name, ranges) {
   if (!CSS.highlights) return;
@@ -341,62 +425,112 @@ function findMark(kind, s) {
 }
 function mark(kind) {
   if (readOnly) return;
-  const s = selection(),
+  const s = kind === 'Bookmark' ? null : selection(),
     a = s?.a || active;
-  const old = findMark(kind, s);
-  getSelection().removeAllRanges();
+  const old = kind === 'Bookmark' ? pageBookmark() : findMark(kind, s);
+  if (s) getSelection().removeAllRanges();
   if (old) {
     removeMark(old);
     return;
   }
+  const offset = offsetOf(a);
   state.marks.push({
     id: newID(),
     kind,
     a,
     b: s?.b,
-    label: s?.text.slice(0, 120) || chapters[a.i].text.slice(offsetOf(a), offsetOf(a) + 64),
+    label: s?.text.slice(0, 120) || opening(a.i, offset),
   });
   paintMarks();
   syncNavigation();
   persist();
 }
+// The first words from here, cut between words.
+function opening(i, offset) {
+  const c = chapters[i],
+    end = Math.min(c.text.length, offset + 90),
+    words = spaced([i, offset, end]).replace(/\s+/g, ' ').trim();
+  return end < c.text.length ? words.replace(/\s\S*$/, '') + '…' : words;
+}
 function removeMark(mark) {
-  removed = mark;
   state.marks = state.marks.filter((m) => m !== mark);
+  removals.push(() => {
+    state.marks.push(mark);
+    marksChanged();
+  });
+  marksChanged();
+}
+function marksChanged() {
   paintMarks();
   syncNavigation();
   persist();
-  $('warning').hidden = false;
-  $('warning').replaceChildren(
-    node('span', mark.kind + ' removed '),
-    button('Undo', () => {
-      if (removed) state.marks.push(removed);
-      removed = null;
-      paintMarks();
-      syncNavigation();
-      persist();
-      $('warning').hidden = true;
-      if (!nav.hidden) openNav('Marks');
-    })
-  );
+  if (!nav.hidden && navMode === 'Marks') openNav('Marks');
+}
+const blockTags = 'p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,pre,figcaption,blockquote,div,section,aside,article';
+// Where a new block or line starts in a chapter's text, in order.
+function breaksOf(c) {
+  if (c.breaks) return c.breaks;
+  c.breaks = [];
+  let block = null;
+  const walk = document.createTreeWalker(c.el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  for (let n, k = 0, line = false; (n = walk.nextNode()); ) {
+    if (n.nodeType === 1) {
+      line ||= n.nodeName === 'BR';
+      continue;
+    }
+    const start = c.starts[k++],
+      own = n.parentElement.closest(blockTags);
+    if (!n.data.trim()) continue;
+    if (start && (line || own !== block)) c.breaks.push(start);
+    block = own;
+    line = false;
+  }
+  return c.breaks;
+}
+// Book text for reading outside the page, where blocks no longer divide it.
+function spaced([i, a, b]) {
+  const c = chapters[i],
+    breaks = breaksOf(c);
+  let out = '',
+    from = a;
+  for (let k = firstTrue(breaks.length, (j) => breaks[j] > a); k < breaks.length && breaks[k] < b; k++) {
+    out += c.text.slice(from, breaks[k]).trimEnd() + '\n';
+    from = breaks[k];
+  }
+  return out + c.text.slice(from, b);
 }
 function listRow(label, detail, fn) {
-  const b = button(label, fn);
+  const b = button('', fn);
+  b.removeAttribute('title');
+  b.removeAttribute('aria-label');
   b.className = 'row';
+  b.append(node('span', label, 'words'));
   if (detail) b.append(node('small', detail));
   return b;
 }
+// A row whose own action, usually Delete, waits at its end.
+function listItem(row, label, action) {
+  const item = node('div', '', 'item');
+  item.append(row, button(label, action, 'close'));
+  return item;
+}
+function toggleNav(mode) {
+  if (!nav.hidden && navMode === mode) closePanels();
+  else openNav(mode);
+}
 function openNav(mode) {
-  nav.replaceChildren();
-  const bar = node('div', '', 'bar');
-  nav.append(bar);
+  const bar = node('div', '', 'bar'),
+    tabs = node('div', '', 'choices');
+  navMode = mode;
+  nav.replaceChildren(bar);
   for (const name of ['Contents', 'Find', 'Marks']) {
     const b = button(name, () => openNav(name));
     b.setAttribute('aria-pressed', name === mode);
-    bar.append(b);
+    tabs.append(b);
   }
-  bar.append(button('Close', closePanels, 'close'));
+  bar.append(tabs, button('Close', closePanels, 'close'));
   if (nav.hidden) togglePanel('nav');
+  else syncTools();
   if (mode === 'Find') {
     showFind();
     return;
@@ -404,80 +538,137 @@ function openNav(mode) {
   if (mode === 'Contents') {
     let current;
     for (const item of outline) {
-      const b = listRow(item.title, '', () => visit(item.p));
+      const b = listRow(item.title, '', () => visit(item.p, null, { stay: true }));
       b.style.paddingLeft = 8 + item.level * 14 + 'px';
       nav.append(b);
       if (item.p.i < active.i || (item.p.i === active.i && item.p.byte <= active.byte)) current = b;
     }
     if (current) {
       current.setAttribute('aria-current', true);
-      current.scrollIntoView({ block: 'nearest' });
+      current.scrollIntoView({ block: 'center' });
+      current.focus({ preventScroll: true });
     }
-  } else {
-    if (!state.marks.length) nav.append(node('p', 'Select text to highlight it, or bookmark your place.'));
-    for (const m of [...state.marks].sort((x, y) => x.a.i - y.a.i || x.a.byte - y.a.byte)) {
-      nav.append(
-        listRow(m.label, m.kind + ' · ' + chapters[m.a.i].title, () => visit(m.a, m.b)),
-        button('Remove ' + m.kind.toLowerCase(), () => {
-          removeMark(m);
-          openNav('Marks');
-        })
-      );
-    }
+    return;
+  }
+  if (!state.marks.length) nav.append(node('p', 'No highlights or bookmarks yet.', 'empty'));
+  let chapter = '';
+  for (const m of [...state.marks].sort((x, y) => x.a.i - y.a.i || x.a.byte - y.a.byte)) {
+    const { title } = chapters[m.a.i];
+    if (title !== chapter) nav.append(node('h3', (chapter = title)));
+    const row = listRow(m.label, '', () => visit(m.a, m.b, { trail: 'marks', keep: true }));
+    if (m.kind === 'Highlight') row.firstChild.classList.add('quoted');
+    else row.append(node('small', 'Bookmark'));
+    nav.append(listItem(row, 'Remove ' + m.kind.toLowerCase(), () => removeMark(m)));
   }
 }
+nav.addEventListener('keydown', (e) => {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!step) return;
+  const rows = Array.from(nav.querySelectorAll('.row')),
+    i = rows.indexOf(document.activeElement),
+    to = i < 0 ? (step > 0 ? rows[0] : null) : rows[i + step] || (step < 0 ? nav.querySelector('input') : null);
+  e.preventDefault();
+  to?.focus();
+});
 let query = '',
   hits = [],
+  hit = -1,
+  showLater = false,
+  drawHits = () => {};
+// The furthest text reached by reading. Search holds back what comes after it.
+function reached() {
+  const [i, , b] = state.coverage.at(-1) || [0, 0, 0],
+    here = originPoint || active,
+    page = originPoint ? null : visibleText().at(-1);
+  return Math.max(
+    chapters[i].start + b,
+    chapters[here.i].start + offsetOf(here),
+    page ? chapters[page[0]].start + page[2] : 0
+  );
+}
+function findHits() {
+  hits = [];
   hit = -1;
+  let later = 0;
+  if (!query.trim()) return later;
+  const pattern = new RegExp(query.trim().replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), 'giu'),
+    limit = showLater ? Infinity : reached();
+  for (const [i, c] of chapters.entries())
+    for (const m of c.text.matchAll(pattern)) {
+      if (c.start + m.index + m[0].length > limit) later++;
+      else hits.push({ i, a: m.index, b: m.index + m[0].length });
+      if (hits.length >= 500 || later >= 500) return later;
+    }
+  return later;
+}
+function hitRow(h, k) {
+  const c = chapters[h.i],
+    lo = Math.max(0, h.a - 44),
+    hi = Math.min(c.text.length, h.b + 64),
+    before = spaced([h.i, lo, h.a]).replace(/\s+/g, ' '),
+    after = spaced([h.i, h.b, hi]).replace(/\s+/g, ' '),
+    row = listRow('', '', () => goHit(k));
+  // Start and stop on whole words.
+  row.firstChild.append(
+    (lo ? '…' + before.replace(/^\S*\s/, '') : before) || '',
+    node('b', c.text.slice(h.a, h.b)),
+    hi < c.text.length ? after.replace(/\s\S*$/, '') + '…' : after
+  );
+  return row;
+}
+function goHit(k) {
+  hit = k;
+  const h = hits[k];
+  visit(point(h.i, h.a), point(h.i, h.b), { trail: 'find', keep: true });
+  for (const [j, row] of hits.entries()) {
+    if (j === k) row.row?.setAttribute('aria-current', true);
+    else row.row?.removeAttribute('aria-current');
+  }
+  if (!nav.hidden) h.row?.scrollIntoView({ block: 'nearest' });
+}
 function showFind() {
   const input = node('input'),
+    status = node('h3'),
     results = node('div');
   input.type = 'search';
   input.placeholder = 'Find in book';
+  input.setAttribute('aria-label', input.placeholder);
   input.value = query;
-  nav.append(input, results);
+  status.role = 'status';
+  nav.append(input, status, results);
   input.focus();
   input.select();
+  drawHits = () => {
+    const later = findHits(),
+      many = (n) => (n >= 500 ? '500+' : n);
+    results.replaceChildren();
+    status.hidden = !query.trim();
+    status.textContent = hits.length
+      ? many(hits.length) + (hits.length === 1 ? ' match' : ' matches')
+      : later
+        ? 'No matches so far'
+        : 'No matches';
+    let chapter = '';
+    for (const [k, h] of hits.entries()) {
+      const { title } = chapters[h.i];
+      if (title !== chapter) results.append(node('h3', (chapter = title)));
+      h.row = hitRow(h, k);
+      results.append(h.row);
+    }
+    if (later) {
+      const more = listRow('Show ' + many(later) + ' later in the book', '', () => {
+        showLater = true;
+        drawHits();
+      });
+      more.style.color = 'var(--accent)';
+      results.append(more);
+    }
+  };
   input.oninput = () => {
     query = input.value;
-    results.replaceChildren();
-    hits = [];
-    hit = -1;
-    if (!query.trim()) return;
-    const pattern = new RegExp(query.replace(/[.*+?^$\x7b\x7d()|[\]\\]/g, '\\$&'), 'giu');
-    for (const [i, c] of chapters.entries()) {
-      let group;
-      for (const m of c.text.matchAll(pattern)) {
-        const x = m.index,
-          y = x + m[0].length;
-        const allowed = state.coverage.find(([j, a, b]) => j === i && x >= a && y <= b);
-        if (!group) {
-          group = node('h3', 'Section ' + (i + 1));
-          results.append(group);
-        }
-        const snippet = (lo, hi) => '…' + c.text.slice(Math.max(lo, x - 44), Math.min(hi, y + 56)) + '…';
-        const b = listRow(allowed ? snippet(allowed[1], allowed[2]) : 'Reveal unread match', '', () => {
-          if (b.dataset.hidden === 'true') {
-            b.dataset.hidden = 'false';
-            b.textContent = snippet(0, c.text.length);
-            b.setAttribute('aria-label', b.textContent);
-            return;
-          }
-          hit = hits.indexOf(b);
-          visit(point(i, x), point(i, y));
-        });
-        b.dataset.hidden = String(!allowed);
-        hits.push(b);
-        results.append(b);
-        if (hits.length >= 200) {
-          results.append(node('small', 'Showing the first 200 matches. Refine your search.'));
-          return;
-        }
-      }
-    }
-    if (!hits.length) results.append(node('p', 'No matches.'));
+    drawHits();
   };
-  input.oninput();
+  drawHits();
   input.onkeydown = (e) => {
     if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
@@ -485,20 +676,23 @@ function showFind() {
     }
   };
 }
+// The first step goes to the nearest match from here, not the top of the book.
 function nextHit(dir) {
   if (!hits.length) return;
-  const shown = hits.filter((b) => b.dataset.hidden === 'false');
-  if (!shown.length) {
-    hits[0].focus();
+  if (hit >= 0) {
+    goHit((hit + dir + hits.length) % hits.length);
     return;
   }
-  const index = shown.indexOf(hits[hit]);
-  shown[index < 0 ? (dir === 1 ? 0 : shown.length - 1) : (index + dir + shown.length) % shown.length].click();
+  const here = offsetOf(active),
+    next = hits.findIndex((h) => h.i > active.i || (h.i === active.i && h.a >= here));
+  goHit(dir > 0 ? Math.max(0, next) : (next < 0 ? hits.length : next || hits.length) - 1);
 }
 document.addEventListener(
   'keydown',
   (e) => {
     if (!doc || e.isComposing || $('zoom').open) return;
+    // While writing, only Find reaches past the field.
+    if (e.target.closest('textarea') && e.key !== 'f') return;
     if (e.metaKey && e.key === '[') {
       e.preventDefault();
       backOne();
@@ -515,6 +709,12 @@ document.addEventListener(
       e.preventDefault();
       nextHit(e.shiftKey ? -1 : 1);
     }
+    if (e.metaKey && ['=', '+', '-', '0'].includes(e.key)) {
+      e.preventDefault();
+      resize({ '-': -1, 0: 0 }[e.key] ?? 1);
+    }
+    if (e.metaKey && !e.shiftKey && e.key === 'z' && !e.target.closest('textarea,input') && undoRemoval())
+      e.preventDefault();
   },
   true
 );
@@ -606,7 +806,7 @@ function cancelCoverage() {
 }
 function armCoverage() {
   cancelCoverage();
-  if (originPoint || readOnly || startup || document.querySelector('.panel:not([hidden])')) return;
+  if (originPoint || readOnly || startup || openPanel()) return;
   coverageTimer = setTimeout(() => {
     if (
       !document.hasFocus() ||
@@ -616,7 +816,7 @@ function armCoverage() {
       dirty ||
       readOnly ||
       $('zoom').open ||
-      document.querySelector('.panel:not([hidden])')
+      openPanel()
     )
       return;
     state.coverage = mergeRanges(state.coverage.concat(visibleText()));

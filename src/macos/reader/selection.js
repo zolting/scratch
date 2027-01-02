@@ -197,7 +197,7 @@ function readPage(range) {
       page.blocked.push(img.getBoundingClientRect());
       if (range.intersectsNode(img)) hold(img);
     }
-  for (const el of document.querySelectorAll('header button, footer button, #heading, #visit, #warning'))
+  for (const el of document.querySelectorAll('header button, footer button, #heading, #warning:not([hidden]), .panel.docked'))
     page.blocked.push(el.getBoundingClientRect());
   page.blocked.push(...page.selected);
   return page;
@@ -222,7 +222,7 @@ function placeTail() {
     tailDragging ||
     !doc ||
     sketch ||
-    document.querySelector('.panel:not([hidden])') ||
+    openPanel()?.classList.contains('docked') === false ||
     !s.rangeCount ||
     s.isCollapsed ||
     !book.contains(s.anchorNode) ||
@@ -237,6 +237,9 @@ function placeTail() {
     hideTail();
     return;
   }
+  tail
+    .querySelector('[data-action=highlight]')
+    .setAttribute('aria-label', findMark('Highlight', selection()) ? 'Remove highlight' : 'Highlight');
   // Recovery can only copy. Nothing else here would be saved.
   for (const b of tail.querySelectorAll('button'))
     b.hidden = b.dataset.action !== 'copy' && (readOnly || (b.dataset.action === 'ask' && !!state.disabled));
@@ -318,7 +321,7 @@ function describeTail() {
     const wide = { ...tailSpot, right: tailSpot.left + tail.offsetWidth };
     return (
       wide.right <= innerWidth - edge &&
-      (tailSpot.place === 'above' || !tailPage.blocked.some((r) => overlaps(wide, r)))
+      !tailPage.blocked.some((r) => overlaps(wide, r))
     );
   };
   tailLabel.replaceChildren(node('span', words), ...(shortcut ? [node('kbd', shortcut)] : []));
@@ -360,6 +363,24 @@ function showTip(b, words, shortcut) {
   tailTip.style.left = Math.round(left) + 'px';
   tailTip.style.top = Math.round(top) + 'px';
 }
+function placeTrace(key) {
+  const { first } = tailPage,
+    v = view.getBoundingClientRect();
+  tailTrace.replaceChildren(tailIcon(key));
+  tailTrace.hidden = false;
+  tailTrace.style.left =
+    Math.round(Math.max(4, v.left + slid + (view.clientWidth - book.clientWidth) / 2 - 35)) + 'px';
+  tailTrace.style.top = Math.round((first.top + first.bottom) / 2 - 10) + 'px';
+}
+// The quote arrived. Its mark stays in the margin for a moment, off the text.
+function landQuote() {
+  if (!tailPage) return;
+  placeTrace('quote');
+  tailTrace.classList.remove('landed');
+  void tailTrace.offsetWidth;
+  tailTrace.classList.add('landed');
+  tailTrace.onanimationend = () => tailTrace.classList.remove('landed');
+}
 // Show what an action would leave behind, only when it would leave something.
 function previewAction(key) {
   if (key === 'highlight' && CSS.highlights && !findMark('Highlight', selection())) {
@@ -369,13 +390,5 @@ function previewAction(key) {
     for (const el of trialed) el.classList.add('trial');
     drawHighlight('trial', [tailPage.range]);
   }
-  if (key === 'note' || (key === 'quote' && targetName)) {
-    const { first } = tailPage,
-      v = view.getBoundingClientRect();
-    tailTrace.replaceChildren(tailIcon(key));
-    tailTrace.hidden = false;
-    tailTrace.style.left =
-      Math.round(Math.max(4, v.left + (view.clientWidth - book.clientWidth) / 2 - 35)) + 'px';
-    tailTrace.style.top = Math.round((first.top + first.bottom) / 2 - 10) + 'px';
-  }
+  if (key === 'note' || (key === 'quote' && targetName)) placeTrace(key);
 }

@@ -89,9 +89,19 @@ static NSString *const artScheme=@"scratch-art";
 @interface SBArt : NSObject <WKURLSchemeHandler>
 @property(copy) NSArray<NSData *> *images;
 @property(copy) NSArray<NSString *> *types;
+@property(copy) NSData *(^cover)(NSString *edition);
 @end
 @implementation SBArt
 - (void)webView:(WKWebView *)web startURLSchemeTask:(id<WKURLSchemeTask>)task {
+    if ([task.request.URL.host isEqual:@"cover"]) {
+        NSData *data=_cover ? _cover(task.request.URL.lastPathComponent) : nil;
+        if (!data) {[task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil]];return;}
+        [task didReceiveResponse:[[NSURLResponse alloc] initWithURL:task.request.URL MIMEType:@"image/jpeg"
+            expectedContentLength:data.length textEncodingName:nil]];
+        [task didReceiveData:data];
+        [task didFinish];
+        return;
+    }
     NSString *name=task.request.URL.lastPathComponent;
     NSInteger i=name.integerValue;
     if (i<0 || i>=(NSInteger)_images.count ||
@@ -138,6 +148,47 @@ static NSArray *safeArt(NSArray *items, NSData *wire, NSUInteger at, SBArt *art)
     art.types=types;
     art.images=images;
     return out;
+}
+
+// A small copy of the cover for the shelf, with its size and its strongest color.
+static NSDictionary *shelfCover(NSData *data, NSData **jpeg) {
+    CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)data,NULL);
+    if (!src) return nil;
+    CGImageRef image=CGImageSourceCreateThumbnailAtIndex(src,0,(__bridge CFDictionaryRef)@{
+        (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+        (__bridge id)kCGImageSourceCreateThumbnailWithTransform:@YES,
+        (__bridge id)kCGImageSourceThumbnailMaxPixelSize:@640});
+    CFRelease(src);
+    if (!image) return nil;
+    size_t w=CGImageGetWidth(image),h=CGImageGetHeight(image);
+    NSMutableData *file=[NSMutableData data];
+    CGImageDestinationRef to=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)file,CFSTR("public.jpeg"),1,NULL);
+    BOOL ok=to!=NULL;
+    if (ok) {
+        CGImageDestinationAddImage(to,image,(__bridge CFDictionaryRef)@{(__bridge id)kCGImageDestinationLossyCompressionQuality:@.84});
+        ok=CGImageDestinationFinalize(to);
+        CFRelease(to);
+    }
+    // Vivid pixels count for more, so paper and black type do not wash it out.
+    unsigned char px[24*24*4]={0};
+    CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef small=CGBitmapContextCreate(px,24,24,8,24*4,space,(CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    double sum[3]={0},all=0;
+    if (small) {
+        CGContextDrawImage(small,CGRectMake(0,0,24,24),image);
+        CGContextRelease(small);
+        for (int i=0;i<24*24;i++) {
+            double hi=MAX(MAX(px[i*4],px[i*4+1]),px[i*4+2]),lo=MIN(MIN(px[i*4],px[i*4+1]),px[i*4+2]),weight=hi-lo+2;
+            for (int k=0;k<3;k++) sum[k]+=px[i*4+k]*weight;
+            all+=weight;
+        }
+    }
+    CGImageRelease(image);
+    if (!ok || !w || !h || !all) return nil;
+    *jpeg=file;
+    return @{@"width":@(w),@"height":@(h),@"tint":[NSString stringWithFormat:@"#%02x%02x%02x",
+        (int)(sum[0]/all),(int)(sum[1]/all),(int)(sum[2]/all)]};
 }
 
 extern int scratch_book_command(const char *,char *,char *,char **);
@@ -284,6 +335,25 @@ static BOOL editionID(NSString *s) {
     if (!editionID(key) || ![NSJSONSerialization isValidJSONObject:row]) return NO;
     NSData *data=[NSJSONSerialization dataWithJSONObject:row options:0 error:nil];
     if (!data.length || data.length>8388608) return NO;
+    return [self write:data name:key];
+}
+// A cover sits beside its record under a name the catalog skips.
+- (NSString *)coverName:(NSString *)key { return [key stringByAppendingString:@".cover"]; }
+- (BOOL)saveCover:(NSData *)data edition:(NSString *)key {
+    return editionID(key) && data.length && data.length<=1048576 && [self write:data name:[self coverName:key]];
+}
+- (NSData *)cover:(NSString *)key {
+    if (!editionID(key)) return nil;
+    int f=openat(_fd,[self coverName:key].UTF8String,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    if (f<0) return nil;
+    struct stat st;
+    BOOL valid=!fstat(f,&st) && S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<=1048576;
+    NSMutableData *bytes=valid ? [NSMutableData dataWithLength:st.st_size] : nil;
+    if (valid) valid=transfer(f,bytes.mutableBytes,bytes.length,NO);
+    close(f);
+    return valid ? bytes : nil;
+}
+- (BOOL)write:(NSData *)data name:(NSString *)key {
     // One writer per edition. A deterministic staging name also lets Forget
     // remove any interrupted write without touching another edition.
     NSString *tmp=[@"." stringByAppendingString:key];
@@ -315,7 +385,9 @@ static BOOL editionID(NSString *s) {
         }
         if ([r[@"hidden"] isEqual:@YES]) continue;
         [rows addObject:@{@"edition":key,@"title":r[@"title"],@"author":r[@"author"],@"updated":r[@"updated"],
-            @"progress":r[@"state"][@"progress"] ?: @0, @"chapter":r[@"state"][@"chapter"] ?: @""}];
+            @"progress":r[@"state"][@"progress"] ?: @0, @"chapter":r[@"state"][@"chapter"] ?: @"",
+            @"words":[r[@"state"][@"words"] isKindOfClass:NSString.class] ? r[@"state"][@"words"] : @"",
+            @"cover":[r[@"cover"] isKindOfClass:NSDictionary.class] ? r[@"cover"] : @{}}];
     }
     closedir(dir);
     [rows sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"updated" ascending:NO]]];
@@ -453,6 +525,8 @@ static NSMutableSet<SBReader *> *readers;
     WKWebViewConfiguration *config=[WKWebViewConfiguration new];
     config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
     self.art=[SBArt new];
+    __weak SBStore *shelf=_store;
+    _art.cover=^NSData *(NSString *edition){return [shelf cover:edition];};
     [config setURLSchemeHandler:_art forURLScheme:artScheme];
     [config.userContentController addScriptMessageHandler:self name:@"reader"];
     self.web=[[WKWebView alloc] initWithFrame:_window.contentView.bounds configuration:config];
@@ -540,6 +614,11 @@ static NSMutableSet<SBReader *> *readers;
             // only after the main thread accepts this generation and edition.
             SBArt *art=[SBArt new];
             if (doc) doc[@"art"]=safeArt(doc[@"art"],data,text+1,art);
+            NSData *jpeg;
+            NSDictionary *cover;
+            NSUInteger front=doc ? [doc[@"art"] indexOfObjectPassingTest:^BOOL(NSDictionary *a,NSUInteger i,BOOL *stop){
+                return [a[@"path"] isEqual:doc[@"cover"]];}] : NSNotFound;
+            if (front!=NSNotFound) cover=shelfCover(art.images[front],&jpeg);
             NSString *code=[[[NSString alloc] initWithData:failure encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             dispatch_async(dispatch_get_main_queue(),^{
                 if (self.closed || self.generation!=ticket) return;
@@ -582,7 +661,8 @@ static NSMutableSet<SBReader *> *readers;
                 NSString *title=[doc[@"title"] length] ? doc[@"title"] : path.lastPathComponent.stringByDeletingPathExtension;
                 self.window.title=title;
                 self.record=@{@"version":@1,@"title":title,@"author":doc[@"author"],@"edition":key,@"path":path,
-                    @"state":prior[@"state"] ?: @{},@"updated":@(NSDate.date.timeIntervalSince1970)};
+                    @"cover":cover ?: @{},@"state":prior[@"state"] ?: @{},@"updated":@(NSDate.date.timeIntervalSince1970)};
+                if (jpeg && !self.locked) dispatch_async(self.io,^{[self.store saveCover:jpeg edition:key];});
                 [self emit:@"read" value:@{@"doc":doc,@"model":self.model,@"models":models,@"disabled":@([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]),@"theme":@(self.theme),@"citation":self.citation ?: @"",@"defaults":[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderDefaults"] ?: @{},@"title":title,@"state":self.record[@"state"],@"locked":@(self.locked)}];
             });
         }
@@ -750,6 +830,7 @@ static NSMutableSet<SBReader *> *readers;
         dispatch_sync(_io,^{
             NSString *tmp=[@"." stringByAppendingString:self.edition];
             ok=unlinkat(self.store.fd,tmp.UTF8String,0)==0 || errno==ENOENT;
+            if (ok) ok=unlinkat(self.store.fd,[self.store coverName:self.edition].UTF8String,0)==0 || errno==ENOENT;
             if (ok) ok=unlinkat(self.store.fd,self.edition.UTF8String,0)==0 || errno==ENOENT;
             if (ok) fsync(self.store.fd);
         });

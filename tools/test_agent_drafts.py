@@ -367,7 +367,8 @@ class BridgeTests(unittest.TestCase):
 
         groups = [line["catalog"] for line in run(op="models")]
         self.assertEqual({row["provider"] for row in groups}, set(NAMES))
-        payload = dict(question="Where?", history=[], excerpts=[dict(id="a1", text="The river bank.")])
+        payload = dict(book="Bend by A. Writer", scope="here", question="Where?", history=[], focus=["a1"],
+                       excerpts=[dict(id="a1", text="The river bank.")])
         for row in groups:
             name = row["provider"]
             with self.subTest(provider=name):
@@ -389,6 +390,28 @@ class BridgeTests(unittest.TestCase):
                                  [{"error": "invalid"}])
                 self.assertEqual(len(self.log(name, "prompt")), 2)
                 self.assertIn("error", run(**route, wire=json.dumps(dict(payload, question="invoke")))[0])
+
+    def test_book_prompt_and_reply(self):
+        wire = dict(book="Bend", scope="here", question="Where?", history=[], focus=["a1"],
+                    excerpts=[dict(id="a1", text="The river bank.")])
+        self.assertTrue(agent_drafts.book_prompt(json.dumps(wire)).startswith("Answer a reading question"))
+        rows = [dict(id=f"a{i}", text="x") for i in range(agent_drafts.BOOK_EXCERPTS + 1)]
+        for change in (dict(scope="later"), dict(focus=["a2"]), dict(focus="a1"), dict(book=None), dict(excerpts=[]),
+                       dict(excerpts=rows), dict(excerpts=[dict(id="a1", text="x" * (agent_drafts.BOOK_TEXT + 1))]),
+                       dict(excerpts=[dict(id="a1", text="x")] * 2), dict(path="/private")):
+            with self.subTest(change=str(change)[:60]), self.assertRaises(ValueError):
+                agent_drafts.book_prompt(json.dumps(dict(wire, **change)))
+        sources = [dict(id="a1", quote="river")]
+        reply = json.dumps(dict(answer="By the bank.", sources=sources))
+        for raw, expected in (
+                (reply, dict(answer="By the bank.", sources=sources)),
+                (f"```json\n{reply}\n```", dict(answer="By the bank.", sources=sources)),
+                ('{"answer":"Yes."}', dict(answer="Yes.", sources=[])),
+                ("By the bank, probably.", dict(answer="By the bank, probably.", sources=[]))):
+            self.assertEqual(agent_drafts.book_reply(raw), expected)
+        for raw in ("", '{"answer": 3}', '{"answer": "cut of'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                agent_drafts.book_reply(raw)
 
     def test_book_catalogs_arrive_one_agent_at_a_time(self):
         (self.home / f"{COMMANDS['codex']}.json").write_text('{"delay": 60}')

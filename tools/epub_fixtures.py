@@ -175,6 +175,8 @@ def build(path, case):
             item("map", "map.png", "image/png", image(16, 16, 9))
             item("note", "note.xhtml", XHTML, page('<p id="n">An abandoned meander.</p>'))
             spine.insert(1, '<itemref idref="note" linear="no"/>')
+        if case == "cover":
+            item("front", "front.png", "image/png", image(300, 450, 5), ' properties="cover-image"')
         if case == "duplicate-entry":
             import warnings
             with warnings.catch_warnings():
