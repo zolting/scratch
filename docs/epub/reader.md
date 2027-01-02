@@ -15,9 +15,9 @@ A new book starts at its body landmark or first readable section. Its cover and 
 | Turn or scroll normally | Next text | Settled reading anchor | Everything [read so far](questions.md#avoid-spoilers) |
 | Change type, resize or switch flow | Same sentence, reflowed | Same logical point | No expansion from reflow |
 | Peek at a note, image, link or citation | Preview over or beside the page | Unchanged | Unchanged |
-| Visit a Find hit, TOC entry, bookmark or full citation | Temporary location with **Back to [chapter]** in the footer | Previous reading anchor | Up to the page on screen |
-| Turn a page at the destination | New reading location, retain Back | Newly settled anchor | Up to the page on screen |
-| Back from a visit | Prior passage and focus | Restore that reading position | Up to that page |
+| Visit a Find hit, TOC entry, bookmark or full citation | Temporary location with **Back to [chapter]** in the footer | Previous reading anchor | Read so far, or up to the page on screen when that is later |
+| Turn a page at the destination | New reading location, retain Back | Newly settled anchor | The same |
+| Back from a visit | Prior passage and focus | Restore that reading position | Read so far |
 
 Nested visits push a bounded stack of locations with focus and selection. **Back** unwinds one level. Steps through matches or citations share one level. The way back sits in the footer, never over the text, and leaves after ten turns. Cmd [ still works. Escape closes one open surface or clears selection. It never silently commits a jump or turns a page. If a temporary destination is still visible at quit, resume at the saved anchor. Jump history is separate from note Undo.
 

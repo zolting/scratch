@@ -332,7 +332,7 @@ static void questionFlow(NSString *base,NSString *path) {
     js(r,@"type(long,true);question.setSelectionRange(120,140);question.dispatchEvent(new Event('keyup'));window.safe=()=>question.value===long&&question.selectionStart===120&&question.selectionEnd===140&&thread.draft===long;true");
     check(r,@"safe()&&(threads(),compose(),safe())",@"questions and back");
     check(r,@"chooseModel();compose();safe()",@"models and back");
-    check(r,@"(()=>{const box=$('spoilers'),flip=()=>box.querySelector('input').click();$('askScope').click();const open=box.matches(':popover-open')&&inside(box)&&box.contains(document.activeElement)&&/first \\d+% of the book/.test(box.textContent);flip();const all=state.whole&&/whole book/.test(box.textContent)&&$('askScope').textContent==='Spoilers allowed';flip();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));const ok=open&&all&&!state.whole&&$('askScope').textContent==='Avoid spoilers'&&!box.matches(':popover-open')&&!ask.hidden&&document.activeElement===$('askScope');question.focus();return ok&&safe()})()",@"the spoiler setting keeps the draft");
+    check(r,@"(()=>{const box=$('spoilers'),flip=()=>box.querySelector('input').click();$('askScope').click();const open=box.matches(':popover-open')&&inside(box)&&box.contains(document.activeElement)&&/first \\d+% of the book/.test(box.textContent);flip();const all=state.whole&&/whole book/.test(box.textContent)&&$('askScope').textContent==='Spoilers allowed';flip();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));const ok=open&&all&&!state.whole&&$('askScope').textContent==='Avoid spoilers'&&!box.matches(':popover-open')&&!ask.hidden&&document.activeElement===$('askScope')&&($('askScope').click(),box.matches(':popover-open'))&&($('askScope').click(),!box.matches(':popover-open'));question.focus();return ok&&safe()})()",@"the spoiler setting keeps the draft");
     check(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'A very long model name '.repeat(8)});compose();safe()&&inside($('modelChoice'))&&inside($('askScope'))&&inside($('submitQuestion'))",@"a long model name leaves room for the rest");
     js(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});ask.querySelector('#askBar button[aria-label^=Expand]').click();true");
     check(r,@"ask.classList.contains('full')&&safe()&&document.activeElement===question&&inside(ask)",@"expand keeps the caret");
@@ -466,7 +466,7 @@ static void wordFlow(NSString *base,NSString *path) {
     size(r,1400,860);
     js(r,passages);
     js(r,@"state.coverage=[];window.card=()=>wordCard.innerText;window.press=(name)=>[...wordCard.querySelectorAll('button')].find(b=>b.getAttribute('aria-label')===name||b.textContent===name).click();window.choose=(w)=>pick(w,w);window.offers=()=>!tail.querySelector('[data-action=define]').hidden;goPage(0);active=capture();true");
-    check(r,@"choose('willows')!=='hidden'&&offers()&&(pick('A river leaves','in the trees.'),!offers())",@"a word can be defined, a passage can't");
+    check(r,@"choose('willows')!=='hidden'&&offers()&&(pick('A river leaves','in the trees.'),!offers())&&!definable({a:{i:0},b:{i:0},text:'  '})",@"a word can be defined, a passage can't");
     js(r,@"choose('willows');tail.querySelector('[data-action=define]').click();true");pump(.1);
     NSDictionary *wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     require([wire[@"question"] isEqual:@"?"] && [wire[@"context"] containsString:@"⟦willows⟧"] && [wire[@"asked"][@"words"] count]==0,@"Define asks what the word means here");
@@ -485,7 +485,23 @@ static void wordFlow(NSString *base,NSString *path) {
         }
     }
     size(r,1400,860);
-    js(r,@"change({...prefs,size:21});travel(point(0,0));closeWord();true");
+    js(r,@"change({...prefs,size:21});travel(point(0,0));closeWord();window.clear=()=>inside(wordCard)&&![...interval(word.a,word.b).getClientRects()].some(q=>overlaps(wordCard.getBoundingClientRect(),q));true");
+    // It follows its word through a resize, a docked panel and scrolling.
+    js(r,@"goPage(0);active=capture();choose('willows');define();true");
+    size(r,760,700);
+    check(r,@"!!word&&clear()",@"a resize keeps the card by its word");
+    size(r,1400,860);
+    check(r,@"openNav('Find');!!word&&nav.classList.contains('docked')&&clear()",@"a docked panel moves the card along");
+    js(r,@"closePanels();closeWord();true");
+    size(r,480,640);
+    check(r,@"goPage(0);active=capture();choose('In April');define();openNav('Find');const gone=!word;closePanels();state.threads=state.threads.filter(t=>wordText(t)==='willows');stopQuestion();gone",@"a panel over the page closes the card");
+    js(r,@"change({...prefs,pages:false});travel(point(0,0));choose('willows');define();view.scrollTop+=interval(word.a,word.b).getBoundingClientRect().top-100;true");pump(.1);
+    check(r,@"!!word&&clear()&&wordSide==='under'",@"the card opens under a word near the top");
+    js(r,@"view.scrollTop-=innerHeight-260;true");pump(.1);
+    check(r,@"!!word&&clear()&&wordSide==='over'",@"scrolling never pushes the card off the window");
+    js(r,@"closeWord();change({...prefs,pages:true});true");
+    size(r,1400,860);
+    js(r,@"travel(point(0,0));true");
     check(r,@"(()=>{choose('willows');define();const again=!busy&&/near water/.test(card())&&state.threads.length===1;press('Close');return again&&!word&&wordCard.hidden&&!CSS.highlights.has('defining')&&state.threads.length===1})()",@"a word looked up before answers at once");
     key(r,@"\033",53,0);
     js(r,@"choose('willows');define();true");
@@ -498,10 +514,10 @@ static void wordFlow(NSString *base,NSString *path) {
     wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     require([wire[@"history"] count]==1 && [[wire[@"history"] firstObject][@"answer"] containsString:@"near water"],@"the discussion knows the definition");
     // A question being answered is never dropped for a word.
-    check(r,@"closePanels();choose('river');define();busy&&busy.question!=='?'&&/Still answering/.test(card())&&!word.turns.length",@"a word waits for a question");
+    check(r,@"closePanels();choose('river');define();busy&&busy.question!=='?'&&/Waiting for your last/.test(card())&&!word.turns.length&&wordCard.querySelector('.foot').hidden",@"a word waits for a question");
     [r answer:r.request result:@{@"answer":@"Their roots like wet soil.",@"sources":@[]}];
-    js(r,@"press('Try again');true");pump(.1);
-    check(r,@"busy?.question==='?'&&busy.thread===word.id&&busy.asked===1&&busy.words===1",@"then it can be looked up");
+    pump(.1);
+    check(r,@"busy?.question==='?'&&busy.thread===word.id&&busy.asked===1&&busy.words===1",@"then it is looked up");
     wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     require([wire[@"asked"][@"words"] isEqual:@[@"willows"]] && [wire[@"asked"][@"rows"] count]==1 && [[wire[@"asked"][@"rows"] firstObject] containsString:@"Why by a river?"],@"words go as a list apart from questions");
     check(r,@"choose('record');define();state.threads.length===2&&busy.thread===word.id&&wordText(word)==='record'&&/Thinking/.test(card())",@"a second word replaces one still being looked up");
@@ -538,8 +554,9 @@ static void wordFlow(NSString *base,NSString *path) {
     // Answers see as far as the reader has read. A look ahead doesn't count.
     check(r,@"(()=>{const far=(...list)=>{state.coverage=list;return furthest()};return far()===0&&far([0,0,90])===90&&far([0,0,90],[0,50000,51000])===90&&far([0,0,90],[0,50000,56000])===56000&&far([0,0,90],[0,3000,3100])===3100&&far([0,40000,41000])===0})()",@"a place counts once it has been read");
     check(r,@"(()=>{goPage(1);settle();const end=endOf(visibleText().at(-1));state.coverage=[[0,0,end]];goPage(0);settle();active=capture();originPoint=null;const t={a:point(0,0),turns:[]},far=limitOf(t)===end&&pageEnd()<end;startReread();const back=limitOf(t)===pageEnd()&&furthest()===pageEnd(),undone=undoRemoval()&&limitOf(t)===end;return far&&back&&undone})()",@"a reread starts from this page, and can be undone");
+    check(r,@"(()=>{const seen=visibleText,was=state.coverage;goPage(1);active=capture();visibleText=()=>[];startReread();const at=chapters[active.i].start+offsetOf(active),ok=at>0&&furthest()===at;visibleText=seen;undoRemoval();state.coverage=was;goPage(0);active=capture();return ok})()",@"a reread from a picture keeps what came before");
     js(r,@"closePanels();const end=doc.total;state.coverage=chapters.map((c,i)=>[i,0,c.text.length]);travel(point(chapters.length-1,0));visit(point(0,0));askHere(true);$('askScope').click();true");
-    check(r,@"!!originPoint&&limitOf(thread)===doc.total&&/Start a reread/.test($('spoilers').textContent)",@"a visit keeps the place read");
+    check(r,@"!!originPoint&&limitOf(thread)===doc.total&&/Start a reread/.test($('spoilers').textContent)&&/read to the end/.test($('spoilers').textContent)",@"a visit keeps the place read");
     js(r,@"showLater=true;query='river';findHits();[...$('spoilers').querySelectorAll('button')].at(-1).click();true");
     check(r,@"!originPoint&&!showLater&&limitOf(thread)===pageEnd()&&limitOf(thread)<doc.total&&hits.every(h=>chapters[h.i].start+h.b<=pageEnd())",@"a reread from a visit hides what came after");
     key(r,@"z",6,NSEventModifierFlagCommand);

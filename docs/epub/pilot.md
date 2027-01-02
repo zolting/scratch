@@ -58,7 +58,7 @@ tools/test-reader
 tools/reader-bench --check
 ```
 
-The AppKit harness runs its parts side by side. Set `READER_PART` to `book`, `demo.epub`, `two.epub`, `tail`, `recovery`, `shelf`, `panels`, `ask` or `model` to run one. It uses temporary synthetic books and a private catalog. It exercises the real worker and WebKit shell, verifies paging in both directions, tests reflow, selection release, menu placement and margin gutters, moves the file, uses EPUB 2 and 3 navigation, and checks the actual serialized requests against an offline fixture. It does not contact a provider. Full VoiceOver, long-session reading, live model qualification and Linux reader support remain release work.
+The AppKit harness runs its parts side by side. Set `READER_PART` to `book`, `demo.epub`, `two.epub`, `tail`, `recovery`, `shelf`, `panels`, `ask`, `words` or `model` to run one. It uses temporary synthetic books and a private catalog. It exercises the real worker and WebKit shell, verifies paging in both directions, tests reflow, selection release, menu placement and margin gutters, moves the file, uses EPUB 2 and 3 navigation, and checks the actual serialized requests against an offline fixture. It does not contact a provider. Full VoiceOver, long-session reading, live model qualification and Linux reader support remain release work.
 
 `tools/reader-bench --check` covers two large synthetic books, one with many sections and one with a single long section. It fixes the window size, then checks page counts, text positions, highlights, notes, figures, selection and reopening. It has no fixed timing limits: two checks compare the same action with and without highlights on the page.
 

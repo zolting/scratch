@@ -10,7 +10,8 @@ const lookedUp = (t) => (t.word && t.turns[0]?.question === '?' ? t.turns[0] : n
 const wordText = (t) => selectedSlices(t).map(spaced).join(' ').replace(/\s+/g, ' ').trim();
 // Anything longer is a passage, which needs a discussion.
 function definable(s) {
-  return !!s && s.a.i === s.b.i && s.text.trim().length <= 80 && !/\n/.test(s.text.trim());
+  const text = s?.text.trim();
+  return !!text && s.a.i === s.b.i && text.length <= 80 && !/\n/.test(text);
 }
 function define(keyed = tail.contains(document.activeElement)) {
   const s = selection();
@@ -97,7 +98,7 @@ function drawWord(problem = '') {
         ? ['Stop', stopWord]
         : !provider
           ? ['Choose a model', chooseForWord]
-          : [turn || problem || busy ? 'Try again' : 'Look up', lookUp],
+          : [turn || problem ? 'Try again' : busy ? '' : 'Look up', lookUp],
     note =
       problem ||
       (answered
@@ -111,7 +112,7 @@ function drawWord(problem = '') {
             : !provider
               ? 'Choose a model to look words up.'
               : busy
-                ? 'Still answering your last question.'
+                ? 'Waiting for your last question to be answered.'
                 : ''),
     shown = t.id + name;
   // The buttons stay put while the answer grows, so a click or the focus is never lost.
@@ -121,10 +122,11 @@ function drawWord(problem = '') {
       head = node('div', '', 'head'),
       foot = node('div', '', 'foot');
     head.append(node('b', wordText(t)), button('Close', () => closeWord(), 'close'));
-    foot.append(button(name, act));
+    if (name) foot.append(button(name, act));
+    foot.hidden = !name;
     wordCard.replaceChildren(head, node('div', '', 'answer'), node('p', '', 'error'), foot);
     wordCard.dataset.shown = shown;
-    if (held) (closing ? head.lastChild : foot.firstChild).focus({ preventScroll: true });
+    if (held) (closing || !name ? head.lastChild : foot.firstChild).focus({ preventScroll: true });
   }
   drawAnswer(wordCard.querySelector('.answer'), turn?.answer || '');
   const said = wordCard.querySelector('.error');
@@ -154,9 +156,13 @@ function resumeWord() {
   const t = wordWaiting,
     picked = !!wordModel && isModel(wordModel, bookModel);
   wordWaiting = wordModel = null;
-  if (!t || thread !== t || t.turns.length || !passageLines(t)) return false;
+  if (!t || thread !== t || t.turns.length) return false;
   thread = null;
   closePanels();
+  if (!passageLines(t)) {
+    forgetWord(t);
+    return true;
+  }
   showWord(t);
   if (picked) lookUp();
   return true;
@@ -173,9 +179,10 @@ function dropWord() {
   closeWord(false);
 }
 // Beside the line when the margin has room, otherwise under it or above it. The side
-// is chosen once, so the card never jumps while its answer arrives.
+// is kept while it still has room, so the card never jumps as its answer arrives.
 function placeWord() {
-  if (!word) return;
+  // A new layout places the card again once the text has settled.
+  if (!word || startup) return;
   const v = view.getBoundingClientRect(),
     lines = Array.from(interval(word.a, word.b)?.getClientRects() || []).filter(
       (q) => q.width > 0 && q.right > v.left && q.left < v.right && q.bottom > v.top && q.top < v.bottom
@@ -193,7 +200,8 @@ function placeWord() {
     [top, bottom] = [60, innerHeight - 54],
     under = bottom - last.bottom - 8,
     over = first.top - top - 8;
-  const side = free >= 300 ? 'beside' : wordSide && wordSide !== 'beside' ? wordSide : under >= 220 || under >= over ? 'under' : 'over',
+  const fits = { under, over }[wordSide] >= Math.min(220, wordCard.offsetHeight),
+    side = free >= 300 ? 'beside' : fits ? wordSide : under >= 220 || under >= over ? 'under' : 'over',
     width = Math.min(side === 'beside' ? 286 : 340, innerWidth - 24),
     { style } = wordCard;
   wordSide = side;
@@ -214,6 +222,9 @@ function installWords() {
   view.addEventListener('mousedown', () => closeWord());
   view.addEventListener('scroll', placeWord, { passive: true });
   window.addEventListener('resize', placeWord);
+  $('spoilers').addEventListener('beforetoggle', (e) => {
+    if (e.newState === 'open') drawSpoilers();
+  });
   document.addEventListener(
     'keydown',
     (e) => {
@@ -245,8 +256,10 @@ function wordList(list) {
 }
 // What an answer may use of the book, and where a reread starts.
 function spoilerChoice() {
-  const b = button('', openSpoilers);
+  const b = button('', () => {});
   b.id = 'askScope';
+  // The browser opens and closes it, and a click outside closes it too.
+  b.popoverTargetElement = $('spoilers');
   b.setAttribute('aria-haspopup', 'dialog');
   const label = () => {
     const text = state.whole ? 'Spoilers allowed' : 'Avoid spoilers';
@@ -258,25 +271,23 @@ function spoilerChoice() {
   label();
   return b;
 }
-function openSpoilers() {
-  $('spoilers').showPopover();
-  drawSpoilers();
-}
+// Its foot stays over the button while its text changes.
 function placeSpoilers() {
-  const box = $('spoilers'),
-    at = $('askScope').getBoundingClientRect();
-  box.style.left = Math.max(12, Math.min(ask.getBoundingClientRect().right - box.offsetWidth - 8, at.left)) + 'px';
-  const above = at.top - box.offsetHeight - 6;
-  box.style.top = (above >= 12 ? above : Math.min(innerHeight - box.offsetHeight - 12, at.bottom + 6)) + 'px';
-  box.querySelector('input').focus();
+  const { style, offsetWidth } = $('spoilers'),
+    at = $('askScope').getBoundingClientRect(),
+    width = offsetWidth || Math.min(300, innerWidth - 24);
+  style.left = Math.max(12, Math.min(ask.getBoundingClientRect().right - width - 8, at.left)) + 'px';
+  style.bottom = innerHeight - at.top + 6 + 'px';
+  style.maxHeight = at.top - 18 + 'px';
 }
 function drawSpoilers() {
   const row = node('label'),
     input = node('input'),
     box = $('spoilers'),
     limit = thread ? limitOf(thread) : reached(),
-    share = Math.max(1, Math.round((limit / doc.total) * 100));
+    share = Math.max(1, Math.min(99, Math.round((limit / doc.total) * 100)));
   input.type = 'checkbox';
+  input.autofocus = true;
   input.setAttribute('switch', '');
   input.setAttribute('role', 'switch');
   input.checked = !state.whole;
@@ -285,6 +296,7 @@ function drawSpoilers() {
     persist();
     $('askScope').label();
     drawSpoilers();
+    box.querySelector('input').focus();
   };
   row.append(node('span', 'Avoid spoilers'), input);
   box.replaceChildren(
@@ -293,14 +305,17 @@ function drawSpoilers() {
       'p',
       state.whole
         ? 'Answers can use the whole book.'
-        : 'Answers use the first ' + share + '% of the book, as far as you’ve read. The model may still know the rest.'
+        : limit >= doc.total
+          ? 'You’ve read to the end, so answers can use the whole book.'
+          : 'Answers use the first ' + share + '% of the book, as far as you’ve read. The model may still know the rest.'
     )
   );
-  if (!state.whole && furthest() > pageEnd())
+  if (!state.whole && furthest() > hereEnd())
     box.append(
       button('Start a reread from this page', () => {
         startReread();
         drawSpoilers();
+        box.querySelector('input').focus();
       })
     );
   placeSpoilers();

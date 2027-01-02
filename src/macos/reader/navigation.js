@@ -625,14 +625,14 @@ function reached() {
 }
 // Reading again hides what comes after this page, until it is read once more.
 function startReread() {
-  const before = state.coverage,
-    end = pageEnd();
+  const before = state.coverage;
   // Reading goes on from here, even if this page was only being visited.
   if (originPoint) {
     continueVisit();
     active = capture();
     settle(false);
   }
+  const end = hereEnd();
   state.coverage = before
     .map(([i, a, b]) => [i, a, Math.min(b, end - chapters[i].start)])
     .filter(([, a, b]) => a < b);

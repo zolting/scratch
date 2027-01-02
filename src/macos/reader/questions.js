@@ -669,6 +669,8 @@ function pageEnd() {
   const page = visibleText().at(-1);
   return page ? chapters[page[0]].start + page[2] : 0;
 }
+// A page with only a picture still has a place.
+const hereEnd = () => Math.max(pageEnd(), chapters[active.i].start + offsetOf(active));
 // The page on screen and the text around the passage, up to the limit, most useful
 // first. A selection speaks for itself, unless the reader has turned the page since.
 function nearby(t, limit) {
@@ -978,8 +980,10 @@ function finishQuestion({ id, response, error }) {
               : 'unsupported';
   persist();
   const from = state.threads.find((t) => t.id === turn.thread);
-  if (word === from) drawWord();
-  else forgetWord(from);
+  if (word !== from) forgetWord(from);
+  // A word that waited for this question is next.
+  if (word && !word.turns.length) lookUp();
+  else drawWord();
   if (ask.hidden) return;
   refreshAsk(turn);
   if (following && askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
@@ -1280,6 +1284,7 @@ function showCaret() {
 // of the passage until a longer draft needs the room, then quotes it instead.
 function fitAsk() {
   if (ask.hidden) return;
+  if ($('spoilers').matches(':popover-open')) queueMicrotask(placeSpoilers);
   const full = ask.classList.contains('full'),
     docked = dock(),
     passage = thread && passageLines(thread),
@@ -1531,7 +1536,7 @@ function showTurn(turn, box = node('div', '', 'answer')) {
       if (words) shared.append(node('small', words === 1 ? 'One word you looked up' : 'A list of ' + words + ' words you looked up', 'aside'));
       if (recalled.length)
         shared.append(node('small', recalled.length === 1 ? 'One earlier answer' : recalled.length + ' earlier answers', 'aside'));
-      // The words are the model's own. Up to here, they could name something still ahead.
+      // The words are the model's own. While spoilers are avoided, they could name something still ahead.
       if (turn.searches)
         shared.append(
           node('small', 'Searched the book' + (turn.mode === 'whole' ? ' for ' + turn.searches.join(' · ') : ''), 'aside')
