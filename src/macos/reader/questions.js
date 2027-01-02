@@ -345,19 +345,32 @@ const sent = (range, limit) => length8(spaced(range)) + length8(whereIs(range, l
 // Each heading in Contents with its place in the whole book. One file often holds
 // several chapters, and a name like “Chapter 2” needs the part above it.
 let headings = null;
-// Where a title ends in the book, which may space or punctuate it differently or put
-// a number first. Without a match there is no telling, so wait for the text after it.
 const lettersOf = (s) => s.normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-function titleEnd({ text, start }, from, title) {
-  const wanted = lettersOf(title),
+// A chapter's letters alone, each with the place it ends. Only the last one is kept.
+let spelled = {};
+function spell(text) {
+  if (spelled.text === text) return spelled;
+  const parts = [],
     places = [];
-  let near = '';
-  for (let k = from; k < text.length && near.length < wanted.length + 400; k++) {
-    near += lettersOf(text[k]);
-    while (places.length < near.length) places.push(k + 1);
+  for (let k = 0; k < text.length; k++)
+    for (const x of lettersOf(text[k])) {
+      parts.push(x);
+      places.push(k + 1);
+    }
+  return (spelled = { text, letters: parts.join(''), places });
+}
+// Where a title ends in the book, which may space, punctuate or number it
+// differently, or put an epigraph first. When the book never spells it out, wait for
+// some of the text after its place.
+function titleEnd({ text, start }, from, title) {
+  const { letters, places } = spell(text),
+    first = firstTrue(places.length, (k) => places[k] > from);
+  for (const words of [title, title.split(/[.:–—]\s+/).at(-1)]) {
+    const wanted = lettersOf(words),
+      at = wanted ? letters.indexOf(wanted, first) : -1;
+    if (at >= 0) return start + places[at + wanted.length - 1];
   }
-  const at = near.indexOf(wanted);
-  return start + (places[at < 0 ? places.length - 1 : at + wanted.length - 1] ?? from);
+  return start + (places[Math.min(first + title.length + 400, places.length) - 1] ?? from);
 }
 function bookHeadings() {
   if (headings) return headings;
