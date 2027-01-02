@@ -2040,10 +2040,14 @@ BOOK_SOURCES = re.compile(r"(?:^[ \t*_`#>-]*(?:SOURCES|--[ \t]*(?i:sources))|---
 BOOK_LIST = re.compile(r"\s*(?:```\w*\s*)?(?:\[\s*(?:[\]{\"]|$)|$)")
 
 
+def book_quoted(text, at):
+    """Whether this line quotes the book."""
+    return text[text.rfind("\n", 0, at) + 1:].lstrip().startswith(">")
+
+
 def book_end(text):
     """Where the answer stops and its sources begin. A book may hold that word too."""
-    marks = [m for m in BOOK_SOURCES.finditer(text)
-             if not text[text.rfind("\n", 0, m.end()) + 1:].lstrip().startswith(">")]
+    marks = [m for m in BOOK_SOURCES.finditer(text) if not book_quoted(text, m.end())]
     ends = ([m for m in marks if BOOK_LIST.match(text, m.end())]
             or [m for m in marks if "--" in m[0]])
     return ends[-1] if ends else None
@@ -2056,8 +2060,8 @@ def book_ask(text):
     body = text[:end.start()] if end else text
     sourced = end and '"' in text[end.end():]
     for m in BOOK_SEARCH.finditer(body):
-        if "`" in m[1]:
-            continue    # `SEARCH: words` inside a sentence
+        if "`" in m[1] or book_quoted(text, m.end()):
+            continue    # `SEARCH: words` inside a sentence, or the book's own
         if not body[:m.start()].strip() or not sourced and not body[m.end():].strip():
             return m
     return None
@@ -2067,6 +2071,8 @@ def book_visible(text):
     """What can be shown of a reply still being written. Control lines never appear."""
     start = text.rfind("\n") + 1
     word = text[start:].strip(" \t*_`#>-")
+    if text[start:].lstrip().startswith("--"):
+        word = word.upper()
     # The last line may be the start of one. Wait until it can't be.
     if not book_end(text) and any(mark.startswith(word) for mark in ("SEARCH:", "SOURCES")):
         text = text[:start]

@@ -345,12 +345,19 @@ const sent = (range, limit) => length8(spaced(range)) + length8(whereIs(range, l
 // Each heading in Contents with its place in the whole book. One file often holds
 // several chapters, and a name like “Chapter 2” needs the part above it.
 let headings = null;
-// Where a title's own letters end in the book, which may space them differently.
+// Where a title ends in the book, which may space it differently or put a number
+// first. One that only Contents has is taken to be as long as its own letters.
 function titleEnd({ text, start }, from, title) {
-  let left = title.replace(/\s/g, '').length,
-    k = from;
-  while (left && k < text.length) if (/\S/.test(text[k++])) left--;
-  return start + k;
+  const wanted = title.replace(/\s/g, '').toLowerCase(),
+    places = [];
+  let near = '';
+  for (let k = from; k < text.length && near.length < wanted.length + 400; k++)
+    if (/\S/.test(text[k])) {
+      near += text[k].toLowerCase();
+      while (places.length < near.length) places.push(k + 1);
+    }
+  const end = Math.max(0, near.indexOf(wanted)) + wanted.length;
+  return start + (places[Math.min(end, places.length) - 1] ?? from);
 }
 function bookHeadings() {
   if (headings) return headings;

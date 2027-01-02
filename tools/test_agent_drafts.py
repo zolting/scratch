@@ -528,6 +528,7 @@ class BridgeTests(unittest.TestCase):
                            ("SEARCH: Mara\n---SOURCES---\n[]", "Mara"), ("It says:\n> SEARCH: the attic", ""),
                            ("`SEARCH: attic` is a command.\n---SOURCES---\n[]", ""),
                            ("Not yet. SEARCH: “the attic”", "“the attic”"), ("Use SEARCH: words.", ""),
+                           ("It says:\n> We waited. SEARCH: attic", ""),
                            ("Not yet.\nSEARCH: the attic\n---SOURCES---\n```json\n[]\n```", "the attic"),
                            (f"It says:\nSEARCH: the attic\n---SOURCES---\n{listed}", ""), (f"By the bank.\n---SOURCES---\n{listed}", "")):
             self.assertEqual(agent_drafts.book_query(raw), query)
@@ -535,6 +536,7 @@ class BridgeTests(unittest.TestCase):
         for raw, answer in ((f"By the bank.\n\n- One\n---SOURCES---\n{listed}", "By the bank.\n\n- One"),
                             ("SEARCH: Mara", ""), ("Hm.\nSEARCH: Mara", "Hm."), ("SEARCH: Mara\n---SOURCES---\n[]", ""),
                             ("Hm.\nSEARCH: Mara\n---SOURCES---\n[]", "Hm."),
+                            ("Hm.\nSEARCH: Mara\n--- Sources ---\n[]", "Hm."),
                             ("It says:\n> SEARCH: attic\n---SOURCES---\n[]", "It says:\n> SEARCH: attic")):
             for end in range(len(raw) + 1):
                 shown = agent_drafts.book_visible(raw[:end])
