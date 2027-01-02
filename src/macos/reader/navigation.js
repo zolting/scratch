@@ -171,8 +171,10 @@ function visit(p, b, { stay = false, trail = '', keep = false } = {}) {
 function leaveHere(step) {
   // The way back to a saved place stays for as long as a later step was a look from there.
   if (historyStack.length >= 32) {
-    const needed = new Set([originPoint, ...historyStack.map((x) => x.origin)]);
-    historyStack.splice(Math.max(0, historyStack.findIndex((x) => !needed.has(x.p))), 1);
+    const needed = new Set();
+    for (const [k, { origin }] of [...historyStack, { origin: originPoint }].entries())
+      if (origin) needed.add(historyStack.findLastIndex((x, j) => j < k && x.p === origin));
+    historyStack.splice(historyStack.findIndex((_, k) => !needed.has(k)), 1);
   }
   historyStack.push({ ...step, p: active, origin: originPoint, sel: selection() });
 }
@@ -234,7 +236,7 @@ function forwardOne() {
   const step = historyStack.at(-1);
   step.went = travel(next.p, null, true);
   if (!originPoint) armCoverage();
-  trimHits();
+  trimHits(true);
   if (same(next.p, next.to)) showPassage(step);
 }
 // A place counts as on the page when its first character is in view.
@@ -843,10 +845,16 @@ function showFind() {
   };
 }
 // Matches found during a look ahead are out of reach once the reader is back.
-function trimHits() {
-  if (showLater || hitLimit - reached() <= enough) return;
+// Going forward to where they were found brings them back.
+function trimHits(both = false) {
+  const less = hitLimit - reached();
+  if (showLater || (both ? Math.abs(less) : less) <= enough) return;
   if (nav.hidden || navMode !== 'Find') findHits();
-  else drawHits();
+  else {
+    const held = focusIn(nav);
+    drawHits();
+    if (held && !nav.contains(document.activeElement)) (alike(nav, held.name)[held.k] || nav.querySelector('input')).focus({ preventScroll: true });
+  }
 }
 // The first step goes to the nearest match from here, not the top of the book.
 function nextHit(dir) {

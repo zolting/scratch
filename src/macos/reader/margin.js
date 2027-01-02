@@ -100,13 +100,14 @@ function glance(id) {
   const was = cover,
     focus = was ? was.focus : document.activeElement;
   let place = marginPlace(focus) || was?.place;
+  const held = place?.focus;
   if (id === 'nav') hidePanels();
   else {
     hideGlances();
     if (!openMargin() && canReopen(place)) reopen(place, false);
     place = null;
   }
-  cover = { place, focus };
+  cover = { place, focus, held };
   $(id).hidden = false;
   dock();
   quiet(false);
@@ -117,13 +118,22 @@ function closeGlance(focus = true) {
   const was = cover,
     type = !$('type').hidden;
   // A list that stays open beside it keeps its own.
-  if (!nav.hidden) goneItems.clear();
+  if (!nav.hidden) {
+    goneItems.clear();
+    // The list this place was chosen from was wanted again, and is done with.
+    const step = historyStack.at(-1);
+    if (step?.went?.list) step.went = null;
+  }
   hideGlances();
   dock();
   if (canReopen(was?.place)) reopen(was.place, focus);
   else if (focus) {
-    const to = was?.focus;
-    (to?.isConnected && to !== document.body && to.getClientRects().length ? to : view).focus({ preventScroll: true });
+    const to = was?.focus,
+      panel = openMargin();
+    if (to?.isConnected && to !== document.body && to.getClientRects().length) to.focus({ preventScroll: true });
+    // What is under it was drawn again since, when it took the place of Contents or Find.
+    else if (panel && was?.held) focusAgain(panel, was.held);
+    else view.focus({ preventScroll: true });
   }
   syncTools();
   if (type && typeSelection) {
@@ -138,11 +148,12 @@ function makeWay(keep, back) {
   let went = null;
   const over = openGlance();
   if (over === nav && keep && (navMode === 'Find' || !back || asideOf(nav))) {
-    if (asideOf(nav)) return null;
+    const slim = nav.classList.contains('slim');
+    if (asideOf(nav) && (back || !slim)) return null;
     if (navMode === 'Find') {
       nav.classList.add('slim');
       dock();
-      nav.querySelector('input').focus({ preventScroll: true });
+      if (!slim) nav.querySelector('input').focus({ preventScroll: true });
       if (back) return null;
       // What was under the list would cover the match. It waits for Back.
       if (canReopen(cover.place)) went = { place: cover.place, shut: true, turn: marginTurn };
@@ -259,14 +270,14 @@ function stepOut() {
 }
 // F6 goes around the page, the margin and the Scratch note.
 function nextSurface() {
-  const panel = openMargin();
+  const panel = !$('zoom').open && openMargin();
   if (panel && !panel.contains(document.activeElement)) {
     const stops = stopsIn(panel);
     (stops.find((x) => x.matches('textarea')) || stops.find((x) => x.matches('input, .row')) || stops[0]).focus({ preventScroll: true });
     return;
   }
   // The page has the keyboard when the reader comes back.
-  if (!onFullPage()) view.focus({ preventScroll: true });
+  if (!onFullPage() && !$('zoom').open) view.focus({ preventScroll: true });
   send('switch');
 }
 

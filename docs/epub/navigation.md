@@ -12,7 +12,7 @@ Every place in the reader, every way in and out of it, and the rules they share.
 
 **A glance gives the margin back.** Aa and footnotes open over it. Contents, Find and Marks take the other side of the page, so the margin waits for them. Closing any of them uncovers what was there, with the caret where it was, even if an answer arrived meanwhile. The margin's own button does the same. Only an open Aa or footnote goes first.
 
-**The page and the margin move apart.** Back moves the book and nothing else. There are two exceptions, where the visit itself had to move the margin: a narrow window that closed it, and a full page that gave way to the book. Back then returns both, at the same line. Once the reader has opened or closed something else there, it stays as they left it. ⌘] goes forward until the next visit, and closes a sheet over the page as the visit did.
+**The page and the margin move apart.** Back moves the book and nothing else. From a full page it also shows the book beside the margin, since nothing could be seen to move otherwise. There are two exceptions, where the visit itself had to move the margin: a narrow window that closed it, and a full page that gave way to the book. Back then returns both, at the same line. Once the reader has opened or closed something else there, it stays as they left it. ⌘] goes forward until the next visit, and closes a sheet over the page as the visit did.
 
 **Back restores the saved place too.** Each step remembers whether the reader was reading there or only looking. Going back to a look keeps the place saved before it, so neither the bookmark nor the spoiler limit moves.
 
