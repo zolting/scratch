@@ -703,7 +703,7 @@ class BridgeTests(unittest.TestCase):
                            ("https://example.com/Caf", '[{"url": "https://example.com/Caf\\u00e9", "te'), ("https://example.com/a", ""), ("https://example.com/a", None)):
             self.assertFalse(kept(url, found), (url, found))
         began = time.monotonic()
-        for text in ("[" * 50000, '{"' * 50000, "https://a.b/" + "(" * 50000, "https://a.b/" + "." * 5000, " " * 200000, "https://a.b/)" * 9000, "https://a.b/" * 9000):
+        for text in ("[" * 50000, '{"' * 50000, "https://a.b/" + "(" * 50000, "https://a.b/" + "." * 5000, " " * 200000, "https://a.b/)" * 9000, "https://a.b/" * 9000, '["a"]' * 200000, "(https://a.b/) " * 70000):
             agent_drafts.book_links([text])
         self.assertLess(time.monotonic() - began, 5)
         # Google's own addresses count only when they lead somewhere.

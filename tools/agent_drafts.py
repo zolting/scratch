@@ -2490,21 +2490,22 @@ def text_links(text):
                     closes.pop()
                 # A bracket that closes one before the address, or a full stop in another script.
                 elif c in CLOSES or c == "。" and url[i - 1].isascii():
-                    url, at, whole = url[:i], first + i, c in CLOSES and line[:first][-1:] in tuple(OPENS)
+                    url, at, whole = url[:i], first + i, c in CLOSES and first > 0 and line[first - 1] in OPENS
                     break
             else:
                 if re.match(r"[^\s\"<>]", line[at:at + 1]):
                     at = re.compile(r"[^\s\"<>]*").match(line, at).end()
                     continue
             yield url
-            while not whole and url[-1] in ".,:;'’“*`|。，、；":
-                url = url[:-1]
-                yield url
+            for _ in range(0 if whole else 8):
+                if url[-1] in ".,:;'’“*`|。，、；":
+                    url = url[:-1]
+                    yield url
 
 
 def book_links(found):
     """Every address in what a search returned: whole values first, then JSON inside text, then the text itself."""
-    links, left = set(), [found]
+    links, left, misses = set(), [found], 0
     while left:
         value = left.pop()
         if isinstance(value, (dict, list)):
@@ -2513,16 +2514,17 @@ def book_links(found):
             links.add(value.strip())
         elif isinstance(value, str):
             # Claude's opens with the words that were searched, which prove nothing.
-            value, at, misses = re.sub(r"\AWeb search results for query: .*", "", value), 0, 0
-            while misses < 500 and (start := re.compile(r"[\[{]\s*[\[{\"]").search(value, at)):
+            value, text, done, at = re.sub(r"\AWeb search results for query: .*", "", value[:1024 * KIB]), [], 0, 0
+            while misses < 100 and (start := re.compile(r"[\[{]\s*[\[{\"]").search(value, at)):
                 try:
                     row, end = json.JSONDecoder(strict=False).raw_decode(value, start.start())
                 except (ValueError, RecursionError) as exc:
-                    at, misses = start.start() + 1, misses + (1 if isinstance(exc, ValueError) else 500)
+                    at, misses = start.start() + 1, misses + (1 if isinstance(exc, ValueError) else 100)
                 else:
                     left.append(row)
-                    value, at = value[:start.start()] + "\n" + value[end:], start.start()
-            links.update(text_links(value))
+                    text.append(value[done:start.start()])
+                    done = at = end
+            links.update(text_links("\n".join([*text, value[done:]])))
     # Without its place on the page, an address still leads to that page.
     return {same_link(url) for link in links for url in (link, link.split("#")[0])}
 
