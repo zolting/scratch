@@ -282,15 +282,28 @@ function onPage(p) {
   return q ? q.right > v.left && q.left < v.right && q.bottom > v.top && q.top < v.bottom : same(p, active);
 }
 const pageBookmark = () => state.marks.find((m) => m.kind === 'Bookmark' && (same(m.a, active) || onPage(m.a)));
+// The sentence at the top of the page that was left. A heading only says the chapter again.
+function firstWords({ i, ...p }) {
+  const c = chapters[i],
+    from = offsetOf({ i, ...p }),
+    skip = c.text.slice(from).match(/^\s*/)[0].length,
+    title = chapterAt(i, from + skip) || c.title,
+    head = c.text.startsWith(title, from + skip) ? title.length : 0,
+    words = spaced([i, from + skip + head, Math.min(c.text.length, from + skip + head + 70)]).replace(/\s+/g, ' ').trim();
+  return words.length > 50 ? words.slice(0, 50).replace(/\s\S*$/, '') + '…' : words;
+}
 function syncNavigation() {
   const prev = historyStack.at(-1),
     back = $('jumpBack');
   // The way back steps aside once the reader has moved on. Command [ still works.
   back.hidden = !prev || sinceJump >= 10 || onPage(prev.p);
   if (!back.hidden) {
-    const title = chapters[prev.p.i].title;
-    back.textContent = '← ' + (title === chapters[active.i].title ? 'Back' : 'Back to ' + title);
-    back.title = back.textContent.slice(2) + ' · ⌘[';
+    const [title, here] = [prev.p, active].map((p) => chapterAt(p.i, offsetOf(p)) || chapters[p.i].title),
+      name = title === here ? 'Back' : 'Back to ' + title,
+      words = firstWords(prev.p);
+    back.replaceChildren(node('span', '← ' + name));
+    back.title = name + ' · ⌘[';
+    if (words) back.append(node('em', words));
   }
   const marked = !!pageBookmark();
   bookmark.setAttribute('aria-pressed', marked);
@@ -635,6 +648,8 @@ function openNav(mode, top = null, held = null) {
   if (mode !== navMode) goneItems.clear();
   navMode = mode;
   nav.classList.remove('slim');
+  nav.classList.toggle('spread', mode === 'Contents');
+  parts = [];
   nav.replaceChildren(bar);
   for (const name of ['Contents', 'Find', 'Marks']) {
     const b = button(name, () => openNav(name));
@@ -652,18 +667,7 @@ function openNav(mode, top = null, held = null) {
     return;
   }
   if (mode === 'Contents') {
-    let current;
-    for (const item of outline) {
-      const b = listRow(item.title, '', () => visit(item.p, null, { stay: true }));
-      b.style.paddingLeft = 8 + item.level * 14 + 'px';
-      nav.append(b);
-      if (item.p.i < active.i || (item.p.i === active.i && item.p.byte <= active.byte)) current = b;
-    }
-    if (current) {
-      current.setAttribute('aria-current', true);
-      current.scrollIntoView({ block: 'center' });
-      current.focus({ preventScroll: true });
-    }
+    drawContents();
     return;
   }
   const marks = inOrder([...state.marks, ...goneItems.keys()]),
@@ -704,7 +708,7 @@ function nearest(items) {
     items[0]
   );
 }
-nav.addEventListener('keydown', (e) => stepRows(nav, e));
+nav.addEventListener('keydown', (e) => (onContents() && stepContents(e)) || stepRows(nav, e));
 let query = '',
   hits = [],
   hit = -1,
@@ -786,17 +790,14 @@ function findHits() {
 }
 function hitRow(h, k) {
   const c = chapters[h.i],
-    lo = Math.max(0, h.a - 44),
-    hi = Math.max(h.b, Math.min(c.text.length, h.b + 64, hitLimit - c.start)),
+    lo = Math.max(0, h.a - 70),
+    hi = Math.max(h.b, Math.min(c.text.length, h.b + 90, hitLimit - c.start)),
     before = spaced([h.i, lo, h.a]).replace(/\s+/g, ' '),
     after = spaced([h.i, h.b, hi]).replace(/\s+/g, ' '),
     row = listRow('', '', () => goHit(k));
-  // Start and stop on whole words.
-  row.firstChild.append(
-    (lo ? '…' + before.replace(/^\S*\s/, '') : before) || '',
-    node('b', c.text.slice(h.a, h.b)),
-    hi < c.text.length ? after.replace(/\s\S*$/, '') + '…' : after
-  );
+  // The word stands in one column, with its sentence on both sides. What doesn't fit fades.
+  row.classList.add('hit');
+  row.replaceChildren(node('span', before), node('b', c.text.slice(h.a, h.b).replace(/\s+/g, ' ')), node('span', after));
   return row;
 }
 function goHit(k) {
@@ -814,13 +815,15 @@ function goHit(k) {
 function showFind() {
   const input = node('input'),
     status = node('h3'),
-    results = node('div');
+    results = node('div'),
+    seek = node('div', '', 'seek');
   input.type = 'search';
   input.placeholder = 'Find in book';
   input.setAttribute('aria-label', input.placeholder);
   input.value = query;
   status.role = 'status';
-  nav.append(input, status, results);
+  seek.append(input, status);
+  nav.append(seek, results);
   input.focus();
   input.select();
   // In a narrow window the list leaves after the first step, and these move on.

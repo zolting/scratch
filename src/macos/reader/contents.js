@@ -1,0 +1,168 @@
+// Contents is a page of the book. Each chapter has a bar for its length and how much of it
+// was read, and beside it what was left there. See docs/epub/navigation.md.
+const onContents = () => !nav.hidden && navMode === 'Contents',
+  bookOffset = (p) => chapters[p.i].start + offsetOf(p);
+let parts = [];
+// Each entry of the outline with the text it stands for, up to the next one. Some books
+// list a place twice, or out of order.
+let spans = null;
+function outlineSpans() {
+  if (spans) return spans;
+  const from = outline.map((item) => bookOffset(item.p)),
+    order = [...new Set(from)].sort((a, b) => a - b);
+  return (spans = outline.map((item, k) => ({ item, from: from[k], to: order[firstTrue(order.length, (j) => order[j] > from[k])] ?? doc.total })));
+}
+// The entry a place belongs to. What comes before the first one goes with it.
+function partAt(x) {
+  let found = null;
+  for (const part of parts) if (part.from <= x && (!found || part.from >= found.from)) found = part;
+  return found;
+}
+function drawContents() {
+  const head = node('h2', 'Contents');
+  head.append(node('small', 'Pages'));
+  nav.append(head);
+  parts = outlineSpans().map(({ item, from, to }) => {
+    const row = listRow(item.title, '', () => visit(item.p, null, { stay: true })),
+      part = { item, from, to, row, reach: node('span', '', 'reach'), count: node('small'), left: node('div', '', 'leavings'), all: false },
+      el = node('section', '', 'stretch');
+    row.style.setProperty('--level', item.level);
+    row.append(part.reach, part.count);
+    el.append(row, part.left);
+    nav.append(el);
+    return part;
+  });
+  freshContents();
+  const now = nav.querySelector('.row[aria-current]') || nav.querySelector('.row');
+  if (!now) return;
+  // The top of the page shows when this chapter is on it.
+  if (now.getBoundingClientRect().bottom > nav.getBoundingClientRect().bottom - 60) now.scrollIntoView({ block: 'center' });
+  now.focus({ preventScroll: true });
+}
+// The page a place is on, from its first word, or from its picture when it has none.
+function pageOf(x) {
+  const i = firstTrue(chapters.length, (j) => chapters[j].start + chapters[j].text.length > x),
+    c = chapters[i],
+    k = c ? c.text.slice(x - c.start).search(/\S/) : -1,
+    [t, offset] = (k >= 0 && at(point(i, x - c.start + k))) || [];
+  if (!prefs.pages || sketch || !c) return null;
+  const r = new Range();
+  if (t?.nodeType === 3) {
+    r.setStart(t, offset);
+    r.setEnd(t, Math.min(t.length, offset + 1));
+  }
+  const box = (t?.nodeType === 3 ? r : c.el.querySelector('img, svg'))?.getClientRects()[0];
+  return box ? page + Math.floor((box.left - view.getBoundingClientRect().left) / stride) : null;
+}
+// Pages, progress and what was left can all change while it is open.
+function freshContents() {
+  if (!onContents() || !parts.length) return;
+  const held = focusIn(nav),
+    here = bookOffset(active),
+    now = partAt(here),
+    longest = Math.max(...parts.map((x) => x.to - x.from)),
+    starts = new Map(parts.map((x) => [x.from, pageOf(x.from)])),
+    read = (state.coverage || []).map(([i, a, b]) => [chapters[i].start + a, chapters[i].start + b]);
+  for (const part of parts) {
+    const { from, to, row, reach, count, item } = part,
+      size = to - from,
+      first = starts.get(from),
+      last = to === doc.total ? lastPage + 1 : starts.get(to),
+      pages = first == null || last == null ? 0 : last - first,
+      ahead = last == null ? 0 : last - 1 - page,
+      seen = [];
+    let sum = 0;
+    for (const [a, b] of read) {
+      const lo = Math.max(a, from),
+        hi = Math.min(b, to);
+      if (lo >= hi) continue;
+      sum += hi - lo;
+      // A word or two between two pages read is no gap.
+      if (seen.length && lo - seen.at(-1)[1] < size * 0.01) seen.at(-1)[1] = hi;
+      else seen.push([lo, hi]);
+    }
+    const spot = (x, cls) => {
+      const i = node('i', '', cls);
+      i.style.left = ((x - from) / size) * 100 + '%';
+      return i;
+    };
+    // A heading with hardly any text of its own only holds the ones under it.
+    reach.hidden = size < 200;
+    reach.style.width = (size / longest) * 100 + '%';
+    reach.replaceChildren(
+      ...seen.map(([a, b]) => {
+        const i = spot(a, b < to ? 'read short' : 'read');
+        i.style.width = ((b - a) / size) * 100 + '%';
+        return i;
+      }),
+      ...(part === now ? [spot(here, 'here')] : [])
+    );
+    count.textContent = part === now ? (ahead > 0 ? ahead + ' left' : '') : pages > 0 ? pages : '';
+    if (part === now) row.setAttribute('aria-current', true);
+    else row.removeAttribute('aria-current');
+    row.setAttribute(
+      'aria-label',
+      [
+        item.title,
+        part === now ? ahead > 0 && counted(ahead, 'page') + ' left' : pages > 0 && counted(pages, 'page'),
+        sum && Math.max(1, Math.round((sum / size) * 100)) + '% read',
+      ]
+        .filter(Boolean)
+        .join(', ')
+    );
+  }
+  nav.classList.toggle('uncounted', !prefs.pages);
+  drawLeavings();
+  if (held && !nav.contains(document.activeElement)) alike(nav, held.name)[held.k]?.focus({ preventScroll: true });
+}
+// Notes and questions, in the order of the book. A chapter with many shows the first two.
+function drawLeavings() {
+  const all = new Map(parts.map((x) => [x, []])),
+    asked = state.disabled ? [] : state.threads.filter((t) => t.turns.length && !t.about && !lookedUp(t));
+  for (const m of [...state.notes, ...asked]) all.get(partAt(noteSpan(m)[0]) || parts[0]).push(m);
+  for (const [part, list] of all) {
+    list.sort((a, b) => noteSpan(a)[0] - noteSpan(b)[0]);
+    const some = part.all || list.length < 4 ? list : list.slice(0, 2);
+    part.left.replaceChildren(...some.map(leaving));
+    if (some.length === list.length) continue;
+    const more = button(list.length - 2 + ' more', () => {
+      part.all = true;
+      freshContents();
+      part.left.children[2].focus({ preventScroll: true });
+    });
+    more.title = '';
+    more.setAttribute('aria-label', more.textContent + ' in ' + part.item.title);
+    more.className = 'more-left';
+    part.left.append(more);
+  }
+}
+function leaving(m) {
+  const turn = m.turns?.[0],
+    words = (turn ? turn.question : m.body.trim() || m.text || '').replace(/\s+/g, ' ').slice(0, 200),
+    b = button('', () => {
+      // Its sentence takes the color once it is open beside it.
+      visit(m.a, readOnly ? m.b : null);
+      if (turn) openQuestion(m);
+      else editNote(m);
+    });
+  b.title = '';
+  b.setAttribute('aria-label', (turn ? 'Question: ' : 'Note: ') + words);
+  b.append(icon(turn ? 'ask' : 'notes'), node('span', words, turn ? 'asked-here' : ''));
+  return b;
+}
+// Up and Down go through the chapters, or through what was left. Right and Left cross over.
+function stepContents(e) {
+  const now = document.activeElement,
+    own = parts.find((x) => x.row === now || x.left.contains(now)),
+    left = [...nav.querySelectorAll('.leavings button')],
+    inside = own && own.row !== now;
+  let to = null;
+  if (inside && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) to = left[left.indexOf(now) + (e.key === 'ArrowDown' ? 1 : -1)] || now;
+  else if (inside && e.key === 'ArrowLeft') to = own.row;
+  else if (own && !inside && e.key === 'ArrowRight') to = own.left.firstChild;
+  else return false;
+  e.preventDefault();
+  to?.focus({ preventScroll: true });
+  to?.scrollIntoView({ block: 'nearest' });
+  return true;
+}
