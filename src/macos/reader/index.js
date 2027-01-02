@@ -5,6 +5,7 @@ let indexOrder = 'chapter',
   indexTop = 0,
   indexSaved = false,
   indexTurn = '',
+  indexFor = null,
   drawIndex = () => {};
 // Groups the reader opened or closed, until the book closes.
 const indexGroups = new Map();
@@ -149,13 +150,15 @@ function findWords(text, words, out = folded(text)) {
   let from = -1,
     at = 0,
     size = 0;
-  for (const [piece] of text.matchAll(/[^]{1,200}(?![\p{M}ﾞﾟ])|[^]/gu)) {
-    const length = folded(piece).length,
-      // The fewest letters of this piece that fold to more than, or as many as, that.
-      where = (test) => firstTrue(piece.length, (n) => test(size + folded(piece.slice(0, n)).length));
-    if (from < 0 && size + length > first) from = at + where((n) => n > first) - 1;
+  for (const [piece] of text.matchAll(/[^]{1,200}(?![\p{M}ﾞﾟ\u1160-\u11ff])|[^]/gu)) {
+    const all = folded(piece),
+      { length } = all,
+      // The fewest letters of this piece that pass.
+      where = (test) => firstTrue(piece.length, (n) => test(folded(piece.slice(0, n))));
+    if (from < 0 && size + length > first) from = at + where((s) => size + s.length > first) - 1;
     if (size + length >= end) {
-      let to = at + where((n) => n >= end);
+      // A character can take several letters, and is another one until the last.
+      let to = at + where((s) => s.startsWith(all.slice(0, end - size)));
       while (/^\p{M}/u.test(text.slice(to, to + 1))) to++;
       return [whole(text, from), to];
     }
@@ -185,8 +188,8 @@ function foundRow({ t, turn, name, text, said }, words) {
   return row;
 }
 function searchIndex(typed) {
-  const phrase = folded(typed).replace(/\s+/g, ' '),
-    each = phrase.split(' ').filter(Boolean),
+  const each = folded(typed).split(/\s+/).filter(Boolean),
+    phrase = each.join(' '),
     // Without the whole phrase, the longest word says the most.
     words = [...new Set([phrase, ...each.toSorted((x, y) => y.length - x.length)])],
     fits = (all) => each.every((w) => all.includes(w)),
@@ -216,7 +219,8 @@ function showIndex(back = false) {
     list = node('div'),
     status = node('h3'),
     from = back && thread;
-  if (!back) forgetSearch();
+  // The search belongs to the discussion opened from it, not to one begun in the book since.
+  if (!back || (thread && thread !== indexFor)) forgetSearch();
   showAsk('index', 'Questions', [pageControl(), button('Close', leaveAsk, 'close')]);
   for (const [order, name] of [
     ['chapter', 'By chapter'],
@@ -309,6 +313,7 @@ function showIndex(back = false) {
 function openQuestion(t, turn = null, words = []) {
   indexTop = askBody.scrollTop;
   indexTurn = turn?.id || t.id;
+  indexFor = t;
   thread = t;
   if (turn) {
     unfolded.add(turn.id);

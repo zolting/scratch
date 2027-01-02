@@ -253,7 +253,7 @@ function passageLines(t) {
 // Without a selection, return to the question already open or still on this page.
 function resumable(s) {
   if (s || !thread || !state.threads.includes(thread)) return false;
-  return (!ask.hidden && askView !== 'index') || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : same(thread.a, active));
+  return (!ask.hidden && askView !== 'index') || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : !thread.about && same(thread.a, active));
 }
 function askHere(fresh = false) {
   if (readOnly || state.disabled) return;
@@ -969,13 +969,24 @@ function refreshAsk(turn) {
   if (askView === 'compose' && thread?.id === turn.thread) {
     const old = $(turn.id);
     if (old) {
-      old.replaceWith(showTurn(turn, old.querySelector('.answer')));
+      settleTurn(old, turn);
       $('askStatus').textContent = turn.status === 'verified' ? 'Answer ready' : 'No answer';
       drawOutline();
     }
   }
   drawComposer();
   fitAsk();
+}
+// The question and the answer stay where they are, with any selection or mark in them.
+function settleTurn(section, turn) {
+  const own = [...section.children].filter((x) => x.matches('.asked,.whole,.answer') || x.remove());
+  let last = null;
+  for (const x of [...showTurn(turn).children]) {
+    const mine = own.find((y) => y.classList[0] === x.classList[0]);
+    if (!mine) last ? last.after(x) : section.prepend(x);
+    else if (mine.matches('.answer')) drawAnswer(mine, turn.answer || '');
+    last = mine || x;
+  }
 }
 // The answer grows below its question. The view moves only until that question
 // reaches the top, and not at all once the reader scrolls.
@@ -1244,7 +1255,9 @@ function foldTurn(turn, open) {
 // Beside a full-page discussion: its questions, and the headings of the open answers.
 let outlineStops = [];
 function drawOutline() {
-  const box = $('askOutline');
+  const box = $('askOutline'),
+    { scrollTop } = box,
+    held = box.contains(document.activeElement) && document.activeElement.dataset.stop;
   outlineStops = [];
   box.replaceChildren();
   if (thread)
@@ -1252,31 +1265,37 @@ function drawOutline() {
       const name = lookedUp(thread) === turn ? wordText(thread) : turn.question;
       const go = button(shorten(name.replace(/\s+/g, ' '), 90), () => {
         following = false;
-        if (!$(turn.id)?.querySelector('.answer')) {
-          foldTurn(turn, true);
-          outlineStops.find(([, el]) => el?.id === turn.id)[0].focus({ preventScroll: true });
-        }
+        if (!$(turn.id)?.querySelector('.answer')) foldTurn(turn, true);
         showTurnTop(turn.id);
       });
       go.title = '';
+      go.dataset.stop = turn.id;
       box.append(go);
       outlineStops.push([go, $(turn.id)]);
-      for (const h of $(turn.id)?.querySelectorAll('.answer h4') || []) {
+      for (const [k, h] of ($(turn.id)?.querySelectorAll('.answer h4') || []).entries()) {
         const b = button(h.textContent, () => {
           following = false;
           askBody.scrollTop += h.getBoundingClientRect().top - askBody.getBoundingClientRect().top - 12;
         });
         b.title = '';
         b.className = 'inner';
+        b.dataset.stop = turn.id + ' ' + k;
         box.append(b);
         outlineStops.push([b, h]);
       }
     }
   box.hidden = outlineStops.length < 2;
+  box.scrollTop = scrollTop;
+  if (held) outlineStops.find(([b]) => b.dataset.stop === held)?.[0].focus({ preventScroll: true });
   markOutline();
 }
+// It follows the reading, and stays where the reader scrolled it in between.
 function markOutline() {
-  if ($('askOutline').hidden || !ask.classList.contains('wide')) return;
+  const box = $('askOutline');
+  if (box.hidden || !ask.classList.contains('wide')) {
+    box.dataset.at = '';
+    return;
+  }
   // A folded exchange isn't being read.
   const top = askBody.getBoundingClientRect().top + 110,
     now =
@@ -1286,8 +1305,9 @@ function markOutline() {
     if (stop === now) stop[0].setAttribute('aria-current', true);
     else stop[0].removeAttribute('aria-current');
   }
-  const box = $('askOutline'),
-    at = now[0].offsetTop;
+  if (box.dataset.at === now[0].dataset.stop) return;
+  box.dataset.at = now[0].dataset.stop;
+  const at = now[0].offsetTop;
   if (at < box.scrollTop || at + now[0].offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = at - box.clientHeight / 3;
 }
 function compose(focus = true) {
@@ -1643,7 +1663,7 @@ const troubles = (turn) =>
     setup: 'Sign in to this agent again, or choose another model.',
     unsaved: 'Couldn’t save, so nothing was sent.',
   })[turn.status];
-function showTurn(turn, box = node('div', '', 'answer')) {
+function showTurn(turn) {
   const section = node('section');
   section.id = turn.id;
   const latest = turn === thread.turns.at(-1),
@@ -1686,7 +1706,7 @@ function showTurn(turn, box = node('div', '', 'answer')) {
     fold.setAttribute('aria-expanded', true);
     section.append(fold);
   }
-  section.append(drawAnswer(box, turn.answer || ''));
+  section.append(drawAnswer(node('div', '', 'answer'), turn.answer || ''));
   if (turn.status === 'verified') {
     if (turn.unknown?.length)
       section.append(
