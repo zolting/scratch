@@ -537,6 +537,7 @@ class BridgeTests(unittest.TestCase):
                             ("SEARCH: Mara", ""), ("Hm.\nSEARCH: Mara", "Hm."), ("SEARCH: Mara\n---SOURCES---\n[]", ""),
                             ("Hm.\nSEARCH: Mara\n---SOURCES---\n[]", "Hm."),
                             ("Hm.\nSEARCH: Mara\n--- Sources ---\n[]", "Hm."),
+                            ("Hm.\nSEARCH: Mara\n**--- Sources ---**\n[]", "Hm."),
                             ("It says:\n> SEARCH: attic\n---SOURCES---\n[]", "It says:\n> SEARCH: attic")):
             for end in range(len(raw) + 1):
                 shown = agent_drafts.book_visible(raw[:end])

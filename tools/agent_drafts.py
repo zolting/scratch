@@ -2071,7 +2071,7 @@ def book_visible(text):
     """What can be shown of a reply still being written. Control lines never appear."""
     start = text.rfind("\n") + 1
     word = text[start:].strip(" \t*_`#>-")
-    if text[start:].lstrip().startswith("--"):
+    if text[start:].lstrip(" \t*_`#>").startswith("--"):
         word = word.upper()
     # The last line may be the start of one. Wait until it can't be.
     if not book_end(text) and any(mark.startswith(word) for mark in ("SEARCH:", "SOURCES")):

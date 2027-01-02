@@ -345,19 +345,19 @@ const sent = (range, limit) => length8(spaced(range)) + length8(whereIs(range, l
 // Each heading in Contents with its place in the whole book. One file often holds
 // several chapters, and a name like “Chapter 2” needs the part above it.
 let headings = null;
-// Where a title ends in the book, which may space it differently or put a number
-// first. One that only Contents has is taken to be as long as its own letters.
+// Where a title ends in the book, which may space or punctuate it differently or put
+// a number first. Without a match there is no telling, so wait for the text after it.
+const lettersOf = (s) => s.normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
 function titleEnd({ text, start }, from, title) {
-  const wanted = title.replace(/\s/g, '').toLowerCase(),
+  const wanted = lettersOf(title),
     places = [];
   let near = '';
-  for (let k = from; k < text.length && near.length < wanted.length + 400; k++)
-    if (/\S/.test(text[k])) {
-      near += text[k].toLowerCase();
-      while (places.length < near.length) places.push(k + 1);
-    }
-  const end = Math.max(0, near.indexOf(wanted)) + wanted.length;
-  return start + (places[Math.min(end, places.length) - 1] ?? from);
+  for (let k = from; k < text.length && near.length < wanted.length + 400; k++) {
+    near += lettersOf(text[k]);
+    while (places.length < near.length) places.push(k + 1);
+  }
+  const at = near.indexOf(wanted);
+  return start + (places[at < 0 ? places.length - 1 : at + wanted.length - 1] ?? from);
 }
 function bookHeadings() {
   if (headings) return headings;
