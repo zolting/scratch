@@ -244,6 +244,7 @@ function wireLinks(el, path, index) {
     a.setAttribute('role', 'link');
     if (isCall(a)) a.classList.add('call');
     a.onclick = (e) => {
+      if (e.defaultPrevented) return;
       e.preventDefault();
       const d = resolve(a.dataset.ref, path, index);
       if (!d) {
@@ -259,7 +260,7 @@ function wireLinks(el, path, index) {
       showPeek(a);
     };
     a.onkeydown = (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.defaultPrevented) {
         e.preventDefault();
         a.click();
       }
