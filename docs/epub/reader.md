@@ -35,8 +35,9 @@ Nested visits push a bounded stack of locations with focus and selection. **Back
 
 Scratch sends the reader finished colors and a few shapes from the current theme, and no theme's name. See [epub_look.blood](../../src/ui/books/epub_look.blood). A theme made later needs nothing here.
 
-- **One passage is solid.** It is the one just shown, or else the one being asked or written about, and its question, note or quotation has the same color. Everything older is pale. In a theme that underlines its tools, a line takes the place of the color, heavy or light.
-- **Notes and questions sit beside their lines**, at the same height. Neighbors push each other just far enough apart. A crowded page keeps one line for each and counts the rest.
+- **One passage is solid.** It is the one just shown, or else the one being asked or written about, and its question, note or quotation has the same color. Everything older is pale, and the two must be easy to tell apart on a dark page too. In a theme that underlines its tools, a line takes the place of the color, heavy or light.
+- **Notes and questions sit beside their lines**, at the same height. Neighbors push each other just far enough apart. A crowded page keeps one line for each and counts the rest, notes and questions apart. A window without a margin has a pin for each instead. A click on a passage opens what was written or asked about it.
+- **Boxes share the margin's edges**, and the words in them start on one line. A note opened as a full page is written straight on the sheet.
 - **The open book is a tab joined to its page**, or an underlined name above it in a theme without joined tabs. A full page lies on the same sheet.
 - **The progress bar is cut at the chapters** and ticks the notes and questions.
 - Nothing decorates the text, and nothing moves while reading.

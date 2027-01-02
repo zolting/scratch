@@ -445,7 +445,7 @@ function setupNavigation() {
   view.addEventListener('click', pickPassage);
   paintMarks();
 }
-// A click on a saved passage picks it up: a note opens, a highlight is selected
+// A click on a saved passage picks it up: a note or a question opens, a highlight is selected
 // so its actions are at hand.
 function pickPassage(e) {
   if (!getSelection().isCollapsed || e.target.closest('a,img') || e.detail > 1) return;
@@ -458,6 +458,11 @@ function pickPassage(e) {
   const note = hit('annotated');
   if (note) {
     editNote(note);
+    return;
+  }
+  const asked = hit('asked');
+  if (asked) {
+    openQuestion(asked);
     return;
   }
   const marked = hit('marked');

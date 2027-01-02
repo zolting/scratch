@@ -31,6 +31,12 @@ function gist(turn) {
   const text = turn.answer || '';
   return shorten(plainAnswer(text.slice(0, 2000).replace(/^ {0,3}#{1,6} .*$/gm, '')) || plainAnswer(text.slice(0, 2000)), 200) || troubles(turn) || '';
 }
+// What is said under a question: its answer, or what was asked last.
+function sinceAsked(t) {
+  const more = t.turns.length - 1,
+    last = t.turns.at(-1);
+  return more ? counted(more, 'follow-up') + ' · ' + last.question.replace(/\s+/g, ' ') : gist(last);
+}
 const dayNames = [{}, { year: 'numeric' }].map((year) => new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', ...year }));
 function dayOf(date) {
   const day = new Date(date),
@@ -72,7 +78,6 @@ function questionRow(t) {
   if (goneItems.has(t)) return goneQuestion(t);
   const first = t.turns[0],
     last = t.turns.at(-1),
-    more = t.turns.length - 1,
     row = listRow(t.word ? wordText(t) : first?.question || t.draft.trim(), '', () => openQuestion(t)),
     notes = [
       indexOrder === 'recent' && chapterOf(t),
@@ -81,7 +86,7 @@ function questionRow(t) {
       (!last || t.draft.trim()) && 'Draft',
     ].filter(Boolean);
   row.firstChild.classList.add(t.word ? 'term' : 'asked');
-  if (last) row.append(node('span', more ? counted(more, 'follow-up') + ' · ' + last.question.replace(/\s+/g, ' ') : gist(last), 'gist'));
+  if (last) row.append(node('span', sinceAsked(t), 'gist'));
   row.append(node('small', notes.join(' · ')));
   const item = listItem(row, 'Delete question', () => {
     dropQuestion(t);

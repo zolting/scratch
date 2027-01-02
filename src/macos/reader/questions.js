@@ -1255,6 +1255,11 @@ function moreMenu() {
   });
   const list = node('div'),
     t = thread;
+  // Near the foot of the window it opens upward.
+  d.ontoggle = () => {
+    list.className = '';
+    if (d.open && list.getBoundingClientRect().bottom > innerHeight - 8) list.className = 'above';
+  };
   list.append(
     button(t.about ? 'Ask about the book' : 'Ask about this page', () => (t.about ? askAbout() : askHere(true))),
     save
@@ -1427,6 +1432,7 @@ function markOutline() {
   const top = askBody.getBoundingClientRect().top + 110,
     now =
       outlineStops.findLast(([, el]) => el?.isConnected && !el.matches('.folded') && el.getBoundingClientRect().top <= top) ||
+      outlineStops.find(([, el]) => el?.isConnected && !el.matches('.folded')) ||
       outlineStops[0];
   for (const stop of outlineStops) {
     if (stop === now) stop[0].setAttribute('aria-current', true);

@@ -83,8 +83,7 @@ function renderMargins() {
   root.className = '';
   marginTop = view.scrollTop;
   if (startup) return;
-  // With a margin of their own, past questions show beside their passages too.
-  const asked = margin ? askedPassages() : [];
+  const asked = askedPassages();
   if (margin && !readOnly && !state.disabled) root.append(askLine());
   if (!state.notes.length && !asked.length) return;
   const shown = shownSpan();
@@ -102,20 +101,26 @@ function renderMargins() {
     showBeside(items.sort((a, b) => a.y - b.y || a.m.a.byte - b.m.a.byte));
     return;
   }
+  // A pin stands for the notes of a few lines, or for their questions.
   const groups = [];
   for (const { m, y } of items.sort((a, b) => a.y - b.y)) {
-    if (!groups.length || groups.at(-1).y + 34 < y) groups.push({ y, notes: [] });
-    groups.at(-1).notes.push(m);
+    const near = groups.findLast((g) => !g.list[0].turns === !m.turns);
+    if (near && near.y + 34 >= y) near.list.push(m);
+    else groups.push({ y, list: [m] });
   }
-  for (const { y, notes } of groups) {
-    const b = button(notes.length === 1 ? 'Open margin note' : notes.length + ' notes', () =>
-      notes.length === 1 ? editNote(notes[0]) : notebook(notes)
-    );
+  let free = 0;
+  for (const { y, list } of groups) {
+    const [m] = list,
+      many = list.length > 1,
+      b = m.turns
+        ? button(many ? list.length + ' questions' : 'Open question', () => (many ? showIndex() : openQuestion(m)))
+        : button(many ? list.length + ' notes' : 'Open margin note', () => (many ? notebook(list) : editNote(m)));
     b.className = 'pin';
-    b.style.top = y + 'px';
+    b.style.top = Math.max(y, free) + 'px';
+    free = Math.max(y, free) + 30;
     b.style.left = Math.round(v.left + (view.offsetWidth + book.clientWidth) / 2 + 6) + 'px';
-    if (notes.length === 1) b.replaceChildren(icon('notes'));
-    else b.textContent = notes.length > 99 ? '99+' : notes.length;
+    if (many && !m.turns) b.textContent = list.length > 99 ? '99+' : list.length;
+    else b.replaceChildren(icon(m.turns ? 'ask' : 'notes'));
     root.append(b);
   }
 }
@@ -129,16 +134,16 @@ function askLine() {
   return b;
 }
 function besideRow(m) {
-  const turn = m.turns?.at(-1),
-    words = node('span', (turn ? gist(turn) : m.body).replace(/\s+/g, ' ').trim()),
+  const turn = m.turns?.[0],
+    words = node('span', (turn ? sinceAsked(m) : m.body).replace(/\s+/g, ' ').trim()),
     b = button('', () => (turn ? openQuestion(m) : editNote(m)));
   b.title = '';
   b.className = 'beside';
   b.style.left = margin.left + 'px';
   b.style.width = margin.width + 'px';
-  b.setAttribute('aria-label', (turn ? 'Question: ' + m.turns[0].question : 'Note: ' + m.body).slice(0, 200));
+  b.setAttribute('aria-label', (turn ? 'Question: ' + turn.question : 'Note: ' + m.body).slice(0, 200));
   b.append(icon(turn ? 'ask' : 'notes'));
-  if (turn) b.append(node('b', m.turns[0].question));
+  if (turn) b.append(node('b', turn.question));
   b.append(words);
   return b;
 }
