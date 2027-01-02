@@ -2483,9 +2483,15 @@ async def book_checked(page, found):
         except OSError:
             return None
         return dict(page, url=book_link(url)) if book_link(url) else None
+    # One that stops inside brackets was cut short.
+    plain = urllib.parse.unquote(url)
+    if any(plain.count(a) > plain.count(b) for a, b in ("()", "（）", "「」", "『』", "【】", "《》", "〈〉", "“”")):
+        return None
     # The same address, whole: no part of a longer one, and not one inside another.
     # A title can hold punctuation or end with "!", so what could belong to the address counts as part of it.
-    whole = rf"(?<![\w/=?&#%:]){re.escape(url.rstrip('/'))}/?(?![\w/%?=&#~+@$*!-]|[.:,;'()][\w/%?])"
+    # One that starts at a quote goes on to the next.
+    same = re.escape(url.rstrip("/")) + "/?"
+    whole = rf"""(?<="){same}(?=[\\"\s])|(?<![\w/=?&#%:"]){same}(?![\w/%?=&#~+@$*!-]|[.:,;'()][\w/%?])"""
     # Or with the quotes and full stops of other scripts right around it.
     stops = "。，、；）」』】》〉"
     apart = re.sub(rf"(?<=[!-~])[{stops}]|[”’“»›](?=[\s{stops}\"'.,:;)\]\\]|$)|(?<=[^\x00-\x7f])(?=https?://)", " ", found)
