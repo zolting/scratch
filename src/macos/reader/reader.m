@@ -417,6 +417,8 @@ extern BOOL scratch_book_event(NSWindow *,int64_t,int64_t);
 static NSInteger nextTicket;
 @class SBReader;
 static NSMutableSet<SBReader *> *readers;
+// The app's theme as finished colors, and the ones a book can keep. See epub_look.blood.
+static NSDictionary *looks;
 @interface SBReader : NSObject <NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler>
 @property(strong) NSWindow *window;
 @property(weak) NSWindow *origin;
@@ -436,7 +438,6 @@ static NSMutableSet<SBReader *> *readers;
 @property(strong) SBStore *store;
 @property(copy) NSString *base, *file, *edition, *wanted;
 @property(copy) NSDictionary *record;
-@property NSInteger theme;
 @property(strong) dispatch_queue_t io;
 @property BOOL returning, paired;
 @property NSRect formerOrigin,formerReader;
@@ -584,7 +585,7 @@ static NSMutableSet<SBReader *> *readers;
         NSArray *items=self.store.recent ?: @[];
         dispatch_async(dispatch_get_main_queue(),^{
             if (ticket==self.generation && !self.edition)
-                [self emit:@"home" value:@{@"theme":@(self.theme),@"items":items}];
+                [self emit:@"home" value:@{@"looks":looks ?: @{},@"items":items}];
         });
     });
 }
@@ -693,7 +694,7 @@ static NSMutableSet<SBReader *> *readers;
                 self.record=@{@"version":@1,@"title":title,@"author":doc[@"author"],@"edition":key,@"path":path,
                     @"cover":cover ?: @{},@"state":prior[@"state"] ?: @{},@"updated":@(NSDate.date.timeIntervalSince1970)};
                 if (jpeg && !self.locked) dispatch_async(self.io,^{[self.store saveCover:jpeg edition:key];});
-                [self emit:@"read" value:@{@"doc":doc,@"model":self.model,@"models":models,@"disabled":@([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]),@"theme":@(self.theme),@"citation":self.citation ?: @"",@"defaults":[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderDefaults"] ?: @{},@"title":title,@"state":self.record[@"state"],@"locked":@(self.locked)}];
+                [self emit:@"read" value:@{@"doc":doc,@"model":self.model,@"models":models,@"disabled":@([NSUserDefaults.standardUserDefaults boolForKey:@"ScratchReaderAskDisabled"]),@"looks":looks ?: @{},@"citation":self.citation ?: @"",@"defaults":[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ScratchReaderDefaults"] ?: @{},@"title":title,@"state":self.record[@"state"],@"locked":@(self.locked)}];
             });
         }
     });
@@ -1044,7 +1045,6 @@ static NSMutableSet<SBReader *> *readers;
 
 @interface SBBookDrop : NSView
 @property(copy) NSString *base;
-@property NSInteger theme;
 @end
 @implementation SBBookDrop
 - (NSView *)hitTest:(NSPoint)point { return nil; }
@@ -1061,14 +1061,14 @@ static NSMutableSet<SBReader *> *readers;
     NSURL *url=[self book:info];
     if (!url) return NO;
     SBReader *reader=[SBReader new];
-    reader.base=_base;reader.origin=self.window;reader.theme=_theme;
+    reader.base=_base;reader.origin=self.window;
     [readers addObject:reader];
     [reader show:url.path picker:NO];
     return YES;
 }
 @end
 
-uint64_t scratch_books(uint64_t host,uint64_t base,uint64_t action,uint64_t arg,uint64_t theme) {
+uint64_t scratch_books(uint64_t host,uint64_t base,uint64_t action,uint64_t arg,uint64_t ticket) {
     if (![NSProcessInfo.processInfo.environment[@"SCRATCH_EPUB"] isEqual:@"1"]) return 0;
     if (action==4) {
         for (SBReader *r in readers.allObjects) {
@@ -1087,9 +1087,15 @@ uint64_t scratch_books(uint64_t host,uint64_t base,uint64_t action,uint64_t arg,
         return 1;
     }
     if (!host || !base) return 0;
+    if (action==10) {
+        NSString *json=(__bridge NSString *)(void *)arg;
+        looks=[NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        for (SBReader *r in readers) if (r.ready) [r emit:@"looks" value:looks ?: @{}];
+        return 1;
+    }
     if (action>=5 && action!=8) {
         for (SBReader *r in readers) {
-            if (r.ticket!=theme || r.origin!=(__bridge NSWindow *)blood_mac_nswindow(host)) continue;
+            if (r.ticket!=ticket || r.origin!=(__bridge NSWindow *)blood_mac_nswindow(host)) continue;
             if (action==6) return (uint64_t)(__bridge void *)r.quote;
             if (action!=5) r.quote=nil;
             NSString *json=(__bridge NSString *)(void *)arg;
@@ -1104,7 +1110,6 @@ uint64_t scratch_books(uint64_t host,uint64_t base,uint64_t action,uint64_t arg,
         NSWindow *window=(__bridge NSWindow *)blood_mac_nswindow(host);
         SBBookDrop *drop=[[SBBookDrop alloc] initWithFrame:window.contentView.bounds];
         drop.base=(__bridge NSString *)(void *)base;
-        drop.theme=theme;
         drop.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
         [drop registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         [window.contentView addSubview:drop];
@@ -1117,7 +1122,7 @@ uint64_t scratch_books(uint64_t host,uint64_t base,uint64_t action,uint64_t arg,
             dispatch_async(dispatch_get_main_queue(),^{
                 if (!window.isVisible) return;
                 SBReader *r=[SBReader new];
-                r.origin=window;r.base=drop.base;r.theme=theme;
+                r.origin=window;r.base=drop.base;
                 [readers addObject:r];[r show:path picker:NO];
             });
         }
@@ -1125,7 +1130,6 @@ uint64_t scratch_books(uint64_t host,uint64_t base,uint64_t action,uint64_t arg,
     }
     SBReader *r=[SBReader new];
     r.base=(__bridge NSString *)(void *)base;
-    r.theme=theme;
     if (action==8) {
         r.citation=(__bridge NSString *)(void *)arg;
         NSString *edition=[r.citation componentsSeparatedByString:@"/"][1];

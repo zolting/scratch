@@ -197,20 +197,20 @@ function placeWord() {
     last = lines.at(-1),
     panel = openMargin() || openGlance(),
     edge = panel && panel.id !== 'nav' ? panel.getBoundingClientRect().left : innerWidth,
-    page = (v.left + v.right + book.clientWidth) / 2 + slid,
+    page = (v.left + v.right + book.clientWidth) / 2,
     free = edge - page,
-    [top, bottom] = [60, innerHeight - 54],
+    [top, bottom] = [60, margin ? innerHeight - 12 : v.bottom - 8],
     under = bottom - last.bottom - 8,
     over = first.top - top - 8;
   const fits = { under, over }[wordSide] >= Math.min(220, wordCard.offsetHeight),
-    side = free >= 300 ? 'beside' : fits ? wordSide : under >= 220 || under >= over ? 'under' : 'over',
-    width = Math.min(side === 'beside' ? 286 : 340, innerWidth - 24),
+    side = margin && free >= 300 ? 'beside' : fits ? wordSide : under >= 220 || under >= over ? 'under' : 'over',
+    width = Math.min(side === 'beside' ? margin.width : 340, innerWidth - 24),
     { style } = wordCard;
   wordSide = side;
   style.width = width + 'px';
   style.maxHeight = Math.max(120, side === 'beside' ? bottom - top : side === 'under' ? under : over) + 'px';
   style.left =
-    (side === 'beside' ? page + Math.min(28, (free - width) / 2) : Math.max(12, Math.min(innerWidth - width - 12, last.left - 16))) + 'px';
+    (side === 'beside' ? margin.left : Math.max(12, Math.min(innerWidth - width - 12, last.left - 16))) + 'px';
   style.bottom = side === 'over' ? innerHeight - first.top + 8 + 'px' : 'auto';
   style.top =
     side === 'over'

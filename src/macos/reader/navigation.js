@@ -178,12 +178,42 @@ function leaveHere(step) {
   }
   historyStack.push({ ...step, p: active, origin: originPoint, sel: selection() });
 }
+let shownAt = null;
 function showPassage({ to, b, trail }) {
   const r = b && interval(to, b);
-  if (r && CSS.highlights) CSS.highlights.set(trail.startsWith('find') ? 'found' : 'shown', new Highlight(r));
+  shownAt = r && to;
+  if (r) drawHighlight(trail.startsWith('find') ? 'found' : 'shown', [r]);
+  syncSolid();
 }
 function clearFound() {
+  shownAt = null;
   for (const name of ['found', 'shown']) CSS.highlights?.delete(name);
+  syncSolid();
+}
+// What was asked about a passage shows beside it, unless Ask is off.
+const askedPassages = () => (state.disabled ? [] : (state.threads || []).filter((t) => t.b && t.turns.length && !lookedUp(t)));
+// One passage at a time is solid: the one just shown, or else the one being asked or written
+// about, which goes pale meanwhile.
+function syncSolid() {
+  if (!CSS.highlights) return;
+  const shown = ['found', 'shown'].some((name) => CSS.highlights.has(name)),
+    panel = openMargin(),
+    about = panel === ask ? (['compose', 'models'].includes(askView) ? thread : null) : panel && writing,
+    r = about?.b && interval(about.a, about.b);
+  for (const name of ['asking', 'resting']) CSS.highlights.delete(name);
+  if (r) drawHighlight(shown ? 'resting' : 'asking', [r]);
+  ask.classList.toggle('resting', shown);
+  for (const row of ask.querySelectorAll('.sources .row'))
+    if (shownAt && row.spot && same(row.spot, shownAt)) row.setAttribute('aria-current', true);
+    else row.removeAttribute('aria-current');
+  // Older questions keep their passages too.
+  paintPassages('asked', askedPassages());
+}
+// Once a question comes, goes or is answered, the page says so everywhere.
+function showAsked() {
+  syncSolid();
+  renderMargins();
+  drawTrack();
 }
 function travel(p, sel, keep = false, back = false) {
   finishLayout();
@@ -348,7 +378,7 @@ function showPeek(call) {
     if (line) {
       const { offsetWidth: w, offsetHeight: h } = peek,
         below = line.bottom + 8,
-        foot = innerHeight - 54,
+        foot = view.getBoundingClientRect().bottom - 8,
         under = below + h <= foot || line.top - 68 < foot - below;
       peek.style.inset = 'auto';
       peek.style.left = Math.max(12, Math.min(innerWidth - w - 12, line.left - 40)) + 'px';
@@ -421,7 +451,7 @@ function setupNavigation() {
   view.addEventListener('click', pickPassage);
   paintMarks();
 }
-// A click on a saved passage picks it up: a note opens, a highlight is selected
+// A click on a saved passage picks it up: a note or a question opens, a highlight is selected
 // so its actions are at hand.
 function pickPassage(e) {
   if (!getSelection().isCollapsed || e.target.closest('a,img') || e.detail > 1) return;
@@ -436,6 +466,11 @@ function pickPassage(e) {
     editNote(note);
     return;
   }
+  const asked = hit('asked');
+  if (asked) {
+    openQuestion(asked);
+    return;
+  }
   const marked = hit('marked');
   if (marked) selectedRange(marked);
 }
@@ -443,6 +478,8 @@ function drawHighlight(name, ranges) {
   if (!CSS.highlights) return;
   const h = new Highlight();
   for (const r of ranges) if (r) h.add(r);
+  // Solid over pale, where passages overlap.
+  h.priority = { asking: 1, shown: 2, found: 2, sought: 2 }[name] || 0;
   CSS.highlights.set(name, h);
 }
 // Saved passages keep their ranges. Only what was added or removed is resolved.
@@ -461,17 +498,22 @@ function paintPassages(name, items) {
   if (!CSS.highlights) return;
   const { highlight, ranges } = (painted[name] ??= { highlight: new Highlight(), ranges: new Map() }),
     wanted = new Set(items);
+  let changed = !CSS.highlights.has(name);
   for (const [item, r] of ranges) {
     if (wanted.has(item)) continue;
     if (r) highlight.delete(r);
     ranges.delete(item);
+    changed = true;
   }
   for (const item of wanted) {
     if (ranges.has(item)) continue;
     const r = interval(item.a, item.b);
     ranges.set(item, r);
     if (r) highlight.add(r);
+    changed = true;
   }
+  // Every page turn comes by here. Most leave the same passages painted.
+  if (!changed) return;
   keepPainted();
   CSS.highlights.set(name, highlight);
 }

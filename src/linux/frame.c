@@ -41,8 +41,8 @@ static gboolean posted, continuous_pending;
 static uint64_t revision;
 
 // AppKit clipboard and print actions are only offered on macOS.
-uint64_t scratch_books(uint64_t host, uint64_t base, uint64_t action, uint64_t arg, uint64_t theme) {
-    (void)host; (void)base; (void)action; (void)arg; (void)theme;
+uint64_t scratch_books(uint64_t host, uint64_t base, uint64_t action, uint64_t arg, uint64_t ticket) {
+    (void)host; (void)base; (void)action; (void)arg; (void)ticket;
     return 0;
 }
 

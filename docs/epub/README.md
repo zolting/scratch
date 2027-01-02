@@ -65,7 +65,7 @@ The screens show representative states. The linked specifications govern transit
 - Put the evidence preview inside the answer so it cannot cover the line that prompted the question.
 - The reading notebook and its margins share annotations. Adding a citation to a regular note creates an independent copy.
 - Say **Ask again from here** on a saved question. Being on page one of chapter five does not grant the rest of chapter five.
-- No automatic question markers in quiet reading. Keep saved questions reachable through history. Hide Ask entirely when disabled.
+- A passage asked about keeps a pale mark, with its question beside it or a pin in a narrow window. Nothing else marks a question in quiet reading. Hide Ask entirely when disabled.
 
 ## Scope
 

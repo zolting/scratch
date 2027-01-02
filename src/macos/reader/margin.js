@@ -32,7 +32,7 @@ function focusIn(panel, el = document.activeElement) {
 // not remove anything, so a button that deletes gives way to its row, its text or its panel,
 // and selected text keeps its caret.
 function handKeyboard(el) {
-  if (/^(Delete|Remove|Forget)\b/.test(nameOf(el))) {
+  if (/^(Delete|Remove|Forget)\b/.test(el.getAttribute('aria-label') || el.textContent)) {
     const panel = el.closest('.panel');
     el = [el.closest('.item')?.firstChild, panel?.querySelector('textarea'), panel === ask && askBody, view].find((x) => x && x.getClientRects().length);
   }
@@ -240,7 +240,10 @@ function fillPage(on) {
       drawOutline();
       showCaret();
     }
-  } else panel.scrollTop = held;
+  } else {
+    fitNote();
+    panel.scrollTop = held;
+  }
 }
 function labelPage(panel) {
   for (const b of panel.querySelectorAll('.fill')) {

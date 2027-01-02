@@ -10,7 +10,7 @@ Every place in the reader, every way in and out of it, and the rules they share.
 
 **The margin stays as it was left.** It holds a discussion, the questions, a note or the Notebook. Its button hides it and shows it again, with the same thing at the same line. **All questions** and **All notes** are one step further. This lasts while the book is open. A note finished with ⌘↩ is done, so its button goes to the Notebook.
 
-**A glance gives the margin back.** Aa and footnotes open over it. Contents, Find and Marks take the other side of the page, so the margin waits for them. Closing any of them uncovers what was there, with the caret where it was, even if an answer arrived meanwhile. The margin's own button does the same. Only an open Aa or footnote goes first. When the keyboard comes back like this, the next key never removes anything: selected text keeps only its caret, and a button that deletes gives way to its row, its text or its panel.
+**A glance gives the margin back.** Aa and footnotes open over it. Contents, Find and Marks take its place, so the margin waits for them. Closing any of them uncovers what was there, with the caret where it was, even if an answer arrived meanwhile. The margin's own button does the same. Only an open Aa or footnote goes first. When the keyboard comes back like this, the next key never removes anything: selected text keeps only its caret, and a button that deletes gives way to its row, its text or its panel.
 
 **The page and the margin move apart.** Back moves the book and nothing else. From a full page it also shows the book beside the margin, since nothing could be seen to move otherwise. There are two exceptions, where the visit itself had to move the margin: a narrow window that closed it, and a full page that gave way to the book. Back then returns both, at the same line. Once the reader has opened or closed something else there, it stays as they left it. ⌘] goes forward until the next visit, and closes a sheet over the page as the visit did.
 
@@ -22,7 +22,7 @@ Every place in the reader, every way in and out of it, and the rules they share.
 
 **Lists keep their place.** Every list opens at this chapter, takes ↑ and ↓, and stays put after opening, returning or removing.
 
-**A narrow window gives the page back.** Under about 1,060 points at the default text width, a panel covers part of the page. A visit closes it and Back reopens it. Find moves its field to the footer's place instead and steps through the matches there.
+**A narrow window gives the page back.** Under about 1,070 points at the default text width, a panel covers part of the page. A visit closes it and Back reopens it. Find moves its field to the footer's place instead and steps through the matches there.
 
 **Removing offers Undo** in the row that went, for as long as the list is open. A note deleted from its own card leaves the same line in its place. ⌘Z works after that too.
 
@@ -36,7 +36,7 @@ The book is always underneath.
 | --- | --- | --- |
 | **Books** (shelf) | Open a book from Scratch | A book, Escape, the arrow |
 | **Page** | A book, or closing anything | The arrow closes the window |
-| **Contents** | Toolbar, chapter name in the footer | A choice, ×, Escape, the button again |
+| **Contents** | Toolbar, chapter name above the text | A choice, ×, Escape, the button again |
 | **Find**, **Marks** | ⌘F, toolbar, tabs | ×, Escape, the button again. Marks goes by the Contents button |
 | **Aa** | Toolbar | ×, Escape, the button again |
 | **Footnote** | Its number in the text | ×, Escape, a click on the page, **Go to footnote** |
