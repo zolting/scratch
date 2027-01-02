@@ -27,8 +27,8 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 
 ## Steps
 
-1. **Better answers in the current pane.** Context for each question, book search, adaptive length, live text, history and storage by reference.
-2. **A sharper search.** Words in quotes match exactly. Every result says how many passages match, how they spread over the chapters, and always includes the first one. `READ:` opens the text around a passage or the start of a chapter. Tell the model which language the book is in, and push for a second search on lists and counts, since small models stop after one. No regular expressions.
+1. **Better answers in the current pane. Done.** Context for each question, book search, adaptive length, live text, history and storage by reference.
+2. **A sharper search. Done.** More text for each search, names that count for more, the first mention of each name, the book's language in the reminder, and a check before answering that sends small models back to search.
 3. **Search earlier questions.** The model can look through past exchanges about this book, from any discussion, with the same kind of request. Never return text past the spoiler limit or anything deleted. Words are chosen when searching, so nothing is labelled in advance. If that misses too much, compare meaning on the Mac.
 4. **Word card.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**.
 5. **Discussions and index.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange.
@@ -39,7 +39,6 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 
 ## Before building
 
-- **Step 2:** ask the 66 regression questions again with a strong and a small model. Keep only what helps.
 - **Step 4:** update the Paper screens. Show the opening gesture and close controls, replace the diagonal arrow with a labelled button, add an obvious way into the index, show the spoiler setting in the composer, and correct the counts in the index.
 - **Step 6:** compare about ten vague questions with and without a map, such as “when does the narrator start to doubt him?”. Build it only if the difference is clear. Include “what has happened so far?” from three places in a long book.
 
@@ -66,6 +65,15 @@ A stress test then collected about 840 answers on twelve books and a few made to
 | Claude Haiku | 28 | 20 | 18 |
 | Small Codex model | 25 | 22 | 19 |
 
+Step 2 was tuned without a model, on the searches recorded for 365 of those answers and the passages that settle each question. The first search brought back 46% of those passages before and 66% after. Then 26 of the hardest answers were graded blind, before and after:
+
+| | Good | Acceptable | Bad |
+| --- | --- | --- | --- |
+| Claude Sonnet | 26 → 26 | 0 → 0 | 0 → 0 |
+| Claude Haiku | 13 → 18 | 6 → 5 | 7 → 3 |
+| Small Codex model | 14 → 14 | 4 → 6 | 8 → 6 |
+
+- **What didn't help the search:** exact phrases, spreading results over the chapters, word endings, the last mention of a name, the question's own words and the paragraphs around each match. Telling the model how many passages hold each word made Haiku's answers worse. None of it was kept. `READ:` wasn't built, since a second search finds the rest of a scene.
 - **Small models** do well with words and the page, and poorly with memory and lists. Suggest a stronger model where models are chosen.
 - **Order matters.** Small models follow what they read last. The reminder to search comes after everything else, or they stop searching.
 - **“Summarize the story so far”** still fails: word matching can't choose what matters. The book map must solve it. It would also have answered about 12 of 14 questions whose passages were missed.
