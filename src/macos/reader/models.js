@@ -11,7 +11,9 @@ let bookModel = {},
   modelsFor = null,
   allModels = false,
   // What was picked here, until the app confirms it.
-  picked = null;
+  picked = null,
+  // Another window chose one while this menu was open. What is under it changes once it closes.
+  behind = false;
 function modelKey() {
   return JSON.stringify([bookModel.provider, bookModel.model]);
 }
@@ -35,18 +37,28 @@ function receiveModel(model) {
     mapError = '';
     persist();
   }
-  if (askView === 'compose') drawComposer();
-  else if (askView === 'map') drawMap();
-  // Only a model picked here looks the word up. Another window's choice must never send
-  // this book's text.
-  if (word && !word.turns.length) mine?.word === word ? lookUp() : drawWord();
-  if (!mine) {
-    if (modelsOpen()) allModels ? modelMenu.querySelector('input').oninput() : drawModels(false);
+  // The menu's button may become Send or Prepare. A click meant to close the menu must not
+  // find it changed already.
+  if (!mine && modelsOpen()) {
+    behind = true;
+    if (allModels) modelMenu.querySelector('input').oninput();
+    else drawModels(false);
     return;
   }
+  drawModel();
+  if (!mine) return;
   picked = null;
-  if (!modelsOpen()) return;
+  // Only a model picked here looks the word up. Another window's choice must never send
+  // this book's text.
+  if (word && mine.word === word && !word.turns.length) lookUp();
   closeModels(mine.word ? wordCard : askView === 'compose' ? question : askBody.querySelector('[data-act=go]'));
+}
+// The name of the model, wherever it shows.
+function drawModel() {
+  behind = false;
+  if (askView === 'compose') drawComposer();
+  else if (askView === 'map') drawMap();
+  if (word && !word.turns.length) drawWord();
 }
 // Agents answer one at a time. Each joins the end of the list, so nothing
 // already on screen moves or loses focus.
@@ -87,25 +99,31 @@ function openModels(at) {
 }
 function closeModels(to = null) {
   if (!modelsOpen()) return;
+  // Its button may now send something. The next key must not.
+  if (to && behind) to = modelsFor ? wordCard : askView === 'compose' ? question : askBody;
   modelMenu.hidePopover();
   if (to?.getClientRects().length) handKeyboard(to);
 }
 function pickModel(m) {
   const t = modelsFor;
   if (isModel(m, bookModel)) {
-    closeModels(modelsButton());
+    closeModels(t ? wordCard : modelsButton());
+    // Another window may have chosen it first. The word still waits for this one.
+    if (t && t === word && !t.turns.length) lookUp();
     return;
   }
   picked = { ...m, word: t };
   send('selectModel', { provider: m.provider, model: m.model });
 }
+// Another model of the same agent with the same name.
+const twin = (m, all) => all.some((x) => !isModel(x, m) && x.provider === m.provider && x.name === m.name);
 // One line for each model. Its agent is at the end, or what tells it from another of the
 // same name.
-function modelRow(m, aside) {
+function modelRow(m, aside, unclear = false) {
   const b = button(m.name, () => pickModel(m)),
     now = isModel(m, bookModel);
   b.replaceChildren(icon('check'), node('span', m.name), node('small', aside));
-  b.className = 'model';
+  b.className = unclear ? 'model unclear' : 'model';
   b.title = m.model;
   b.setAttribute('aria-label', [m.name, m.label, aside].filter((x, k, all) => x && all.indexOf(x) === k).join(', '));
   b.setAttribute('aria-pressed', now);
@@ -128,7 +146,7 @@ function drawModels(all) {
     });
     more.className = 'model';
     more.replaceChildren(node('i'), node('span', 'All models'), icon('next'));
-    results.append(...own.map((m) => modelRow(m, m.label)));
+    results.append(...own.map((m) => modelRow(m, twin(m, own) ? m.model : m.label, twin(m, own))));
     results.firstChild.autofocus = true;
     foot.prepend(more);
     modelMenu.replaceChildren(results, foot);
@@ -167,10 +185,8 @@ function drawCatalogs(results, foot, back) {
     if (rows.length || login) results.append(node('h3', group.label));
     if (login) results.append(node('small', login, 'login'));
     for (const m of rows) {
-      const unclear = m.name !== m.model && (rows.some((x) => x !== m && x.name === m.name) || !(m.label + ' ' + m.name).toLowerCase().includes(words())),
-        row = modelRow(m, unclear ? m.model : m.model === group.current ? 'Default' : '');
-      row.classList.toggle('unclear', unclear);
-      results.append(row);
+      const unclear = twin(m, rows) || (m.name !== m.model && !(m.label + ' ' + m.name).toLowerCase().includes(words()));
+      results.append(modelRow(m, unclear ? m.model : m.model === group.current ? 'Default' : '', unclear));
     }
     status.textContent = loadingModels
       ? catalogs?.length
@@ -211,28 +227,37 @@ function placeOver(box, b, wanted) {
     right = (b.closest('.companion')?.getBoundingClientRect().right ?? innerWidth - 4) - 8,
     over = at.top - 66,
     under = innerHeight - at.bottom - 18,
-    above = over >= wanted || over >= under;
+    above = over >= wanted || over >= under,
+    // With too little room either way it stands over its button instead.
+    tight = Math.max(over, under) < wanted * 0.7;
   box.style.left = Math.max(12, Math.min(right - Math.min(300, innerWidth - 24), left)) + 'px';
-  box.style.top = above ? 'auto' : at.bottom + 6 + 'px';
-  box.style.bottom = above ? innerHeight - at.top + 6 + 'px' : 'auto';
-  box.style.setProperty('--room', (above ? over : under) + 'px');
+  box.style.top = tight || above ? 'auto' : at.bottom + 6 + 'px';
+  box.style.bottom = tight ? '12px' : above ? innerHeight - at.top + 6 + 'px' : 'auto';
+  box.style.setProperty('--room', (tight ? innerHeight - 24 : above ? over : under) + 'px');
 }
 function placeModels() {
-  const b = modelsButton();
-  if (b?.getClientRects().length) placeOver(modelMenu, b, 320);
-  else closeModels();
+  const b = modelsButton(),
+    at = b?.getClientRects()[0],
+    box = b && askBody.contains(b) && askBody.getBoundingClientRect();
+  // It leaves with its button, even one scrolled out of its panel.
+  if (!at || (box && (at.bottom <= box.top || at.top >= box.bottom))) closeModels();
+  else placeOver(modelMenu, b, 320);
 }
 function installModels() {
   paths.check = 'm5 12.5 4.5 4.5L19 7.5';
   modelMenu.addEventListener('beforetoggle', (e) => {
     if (e.newState === 'open') drawModels(false);
-    else picked = null;
+    else {
+      picked = null;
+      if (behind) drawModel();
+    }
   });
   // Going anywhere else closes it. Drawing its rows again goes nowhere.
   modelMenu.addEventListener('focusout', (e) => {
     if (e.relatedTarget && !modelMenu.contains(e.relatedTarget) && e.relatedTarget !== modelsButton()) closeModels();
   });
   window.addEventListener('resize', () => modelsOpen() && placeModels());
+  askBody.addEventListener('scroll', () => modelsOpen() && placeModels(), { passive: true });
   modelMenu.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229 || e.metaKey) return;
     // The page under it has the same keys.

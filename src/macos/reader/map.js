@@ -289,7 +289,7 @@ function fillMap() {
       other.disabled = !!busy;
       actions.append(other);
     }
-    const go = act(!provider ? 'Choose a model' : some ? 'Continue' : 'Prepare', 'go', prepareBook);
+    const go = act(!provider ? 'Choose a model' : some ? 'Continue' : 'Prepare', 'go', provider ? prepareBook : () => {});
     go.className = 'primary';
     if (!provider) opensModels(go, '#askBody [data-act=go]');
     actions.append(go);

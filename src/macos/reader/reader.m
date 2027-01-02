@@ -437,6 +437,8 @@ static NSDictionary *looks;
 @property(strong) NSMutableDictionary<NSString *,NSTask *> *helpers;
 @property(copy) NSDictionary *model;
 @property(copy) NSArray *catalogs;
+// The models this book's menu shows. Another window may have pushed one out of the recent ones.
+@property(copy) NSArray *offered;
 @property(copy) NSString *request,*preparation;
 @property(strong) NSFileHandle *answerInput;
 #ifdef SCRATCH_BOOK_TEST
@@ -697,7 +699,7 @@ static NSDictionary *looks;
                 self.edition=key;
                 self.art.types=art.types;
                 self.art.images=art.images;
-                NSArray *models=quickModels(self.base);
+                NSArray *models=self.offered=quickModels(self.base);
                 self.model=modelRoute(models.firstObject) ?: @{};
                 NSString *title=[doc[@"title"] length] ? doc[@"title"] : path.lastPathComponent.stringByDeletingPathExtension;
                 self.window.title=title;
@@ -875,18 +877,19 @@ static NSDictionary *looks;
         }
     }
     // Recent and favorite models work before the agents have answered.
-    for (NSDictionary *row in quickModels(_base))
+    for (NSDictionary *row in [_offered ?: @[] arrayByAddingObjectsFromArray:quickModels(_base)])
         if ([choice[@"provider"] isEqual:row[@"provider"]] && [choice[@"model"] isEqual:row[@"model"]]) {
             [self chooseModel:modelRoute(row)];return;
         }
 }
 - (void)chooseModel:(NSDictionary *)model {
     self.model=model;
+    self.offered=[_offered ?: @[] arrayByAddingObject:model];
     rememberModel(model);
     [self emit:@"model" value:model];
     // Other open books keep the recipient they show. Only an empty one is filled.
     for (SBReader *r in readers)
-        if (r!=self && r.edition && !r.locked && !r.model.count) {r.model=model;[r emit:@"model" value:model];}
+        if (r!=self && r.edition && !r.locked && !r.model.count) {r.model=model;r.offered=[r.offered ?: @[] arrayByAddingObject:model];[r emit:@"model" value:model];}
 }
 - (void)stopQuestion {
     _request=nil;

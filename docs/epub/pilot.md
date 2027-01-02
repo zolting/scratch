@@ -62,7 +62,7 @@ tools/test-reader
 tools/reader-bench --check
 ```
 
-`tools/ci` runs all of this and the rest of what GitHub's Mac job checks, in about a minute. Run it before pushing. GitHub also covers macOS 15 and Linux.
+`tools/ci` runs all of this and the other tests of GitHub's Mac job, packaged app included, in about a minute. Run it before pushing. GitHub also covers macOS 15 and Linux.
 
 The AppKit harness runs its parts side by side. Set `READER_PART` to `book`, `demo.epub`, `two.epub`, `tail`, `recovery`, `shelf`, `panels`, `ask`, `words`, `around`, `back`, `index`, `map` or `model` to run one. It uses temporary synthetic books and a private catalog. It exercises the real worker and WebKit shell, verifies paging in both directions, tests reflow, selection release, menu placement and margin gutters, moves the file, uses EPUB 2 and 3 navigation, and checks the actual serialized requests against an offline fixture. It does not contact a provider. Full VoiceOver, long-session reading, live model qualification and Linux reader support remain release work.
 
