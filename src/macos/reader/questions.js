@@ -179,6 +179,7 @@ function setupQuestions(model, disabled, models) {
     }
   // A word was still being looked up when the book closed.
   if (!readOnly) state.threads = state.threads.filter((t) => !spent(t));
+  paintPassages('asked', askedPassages());
   $('forget').onclick = () =>
     confirmData(
       'Delete your place, highlights, notes and questions for this book? The EPUB file stays.',
@@ -199,6 +200,7 @@ function setupQuestions(model, disabled, models) {
       state.generation++;
       persist();
       closePanels();
+      showAsked();
     });
   paths.ask = 'M3 4h18v13H10l-5 4v-4H3zM8 10h.1M12 10h.1M16 10h.1';
   if (readOnly) return;
@@ -231,9 +233,7 @@ function setupQuestions(model, disabled, models) {
     }
     state.disabled = value;
     enabled();
-    syncSolid();
-    renderMargins();
-    drawTrack();
+    showAsked();
     persist();
     if (value && (!ask.hidden || cover?.place?.panel === ask)) closePanels();
   };
@@ -1041,6 +1041,7 @@ function finishQuestion({ id, response, error }) {
   // A word that waited for this question is next.
   if (word && !word.turns.length) lookUp();
   else drawWord();
+  renderMargins();
   if (ask.hidden) return;
   refreshAsk(turn);
   if (following && askView === 'compose' && thread?.turns.at(-1) === turn) showLatest();
@@ -1255,10 +1256,16 @@ function moreMenu() {
   });
   const list = node('div'),
     t = thread;
-  // Near the foot of the window it opens upward.
+  // Near the foot of the window it opens upward. With too little room either way it scrolls.
   d.ontoggle = () => {
-    list.className = '';
-    if (d.open && list.getBoundingClientRect().bottom > innerHeight - 8) list.className = 'above';
+    list.className = list.style.maxHeight = '';
+    if (!d.open) return;
+    const own = label.getBoundingClientRect(),
+      box = list.getBoundingClientRect(),
+      below = innerHeight - 8 - box.top,
+      above = own.top - 8;
+    if (box.height > below && above > below) list.className = 'above';
+    list.style.maxHeight = Math.floor(Math.max(box.height > below ? above : 0, below)) + 'px';
   };
   list.append(
     button(t.about ? 'Ask about the book' : 'Ask about this page', () => (t.about ? askAbout() : askHere(true))),

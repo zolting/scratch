@@ -36,7 +36,7 @@ The book is always underneath.
 | --- | --- | --- |
 | **Books** (shelf) | Open a book from Scratch | A book, Escape, the arrow |
 | **Page** | A book, or closing anything | The arrow closes the window |
-| **Contents** | Toolbar, chapter name in the footer | A choice, ×, Escape, the button again |
+| **Contents** | Toolbar, chapter name above the text | A choice, ×, Escape, the button again |
 | **Find**, **Marks** | ⌘F, toolbar, tabs | ×, Escape, the button again. Marks goes by the Contents button |
 | **Aa** | Toolbar | ×, Escape, the button again |
 | **Footnote** | Its number in the text | ×, Escape, a click on the page, **Go to footnote** |

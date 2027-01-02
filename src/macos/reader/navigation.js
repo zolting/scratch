@@ -209,6 +209,12 @@ function syncSolid() {
   // Older questions keep their passages too.
   paintPassages('asked', askedPassages());
 }
+// Once a question comes, goes or is answered, the page says so everywhere.
+function showAsked() {
+  syncSolid();
+  renderMargins();
+  drawTrack();
+}
 function travel(p, sel, keep = false, back = false) {
   finishLayout();
   clearTimeout(saveTimer);

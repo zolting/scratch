@@ -78,7 +78,8 @@ function strokeTop(line) {
 let marginTop = 0;
 function renderMargins() {
   const root = $('margins'),
-    edge = root.offsetTop;
+    edge = root.offsetTop,
+    held = root.contains(document.activeElement) && document.activeElement.about;
   root.replaceChildren();
   root.className = '';
   marginTop = view.scrollTop;
@@ -97,18 +98,37 @@ function renderMargins() {
     const rect = firstLine(m, v);
     if (rect) items.push({ m, y: rect.top - edge, h: rect.height });
   }
-  if (margin) {
-    showBeside(items.sort((a, b) => a.y - b.y || a.m.a.byte - b.m.a.byte));
-    return;
-  }
-  // A pin stands for the notes of a few lines, or for their questions.
-  const groups = [];
-  for (const { m, y } of items.sort((a, b) => a.y - b.y)) {
-    const near = groups.findLast((g) => !g.list[0].turns === !m.turns);
-    if (near && near.y + 34 >= y) near.list.push(m);
-    else groups.push({ y, list: [m] });
+  items.sort((a, b) => a.y - b.y || a.m.a.byte - b.m.a.byte);
+  if (margin) showBeside(items);
+  else showPins(items, v);
+  // An answer can arrive while the keyboard is on one of these.
+  if (held) [...root.children].find((b) => b.about === held)?.focus({ preventScroll: true });
+}
+// A pin stands for the notes of a few lines, or for their questions. In a low window it
+// stands for more of them, so that every pin has room.
+function showPins(items, v) {
+  const root = $('margins'),
+    room = root.clientHeight;
+  let groups;
+  for (let span = 34; ; span *= 1.5) {
+    groups = [];
+    for (const { m, y } of items) {
+      const near = groups.findLast((g) => !g.list[0].turns === !m.turns);
+      if (near && near.y + span >= y) near.list.push(m);
+      else groups.push({ y, list: [m] });
+    }
+    if (groups.length * 30 <= room || span > room) break;
   }
   let free = 0;
+  for (const g of groups) {
+    g.y = Math.max(g.y, free);
+    free = g.y + 30;
+  }
+  free = room;
+  for (const g of groups.toReversed()) {
+    g.y = Math.min(g.y, free - 30);
+    free = g.y;
+  }
   for (const { y, list } of groups) {
     const [m] = list,
       many = list.length > 1,
@@ -116,8 +136,8 @@ function renderMargins() {
         ? button(many ? list.length + ' questions' : 'Open question', () => (many ? showIndex() : openQuestion(m)))
         : button(many ? list.length + ' notes' : 'Open margin note', () => (many ? notebook(list) : editNote(m)));
     b.className = 'pin';
-    b.style.top = Math.max(y, free) + 'px';
-    free = Math.max(y, free) + 30;
+    b.about = m;
+    b.style.top = y + 'px';
     b.style.left = Math.round(v.left + (view.offsetWidth + book.clientWidth) / 2 + 6) + 'px';
     if (many && !m.turns) b.textContent = list.length > 99 ? '99+' : list.length;
     else b.replaceChildren(icon(m.turns ? 'ask' : 'notes'));
@@ -138,6 +158,7 @@ function besideRow(m) {
     words = node('span', (turn ? sinceAsked(m) : m.body).replace(/\s+/g, ' ').trim()),
     b = button('', () => (turn ? openQuestion(m) : editNote(m)));
   b.title = '';
+  b.about = m;
   b.className = 'beside';
   b.style.left = margin.left + 'px';
   b.style.width = margin.width + 'px';
@@ -157,40 +178,51 @@ function showBeside(items) {
     foot = ($('askLine') && !card ? $('askLine').offsetTop : root.clientHeight) - 10,
     runs = card ? [[8, card.top - edge - 10], [card.bottom - edge + 10, foot]] : [[8, foot]],
     near = (x) => +(!!card && x.y >= card.top - edge),
+    // The button for the rest goes last, or above an open note that reaches the foot.
+    spot = runs.findLastIndex(([from, to]) => to - from >= 32),
     left = [];
-  const place = (list, [from, to]) => {
-    let y = from;
+  for (const x of items) root.append((x.row = besideRow(x.m)));
+  const lists = runs.map((_, k) => items.filter((x) => near(x) === k)),
+    measure = () => items.forEach((x) => (x.tall = x.row.offsetHeight + 4)),
+    fits = (k) => lists[k].reduce((sum, x) => sum + x.tall, -4) <= runs[k][1] - runs[k][0];
+  measure();
+  if (!lists.every((_, k) => fits(k))) {
+    root.className = 'brief';
+    measure();
+    const drop = (k) => {
+      const [from, to] = runs[k];
+      let sum = lists[k].reduce((sum, x) => sum + x.tall, -4);
+      while (lists[k].length && sum > to - from - (k === spot && left.length ? 32 : 0)) {
+        const x = lists[k].pop();
+        sum -= x.tall;
+        left.push(x);
+      }
+    };
+    for (const k of runs.keys()) if (k !== spot) drop(k);
+    if (spot >= 0) drop(spot);
+    for (const x of left) x.row.remove();
+  }
+  for (const [k, list] of lists.entries()) {
+    let y = runs[k][0];
     for (const x of list) {
       x.top = Math.max(y, x.y + x.h / 2 - 15.5);
-      y = x.top + x.row.offsetHeight + 4;
+      y = x.top + x.tall;
     }
-    y = to;
+    y = runs[k][1] - (k === spot && left.length ? 32 : 0) + 4;
     for (const x of list.toReversed()) {
-      x.top = Math.min(x.top, y - x.row.offsetHeight);
-      y = x.top - 4;
+      y = x.top = Math.min(x.top, y - x.tall);
+      x.row.style.top = Math.round(x.top) + 'px';
     }
-    return !list.length || list[0].top >= from;
-  };
-  for (const x of items) root.append((x.row = besideRow(x.m)));
-  const lists = runs.map((_, k) => items.filter((x) => near(x) === k));
-  if (!lists.every((list, k) => place(list, runs[k]))) {
-    root.className = 'brief';
-    for (const [k, list] of lists.entries())
-      while (!place(list, [runs[k][0], runs[k][1] - (left.length ? 32 : 0)])) {
-        const x = list.pop();
-        left.push(x.m);
-        x.row.remove();
-      }
   }
-  for (const x of lists.flat()) x.row.style.top = Math.round(x.top) + 'px';
-  if (!left.length) return;
+  // A note as tall as the window leaves no room for it. That note has a way to all of them.
+  if (!left.length || spot < 0) return;
   const more = node('div', '', 'others'),
-    questions = left.filter((m) => m.turns).length,
+    questions = left.filter((x) => x.m.turns).length,
     add = (n, word, open) => n && more.append(button(n + ' more ' + word + (n === 1 ? '' : 's'), open));
-  add(left.length - questions, 'note', () => notebook(left.filter((m) => !m.turns)));
+  add(left.length - questions, 'note', () => notebook(left.map((x) => x.m).filter((m) => !m.turns)));
   add(questions, 'question', () => showIndex());
   more.style.left = margin.left + 'px';
-  more.style.top = foot - 28 + 'px';
+  more.style.top = runs[spot][1] - 28 + 'px';
   root.append(more);
 }
 // Scrolling moves what is beside the text along with it, until it is placed again.
@@ -214,16 +246,22 @@ function fitNote() {
   notes.style.top = '';
   if (!beside) return;
   // It stops at the height of the window, and the text scrolls inside. Its buttons stay.
-  const read = field.scrollTop;
-  field.style.height = 'auto';
-  const all = field.scrollHeight;
-  field.style.height = '0';
-  field.style.height = Math.min(all, innerHeight - 72 - notes.offsetHeight) + 'px';
+  const read = field.scrollTop,
+    size = (lift) => {
+      notes.style.setProperty('--lift', lift + 'px');
+      field.style.height = 'auto';
+      const all = field.scrollHeight;
+      field.style.height = '0';
+      field.style.height = Math.min(all, innerHeight - 72 - notes.offsetHeight) + 'px';
+      return innerHeight - 12 - notes.offsetHeight;
+    },
+    // The stroke starts where the one on the page does. The words are level with the line's.
+    top = line ? strokeTop(line) : 60;
+  let low = size(line ? Math.max(4, line.top + line.height / 2 - 10.5 - top) : 5);
+  // Moved up by the foot of the window, it is level with nothing and needs no room above.
+  if (low < top) low = size(5);
   field.scrollTop = read;
-  // The stroke starts where the one on the page does. The words are level with the line's.
-  const top = line ? strokeTop(line) : 60;
-  notes.style.setProperty('--lift', (line ? Math.max(4, line.top + line.height / 2 - 10.5 - top) : 5) + 'px');
-  notes.style.top = Math.max(60, Math.min(innerHeight - 12 - notes.offsetHeight, top)) + 'px';
+  notes.style.top = Math.max(60, Math.min(low, top)) + 'px';
 }
 let targetName = '',
   quoteButton,

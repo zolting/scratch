@@ -360,12 +360,14 @@ function dropQuestion(t) {
   const back = () => {
     state.threads.push(t);
     persist();
+    showAsked();
     if (!ask.hidden && askView === 'index') drawIndex();
   };
   back.question = true;
   removals.push(back);
   if (!ask.hidden) goneItems.set(t, back);
   persist();
+  showAsked();
 }
 // Up and Down move through the list, as they do in Contents.
 const indexStops = () => [...askBody.querySelectorAll('input,summary,.row,.terms button,.gone button')].filter((x) => x.getClientRects().length);
