@@ -346,7 +346,8 @@ const sent = (range, limit) => length8(spaced(range)) + length8(whereIs(range, l
 // several chapters, and a name like “Chapter 2” needs the part above it.
 let headings = null;
 const lettersOf = (s) => s.normalize('NFKD').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-// A chapter's letters alone, each with the place it ends. Only the last one is kept.
+// A chapter's letters alone, each with the place it ends. The last one is kept while
+// its headings are placed.
 let spelled = {};
 function spell(text) {
   if (spelled.text === text) return spelled;
@@ -365,9 +366,11 @@ function spell(text) {
 function titleEnd({ text, start }, from, title) {
   const { letters, places } = spell(text),
     first = firstTrue(places.length, (k) => places[k] > from);
-  for (const words of [title, title.split(/[.:–—]\s+/).at(-1)]) {
-    const wanted = lettersOf(words),
-      at = wanted ? letters.indexOf(wanted, first) : -1;
+  // “Chapter 17: Mara Dies” may have its number spelled out. A few letters alone would
+  // match anywhere.
+  const named = lettersOf(title.replace(/^(?:\p{L}+\s+)?(?:\d+|[IVXLC]+)\s*[.:)–—-]\s*/u, ''));
+  for (const wanted of [lettersOf(title), named.length > 3 ? named : '']) {
+    const at = wanted ? letters.indexOf(wanted, first) : -1;
     if (at >= 0) return start + places[at + wanted.length - 1];
   }
   return start + (places[Math.min(first + title.length + 400, places.length) - 1] ?? from);
@@ -390,6 +393,7 @@ function bookHeadings() {
       full: (parent && parent !== doc.title ? parent.slice(0, 60) + ' · ' : '') + title.slice(0, 120),
     };
   });
+  spelled = {};
   return headings.sort((x, y) => x.at - y.at);
 }
 function chapterAt(i, offset, limit = Infinity) {
