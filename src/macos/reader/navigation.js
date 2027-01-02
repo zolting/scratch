@@ -165,6 +165,8 @@ function travel(p, sel, keep = false) {
   clearTimeout(saveTimer);
   cancelCoverage();
   getSelection().removeAllRanges();
+  // A citation can arrive while a figure is open. Returning to it would turn the page back.
+  if ($('zoom').open) unzoom(false);
   if (!keep || !openPanel()?.classList.contains('docked')) closePanels();
   clearFound();
   active = p;
@@ -242,6 +244,7 @@ function wireLinks(el, path, index) {
     a.setAttribute('role', 'link');
     if (isCall(a)) a.classList.add('call');
     a.onclick = (e) => {
+      if (e.defaultPrevented) return;
       e.preventDefault();
       const d = resolve(a.dataset.ref, path, index);
       if (!d) {
@@ -257,7 +260,7 @@ function wireLinks(el, path, index) {
       showPeek(a);
     };
     a.onkeydown = (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.defaultPrevented) {
         e.preventDefault();
         a.click();
       }
@@ -395,6 +398,16 @@ function drawHighlight(name, ranges) {
 }
 // Saved passages keep their ranges. Only what was added or removed is resolved.
 const painted = {};
+// While scrolling, WebKit skips sections off screen. It then searches past them
+// for each highlight inside one whenever any text on the page changes.
+function keepPainted() {
+  const kept = new Set();
+  for (const { ranges } of Object.values(painted))
+    for (const r of ranges.values())
+      if (r) for (const n of [r.startContainer, r.endContainer]) kept.add(n.parentElement?.closest('.chunk'));
+  for (const el of book.querySelectorAll('.chunk.kept')) if (!kept.has(el)) el.classList.remove('kept');
+  for (const el of kept) el?.classList.add('kept');
+}
 function paintPassages(name, items) {
   if (!CSS.highlights) return;
   const { highlight, ranges } = (painted[name] ??= { highlight: new Highlight(), ranges: new Map() }),
@@ -410,6 +423,7 @@ function paintPassages(name, items) {
     ranges.set(item, r);
     if (r) highlight.add(r);
   }
+  keepPainted();
   CSS.highlights.set(name, highlight);
 }
 function paintMarks() {
