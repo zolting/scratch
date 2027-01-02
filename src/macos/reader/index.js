@@ -15,9 +15,11 @@ const lastAsked = (t) => t.turns.at(-1)?.date ?? Infinity;
 // An answer's words without its Markdown, on one line.
 const plainAnswer = (text) =>
   text
-    .replace(/^\s*(`{3,}|~{3,}).*$/gm, '')
+    .replace(/^[ \t]*(`{3,}|~{3,}).*$/gm, '')
     .replace(/^ {0,3}(?:#{1,6} +|> ?)/gm, '')
-    .replace(/^(\s*)(?:[-*•]|\d{1,3}[.)]) +/gm, '$1')
+    .replace(/^[-*_ \t|:]+$/gm, (line) => (line.match(/[-*_]/g)?.length > 2 ? '' : line))
+    .replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_, row) => row.split('|').map((x) => x.trim()).join(', '))
+    .replace(/^[ \t]*(?:[-*•]|\d{1,3}[.)]) +/gm, '')
     .replace(/\*\*([^*\n]+)\*\*|\*([^*\s][^*\n]*)\*|`([^`\n]+)`/g, '$1$2$3')
     .replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1')
     .replace(/\s+/g, ' ')
@@ -28,12 +30,12 @@ function gist(turn) {
   const text = turn.answer || '';
   return shorten(plainAnswer(text.slice(0, 2000).replace(/^ {0,3}#{1,6} .*$/gm, '')) || plainAnswer(text.slice(0, 2000)), 200) || troubles(turn) || '';
 }
+const dayNames = [{}, { year: 'numeric' }].map((year) => new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', ...year }));
 function dayOf(date) {
   const day = new Date(date),
     now = new Date(),
-    days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(day).setHours(0, 0, 0, 0)) / 864e5),
-    year = day.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' };
-  return ['Today', 'Yesterday'][days] || day.toLocaleDateString(undefined, { month: 'long', day: 'numeric', ...year });
+    days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(day).setHours(0, 0, 0, 0)) / 864e5);
+  return ['Today', 'Yesterday'][days] || dayNames[+(day.getFullYear() !== now.getFullYear())].format(day);
 }
 // A question with no passage belongs to the page it was asked on. Only one asked from the
 // index is about the book itself.
@@ -56,7 +58,7 @@ function indexGroupsOf(list) {
     title = chapterAt(active.i, offsetOf(active));
   (groups.find((g) => g.title === title) || groups.findLast((g) => g.at <= here) || groups[0] || {}).here = true;
   groups.reverse();
-  const about = list.filter((x) => x.about);
+  const about = list.filter((x) => x.about).sort((x, y) => lastAsked(y) - lastAsked(x));
   if (about.length) groups.unshift({ title: chapterOf(about[0]), list: about });
   return groups;
 }
@@ -75,21 +77,26 @@ function questionRow(t) {
   if (last) row.append(node('span', more ? counted(more, 'follow-up') + ' · ' + last.question.replace(/\s+/g, ' ') : gist(last), 'gist'));
   row.append(node('small', notes.join(' · ')));
   const item = listItem(row, 'Delete question', () => {
-    const next = item.nextElementSibling || item.previousElementSibling;
+    const k = indexStops().indexOf(row);
     dropQuestion(t);
     drawIndex();
-    ([...askBody.querySelectorAll('[data-thread]')].find((x) => x.dataset.thread === next?.dataset.thread)?.firstChild || askBody).focus();
+    // Out of the search field, where Command Z would undo typing instead.
+    const stops = indexStops(),
+      next = stops[Math.min(k, stops.length - 1)];
+    (next?.matches('input') ? askBody : next).focus();
   });
   item.dataset.thread = t.id;
   return item;
 }
-// Words in the order they come, each one once.
+// Words in the order they come, each one once, as last looked up.
 function wordsRow(list) {
   const box = node('div', '', 'terms'),
     seen = new Map();
   for (const t of list) {
     const text = wordText(t);
-    seen.set(text.toLowerCase(), { t, text });
+    const key = text.toLowerCase(),
+      old = seen.get(key);
+    if (!old || lastAsked(t) > lastAsked(old.t)) seen.set(key, { t, text });
   }
   for (const { t, text } of seen.values()) {
     const b = button(text, () => openQuestion(t));
@@ -97,24 +104,27 @@ function wordsRow(list) {
     b.dataset.thread = t.id;
     box.append(b);
   }
-  return [box, seen.size];
+  return [box, [...seen.values()].map((x) => x.text)];
 }
 function groupBox(group, open) {
   const box = node('details', '', 'group'),
     head = node('summary'),
     talks = group.list.filter((t) => !justWord(t)),
     [terms, words] = wordsRow(group.list.filter(justWord)),
-    counts = [talks.length && counted(talks.length, 'discussion'), words && counted(words, 'word')].filter(Boolean),
+    counts = [talks.length && counted(talks.length, 'discussion'), words.length && counted(words.length, 'word')].filter(Boolean),
     key = indexOrder + group.title,
     // What a closed chapter holds, in its latest question.
     latest = talks.reduce((x, y) => (x && lastAsked(x) >= lastAsked(y) ? x : y), null);
   head.append(node('b', group.title), node('small', counts.join(' · ')));
-  if (latest) head.append(node('span', latest.word ? wordText(latest) : latest.turns[0]?.question || latest.draft, 'gist'));
+  if (latest) {
+    const last = latest.turns.at(-1);
+    head.append(node('span', last && last !== lookedUp(latest) ? last.question : latest.word ? wordText(latest) : latest.draft, 'gist'));
+  } else head.append(node('span', words.slice(0, 20).join(', '), 'gist'));
   head.onclick = () => indexGroups.set(key, !box.open);
   box.dataset.group = key;
   box.open = indexGroups.get(key) ?? open;
   box.append(head, ...talks.map(questionRow));
-  if (words) box.append(terms);
+  if (words.length) box.append(terms);
   return box;
 }
 // What a search reads of each exchange, kept while its answer stays the same.
@@ -124,36 +134,40 @@ function searchText(t, turn) {
   if (old && old.answer === turn.answer) return old;
   const name = lookedUp(t) === turn ? wordText(t) : turn.question.replace(/\s+/g, ' '),
     text = plainAnswer(turn.answer || ''),
-    now = { answer: turn.answer, name, text, all: folded(name + ' ' + text) };
+    said = folded(text),
+    now = { answer: turn.answer, name, text, said, all: folded(name) + ' ' + said };
   searchTexts.set(turn, now);
   return now;
 }
-// Where the first of these words is, in a text that may have accents and ligatures.
-function findWords(text, words) {
-  let out = folded(text),
-    places = null;
-  if (out.length !== text.length) {
-    out = '';
-    places = [];
-    for (let k = 0; k < text.length; ) {
-      const c = String.fromCodePoint(text.codePointAt(k)),
-        f = folded(c);
-      for (let j = 0; j < f.length; j++) places.push([k, k + c.length]);
-      out += f;
-      k += c.length;
+// Where the first of these words is. Folding a text can add or remove letters, so count
+// its length piece by piece up to there.
+function findWords(text, words, out = folded(text)) {
+  const w = words.find((x) => x && out.includes(x));
+  if (!w) return null;
+  const first = out.indexOf(w),
+    end = first + w.length;
+  let from = -1,
+    at = 0,
+    size = 0;
+  for (const [piece] of text.matchAll(/[^]{1,200}(?![\p{M}ﾞﾟ])|[^]/gu)) {
+    const length = folded(piece).length,
+      // The fewest letters of this piece that fold to more than, or as many as, that.
+      where = (test) => firstTrue(piece.length, (n) => test(size + folded(piece.slice(0, n)).length));
+    if (from < 0 && size + length > first) from = at + where((n) => n > first) - 1;
+    if (size + length >= end) {
+      let to = at + where((n) => n >= end);
+      while (/^\p{M}/u.test(text.slice(to, to + 1))) to++;
+      return [whole(text, from), to];
     }
-  }
-  for (const w of words) {
-    const at = out.indexOf(w),
-      end = at + w.length - 1;
-    if (at >= 0) return places ? [places[at][0], places[end][1]] : [at, end + 1];
+    size += length;
+    at += piece.length;
   }
   return null;
 }
-function foundRow({ t, turn, name, text }, words) {
+function foundRow({ t, turn, name, text, said }, words) {
   const row = listRow(name, '', () => openQuestion(t, turn, words)),
     more = t.turns.length - 1,
-    found = findWords(text, words),
+    found = findWords(text, words, said),
     from = found && found[0] > 90 ? whole(text, found[0] - 60) : 0,
     notes = [turn ? dayOf(turn.date) : 'Draft', chapterOf(t), more > 0 && 'in a discussion with ' + counted(more, 'follow-up')].filter(Boolean);
   row.firstChild.classList.add(turn && turn === lookedUp(t) ? 'term' : 'asked');
@@ -172,19 +186,26 @@ function foundRow({ t, turn, name, text }, words) {
 }
 function searchIndex(typed) {
   const phrase = folded(typed).replace(/\s+/g, ' '),
-    each = phrase.split(' '),
-    words = [...new Set([phrase, ...each])],
+    each = phrase.split(' ').filter(Boolean),
+    // Without the whole phrase, the longest word says the most.
+    words = [...new Set([phrase, ...each.toSorted((x, y) => y.length - x.length)])],
     fits = (all) => each.every((w) => all.includes(w)),
     found = [];
+  // An accent alone leaves nothing to look for.
+  if (!each.length) return [found, each];
   for (const t of state.threads) {
     if (indexSaved && !t.saved) continue;
     for (const turn of t.turns) {
-      const { name, text, all } = searchText(t, turn);
-      if (fits(all)) found.push({ t, turn, name, text, date: turn.date });
+      const x = searchText(t, turn);
+      if (fits(x.all)) found.push({ ...x, t, turn, date: turn.date });
     }
     if (t.draft.trim() && fits(folded(t.draft))) found.push({ t, name: t.draft.trim(), text: '', date: Infinity });
   }
   return [found.sort((x, y) => y.date - x.date), words];
+}
+function forgetSearch() {
+  indexQuery = indexTurn = '';
+  indexTop = 0;
 }
 // Returning from a discussion finds the same search, place and row.
 function showIndex(back = false) {
@@ -195,10 +216,7 @@ function showIndex(back = false) {
     list = node('div'),
     status = node('h3'),
     from = back && thread;
-  if (!back) {
-    indexQuery = '';
-    indexTop = 0;
-  }
+  if (!back) forgetSearch();
   showAsk('index', 'Questions', [pageControl(), button('Close', leaveAsk, 'close')]);
   for (const [order, name] of [
     ['chapter', 'By chapter'],
@@ -233,12 +251,12 @@ function showIndex(back = false) {
   askBody.replaceChildren(finder, status, list);
   drawIndex = () => {
     const held = list.contains(document.activeElement) && document.activeElement,
-      owner = held && held.closest('[data-thread],[data-group]'),
+      owner = held && held.closest('[data-thread],[data-group],[data-turn]'),
       k = owner && [...owner.querySelectorAll('button')].indexOf(held),
       top = askBody.scrollTop,
       typed = indexQuery.trim();
-    if (!state.threads.some((t) => t.saved)) indexSaved = false;
-    saved.hidden = !indexSaved && !state.threads.some((t) => t.saved);
+    saved.hidden = !state.threads.some((t) => t.saved && indexed(t));
+    if (saved.hidden) indexSaved = false;
     saved.setAttribute('aria-pressed', indexSaved);
     for (const b of orders.children) b.setAttribute('aria-pressed', b.dataset.order === indexOrder);
     orders.hidden = fresh.hidden = !!typed;
@@ -255,35 +273,42 @@ function showIndex(back = false) {
         groups = indexGroupsOf(shown),
         // A short list needs no folding.
         all = indexOrder === 'recent' || indexSaved || shown.filter((t) => !justWord(t)).length <= 8;
-      for (const g of groups) list.append(groupBox(g, all || g.here));
+      for (const g of groups) {
+        const box = groupBox(g, all || g.here);
+        if (g.here) box.dataset.here = '';
+        list.append(box);
+      }
       if (!groups.length) list.append(node('p', 'No questions yet.', 'empty'));
     }
     askBody.scrollTop = top;
     fitAsk();
     if (!owner) return;
-    const now = [...list.querySelectorAll('[data-thread],[data-group]')].find(
-      (x) => x.dataset.thread === owner.dataset.thread && x.dataset.group === owner.dataset.group
+    const now = [...list.querySelectorAll('[data-thread],[data-group],[data-turn]')].find((x) =>
+      ['thread', 'group', 'turn'].every((name) => x.dataset[name] === owner.dataset[name])
     );
-    (now?.matches('button') ? now : now?.querySelector('summary') || now?.querySelectorAll('button')[k] || input).focus();
+    (now?.matches('button') ? now : now?.querySelector('summary') || now?.querySelectorAll('button')[k] || input).focus({ preventScroll: true });
   };
   drawIndex();
   askBody.scrollTop = indexTop;
-  const row = from && [...list.querySelectorAll('[data-thread],[data-turn]')].find((x) => x.dataset.thread === from.id || (x.dataset.turn || '') === indexTurn);
+  const row = from && [...list.querySelectorAll('[data-thread],[data-turn]')].find((x) => x.dataset.thread === from.id || x.dataset.turn === indexTurn);
   if (row) {
     const group = row.closest('details');
-    if (group) group.open = true;
+    if (group) {
+      group.open = true;
+      indexGroups.set(group.dataset.group, true);
+    }
     (row.matches('button') ? row : row.firstChild).focus({ preventScroll: true });
     row.scrollIntoView({ block: 'nearest' });
   } else if (back) askBody.focus();
   else {
     input.focus({ preventScroll: true });
-    const now = indexOrder === 'chapter' && list.querySelectorAll('.group')[indexGroupsOf(state.threads.filter(indexed)).findIndex((g) => g.here)];
+    const now = list.querySelector('[data-here]');
     if (now && now.offsetTop > askBody.clientHeight * 0.7) now.scrollIntoView({ block: 'start' });
   }
 }
 function openQuestion(t, turn = null, words = []) {
   indexTop = askBody.scrollTop;
-  indexTurn = turn?.id;
+  indexTurn = turn?.id || t.id;
   thread = t;
   if (turn) {
     unfolded.add(turn.id);
@@ -297,21 +322,27 @@ function dropQuestion(t) {
   state.threads = state.threads.filter((x) => x !== t);
   if (thread === t) thread = null;
   if (word === t) closeWord(false);
-  removals.push(() => {
+  const back = () => {
     state.threads.push(t);
     persist();
     if (!ask.hidden && askView === 'index') drawIndex();
-  });
+  };
+  back.question = true;
+  removals.push(back);
   persist();
 }
 // Up and Down move through the list, as they do in Contents.
+const indexStops = () => [...askBody.querySelectorAll('input,summary,.row,.terms button')].filter((x) => x.getClientRects().length);
 function installIndex() {
   askBody.addEventListener('keydown', (e) => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
     if (!step || askView !== 'index' || e.isComposing) return;
-    const stops = [...askBody.querySelectorAll('input,summary,.row,.terms button')].filter((x) => x.getClientRects().length),
-      to = stops[stops.indexOf(document.activeElement) + step];
+    const stops = indexStops(),
+      // A row's own button counts as the row. The buttons above the list count as the field.
+      k = Math.max(0, stops.indexOf(document.activeElement.closest('.item')?.firstChild || document.activeElement)),
+      to = document.activeElement.closest('.tools') && step < 0 ? stops[0] : stops[k + step];
+    if (!to) return;
     e.preventDefault();
-    to?.focus();
+    to.focus();
   });
 }

@@ -174,6 +174,8 @@ function setupQuestions(model, disabled, models) {
       dropWord();
       thread = null;
       state.threads = [];
+      // Undoing an earlier removal must not bring one back.
+      removals.splice(0, removals.length, ...removals.filter((x) => !x.question));
       state.generation++;
       persist();
       closePanels();
@@ -251,7 +253,7 @@ function passageLines(t) {
 // Without a selection, return to the question already open or still on this page.
 function resumable(s) {
   if (s || !thread || !state.threads.includes(thread)) return false;
-  return !ask.hidden || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : same(thread.a, active));
+  return (!ask.hidden && askView !== 'index') || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : same(thread.a, active));
 }
 function askHere(fresh = false) {
   if (readOnly || state.disabled) return;
@@ -275,7 +277,7 @@ function askHere(fresh = false) {
 // A question about the book itself keeps its page only to know how far the reader is.
 function askAbout() {
   if (dirty) active = capture();
-  thread = state.threads.find((t) => t.about && !t.turns.length);
+  thread = state.threads.find((t) => t.about && !indexed(t));
   if (!thread) {
     thread = { id: newID(), a: active, draft: '', turns: [], about: true };
     state.threads.push(thread);
@@ -461,9 +463,11 @@ function outgoing(f) {
 }
 // Avoiding spoilers, a question sees the book up to the furthest place read, or to the end
 // of its passage or of the page on screen when that is later.
+// A question about the book itself is asked from wherever the reader is now.
+const placeOf = (t) => (t.about ? { a: dirty ? capture() : active } : t);
 function limitOf(t) {
   if (state.whole) return doc.total;
-  const last = t.b || t.a;
+  const { a: from, b: last = from } = placeOf(t);
   return Math.max(chapters[last.i].start + offsetOf(last), pageEnd(), reached());
 }
 const endOf = ([i, , b]) => chapters[i].start + b;
@@ -504,7 +508,7 @@ function remembered(f) {
         sameCompany(turn.route, f.route) &&
         allowed(turn, f.limit, f.mode === 'whole') &&
         // Older versions could leave part of a selection out of what they sent.
-        chapters[(t.b || t.a).i].start + offsetOf(t.b || t.a) <= f.limit
+        (t.about || chapters[(t.b || t.a).i].start + offsetOf(t.b || t.a) <= f.limit)
     )
     .sort((x, y) => y.turn.date - x.turn.date);
 }
@@ -638,8 +642,9 @@ function hereEnd() {
 }
 // The page on screen and the text around the passage, up to the limit, most useful
 // first. A selection speaks for itself, unless the reader has turned the page since.
-function nearby(t, limit) {
-  const a = chapters[t.a.i].start + offsetOf(t.a),
+function nearby(asked, limit) {
+  const t = placeOf(asked),
+    a = chapters[t.a.i].start + offsetOf(t.a),
     b = t.b ? chapters[t.b.i].start + offsetOf(t.b) : a,
     seen = visibleText(),
     top = seen.length ? chapters[seen[0][0]].start + seen[0][1] : 0,
@@ -817,12 +822,13 @@ function chapterTitles(limit) {
 }
 function freeze(t, question) {
   const { ranges, focus, page } = gather(t),
+    { a } = placeOf(t),
     excerpts = ranges.map(excerpt),
     limit = limitOf(t),
     f = {
       book: [$('title').textContent, doc.author].filter(Boolean).join(' by ').slice(0, 200),
       limit,
-      chapter: chapterAt(t.a.i, offsetOf(t.a), limit),
+      chapter: chapterAt(a.i, offsetOf(a), limit),
       chapters: t.b ? [] : chapterTitles(limit),
       question,
       language: readerLanguage(question),
@@ -859,7 +865,7 @@ function searchAsked({ id, query }) {
   const found = recall(query, busy);
   (busy.recalled ??= []).push(...found.map(({ turn }) => ({ turn: turn.id })));
   const asked = found.map(({ t, turn }) => ({
-    where: whereIs([t.a.i, offsetOf(t.a), offsetOf(t.a) + 1], busy.limit),
+    where: t.about ? 'about the book as a whole' : whereIs([t.a.i, offsetOf(t.a), offsetOf(t.a) + 1], busy.limit),
     question: lookedUp(t) === turn ? '“' + wordText(t) + '”' : shorten(turn.question, 500),
     answer: turn.answer.slice(0, fitting(turn.answer, 2400)).trim(),
   }));
@@ -1066,6 +1072,7 @@ function showAsk(mode, title, controls) {
   if (opening) {
     // It starts beside the page again.
     ask.classList.remove('full', 'wide');
+    forgetSearch();
     const p = thread && passageLines(thread);
     askHigh = !!p && p.top + p.bottom > innerHeight;
     $('askStatus').textContent = '';
@@ -1088,7 +1095,8 @@ function moreMenu() {
   const save = button(thread.saved ? 'Remove from Saved' : 'Save question', () => {
     thread.saved = !thread.saved;
     persist();
-    save.textContent = thread.saved ? 'Remove from Saved' : 'Save question';
+    save.textContent = save.title = thread.saved ? 'Remove from Saved' : 'Save question';
+    save.setAttribute('aria-label', save.title);
   });
   const list = node('div'),
     t = thread;
@@ -1157,61 +1165,81 @@ const unfolded = new Set(),
 let sought = null;
 function showSought({ turn, words }) {
   showTurnTop(turn.id);
-  const texts = document.createTreeWalker($(turn.id).querySelector('.answer'), NodeFilter.SHOW_TEXT),
-    r = new Range();
-  let best = null;
-  while (texts.nextNode()) {
-    const { currentNode: t } = texts,
-      k = words.findIndex((w) => findWords(t.data, [w]));
-    if (k < 0 || (best && best.k <= k)) continue;
-    best = { t, k };
-  }
-  if (!best) return;
-  const [from, to] = findWords(best.t.data, [words[best.k]]);
-  r.setStart(best.t, from);
-  r.setEnd(best.t, to);
+  const r = findIn($(turn.id).querySelector('.answer'), words) || findIn($(turn.id).querySelector('.asked'), words);
+  if (!r) return;
+  // The rest of a long question may hold them.
+  if (r.startContainer.parentElement.closest('.asked.long')) $(turn.id).querySelector('.whole').click();
   drawHighlight('sought', [r]);
   const at = r.getBoundingClientRect(),
     v = askBody.getBoundingClientRect();
   if (at.bottom > v.bottom - 30) askBody.scrollTop += at.top - v.top - v.height / 3;
 }
+// The text as it reads, where bold can split a word and each block starts a new one.
+function findIn(box, words) {
+  const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT),
+    places = [];
+  let text = '',
+    block = null;
+  while (walk.nextNode()) {
+    const { currentNode: t } = walk,
+      own = t.parentElement.closest('p,li,h4,td,th,pre,blockquote');
+    for (let k = own === block ? 0 : -1; k < t.length; k++) {
+      const c = k < 0 || /\s/.test(t.data[k]) ? ' ' : t.data[k];
+      if (c === ' ' && (!text || text.endsWith(' '))) continue;
+      text += c;
+      places.push([t, Math.max(0, k)]);
+    }
+    block = own;
+  }
+  const found = findWords(text, words);
+  if (!found) return null;
+  const r = new Range(),
+    [last, k] = places[found[1] - 1];
+  r.setStart(...places[found[0]]);
+  r.setEnd(last, k + 1);
+  return r;
+}
 // The latest exchange is whole. The two before it and the first keep a line each, and a
 // long run between them keeps one line in all.
-function drawTurns() {
+function turnNodes(some) {
   const { turns } = thread,
     runs = [];
-  for (const [k, turn] of turns.entries()) {
-    const away = k > 0 && k < turns.length - 3 && !unfolded.has(turn.id) && !unhidden.has(turn.id);
+  for (const turn of some) {
+    const k = turns.indexOf(turn),
+      away = k > 0 && k < turns.length - 3 && !unfolded.has(turn.id) && !unhidden.has(turn.id);
     if (away && runs.at(-1)?.away) runs.at(-1).turns.push(turn);
     else runs.push({ away, turns: [turn] });
   }
-  for (const { away, turns: some } of runs) {
-    if (!away || some.length < 2) {
-      askBody.append(...some.map((turn) => showTurn(turn)));
-      continue;
-    }
-    const b = button(some.length + ' follow-ups', () => {
-      for (const turn of some) unhidden.add(turn.id);
-      b.replaceWith(...some.map((turn) => showTurn(turn)));
+  return runs.flatMap(({ away, turns: list }) => {
+    if (!away || list.length < 2) return list.map((turn) => showTurn(turn));
+    const b = button(list.length + ' follow-ups', () => {
+      for (const turn of list) unhidden.add(turn.id);
+      b.replaceWith(...turnNodes(list));
       drawOutline();
       fitAsk();
-      $(some[0].id).querySelector('button').focus({ preventScroll: true });
+      $(list[0].id).querySelector('button').focus({ preventScroll: true });
     });
     b.className = 'run';
+    b.turns = list;
     b.setAttribute('aria-expanded', false);
     b.append(icon('down'));
-    askBody.append(b);
-  }
+    return b;
+  });
 }
 function foldTurn(turn, open) {
   if (open) unfolded.add(turn.id);
   else unfolded.delete(turn.id);
+  const old = $(turn.id);
   // A folded exchange stays in the list, even in the middle of a long run.
-  unhidden.add(turn.id);
-  $(turn.id).replaceWith(showTurn(turn));
+  if (old) {
+    unhidden.add(turn.id);
+    old.replaceWith(showTurn(turn));
+  } else {
+    const run = [...askBody.querySelectorAll('.run')].find((b) => b.turns.includes(turn));
+    run.replaceWith(...turnNodes(run.turns));
+  }
   drawOutline();
   fitAsk();
-  $(turn.id).querySelector('[aria-expanded]').focus({ preventScroll: true });
 }
 // Beside a full-page discussion: its questions, and the headings of the open answers.
 let outlineStops = [];
@@ -1225,8 +1253,8 @@ function drawOutline() {
       const go = button(shorten(name.replace(/\s+/g, ' '), 90), () => {
         following = false;
         if (!$(turn.id)?.querySelector('.answer')) {
-          unfolded.add(turn.id);
-          compose();
+          foldTurn(turn, true);
+          outlineStops.find(([, el]) => el?.id === turn.id)[0].focus({ preventScroll: true });
         }
         showTurnTop(turn.id);
       });
@@ -1244,11 +1272,11 @@ function drawOutline() {
         outlineStops.push([b, h]);
       }
     }
-  box.hidden = askView !== 'compose' || outlineStops.length < 2 || !ask.classList.contains('wide');
+  box.hidden = outlineStops.length < 2;
   markOutline();
 }
 function markOutline() {
-  if ($('askOutline').hidden) return;
+  if ($('askOutline').hidden || !ask.classList.contains('wide')) return;
   // A folded exchange isn't being read.
   const top = askBody.getBoundingClientRect().top + 110,
     now =
@@ -1277,7 +1305,7 @@ function compose(focus = true) {
     quote.id = 'askPassage';
     askBody.append(quote);
   }
-  drawTurns();
+  askBody.append(...turnNodes(thread.turns));
   drawComposer();
   fitAsk();
   drawOutline();
@@ -1476,6 +1504,7 @@ function fitAsk() {
   else if (askView === 'index' && !docked) ask.style.height = ask.style.maxHeight;
   askBody.scrollTop = read;
   question.scrollTop = written;
+  markOutline();
   ask.style.top = docked
     ? Math.max(top, Math.min(innerHeight - bottom - ask.offsetHeight, passage ? passage.top - 14 : top)) + 'px'
     : '';
@@ -1620,7 +1649,10 @@ function showTurn(turn, box = node('div', '', 'answer')) {
   const latest = turn === thread.turns.at(-1),
     name = lookedUp(thread) === turn ? 'Define “' + wordText(thread) + '”' : turn.question;
   if (!latest && !unfolded.has(turn.id)) {
-    const row = listRow(name, '', () => foldTurn(turn, true));
+    const row = listRow(name, '', () => {
+      foldTurn(turn, true);
+      $(turn.id).querySelector('.fold').focus({ preventScroll: true });
+    });
     row.firstChild.classList.add('asked');
     row.append(node('span', gist(turn), 'gist'));
     row.setAttribute('aria-expanded', false);
@@ -1638,13 +1670,21 @@ function showTurn(turn, box = node('div', '', 'answer')) {
       more.setAttribute('aria-label', more.textContent);
       more.title = '';
     });
+    more.className = 'whole';
     section.append(more);
   }
   if (!latest) {
-    const fold = button('Fold', () => foldTurn(turn, false), 'down');
+    const fold = button(
+      'Fold',
+      () => {
+        foldTurn(turn, false);
+        $(turn.id).querySelector('.row').focus({ preventScroll: true });
+      },
+      'down'
+    );
     fold.className = 'fold';
     fold.setAttribute('aria-expanded', true);
-    asked.after(fold);
+    section.append(fold);
   }
   section.append(drawAnswer(box, turn.answer || ''));
   if (turn.status === 'verified') {

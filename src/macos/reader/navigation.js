@@ -153,7 +153,7 @@ function visit(p, b, { stay = false, trail = '', keep = false } = {}) {
       historyStack.splice(originDepth === 0 ? 1 : 0, 1);
       originDepth = Math.max(0, originDepth - 1);
     }
-    historyStack.push({ p: active, sel: selection(), question: !ask.hidden ? thread : null, trail });
+    historyStack.push({ p: active, sel: selection(), question: !ask.hidden && askView !== 'index' ? thread : null, trail });
   }
   sinceJump = 0;
   travel(p, null, keep);

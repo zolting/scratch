@@ -68,7 +68,12 @@ static void until(BOOL (^done)(void),NSString *what) {
     for (int i=0;i<500 && !done();i++) pump(.02);
     require(done(),what);
 }
-static void check(SBReader *r,NSString *source,NSString *what) { require([js(r,source) boolValue],what); }
+// A check that returns text instead of true says what it saw.
+static void check(SBReader *r,NSString *source,NSString *what) {
+    id got=js(r,source);
+    if ([got isKindOfClass:NSString.class]) NSLog(@"Saw %@",got);
+    require(![got isKindOfClass:NSString.class] && [got boolValue],what);
+}
 // AppKit can constrain a window to the runner's desktop. Test the requested
 // WebKit viewport even on small screens and wait for the reader's reflow.
 static void size(SBReader *r,CGFloat w,CGFloat h) {
@@ -580,8 +585,8 @@ static void wordFlow(NSString *base,NSString *path) {
     check(r,@"(()=>{const b=$('spoilers').getBoundingClientRect(),q=$('askScope').getBoundingClientRect();return inside($('spoilers'))&&b.top>=60&&!overlaps(b,q)&&$('spoilers').scrollHeight<=$('spoilers').clientHeight+1})()",@"the spoiler setting is whole and clear of its button");
     js(r,@"$('spoilers').hidePopover();closePanels();change({...prefs,pages:false});travel(point(0,0));originPoint=null;state.coverage=[];window.late=point(chapters.length-1,40);active=late;dirty=true;true");
     check(r,@"(()=>{const t={a:point(0,0),turns:[]},ok=limitOf(t)===pageEnd()&&limitOf(t)<chapters.at(-1).start;askHere(true);const here=thread.a.i===0&&(f=>f.limit===pageEnd()&&f.excerpts.length>0&&f.excerpts.every(x=>endOf(x.range)<=pageEnd()))(freeze(thread,'Why?'));closePanels();state.threads=state.threads.filter(t=>t.turns.length);thread=null;return ok&&here})()",@"scrolling back leaves the place ahead at once");
-    js(r,@"window.art=[1,2,3].map(()=>{const d=document.createElement('div');d.style.cssText='height:900px;background:#888';chapters[0].el.querySelector('p').after(d);return d});view.scrollTop+=art[1].getBoundingClientRect().top-view.getBoundingClientRect().top;active=late;dirty=true;true");
-    check(r,@"(()=>{const p=capture(),first=chapters[0].el.querySelector('p').textContent,ok=!pageEnd()&&p.i===0&&offsetOf(p)>0&&chapters[0].text.slice(0,offsetOf(p)).trim().endsWith(first.trim())&&limitOf({a:point(0,0),turns:[]})===offsetOf(p);return ok})()",@"scrolling back to pictures leaves the place ahead too");
+    // In one step, before the reader's own timers settle the place.
+    check(r,@"(()=>{window.art=[1,2,3].map(()=>{const d=document.createElement('div');d.style.cssText='height:900px;background:#888';chapters[0].el.querySelector('p').after(d);return d});view.scrollTop+=art[1].getBoundingClientRect().top-view.getBoundingClientRect().top;active=late;dirty=true;const p=capture(),first=chapters[0].el.querySelector('p').textContent,ok=!pageEnd()&&p.i===0&&offsetOf(p)>0&&chapters[0].text.slice(0,offsetOf(p)).trim().endsWith(first.trim())&&limitOf({a:point(0,0),turns:[]})===offsetOf(p);return ok||JSON.stringify({p,end:pageEnd(),limit:limitOf({a:point(0,0),turns:[]}),coverage:state.coverage,originPoint,top:view.scrollTop,height:view.clientHeight})})()",@"scrolling back to pictures leaves the place ahead too");
     js(r,@"art.forEach(d=>d.remove());travel(point(0,0));true");
     check(r,@"(()=>{query='river';hitLimit=doc.total+9000;hits=[{i:chapters.length-1,a:0,b:5}];hit=-1;showLater=false;nextHit(1);const ok=hits.every(h=>chapters[h.i].start+h.b<=hitLimit)&&hitLimit<chapters.at(-1).start+5;query='';return ok})()",@"Find next checks its matches again");
     js(r,@"change({...prefs,pages:true});state.coverage=chapters.map((c,i)=>[i,0,c.text.length]);travel(point(chapters.length-1,0));true");
@@ -616,12 +621,15 @@ static void indexFlow(NSString *base,NSString *path) {
     check(r,@"[...askBody.querySelectorAll('.group')].map(g=>g.open).join()==='false,false,true,false'&&/Extra 8|landscape/.test(askBody.querySelectorAll('.group')[3].querySelector('summary .gist').textContent)",@"a long index opens at this chapter");
     js(r,@"askBody.querySelectorAll('.group summary')[3].click();true");pump(.05);
     check(r,@"(()=>{const open=askBody.querySelectorAll('.group')[3].open;drawIndex();const kept=askBody.querySelectorAll('.group')[3].open;closePanels();showIndex();return open&&kept&&askBody.querySelectorAll('.group')[3].open})()",@"a chapter stays as it was left");
+    check(r,@"(()=>{const first=()=>askBody.querySelectorAll('.group')[3].open;thread=extra[0];indexGroups.clear();showIndex(true);const found=first()&&document.activeElement.parentElement.dataset.thread===thread.id;drawIndex();thread=null;return found&&first()})()",@"going back opens its chapter for good");
     js(r,@"state.threads=state.threads.filter(t=>!extra.includes(t));showIndex();true");
     // A search reads the answers, whatever the accents, and opens the exchange it found.
     check(r,@"hunt('CREME brulee œuilly').length===1&&hunt('oeuilly').length===1&&askBody.querySelector('.gist b').textContent==='Œuilly'&&hunt('zyzzyva').length===0&&/No matches/.test(askBody.innerText)&&hunt('mark left').length===1&&/record/.test(askBody.querySelector('[data-turn]').textContent)&&hunt('half a th').length===1",@"a search finds answers, words and drafts");
     check(r,@"(()=>{const found=hunt('fever');return found.length===1&&/Follow-up 5/.test(found[0].textContent)&&/12 follow-ups/.test(found[0].textContent)&&!/\\*/.test(found[0].textContent)&&(hunt('malaria fever'),found[0]&&askBody.querySelectorAll('[data-turn]').length===1)})()",@"one exchange of a long discussion is found");
     js(r,@"askBody.querySelector('[data-turn]').click();true");
     check(r,@"(()=>{const s=$(big.turns[5].id),h=[...CSS.highlights.get('sought')][0],b=h.getBoundingClientRect(),v=askBody.getBoundingClientRect();return thread===big&&!!s.querySelector('.answer')&&h.toString()==='malaria'&&b.top>=v.top&&b.bottom<=v.bottom&&!following})()",@"the words found are on screen in their exchange");
+    check(r,@"(()=>{closePanels();thread=big;compose();$('allQuestions').click();const forgot=askBody.querySelector('input').value==='';unfolded.clear();unhidden.clear();const i=hunt('the malaria');const longest=askBody.querySelector('.gist b').textContent;hunt('malaria fever')[0].click();return forgot&&longest==='malaria'})()",@"a search is forgotten with its card, and its longest word is marked");
+    check(r,@"plainAnswer('| A | B |\\n|---|:-:|\\n| 1 | 2 |\\n\\n---\\n\\n**End** it.')==='A, B 1, 2 End it.'",@"tables and rules read as text");
     check(r,@"[...askBody.querySelectorAll('.run')].map(b=>b.textContent).join()==='4 follow-ups,4 follow-ups'&&($('allQuestions').click(),askBody.querySelector('input').value==='malaria fever'&&document.activeElement===askBody.querySelector('[data-turn]'))",@"going back finds the same search");
     check(r,@"(()=>{hunt('');[...askBody.querySelectorAll('.terms button')].find(b=>b.textContent==='record').click();const at=/Define “record”/.test(askBody.innerText);$('allQuestions').click();return at&&document.activeElement.textContent==='record'})()",@"a word opens its answer, and back");
     // A long discussion keeps the latest whole.
@@ -645,6 +653,7 @@ static void indexFlow(NSString *base,NSString *path) {
     check(r,@"(()=>{const s=$(big.turns[12].id),q=s.querySelector('.sources').getBoundingClientRect(),a=s.querySelector('.answer').getBoundingClientRect();return q.left>a.right&&q.right<innerWidth&&Math.abs(q.top-a.top)<20&&askBody.scrollLeft===0})()",@"quotations sit in the margin");
     js(r,@"$('askOutline').querySelectorAll('button')[6].click();true");
     check(r,@"!!$(big.turns[6].id).querySelector('.answer')&&Math.abs($(big.turns[6].id).firstChild.getBoundingClientRect().top-askBody.getBoundingClientRect().top-4)<2&&!$('askOutline').hidden&&thread.draft==='Still here'&&$('askOutline').querySelector('[aria-current]').textContent===big.turns[6].question",@"the outline opens an exchange");
+    check(r,@"$('askOutline').contains(document.activeElement)&&document.activeElement.textContent===big.turns[6].question",@"the outline keeps the focus");
     js(r,@"askBody.querySelector('.sources .row').click();true");
     check(r,@"!ask.hidden&&ask.classList.contains('docked')&&!ask.classList.contains('full')&&$('askPage').textContent==='Full page'&&active.i===0",@"a quotation brings the book back beside it");
     js(r,@"backOne();$('askPage').click();closePanels();askHere();true");
@@ -657,6 +666,19 @@ static void indexFlow(NSString *base,NSString *path) {
     // Asking from the index is about the book. Asking on a page stays with its chapter.
     js(r,@"showIndex();[...askBody.querySelectorAll('button')].find(b=>b.textContent==='New question').click();true");
     check(r,@"thread.about&&!thread.b&&question.placeholder==='Ask about the book…'&&(thread.draft='What is it all about?',compose(),closePanels(),travel(point(0,0)),askHere(),!thread.about&&/this page/.test(question.placeholder))&&(showIndex(),counts()[0]==='2 discussions')",@"a question for the book goes with the book");
+    check(r,@"(()=>{const before=state.threads.length;askAbout();const t=thread,fresh=t.about&&!t.draft&&!t.turns.length&&state.threads.length===before+1;state.threads=state.threads.filter(x=>x!==t);thread=null;showIndex();return fresh})()",@"a new question never takes over an unsent one");
+    check(r,@"(()=>{const items=[...askBody.querySelectorAll('.item')],stops=indexStops(),go=(el,key)=>{el.focus();el.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));return document.activeElement},row=items[1].firstChild,k=stops.indexOf(row);return go(items[1].lastChild,'ArrowDown')===stops[k+1]&&go(items[1].lastChild,'ArrowUp')===stops[k-1]&&go(askBody.querySelector('.fresh'),'ArrowUp')===askBody.querySelector('input')})()",@"the arrows start from a row's own button too");
+    check(r,@"(()=>{const had=state.threads;state.threads=[];closePanels();state.coverage=[];travel(point(2,0));originPoint=null;askAbout();const t=thread;closePanels();travel(point(0,0));originPoint=null;askAbout();const f=freeze(thread,'Why?'),ok=t===thread&&f.limit===pageEnd()&&f.limit<=chapters[1].start&&f.excerpts.every(x=>endOf(x.range)<=f.limit)&&f.chapter===chapterAt(0,0,f.limit);state.threads=had;thread=null;closePanels();state.coverage=chapters.map((c,i)=>[i,0,c.text.length]);return ok})()",@"a question about the book never reaches past the reader");
+    // A letter can fold into two or none, and bold can split a word.
+    check(r,@"(()=>{const at=(t,q)=>{const f=findWords(t,[q]);return f&&t.slice(...f)};const box=node('div');drawAnswer(box,'In 北京**大学** and\\nthere.\\n\\nNext one.');return at('ßabc e\u0301','abc')==='abc'&&at('Œuf… cafe\u0301 noir','cafe')==='cafe\u0301'&&at('a… b… cœur vif','coeur')==='cœur'&&at('x','y')===null&&findIn(box,['北京大学']).toString()==='北京大学'&&findIn(box,['and there']).toString()==='and\\nthere'&&/^there\\.\\s*Next$/.test(findIn(box,['there. next']).toString())&&(showIndex(),hunt('\u0301').length===0)&&/No matches/.test(askBody.innerText)})()",@"found words are marked exactly");
+    js(r,@"window.wordy=made(0,'',[['One\\ntwo\\nthree\\nfour\\nfive\\nsix\\nseven\\nquokka?','No.'],['More?','Yes.'],['Still?','Yes.']]);showIndex();hunt('quokka')[0].click();true");
+    check(r,@"(()=>{const b=[...CSS.highlights.get('sought')][0].getBoundingClientRect(),v=askBody.getBoundingClientRect();return !askBody.querySelector('.asked.long')&&!!$(wordy.turns[0].id).querySelector('.answer')&&b.height>0&&b.bottom<=v.bottom&&(state.threads=state.threads.filter(t=>t!==wordy),thread=null,true)})()",@"words far down a long question are shown");
+    check(r,@"(()=>{showIndex();hunt('fewer floods')[0].focus();drawIndex();const kept=document.activeElement===askBody.querySelector('[data-turn]');thread=big;closePanels();travel(point(0,0));showIndex();askHere();const here=thread!==big;thread=big;closePanels();showIndex();visit(point(2,0),null,{keep:true});const back=historyStack.at(-1).question===null;closePanels();thread=null;return kept&&here&&back})()",@"the list keeps its place, and never brings back another discussion");
+    check(r,@"(()=>{thread=big;compose();$('askPage').click();const shown=()=>$('askOutline').getClientRects().length>0,wide=shown();showInBook(point(0,0),point(0,9));return wide&&!shown()&&!ask.hidden})()",@"the outline leaves with the full page");
+    js(r,@"compose();$('askPage').click();window.outlined=()=>$('askOutline').getClientRects().length>0;true");
+    BOOL wide=[js(r,@"outlined()") boolValue];size(r,900,860);
+    BOOL narrow=[js(r,@"outlined()") boolValue];size(r,1280,860);
+    require(wide && !narrow && [js(r,@"outlined()") boolValue],@"the outline follows the window's width");
     // Deleting can be undone from the list and from the discussion.
     js(r,@"openQuestion(big);[...ask.querySelectorAll('.more button')].find(b=>b.textContent==='Delete question').click();true");
     check(r,@"askView==='index'&&!state.threads.includes(big)&&!thread&&!/Part 2/.test(titles().join())",@"a discussion deletes itself");
