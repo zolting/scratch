@@ -673,36 +673,44 @@ class BridgeTests(unittest.TestCase):
             self.assertFalse(agent_drafts.book_link(url), url)
 
     def test_book_pages_come_from_a_search(self):
-        def kept(url, found):
-            return bool(asyncio.run(agent_drafts.book_checked(dict(url=url), found)))
-        for url, found in (("https://example.com/a", '"https://example.com/a"'), ("https://example.com/a/", "(https://example.com/a)"),
-                           ("https://example.com/a", "See https://example.com/a. Then"), ("https://example.com/a", "One\nhttps://example.com/a/, two"),
-                           ("https://example.com/a", "“https://example.com/a”"), ("https://example.com/a", "評価はhttps://Example.com/a。次"),
-                           ("https://example.com/a", "（https://example.com/a）、"), ("https://example.com/a", "«https://example.com/a»."),
-                           ("https://example.com/a", "'https://example.com/a', two"), ("https://example.com/a's_b", '"https://example.com/a\'s_b"'),
-                           ("https://example.com/a_(b)", "(https://example.com/a_(b))"), ("https://example.com/a", '{\\"url\\":\\"https://example.com/a/\\"}'),
-                           ("https://example.com/a!", '"https://example.com/a!"'), ("https://example.com/a%E2%80%99s", "https://example.com/a’s"),
-                           ("https://example.com/%E2%80%93a", "https://example.com/–a"), ("https://example.com/%C3%A9(1)", "https://example.com/é(1)\\n"), ("https://example.com/%C3%A9", '"https://example.com/%c3%a9"')):
-            self.assertTrue(kept(url, found), url)
-        for url, found in (("https://example.com/a", "https://example.com/ab"), ("https://example.com/a", "https://example.com/a/b"),
-                           ("https://example.com", "https://example.com.evil.org/"), ("https://example.com/a", "https://my.example.com/a"),
-                           ("https://example.com/a", "https://example.com/a?b=c"), ("https://example.com/a", "https://exampleXcom/a"),
-                           ("https://example.com", "https://example.com:8443/a"), ("http://example.com/a", "https://example.com/a"),
-                           ("https://www.example.com/a", "https://example.com/a"), ("https://example.com/a", "https://example.com/a(1)"),
-                           ("https://example.com/a_(b", '"https://example.com/a_(b)"'), ("https://example.com/a%EF%BC%88b", "https://example.com/a（b）"),
-                           ("https://example.com/a_b", '"https://example.com/a_b."'), ("https://example.com/a", '"https://example.com/a)"'),
-                           ("https://example.com/a", "https://example.com/a's_b"), ("https://example.com/a", "https://example.com/a’s_b"),
-                           ("https://example.com/1914", "https://example.com/1914–1918"), ("https://example.com/a", '"https://example.com/a!"'),
-                           ("https://example.com/%E5%A8%98", '"https://example.com/娘！"'), ("https://example.com/%E5%A8%98", "https://example.com/娘、花"),
-                           ("https://example.com/a", "https://go.example.org/?to=https://example.com/a"),
+        def kept(url, *found):
+            return bool(asyncio.run(agent_drafts.book_checked(dict(url=url), agent_drafts.book_links(list(found)))))
+        site, curly, dash, acute, girl = "https://example.com/", "%E2%80%99", "%E2%80%93", "%C3%A9", "%E5%A8%98"
+        # In text, an address may have punctuation around it. {} is where it starts.
+        for end, text in (("a", "See {}a. Then"), ("a/", "({}a)"), ("a", "One\n{}a/, two"), ("a", "“{}a”"), ("a", "評価は{}a。次"), ("a", "（{}a）、"),
+                          ("a", "«{}a»."), ("a", "'{}a', two"), ("a", "[A]({}a)[B]({}b)"), ("b", "[A]({}a)[B]({}b)"), ("b", "[at {}a/]({}b)"), ("a.", "[A]({}a.)"), ("a", "(See {}a.)"), ("a", "{}a#p=3"), ("a", "**{}a**: good"), ("a_(b)", "({}a_(b))"), ("a", "URL: {}a\nText: x"),
+                          ("a", "{}" + "x" * 5000 + " {}a"), (dash + "a", "{}–a"), (acute + "(1)", "See {}é(1)."), (acute, "{}%c3%a9"), ("a" + curly + "s", "{}a’s"), ("a.", "URL: {}a."), ("a", "HTTPS://Example.com/a")):
+            self.assertTrue(kept(site + end, text.replace("{}", site)), (end, text))
+        # A value is an address as a whole, in the provider's own structure or in JSON inside a text.
+        cut = (("a", "a/b"), ("a", "ab"), ("a", "a?b=c"), ("a", "a(1)"), ("a", "a's_b"), ("a", "a’s_b"), ("1914", "1914–1918"), ("a", "a!"), (girl, "娘！"), (girl, "娘、花"),
+               ("a", "1984、a"), ("1984", "1984、動"), ("a_(b", "a_(b)"), ("a%EF%BC%88b", "a（b）"), ("s?f", "s?f[a]=b"), ("s?q=a", "s?q=a,+b"), ("s?q=a", "s?q=a/"),
+               ("Caf", "Café"), ("b", "?x=1," + site + "b"), ("b", "?to=" + site + "b"))
+        for end, whole in (*cut, ("M,_Inc", "M,_Inc."), ("a", "a)"), ("a", "a;")):
+            url = agent_drafts.ascii_link(site + whole)
+            for found in ([dict(url=site + whole)], json.dumps([dict(url=site + whole)]), "Links: " + json.dumps(dict(x=json.dumps([site + whole]))) + "\nDone.",
+                          "URL: " + site + whole + "\n"):
+                if whole not in ("a)", "a_(b") or "URL: " not in found:
+                    self.assertFalse(kept(site + end, found), (end, found))
+                    self.assertTrue(kept(url, found) or whole == "a)", (url, found))
+        for end, whole in cut:
+            for text in ("See {} there", "({})", "[x]({}), y", "“{}”.", "{}"):
+                self.assertFalse(kept(site + end, text.replace("{}", site + whole)), (end, whole, text))
+        for url, found in (("https://example.com", "https://example.com.evil.org/"), ("https://example.com/a", "https://my.example.com/a"),
+                           ("https://example.com/a", "https://exampleXcom/a"), ("https://example.com", "https://example.com:8443/a"),
+                           ("http://example.com/a", "https://example.com/a"), ("https://www.example.com/a", "https://example.com/a"),
+                           ("https://example.com/a", "go.example.org/?to=https://example.com/a"), ("https://example.com/a", 'Web search results for query: "https://example.com/a"\n\nNone'),
                            ("https://vertexaisearch.cloud.google.com/a", "https://vertexaisearch.cloud.google.com/a/b"),
-                           ("https://example.com/a", "")):
+                           ("https://example.com/Caf", '[{"url": "https://example.com/Caf\\u00e9", "te'), ("https://example.com/a", ""), ("https://example.com/a", None)):
             self.assertFalse(kept(url, found), (url, found))
+        began = time.monotonic()
+        for text in ("[" * 50000, '{"' * 50000, "https://a.b/" + "(" * 50000, "https://a.b/" + "." * 5000, " " * 200000, "https://a.b/)" * 9000, "https://a.b/" * 9000):
+            agent_drafts.book_links([text])
+        self.assertLess(time.monotonic() - began, 5)
         # Google's own addresses count only when they lead somewhere.
         google = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/"
         with patch.object(agent_drafts, "CURL", str(self.curl)):
             for end, url in (("a", "https://example.com/a"), ("bad", None), ("none", None)):
-                page = asyncio.run(agent_drafts.book_checked(dict(url=google + end), google + end))
+                page = asyncio.run(agent_drafts.book_checked(dict(url=google + end), set()))
                 self.assertEqual(page and page["url"], url, end)
             # Giving up doesn't wait for it.
             began = time.monotonic()
@@ -710,7 +718,7 @@ class BridgeTests(unittest.TestCase):
                 asyncio.run(asyncio.wait_for(agent_drafts.book_direct(google + "slow"), 0.3))
             self.assertLess(time.monotonic() - began, 3)
         with patch.object(agent_drafts, "CURL", "/missing/curl"):
-            self.assertIsNone(asyncio.run(agent_drafts.book_checked(dict(url=google + "a"), "")))
+            self.assertIsNone(asyncio.run(agent_drafts.book_checked(dict(url=google + "a"), set())))
 
     def test_book_waits_for_writing_but_not_for_silence(self):
         for name in NAMES:

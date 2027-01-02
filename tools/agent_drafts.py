@@ -273,14 +273,6 @@ def identifier(value):
             and value == brief(value))
 
 
-def all_text(value):
-    """Every string in a provider's own structure, each on its own line."""
-    if isinstance(value, str):
-        return value
-    rows = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
-    return "\n".join(filter(None, map(all_text, rows)))
-
-
 def option_rows(options):
     for option in options or []:
         if "options" in option:
@@ -310,7 +302,7 @@ class Engine:
         self.current = ""
         self.level = ""
         self.requested = ("", "")
-        self.found = []     # the text that each finished search of the web returned
+        self.found = []     # what each finished search of the web returned
 
     def add(self, key, name, levels=()):
         if identifier(key) and len(self.models) < 1024:
@@ -593,7 +585,7 @@ class Codex(Engine):
                     item = params["item"]
                     if self.web and item["type"] == "webSearch":
                         if method == "item/completed":
-                            self.found.append(all_text(item.get("results")))
+                            self.found.append(item.get("results"))
                     elif item["type"] not in self.quiet:
                         live.tool()
                     elif item["type"] == "agentMessage":
@@ -716,8 +708,7 @@ class Claude(Engine):
                 parts = (event.get("message") or {}).get("content")
                 for part in parts if isinstance(parts, list) else ():
                     if isinstance(part, dict) and part.get("type") == "tool_result" and not part.get("is_error"):
-                        # It opens with the words that were searched, which prove nothing.
-                        self.found.append(re.sub(r"\AWeb search results for query: .*", "", all_text(part.get("content"))))
+                        self.found.append(part.get("content"))
             elif kind == "assistant" and not event.get("error"):
                 actual = brief((event.get("message") or {}).get("model"))
                 if actual:
@@ -892,7 +883,7 @@ class Acp(Engine):
                 if not self.web or not self.searching(update):
                     live.tool()
                 elif update.get("status") == "completed":
-                    self.found.append(all_text(update.get("content")))
+                    self.found.append(update.get("content"))
 
     async def interrupt(self):
         await self.write({"jsonrpc": "2.0", "method": "session/cancel",
@@ -2474,7 +2465,69 @@ async def book_direct(url):
     return found.decode("utf-8", "replace")
 
 
-async def book_checked(page, found):
+def same_link(url):
+    """An address in the form that two are compared in. Only a path may end with a slash or not."""
+    url = ascii_link(url)
+    return url if re.search("[?#]", url) else url.rstrip("/")
+
+
+OPENS, CLOSES = "([（「『【《〈“«‹", ")]）」』】》〉”»›"
+
+
+def text_links(text):
+    """The addresses in plain text. Where one ends is a guess, so an unclear one stays too long to match anything."""
+    begins = re.compile(r"(?i)(?<![a-z0-9_/=?&#%:])https?://[^\s\"<>]{1,2048}")
+    for line in text.splitlines():
+        at = 0
+        while match := begins.search(line, at):
+            url, closes, first, at = match[0], [], match.start(), match.end()
+            # After a label, or with nothing else on its line, it is whole.
+            whole = not line[at:at + 99].strip() and re.fullmatch(r"\W{0,9}(\w[\w ]{0,19}:)?", line[max(0, first - 99):first].strip())
+            for i, c in enumerate(url):
+                if c in OPENS:
+                    closes.append(CLOSES[OPENS.index(c)])
+                elif closes and c == closes[-1]:
+                    closes.pop()
+                # A bracket that closes one before the address, or a full stop in another script.
+                elif c in CLOSES or c == "。" and url[i - 1].isascii():
+                    url, at, whole = url[:i], first + i, c in CLOSES and line[:first][-1:] in tuple(OPENS)
+                    break
+            else:
+                if re.match(r"[^\s\"<>]", line[at:at + 1]):
+                    at = re.compile(r"[^\s\"<>]*").match(line, at).end()
+                    continue
+            yield url
+            while not whole and url[-1] in ".,:;'’“*`|。，、；":
+                url = url[:-1]
+                yield url
+
+
+def book_links(found):
+    """Every address in what a search returned: whole values first, then JSON inside text, then the text itself."""
+    links, left = set(), [found]
+    while left:
+        value = left.pop()
+        if isinstance(value, (dict, list)):
+            left += [*value, *value.values()] if isinstance(value, dict) else value
+        elif isinstance(value, str) and re.fullmatch(r"(?i)https?://\S+", value.strip()):
+            links.add(value.strip())
+        elif isinstance(value, str):
+            # Claude's opens with the words that were searched, which prove nothing.
+            value, at, misses = re.sub(r"\AWeb search results for query: .*", "", value), 0, 0
+            while misses < 500 and (start := re.compile(r"[\[{]\s*[\[{\"]").search(value, at)):
+                try:
+                    row, end = json.JSONDecoder(strict=False).raw_decode(value, start.start())
+                except (ValueError, RecursionError) as exc:
+                    at, misses = start.start() + 1, misses + (1 if isinstance(exc, ValueError) else 500)
+                else:
+                    left.append(row)
+                    value, at = value[:start.start()] + "\n" + value[end:], start.start()
+            links.update(text_links(value))
+    # Without its place on the page, an address still leads to that page.
+    return {same_link(url) for link in links for url in (link, link.split("#")[0])}
+
+
+async def book_checked(page, links):
     """A page with its lasting address, or nothing when no search returned it."""
     url = page["url"]
     if re.fullmatch(r"https://vertexaisearch\.cloud\.google\.com/grounding-api-redirect/[\w=-]+", url):
@@ -2483,19 +2536,7 @@ async def book_checked(page, found):
         except OSError:
             return None
         return dict(page, url=book_link(url)) if book_link(url) else None
-    # One that stops inside brackets was cut short.
-    plain = urllib.parse.unquote(url)
-    if any(plain.count(a) > plain.count(b) for a, b in ("()", "（）", "「」", "『』", "【】", "《》", "〈〉", "“”")):
-        return None
-    # The same address, whole: no part of a longer one, and not one inside another.
-    # A title can hold punctuation or end with "!", so what could belong to the address counts as part of it.
-    # One that starts at a quote goes on to the next.
-    same = re.escape(url.rstrip("/")) + "/?"
-    whole = rf"""(?<="){same}(?=[\\"\s])|(?<![\w/=?&#%:"]){same}(?![\w/%?=&#~+@$*!-]|[.:,;'()][\w/%?])"""
-    # Or with the quotes and full stops of other scripts right around it.
-    stops = "。，、；）」』】》〉"
-    apart = re.sub(rf"(?<=[!-~])[{stops}]|[”’“»›](?=[\s{stops}\"'.,:;)\]\\]|$)|(?<=[^\x00-\x7f])(?=https?://)", " ", found)
-    return page if re.search(whole, ascii_link(found) + "\n" + ascii_link(apart)) else None
+    return page if same_link(url) in links else None
 
 
 async def book_web(key, model, query, watch):
@@ -2515,10 +2556,9 @@ async def book_web(key, model, query, watch):
             await engine.close()
     if not engine.found:
         raise Failure("Nothing was searched.")
-    # Results may be JSON inside JSON.
-    found = re.sub(r"\\+(?:/|(u0026))", lambda m: "&" if m[1] else "/", "\n".join(engine.found))
+    links = book_links(engine.found)
     pages = book_pages(raw) if isinstance(raw, str) else []
-    checked = await asyncio.gather(*(book_checked(page, found) for page in pages))
+    checked = await asyncio.gather(*(book_checked(page, links) for page in pages))
     # Two temporary addresses can lead to one page.
     return list({page["url"]: page for page in reversed(checked) if page}.values())[::-1]
 
