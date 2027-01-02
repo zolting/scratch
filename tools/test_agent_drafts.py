@@ -39,13 +39,15 @@ def log(kind, value):
     with open(home / (me + ".log"), "a") as out:
         out.write(json.dumps([kind, value]) + "\n")
 if sys.argv[1:] == ["features", "list"]:
-    print("shell_tool stable true\nhooks stable true")
+    print("shell_tool stable true\nhooks stable true\ncode_mode stable true\ncode_mode_host stable true")
     sys.exit()
 agent = ""
 if "--agent" in sys.argv:
     agent = (Path(sys.argv[sys.argv.index("--gemini-dir") + 1]) / "config/agents" / (sys.argv[sys.argv.index("--agent") + 1] + ".md")).read_text()
     assert "\nmainAgent: true\ntools: [" in agent
 log("start", dict(args=sys.argv[1:], env=dict(os.environ), cwd=os.getcwd(), pid=os.getpid(), agent=agent))
+if setup.get("deaf"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if setup.get("exit"):
     sys.exit(3)
 time.sleep(setup.get("delay", 0))
@@ -124,7 +126,7 @@ class Turn:
             self.say("WEB: again" if setup.get("greedy") and "No searches" not in prompt else
                      "A critic did.\n---SOURCES---\n" + json.dumps([dict(id=r["id"]) for r in rows]))
             return self.end("", "done")
-        if prompt.startswith(("The web couldn", "No searches are left")):
+        if prompt.startswith(("The web couldn", "That search of the web", "No searches are left")):
             self.say("I couldn't check.")
             return self.end("", "done")
         if prompt.startswith("Exchanges that match"):
@@ -314,7 +316,7 @@ def acp():
         def tool(self):
             self.update("tool_call", toolCallId="t")
         def search(self, given):
-            self.update("tool_call", toolCallId="w", title="websearch" if me == "opencode" else "search_web")
+            self.update("tool_call", toolCallId="w", **(dict(title="websearch") if me == "opencode" else dict(name="search_web", title="On Web")))
             self.update("tool_call_update", toolCallId="w", status="completed", content=[dict(content=dict(type="text", text=given))])
         def ask(self):
             out(dict(jsonrpc="2.0", id=900, method="session/request_permission", params=dict(sessionId=session)))
@@ -584,6 +586,7 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual([r["pages"] for r in replies if "pages" in r], [None])
                 replies = self.book(**route, wire=json.dumps(dict(allowed, question="web invented")))
                 self.assertEqual([r["pages"] for r in replies if "pages" in r], [[]])
+                self.assertIn("found nothing useful", self.log(name, "prompt")[-1][-1])
                 # Nothing is looked up while spoilers are avoided, whatever the model asks for.
                 before = len(self.log(name, "prompt"))
                 replies = self.book(**route, wire=json.dumps(dict(self.PAYLOAD, question="web it")))
@@ -613,10 +616,48 @@ class BridgeTests(unittest.TestCase):
             starts = [has(start) for start in self.log(name, "start")]
             half = len(starts) // 2     # Claude starts again once its model is known
             self.assertEqual(starts, [False] * half + [True] * half, name)
+            if name == "codex":
+                # It searches from code mode, which has no other tool left in it.
+                off = [{x for x, y in zip(start["args"][1:], start["args"]) if y == "--disable"} for start in self.log(name, "start")]
+                self.assertEqual(off, [{"shell_tool", "hooks", "code_mode", "code_mode_host"}, {"shell_tool", "hooks"}])
+
+    def test_book_stops_while_searching_the_web(self):
+        # Both agents ignore the request to stop. Scratch waits two seconds for them to end.
+        (self.home / "claude.json").write_text('{"deaf": true}')
+        wire = json.dumps(dict(self.PAYLOAD, scope="whole", web=True, question="web slow"))
+        process = subprocess.Popen(
+            [sys.executable, "-IB", str(TOOLS / "agent_drafts.py"), "--book"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8"))
+        with process:
+            process.stdin.write(json.dumps(dict(op="ask", provider="claude", model="studio-one", wire=wire)) + "\n")
+            process.stdin.flush()
+            while "web" not in json.loads(process.stdout.readline()):
+                pass
+            process.stdin.write('{"web": true}\n')
+            process.stdin.flush()
+            while len(self.log("claude", "prompt")) < 2:
+                time.sleep(0.02)
+            began = time.monotonic()
+            process.terminate()
+            self.assertEqual(process.wait(8), 0)
+            self.assertLess(time.monotonic() - began, 1.8)
+            self.assertEqual((process.stdout.read(), process.stderr.read()), ("", ""))
+        for start in self.log("claude", "start"):
+            self.assertGone(start["pid"])
+
+    def test_only_a_search_counts_as_one(self):
+        engine = agent_drafts.Gemini(Path("/"), False)
+        for update, allowed in ((dict(toolCallId="a", name="search_web"), True), (dict(toolCallId="a", status="completed"), True),
+                                (dict(toolCallId="a", name="run_command"), False), (dict(toolCallId="b", name="run_command", title="search_web"), False),
+                                (dict(toolCallId="b"), False), (dict(name="search_web"), False), (dict(toolCallId=None), False), ({}, False)):
+            self.assertEqual(engine.searching(update), allowed, update)
 
     def test_book_pages(self):
-        row = dict(title="T", url="https://example.com/é", text="x")
-        self.assertEqual(agent_drafts.book_pages(json.dumps([row])), [])
+        row = dict(title="T", url="https://example.com/é", text="x\ny")
+        # Addresses in other scripts are common, and some models don't escape a line break.
+        for raw in (json.dumps([row]), json.dumps([dict(query="x")]) + json.dumps([row]), json.dumps([row]).replace("\\n", "\n")):
+            self.assertEqual(agent_drafts.book_pages(raw), [dict(title="T", url="https://example.com/%C3%A9", text="x y")])
         for raw in ("", "[]", "None found.", "[{", "[1]", '[{"url": "https://example.com"}]'):
             self.assertEqual(agent_drafts.book_pages(raw), [], raw)
         rows = [dict(title="T" * 999, url=f"http://example.com/{i}", text="é" * 9999) for i in range(9)]
@@ -624,14 +665,14 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([p["url"] for p in pages], [f"http://example.com/{i}" for i in range(6)])
         self.assertLess(len(json.dumps(pages, ensure_ascii=False).encode()), 16 * 1024)
         self.assertEqual(agent_drafts.book_pages('[{"url": "https://example.com", "text": "x"}]')[0]["title"], "https://example.com")
-        for url in ("https://example.com/a\\b", "https://example.com:x y", "ftp://example.com", "https://[", "https://example.com:99999/a", "https://user:pass@example.com"):
+        for url in ("https://example.com/a\\b", "https://example.com:x y", "ftp://example.com", "https://[", "https://example.com:99999/a", "https://example.com:x/a", "https://exämple.com/a", "https://a|b.com/", "https://localhost/a", "https:///a", "https://user:pass@example.com"):
             self.assertFalse(agent_drafts.book_link(url), url)
 
     def test_book_pages_come_from_a_search(self):
         def kept(url, found):
             return bool(asyncio.run(agent_drafts.book_checked(dict(url=url), found)))
         for url, found in (("https://example.com/a", '"https://example.com/a"'), ("http://www.example.com/a/", "(https://example.com/a)"),
-                           ("https://example.com/a", "See https://www.example.com/a. Then"), ("https://example.com/é(1)", "https://example.com/é(1)\\n")):
+                           ("https://example.com/a", "See https://www.example.com/a. Then"), ("https://example.com/%C3%A9(1)", "https://example.com/é(1)\\n"), ("https://example.com/%C3%A9", '"https://example.com/%c3%a9"')):
             self.assertTrue(kept(url, found), url)
         for url, found in (("https://example.com/a", "https://example.com/ab"), ("https://example.com/a", "https://example.com/a/b"),
                            ("https://example.com", "https://example.com.evil.org/"), ("https://example.com/a", "https://my.example.com/a"),

@@ -955,7 +955,7 @@ static NSMutableSet<SBReader *> *readers;
     else if ([op isEqual:@"browse"] && [value isKindOfClass:NSString.class]) {
         // A page that an answer cites. Nothing else opens from here.
         NSURL *url=[NSURL URLWithString:value];
-        if (url.host.length && [@[@"http",@"https"] containsObject:url.scheme.lowercaseString]) {
+        if (url.host.length && !url.user && !url.password && [@[@"http",@"https"] containsObject:url.scheme.lowercaseString]) {
 #ifdef SCRATCH_BOOK_TEST
             self.captured=url.absoluteString;
 #else

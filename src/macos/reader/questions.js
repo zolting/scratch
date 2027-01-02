@@ -911,14 +911,14 @@ function searchWeb({ id, query }) {
 function receivePages({ id, pages }) {
   if (!busy || busy.id !== id || busy.generation !== state.generation) return;
   reading = pages?.length ? 'Reading what it found on the web…' : 'Thinking…';
-  webPages.push(...(pages || []).filter((p) => typeof p?.title === 'string' && typeof p.text === 'string' && webHost(p.url)));
+  webPages.push(...(pages || []).filter((p) => typeof p?.id === 'string' && typeof p.title === 'string' && typeof p.text === 'string' && webHost(p.url)));
   showProgress();
 }
 // The site a page is on, or nothing when the address isn't one for a browser.
 function webHost(url) {
   try {
-    const { protocol, hostname } = new URL(url);
-    return ['http:', 'https:'].includes(protocol) ? hostname.replace(/^www\./, '') : '';
+    const { protocol, hostname, username, password } = new URL(url);
+    return typeof url === 'string' && ['http:', 'https:'].includes(protocol) && !username && !password ? hostname.replace(/^www\./, '') : '';
   } catch {
     return '';
   }
@@ -1790,8 +1790,9 @@ function showTurn(turn) {
     }
     for (const { title, url } of pages) {
       // Some agents only give the site's name for a title.
-      const row = listRow(title, title === webHost(url) ? '' : webHost(url), () => send('browse', url));
-      row.setAttribute('aria-label', 'Open in your browser: ' + title + ', ' + webHost(url));
+      const site = title === webHost(url) ? '' : webHost(url),
+        row = listRow(title, site, () => send('browse', url));
+      row.setAttribute('aria-label', 'Open in your browser: ' + title + (site && ', ' + site));
       row.title = url;
       sources.append(row);
     }
