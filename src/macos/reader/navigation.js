@@ -176,7 +176,7 @@ function leaveHere(step) {
       if (origin) needed.add(historyStack.findLastIndex((x, j) => j < k && x.p === origin));
     historyStack.splice(historyStack.findIndex((_, k) => !needed.has(k)), 1);
   }
-  historyStack.push({ ...step, p: active, origin: originPoint, sel: selection() });
+  historyStack.push({ ...step, p: active, origin: originPoint, sel: selection(), words: firstWords() });
 }
 let shownAt = null;
 function showPassage({ to, b, trail }) {
@@ -282,14 +282,19 @@ function onPage(p) {
   return q ? q.right > v.left && q.left < v.right && q.bottom > v.top && q.top < v.bottom : same(p, active);
 }
 const pageBookmark = () => state.marks.find((m) => m.kind === 'Bookmark' && (same(m.a, active) || onPage(m.a)));
-// The sentence at the top of the page that was left. A heading only says the chapter again.
-function firstWords({ i, ...p }) {
-  const c = chapters[i],
-    from = offsetOf({ i, ...p }),
-    skip = c.text.slice(from).match(/^\s*/)[0].length,
-    title = chapterAt(i, from + skip) || c.title,
-    head = c.text.startsWith(title, from + skip) ? title.length : 0,
-    words = spaced([i, from + skip + head, Math.min(c.text.length, from + skip + head + 70)]).replace(/\s+/g, ' ').trim();
+// How this page begins. Only what is on it: the lines below were not read yet. A heading
+// would only say the chapter again.
+function firstWords() {
+  const plain = (x) => x.replace(/\s+/g, ' ').trim(),
+    shown = visibleText(),
+    k = shown.findIndex(([i, a, b]) => {
+      const some = plain(chapters[i].text.slice(a, b));
+      return some && some !== plain(chapterAt(i, a) || chapters[i].title);
+    });
+  if (k < 0) return '';
+  const [i, a] = shown[k],
+    b = shown.findLast((x) => x[0] === i)[2],
+    words = plain(spaced([i, a, Math.min(b, a + 200)]));
   return words.length > 50 ? words.slice(0, 50).replace(/\s\S*$/, '') + '…' : words;
 }
 function syncNavigation() {
@@ -299,11 +304,10 @@ function syncNavigation() {
   back.hidden = !prev || sinceJump >= 10 || onPage(prev.p);
   if (!back.hidden) {
     const [title, here] = [prev.p, active].map((p) => chapterAt(p.i, offsetOf(p)) || chapters[p.i].title),
-      name = title === here ? 'Back' : 'Back to ' + title,
-      words = firstWords(prev.p);
+      name = title === here ? 'Back' : 'Back to ' + title;
     back.replaceChildren(node('span', '← ' + name));
     back.title = name + ' · ⌘[';
-    if (words) back.append(node('em', words));
+    if (prev.words) back.append(node('em', prev.words));
   }
   const marked = !!pageBookmark();
   bookmark.setAttribute('aria-pressed', marked);
@@ -797,6 +801,7 @@ function hitRow(h, k) {
     row = listRow('', '', () => goHit(k));
   // The word stands in one column, with its sentence on both sides. What doesn't fit fades.
   row.classList.add('hit');
+  row.dir = getComputedStyle(at(point(h.i, h.a))[0].parentElement).direction;
   row.replaceChildren(node('span', before), node('b', c.text.slice(h.a, h.b).replace(/\s+/g, ' ')), node('span', after));
   return row;
 }
@@ -878,6 +883,7 @@ function showFind() {
     widen();
     query = input.value;
     drawHits();
+    nav.scrollTop = 0;
   };
   input.onclick = widen;
   drawHits();

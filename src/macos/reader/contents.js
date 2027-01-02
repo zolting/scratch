@@ -1,22 +1,26 @@
 // Contents is a page of the book. Each chapter has a bar for its length and how much of it
 // was read, and beside it what was left there. See docs/epub/navigation.md.
 const onContents = () => !nav.hidden && navMode === 'Contents',
-  bookOffset = (p) => chapters[p.i].start + offsetOf(p);
+  // A place in the whole book. Each file counts for one more than its text, or pictures in
+  // files of their own would all share one place.
+  spotIn = (i, offset) => chapters[i].start + i + offset,
+  spotOf = (p) => spotIn(p.i, offsetOf(p)),
+  bookEnd = () => doc.total + chapters.length;
 let parts = [];
 // Each entry of the outline with the text it stands for, up to the next one. Some books
 // list a place twice, or out of order.
 let spans = null;
 function outlineSpans() {
   if (spans) return spans;
-  const from = outline.map((item) => bookOffset(item.p)),
+  const from = outline.map((item) => spotOf(item.p)),
     order = [...new Set(from)].sort((a, b) => a - b);
-  return (spans = outline.map((item, k) => ({ item, from: from[k], to: order[firstTrue(order.length, (j) => order[j] > from[k])] ?? doc.total })));
+  return (spans = outline.map((item, k) => ({ item, from: from[k], to: order[firstTrue(order.length, (j) => order[j] > from[k])] ?? bookEnd() })));
 }
 // The entry a place belongs to. What comes before the first one goes with it.
 function partAt(x) {
   let found = null;
   for (const part of parts) if (part.from <= x && (!found || part.from >= found.from)) found = part;
-  return found;
+  return found || parts.reduce((a, b) => (b.from < a.from ? b : a));
 }
 function drawContents() {
   const head = node('h2', 'Contents');
@@ -39,35 +43,39 @@ function drawContents() {
   if (now.getBoundingClientRect().bottom > nav.getBoundingClientRect().bottom - 60) now.scrollIntoView({ block: 'center' });
   now.focus({ preventScroll: true });
 }
-// The page a place is on, from its first word, or from its picture when it has none.
-function pageOf(x) {
-  const i = firstTrue(chapters.length, (j) => chapters[j].start + chapters[j].text.length > x),
-    c = chapters[i],
-    k = c ? c.text.slice(x - c.start).search(/\S/) : -1,
-    [t, offset] = (k >= 0 && at(point(i, x - c.start + k))) || [];
-  if (!prefs.pages || sketch || !c) return null;
-  const r = new Range();
-  if (t?.nodeType === 3) {
-    r.setStart(t, offset);
-    r.setEnd(t, Math.min(t.length, offset + 1));
+// The page a place is on, from its first word, or from the picture when its file has none.
+function pageOf(p) {
+  if (!prefs.pages || sketch) return null;
+  const c = chapters[p.i],
+    from = offsetOf(p),
+    k = c.text.slice(from).search(/\S/);
+  let shown = c.el.querySelector('img, svg');
+  if (k >= 0) {
+    const [t, offset] = at(point(p.i, from + k));
+    shown = new Range();
+    shown.setStart(t, offset);
+    shown.setEnd(t, offset + 1);
   }
-  const box = (t?.nodeType === 3 ? r : c.el.querySelector('img, svg'))?.getClientRects()[0];
+  const box = shown?.getClientRects()[0];
   return box ? page + Math.floor((box.left - view.getBoundingClientRect().left) / stride) : null;
 }
 // Pages, progress and what was left can all change while it is open.
 function freshContents() {
   if (!onContents() || !parts.length) return;
-  const held = focusIn(nav),
-    here = bookOffset(active),
+  const held = document.activeElement,
+    its = parts.find((x) => x.left.contains(held)),
+    k = its && [...its.left.children].indexOf(held),
+    here = spotOf(active),
+    end = bookEnd(),
     now = partAt(here),
     longest = Math.max(...parts.map((x) => x.to - x.from)),
-    starts = new Map(parts.map((x) => [x.from, pageOf(x.from)])),
-    read = (state.coverage || []).map(([i, a, b]) => [chapters[i].start + a, chapters[i].start + b]);
+    starts = new Map(parts.map((x) => [x.from, pageOf(x.item.p)])),
+    read = (state.coverage || []).map(([i, a, b]) => [spotIn(i, a), spotIn(i, b)]);
   for (const part of parts) {
     const { from, to, row, reach, count, item } = part,
       size = to - from,
       first = starts.get(from),
-      last = to === doc.total ? lastPage + 1 : starts.get(to),
+      last = to < end ? starts.get(to) : prefs.pages && !sketch ? lastPage + 1 : null,
       pages = first == null || last == null ? 0 : last - first,
       ahead = last == null ? 0 : last - 1 - page,
       seen = [];
@@ -91,7 +99,7 @@ function freshContents() {
     reach.style.width = (size / longest) * 100 + '%';
     reach.replaceChildren(
       ...seen.map(([a, b]) => {
-        const i = spot(a, b < to ? 'read short' : 'read');
+        const i = spot(a, b < to - 1 ? 'read short' : 'read');
         i.style.width = ((b - a) / size) * 100 + '%';
         return i;
       }),
@@ -113,15 +121,18 @@ function freshContents() {
   }
   nav.classList.toggle('uncounted', !prefs.pages);
   drawLeavings();
-  if (held && !nav.contains(document.activeElement)) alike(nav, held.name)[held.k]?.focus({ preventScroll: true });
+  // The button that had the keyboard was drawn again, or its note is gone.
+  if (!its || its.left.contains(document.activeElement)) return;
+  const again = [...its.left.children];
+  (again.find((b) => b.about === held.about) || again[Math.min(k, again.length - 1)] || its.row).focus({ preventScroll: true });
 }
 // Notes and questions, in the order of the book. A chapter with many shows the first two.
 function drawLeavings() {
   const all = new Map(parts.map((x) => [x, []])),
     asked = state.disabled ? [] : state.threads.filter((t) => t.turns.length && !t.about && !lookedUp(t));
-  for (const m of [...state.notes, ...asked]) all.get(partAt(noteSpan(m)[0]) || parts[0]).push(m);
+  for (const m of [...state.notes, ...asked]) all.get(partAt(spotOf(m.a))).push(m);
   for (const [part, list] of all) {
-    list.sort((a, b) => noteSpan(a)[0] - noteSpan(b)[0]);
+    list.sort((a, b) => spotOf(a.a) - spotOf(b.a));
     const some = part.all || list.length < 4 ? list : list.slice(0, 2);
     part.left.replaceChildren(...some.map(leaving));
     if (some.length === list.length) continue;
@@ -131,6 +142,7 @@ function drawLeavings() {
       part.left.children[2].focus({ preventScroll: true });
     });
     more.title = '';
+    more.about = part;
     more.setAttribute('aria-label', more.textContent + ' in ' + part.item.title);
     more.className = 'more-left';
     part.left.append(more);
@@ -146,6 +158,7 @@ function leaving(m) {
       else editNote(m);
     });
   b.title = '';
+  b.about = m;
   b.setAttribute('aria-label', (turn ? 'Question: ' : 'Note: ') + words);
   b.append(icon(turn ? 'ask' : 'notes'), node('span', words, turn ? 'asked-here' : ''));
   return b;
