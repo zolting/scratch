@@ -29,6 +29,7 @@ function leaveNote() {
 function dropEmptyNote() {
   const m = writing;
   writing = null;
+  syncSolid();
   if (!m || m.body.trim()) return;
   state.notes = state.notes.filter((n) => n !== m);
   persist();
@@ -60,24 +61,46 @@ function noteSpan(m) {
   }
   return span;
 }
+// The first line of a passage that is on the page.
+function firstLine(m, v = view.getBoundingClientRect()) {
+  return Array.from(interval(m.a, m.b)?.getClientRects() || []).find(
+    (q) => q.width > 0 && q.top >= v.top && q.bottom <= v.bottom && q.left >= v.left && q.right <= v.right
+  );
+}
+// A stroke covers the whole height of its line, which the text's own box leaves out.
+function strokeTop(line) {
+  const el = interval(writing.a, writing.b).startContainer.parentElement.closest(blockTags),
+    tall = el && parseFloat(getComputedStyle(el).lineHeight),
+    mid = line.top + line.height / 2,
+    box = el && Array.from(el.getClientRects()).find((q) => q.left <= line.left + 1 && q.right >= line.right - 1 && q.top <= mid && q.bottom >= mid);
+  return box && tall ? box.top + Math.floor((mid - box.top) / tall) * tall : line.top;
+}
+let marginTop = 0;
 function renderMargins() {
-  const root = $('margins');
+  const root = $('margins'),
+    edge = root.offsetTop;
   root.replaceChildren();
-  if (startup || !state.notes.length) return;
+  root.className = '';
+  marginTop = view.scrollTop;
+  if (startup) return;
+  // With a margin of their own, past questions show beside their passages too.
+  const asked = margin ? (state.threads || []).filter((t) => t.b && t.turns.length && !lookedUp(t)) : [];
+  if (margin && !readOnly && !state.disabled) root.append(askLine());
+  if (!state.notes.length && !asked.length) return;
   const shown = shownSpan();
   if (!shown) return;
   const v = view.getBoundingClientRect(),
     items = [];
-  for (const m of state.notes) {
+  for (const m of [...state.notes, ...asked]) {
+    if (m === writing) continue;
     const [from, to] = noteSpan(m);
     if (to <= shown[0] || from >= shown[1]) continue;
-    const r = interval(m.a, m.b);
-    const rect =
-      r &&
-      Array.from(r.getClientRects()).find(
-        (q) => q.top >= v.top && q.bottom <= v.bottom && q.left >= v.left && q.right <= v.right
-      );
-    if (rect) items.push({ m, y: rect.top });
+    const rect = firstLine(m, v);
+    if (rect) items.push({ m, y: rect.top - edge, h: rect.height });
+  }
+  if (margin) {
+    showBeside(items.sort((a, b) => a.y - b.y || a.m.a.byte - b.m.a.byte));
+    return;
   }
   const groups = [];
   for (const { m, y } of items.sort((a, b) => a.y - b.y)) {
@@ -90,11 +113,104 @@ function renderMargins() {
     );
     b.className = 'pin';
     b.style.top = y + 'px';
-    b.style.left = Math.round(v.left + slid + (view.clientWidth + book.clientWidth) / 2 + 6) + 'px';
+    b.style.left = Math.round(v.left + (view.clientWidth + book.clientWidth) / 2 + 6) + 'px';
     if (notes.length === 1) b.replaceChildren(icon('notes'));
     else b.textContent = notes.length > 99 ? '99+' : notes.length;
     root.append(b);
   }
+}
+function askLine() {
+  const b = button('Ask about this page', () => askHere(true));
+  b.id = 'askLine';
+  b.title = 'Ask · ⌘J';
+  b.prepend(icon('ask'));
+  b.style.left = margin.left + 'px';
+  b.style.width = margin.width + 'px';
+  return b;
+}
+function besideRow(m) {
+  const turn = m.turns?.at(-1),
+    words = node('span', (turn ? gist(turn) : m.body).replace(/\s+/g, ' ').trim()),
+    b = button('', () => (turn ? openQuestion(m) : editNote(m)));
+  b.title = '';
+  b.className = 'beside';
+  b.style.left = margin.left + 'px';
+  b.style.width = margin.width + 'px';
+  b.setAttribute('aria-label', (turn ? 'Question: ' + m.turns[0].question : 'Note: ' + m.body).slice(0, 200));
+  b.append(icon(turn ? 'ask' : 'notes'));
+  if (turn) b.append(node('b', m.turns[0].question));
+  b.append(words);
+  return b;
+}
+// Each one sits at the height of its line. Neighbors push each other just far enough apart,
+// and a crowded page keeps a line each. What still has no room is one button away.
+function showBeside(items) {
+  const root = $('margins'),
+    notes = $('notes'),
+    card = writing && notes.matches('.docked:not([hidden])') ? notes.getBoundingClientRect() : null,
+    edge = root.offsetTop,
+    foot = ($('askLine') && !card ? $('askLine').offsetTop : root.clientHeight) - 10,
+    runs = card ? [[8, card.top - edge - 10], [card.bottom - edge + 10, foot]] : [[8, foot]],
+    near = (x) => +(!!card && x.y >= card.top - edge),
+    left = [];
+  const place = (list, [from, to]) => {
+    let y = from;
+    for (const x of list) {
+      x.top = Math.max(y, x.y + x.h / 2 - 15.5);
+      y = x.top + x.row.offsetHeight + 4;
+    }
+    y = to;
+    for (const x of list.toReversed()) {
+      x.top = Math.min(x.top, y - x.row.offsetHeight);
+      y = x.top - 4;
+    }
+    return !list.length || list[0].top >= from;
+  };
+  for (const x of items) root.append((x.row = besideRow(x.m)));
+  const lists = runs.map((_, k) => items.filter((x) => near(x) === k));
+  if (!lists.every((list, k) => place(list, runs[k]))) {
+    root.className = 'brief';
+    for (const [k, list] of lists.entries())
+      while (!place(list, [runs[k][0], runs[k][1] - (left.length ? 32 : 0)])) {
+        const x = list.pop();
+        left.push(x.m);
+        x.row.remove();
+      }
+  }
+  for (const x of lists.flat()) x.row.style.top = Math.round(x.top) + 'px';
+  if (!left.length) return;
+  const more = button(left.length + ' more', () => (left.some((m) => m.turns) ? showIndex() : notebook(left)));
+  more.className = 'others';
+  more.style.left = margin.left + 'px';
+  more.style.top = foot - 28 + 'px';
+  root.append(more);
+}
+// Scrolling moves what is beside the text along with it, until it is placed again.
+function moveMargins() {
+  const by = marginTop - view.scrollTop;
+  for (const n of $('margins').children) if (n.id !== 'askLine') n.style.translate = '0 ' + by + 'px';
+}
+// Beside the page a note grows with its text and stays at the height of its passage.
+function fitNote() {
+  const notes = $('notes'),
+    field = writing && !notes.hidden && notes.querySelector('textarea'),
+    beside = field && notes.matches('.docked'),
+    line = field && firstLine(writing);
+  if (!field) {
+    notes.style.top = '';
+    return;
+  }
+  // Its passage is in sight, in the same color.
+  notes.querySelector('blockquote').hidden = beside && !!line;
+  field.style.height = '';
+  notes.style.top = '';
+  if (!beside) return;
+  field.style.height = 'auto';
+  field.style.height = field.scrollHeight + 'px';
+  // The stroke starts where the one on the page does. The words are level with the line's.
+  const top = line ? strokeTop(line) : 60;
+  notes.style.setProperty('--lift', (line ? Math.max(4, line.top + line.height / 2 - 10.5 - top) : 5) + 'px');
+  notes.style.top = Math.max(60, Math.min(innerHeight - 12 - notes.offsetHeight, top)) + 'px';
 }
 let targetName = '',
   quoteButton,
@@ -134,6 +250,7 @@ function showTarget({ name, status }) {
 function paintNotes() {
   paintPassages('annotated', state.notes);
   renderMargins();
+  drawTrack();
 }
 function showNotes(title, up, full) {
   const notes = $('notes');
@@ -145,6 +262,8 @@ function showNotes(title, up, full) {
   }
   notes.hidden = false;
   notes.classList.toggle('full', full);
+  notes.dataset.view = 'list';
+  notes.style.top = '';
   delete notes.dataset.gone;
   quiet(false);
   const bar = node('div', '', 'bar');
@@ -178,7 +297,7 @@ function notebook(some = null, top = null, held = null, full = false) {
     quoted.setAttribute('aria-label', 'Show in book: ' + m.text.slice(0, 200));
     entry.append(
       quoted,
-      listItem(listRow(m.body, chapters[m.a.i].title, () => editNote(m, onFullPage())), 'Delete note', () => {
+      listItem(listRow(m.body, chapterAt(m.a.i, offsetOf(m.a)) || chapters[m.a.i].title, () => editNote(m, onFullPage())), 'Delete note', () => {
         removeNote(m);
         notebook(fewNotes, list.scrollTop, m, onFullPage());
       })
@@ -215,6 +334,7 @@ function editNote(existing, full = false) {
   showNotes('Note', allNotes(m), full);
   goneItems.clear();
   writing = m;
+  $('notes').dataset.view = 'note';
   if (!state.notes.includes(m)) state.notes.push(m);
   getSelection().removeAllRanges();
   paintNotes();
@@ -231,6 +351,8 @@ function editNote(existing, full = false) {
   field.oninput = () => {
     m.body = field.value;
     remove.hidden = !m.body.trim();
+    fitNote();
+    renderMargins();
     saveDraft();
   };
   field.onkeydown = (e) => {
@@ -244,8 +366,11 @@ function editNote(existing, full = false) {
   remove.hidden = !m.body.trim();
   foot.id = 'noteFoot';
   foot.append(remove);
-  $('notes').append(node('blockquote', m.text), field, foot);
-  field.focus();
+  $('notes').append(node('blockquote', m.text.trim()), field, foot);
+  fitNote();
+  syncSolid();
+  renderMargins();
+  field.focus({ preventScroll: true });
   field.setSelectionRange(field.value.length, field.value.length);
 }
 function quote(copy) {

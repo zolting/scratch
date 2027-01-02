@@ -31,6 +31,16 @@ Nested visits push a bounded stack of locations with focus and selection. **Back
 - Use the current Scratch theme by default. Offer Marker, Galley and Nocturne as reader overrides. In high-chroma themes, keep texture and strong accents in chrome and selections. Give reading text an opaque, quiet surface. Use the Caret icon set with accessible names and tooltips. Ask has the same weight as Search at rest.
 - Progress uses position in the canonical linear text. Label it as a position in the book. Use real print labels only when a page list supplies them. Otherwise cite section and paragraph. Hide time estimates until at least five minutes and multiple ordinary page turns give a stable sample. Exclude idle time, jumps and time spent writing. A final page stays open until the reader leaves.
 
+## The look
+
+Scratch sends the reader finished colors and a few shapes from the current theme, and no theme's name. See [epub_look.blood](../../src/ui/books/epub_look.blood). A theme made later needs nothing here.
+
+- **One passage is solid.** It is the one just shown, or else the one being asked or written about, and its question, note or quotation has the same color. Everything older is pale. In a theme that underlines its tools, a line takes the place of the color, heavy or light.
+- **Notes and questions sit beside their lines**, at the same height. Neighbors push each other just far enough apart. A crowded page keeps one line for each and counts the rest.
+- **The open book is a tab joined to its page**, or an underlined name above it in a theme without joined tabs. A full page lies on the same sheet.
+- **The progress bar is cut at the chapters** and ticks the notes and questions.
+- Nothing decorates the text, and nothing moves while reading.
+
 ## Navigate and find
 
 **Contents** shows nested sections, current section, bookmarks and highlights. Fall back to headings or numbered sections. Anchor a bookmark to the selection or first visible line. Bookmarks, highlights and questions have different shapes and labels. Removing a highlight must not delete an attached note. Removing a mark, note or question from its list leaves **Undo** in its row, and Cmd Z restores it.
@@ -43,7 +53,7 @@ Nested visits push a bounded stack of locations with focus and selection. **Back
 
 | Situation | Behavior |
 | --- | --- |
-| Enough room for the chosen measure, normal gutters and a 360–432 pt companion | Slide the column horizontally without rewrapping it. Contents and Find use the leading side. Ask and notes use the trailing side. Keep the same top line. At the default measure allow roughly 1,060 pt before docking. Compute this from the chosen measure and actual space remaining after the sidebar and Scratchpad. |
+| Enough room for the chosen measure, normal gutters and a 360–432 pt companion | The page leaves a margin at its trailing side, and every panel stands in it. The text never moves when one opens or closes. At the default measure allow roughly 1,070 pt before there is a margin. Compute this from the chosen measure and actual space remaining after the sidebar and Scratchpad. |
 | Less room, including 480 and 520 pt windows | Open a sheet on the side of the viewport farthest from the passage. Keep its baseline fixed where possible. If an entire selection cannot fit, pin its opening words in the sheet with **Show passage**. Offer half/full height by keyboard. Restore position on dismissal. |
 | Margin notes visible | Line up each first baseline with its anchor. Limit inactive previews to three lines. Collapse collisions into one count with a list in reading order. Small windows use an anchored sheet. Never push the book text down. |
 | Writing in an existing note | At 900 pt and above, show the book in the reference slot if both panes retain usable widths. This explicit change of task may rewrap the source. Re-anchor by text. Below that, switch between book and note and retain both places. |

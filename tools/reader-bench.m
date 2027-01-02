@@ -65,7 +65,7 @@ static void checks(NSString *base,NSString *dir) {
     @autoreleasepool {
     r=openBook(base,[dir stringByAppendingPathComponent:@"complex.epub"]);
     NSLog(@"Checking %@",js(r,@"JSON.stringify({pages:lastPage+1,stride,runs:runs.length,characters:doc.total})"));
-    expect(r,@"return lastPage>600&&stride===1024&&book.clientWidth===636&&runs.length>10000",@"the book is long and the viewport is fixed");
+    expect(r,@"return lastPage>600&&stride===1000&&book.clientWidth===636&&runs.length>10000",@"the book is long and the viewport is fixed");
     expect(r,@"return [...book.querySelectorAll('table')].some(t=>t.scrollWidth>t.clientWidth||t.scrollHeight>t.clientHeight)",@"a table scrolls");
 
     // One scrolling table must not give the whole book a layer of its own.
@@ -115,9 +115,9 @@ static void checks(NSString *base,NSString *dir) {
 
     expect(r,@"plain();change({...original,pages:false});goTo(.5);const slow=await slowed(100,()=>{$('caption').textContent='x'},()=>{$('caption').textContent=''});const kept=()=>book.querySelectorAll('.kept').length,lot=kept();plain();return slow||(lot>1&&!kept()?true:['kept',lot,kept()])",@"a change beside a highlighted book stays quick while scrolling");
 
-    // The docked question slides the page it is on.
+    // The docked question leaves the page where it is.
     size(r,1200,760);
-    expect(r,@"plain();const r=goTo(.55);if(page<50)return page;const q=new Range();q.selectNodeContents(r.t);const before=q.getClientRects()[0].left;selectedRange({a:point(r.i,r.start),b:point(r.i,r.start+30)});askHere();const after=q.getClientRects()[0].left,room=ask.getBoundingClientRect().left;const ok=ask.classList.contains('docked')&&after<before&&after>=20&&book.getBoundingClientRect().width>0&&after+600<=room;closePanels();return ok&&q.getClientRects()[0].left===before",@"Ask docks beside the current page");
+    expect(r,@"plain();const r=goTo(.55);if(page<50)return page;const q=new Range();q.selectNodeContents(r.t);const before=q.getClientRects()[0].left;selectedRange({a:point(r.i,r.start),b:point(r.i,r.start+30)});askHere();const after=q.getClientRects()[0].left,room=ask.getBoundingClientRect().left;const ok=ask.classList.contains('docked')&&after===before&&after>=20&&book.getBoundingClientRect().width>0&&after+600<=room;closePanels();return ok&&q.getClientRects()[0].left===before",@"Ask docks beside the current page");
 
     // Agents answer in their own time without moving what is already listed.
     expect(r,@"const real=send,sent=[];send=(op,v)=>{sent.push(op)};try{getSelection().removeAllRanges();askHere();catalogs=null;loadingModels=false;chooseModel();const rows=()=>[...ask.querySelectorAll('.models button')],words=()=>ask.querySelector('.models').textContent;if(sent.at(-1)!=='models'||!/Checking installed/.test(words()))return words();const old=rows().length;receiveModels({group:{provider:'b',label:'Bee',current:'b2',models:[{id:'b1',name:'B One'},{id:'b2',name:'B Two'}]}});const row=rows()[old];if(!/B Two/.test(row.textContent)||!/Checking other/.test(words()))return words();row.focus();receiveModels({group:{provider:'a',label:'Ay',current:'',models:[],login:'Sign in to Ay'}});receiveModels({group:{provider:'c',label:'Cee',current:'',models:[{id:'c1',name:'C One'}]}});if(document.activeElement!==row||rows()[old]!==row||!/Sign in to Ay/.test(words()))return 'moved';receiveModels({done:true});if(/Checking/.test(words())||loadingModels)return 'still checking';const s=$('modelSearch');s.value='c one';s.oninput();const found=rows().map(b=>b.title).join();s.value='zzz';s.oninput();return found==='c1'&&/No matching/.test(words())}finally{send=real;closePanels()}",@"models appear as each agent answers");
@@ -278,6 +278,7 @@ int main(int argc,char **argv) {
         for (NSString *name in @[@"isKeyWindow",@"isMainWindow"])
             method_setImplementation(class_getInstanceMethod(NSWindow.class,NSSelectorFromString(name)),(IMP)yes);
         readers=[NSMutableSet set];
+        looks=[NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@"tools/book-looks.json"] options:0 error:nil];
         recentModels=@[@{@"provider":@"fixture",@"label":@"Offline",@"model":@"fixture",@"name":@"Fixture"}];
         // worker, private directory, limit, then the books. No book runs the checks.
         NSArray<NSString *> *args=NSProcessInfo.processInfo.arguments;

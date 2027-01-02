@@ -200,8 +200,8 @@ function setupQuestions(model, disabled, models) {
       persist();
       closePanels();
     });
-  if (readOnly) return;
   paths.ask = 'M3 4h18v13H10l-5 4v-4H3zM8 10h.1M12 10h.1M16 10h.1';
+  if (readOnly) return;
   // Labelled, since this is the only way back to what was asked before.
   const launch = tool(
     'Questions',
@@ -1230,7 +1230,7 @@ function showAsk(mode, title, controls, place = null) {
   $('askOutline').hidden = true;
   CSS.highlights?.delete('sought');
   $('composer').hidden = mode !== 'compose';
-  drawHighlight('asking', mode !== 'index' && thread?.b ? [interval(thread.a, thread.b)] : []);
+  syncSolid();
   fitAsk();
 }
 function moreMenu() {
@@ -1436,7 +1436,7 @@ function compose(focus = true, place = null) {
   if (others) title.id = 'allQuestions';
   showAsk('compose', title, [moreMenu(), askControl(), closeControl(leaveAsk)], place);
   if (thread.b) {
-    const quote = node('blockquote', selectedSlices(thread).map(spaced).join(' ').replace(/\s+/g, ' ').slice(0, 600));
+    const quote = node('blockquote', selectedSlices(thread).map(spaced).join(' ').replace(/\s+/g, ' ').trim().slice(0, 600));
     quote.id = 'askPassage';
     askBody.append(quote);
   }
@@ -1574,7 +1574,8 @@ function installComposer() {
   });
   new MutationObserver(() => {
     if (!ask.hidden) return;
-    for (const name of ['asking', 'sought']) CSS.highlights?.delete(name);
+    CSS.highlights?.delete('sought');
+    syncSolid();
     $('spoilers').hidePopover();
     dropWaiting();
   }).observe(ask, { attributeFilter: ['hidden'] });
@@ -1598,8 +1599,9 @@ function fitAsk() {
     docked = ask.classList.contains('docked'),
     passage = askView !== 'index' && thread && passageLines(thread),
     head = document.querySelector('header').offsetHeight,
+    edge = 12,
     top = 60,
-    bottom = 54,
+    bottom = docked ? edge : innerHeight - view.getBoundingClientRect().bottom + 8,
     room = innerHeight - top - bottom;
   ask.classList.toggle('high', !docked && !full && askHigh);
   const beside = !passage
@@ -1630,18 +1632,24 @@ function fitAsk() {
   // The margins of a full page hold the outline and the quotations when there is room.
   const column = full ? $('askFoot').offsetWidth || askBody.clientWidth : 0;
   ask.classList.toggle('wide', full && askView === 'compose' && innerWidth - column >= 580);
-  if (full) size(innerHeight - head, !beside);
+  // Only a question not yet asked sits at its line. Anything longer takes the margin's height.
+  const tall = docked && (askView !== 'compose' || thread.turns.length > 0);
+  ask.classList.toggle('tall', tall);
+  // A full page lies inside the line around its sheet.
+  const sheet = innerHeight - head - edge - 2;
+  if (full) size(sheet, !beside);
   else if (docked) size(room, !beside);
   else if (!beside || !size(Math.min(room, beside), false))
     size(Math.min(room, Math.max(innerHeight * 0.78, 300)), true);
-  if (full) ask.style.height = innerHeight - head + 'px';
+  if (full) ask.style.height = sheet + 'px';
+  else if (tall) ask.style.height = room + 'px';
   // The search field stays put while the list under it grows and shrinks.
   else if (askView === 'index' && !docked) ask.style.height = ask.style.maxHeight;
   askBody.scrollTop = read;
   question.scrollTop = written;
   markOutline();
   ask.style.top = docked
-    ? Math.max(top, Math.min(innerHeight - bottom - ask.offsetHeight, passage ? passage.top - 14 : top)) + 'px'
+    ? Math.max(top, Math.min(innerHeight - bottom - ask.offsetHeight, !tall && passage ? passage.top - 50 : top)) + 'px'
     : '';
 }
 // Answers use a little Markdown. Everything becomes text in a known element, so
@@ -1835,6 +1843,7 @@ function showTurn(turn) {
       const words = spaced([src.a.i, offsetOf(src.a), offsetOf(src.b)]).replace(/\s+/g, ' ');
       const row = listRow(words, '', () => showInBook(src.a, src.b));
       row.firstChild.classList.add('quoted');
+      row.spot = src.a;
       row.setAttribute('aria-label', 'Show in book: ' + words);
       sources.append(row);
     }
