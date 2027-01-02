@@ -210,9 +210,9 @@ function searchIndex(typed) {
       const x = searchText(t, turn);
       if (fits(x.all)) found.push({ ...x, t, turn, date: turn.date });
     }
+    if (t.draft.trim() && fits(folded(t.draft))) found.push({ t, name: t.draft.trim(), text: '', date: Infinity });
     // One line stands for all of a deleted one.
     if (goneItems.has(t)) found.splice(from, Infinity, ...found.slice(from).sort((x, y) => y.date - x.date).slice(0, 1));
-    else if (t.draft.trim() && fits(folded(t.draft))) found.push({ t, name: t.draft.trim(), text: '', date: Infinity });
   }
   return [found.sort((x, y) => y.date - x.date), words];
 }

@@ -162,14 +162,18 @@ function visit(p, b, { stay = false, trail = '', keep = false } = {}) {
   const step = historyStack.at(-1);
   step.went = travel(p, null, keep) || step.went;
   Object.assign(step, { to: p, b });
+  if (!trail.startsWith('find')) trimHits();
   if (stay) armCoverage();
   showPassage(step);
 }
 // Each step back knows the place that was saved when it was left, which is none when the
 // reader was reading there.
 function leaveHere(step) {
-  // The way back to the saved place is never the one to go.
-  if (historyStack.length >= 32) historyStack.splice(originPoint && historyStack[0].p === originPoint ? 1 : 0, 1);
+  // The way back to a saved place stays for as long as a later step was a look from there.
+  if (historyStack.length >= 32) {
+    const needed = new Set([originPoint, ...historyStack.map((x) => x.origin)]);
+    historyStack.splice(Math.max(0, historyStack.findIndex((x) => !needed.has(x.p))), 1);
+  }
   historyStack.push({ ...step, p: active, origin: originPoint, sel: selection() });
 }
 function showPassage({ to, b, trail }) {
@@ -213,6 +217,7 @@ function backOne() {
   sinceJump = 0;
   travel(prior.p, prior.sel, true, true);
   if (!originPoint) armCoverage();
+  trimHits();
   bringBack(prior.went);
 }
 // Back again to where Back was pressed, marked as it was if that is still the same place.
@@ -222,12 +227,14 @@ function forwardOne() {
   clearTimeout(saveTimer);
   if (dirty) active = capture();
   leaveHere(next);
-  originPoint = next.origin;
+  // Still only a look, from wherever the reader has read to since.
+  originPoint = next.origin && (originPoint || active);
   trailNow = next.trail;
   sinceJump = 0;
   const step = historyStack.at(-1);
   step.went = travel(next.p, null, true);
   if (!originPoint) armCoverage();
+  trimHits();
   if (same(next.p, next.to)) showPassage(step);
 }
 // A place counts as on the page when its first character is in view.
@@ -835,13 +842,15 @@ function showFind() {
     }
   };
 }
+// Matches found during a look ahead are out of reach once the reader is back.
+function trimHits() {
+  if (showLater || hitLimit - reached() <= enough) return;
+  if (nav.hidden || navMode !== 'Find') findHits();
+  else drawHits();
+}
 // The first step goes to the nearest match from here, not the top of the book.
 function nextHit(dir) {
-  // Matches found during a look ahead are out of reach once the reader is back.
-  if (!showLater && hitLimit - reached() > enough) {
-    findHits();
-    if (!nav.hidden) drawHits();
-  }
+  trimHits();
   if (!hits.length) return;
   if (hit >= 0) {
     goHit((hit + dir + hits.length) % hits.length);

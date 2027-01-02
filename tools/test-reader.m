@@ -765,6 +765,14 @@ static void wayBack(NSString *base,NSString *path) {
     see(@"fresh();open(A);$('askPage').click();askBody.scrollTop=0;view.focus();press('ArrowDown');askBody.scrollTop>20",@"on a full page the arrows read too");
     // The menu of a full page opens under its button.
     see(@"fresh();open(A);$('askPage').click();const d=askBar.querySelector('.more');d.open=true;const ok=box(d.lastChild).top>=box(d.firstChild).bottom;d.open=false;closePanels();ok",@"the menu clears its button");
+    see(@"fresh();track(.75);const look=active;backOne();turn(1);turn(1);const mine=active;forwardOne();same(active,look)&&same(snapshot().anchor,mine)&&same(originPoint,mine)&&(backOne(),same(active,mine)&&!originPoint)",@"forward to a look keeps the pages read since");
+    see(@"fresh();for(let k=1;k<=32;k++)track(.1+k/50);turn(1);track(.05);const n=historyStack.length;for(let k=0;k<32;k++)backOne();n===32&&!historyStack.length&&!originPoint&&same(active,A.a)&&same(snapshot().anchor,A.a)",@"no number of steps strands a look");
+    see(@"fresh();showLater=false;state.coverage=[];travel(point(0,0));historyStack=[];track(.28);const c=[...outline].at(-1);visit(c.p,null,{stay:true});openNav('Find');const i=nav.querySelector('input');i.value='the';i.oninput();const limit=hitLimit;backOne();const ok=hitLimit<limit&&!hits.some(h=>chapters[h.i].start+h.b>hitLimit)&&[...nav.querySelectorAll('.row')].some(b=>/later in the book/.test(b.textContent))&&nav.querySelectorAll('.row').length===hits.length+1;showLater=true;ok||[hitLimit,limit,hits.length].join()",@"Back takes later matches out of the list");
+    see(@"fresh();open(A);thread=null;showMap('index');chooseModel();$('modelSearch').value='fix';$('modelSearch').oninput();openNav('Find');press('Escape');const ok=askView==='models'&&!ask.hidden&&$('modelSearch').value==='fix';closePanels();ok",@"Find gives back the models opened before any discussion");
+    see(@"fresh();open(A);chooseModel();$('modelSearch').value='fix';$('modelSearch').oninput();openNav('Find');$('launch').click();const ok=nav.hidden&&askView==='models'&&$('modelSearch').value==='fix';closePanels();ok",@"so does the margin's own button");
+    see(@"fresh();selectedRange({a:B.a,b:B.b});travel(B.a,{a:B.a,b:B.b});editNote();const m=writing;openNav('Find');noteButton.click();const ok=!!m&&writing===m&&nav.hidden&&!list.hidden&&document.activeElement===field();leaveNote();ok",@"and the Notebook's, for a note not begun");
+    see(@"fresh();open(A);midway();$('askPage').click();showInBook(B.a,B.b);leaveAsk();$('launch').click();askBody.scrollTop=0;backOne();same(active,A.a)&&!ask.classList.contains('full')&&askBody.scrollTop===0",@"Back leaves a discussion opened again as it is");
+    see(@"fresh();open(A);A.draft='zebra crossing';showIndex(true);const i=askBody.querySelector('input');i.value='zebra';i.oninput();askBody.querySelector('[data-turn]').click();[...askBar.querySelectorAll('.more button')].find(b=>b.textContent==='Delete question').click();const ok=!!askBody.querySelector('.gone')&&!state.threads.includes(A);askBody.querySelector('.gone button')?.click();A.draft='';ok&&state.threads.includes(A)",@"a question found by its draft leaves Undo too");
     size(r,760,860);
     see(@"fresh();const call=[...book.querySelectorAll('a[data-ref]')].find(isCall);travel(toPoint(call,0));thread=A;compose();midway();hitPage(call);const over=!$('peek').hidden&&!ask.hidden;hitPage(view);over&&$('peek').hidden?still():[over,$('peek').hidden,ask.hidden].join()",@"a click on the page closes the footnote and not the discussion");
     see(@"toggleNav('Contents');const away=ask.hidden;hitPage(view);away&&nav.hidden&&still()&&(hitPage(view),ask.hidden)",@"and uncovers what was under Contents");
@@ -777,6 +785,15 @@ static void wayBack(NSString *base,NSString *path) {
     see(@"fresh();openNav('Find');const i=nav.querySelector('input');i.value='the';i.oninput();press('Enter');nav.classList.contains('slim')",@"Find is slim");
     size(r,1280,860);
     see(@"!nav.classList.contains('slim')&&nav.classList.contains('docked')&&seen('#nav .row')",@"and a list again when there is room");
+    size(r,900,860);
+    see(@"fresh();editNote(ms[1]);openNav('Marks');nav.querySelectorAll('.item')[12].firstChild.click();noteButton.click();press('Enter',{metaKey:true});backOne();const on=navMode==='Marks'&&!nav.hidden;press('Escape');on&&nav.hidden&&list.hidden",@"Marks brings no finished note back");
+    see(@"fresh();track(.6);editNote(ms[1]);openNav('Find');backOne();const moved=same(active,A.a)&&nav.classList.contains('slim');press('Escape');moved&&nav.hidden&&!list.hidden&&writing===ms[1]",@"Back under Find keeps the note it is over");
+    see(@"fresh();track(.6);backOne();toggleNav('Contents');forwardOne();backOne();navMode==='Contents'",@"Forward through Contents comes back to Contents");
+    see(@"fresh();const go=k=>{openNav('Marks');const row=nav.querySelectorAll('.item')[k].firstChild;row.click();return row.textContent};const a=go(12);track(.9);go(30);backOne();press('Escape');backOne();backOne();!nav.hidden&&document.activeElement.textContent===a||document.activeElement.textContent",@"each visit to a mark has its own row");
+    size(r,1280,860);
+    js(r,@"fresh();open(A);showWord(W);window.both=!ask.hidden&&!wordCard.hidden;true");
+    size(r,900,860);
+    see(@"const on=both&&!ask.hidden&&!wordCard.hidden;hitPage(view);const one=!ask.hidden&&wordCard.hidden;hitPage(view);on&&one&&ask.hidden||[both,on,one].join()",@"a click closes the word's card before the discussion");
     [r.window performClose:nil];pump(.3);
 }
 // Everything asked, by chapter or by date, and long discussions that fold.
@@ -1061,13 +1078,13 @@ int main(int argc,char **argv) {
             require([js(demo,@"selectedRange({a:point(0,0),b:point(0,8)});editNote();let field=$('notes').querySelector('textarea');field.value='PRIVATE_NOTE';field.oninput();leaveNote();notebook();state.notes.length===1") boolValue],@"one annotation");
             NSSize original=demo.web.bounds.size;
             for (int width=0;width<2;width++) {
-                if (width) [demo.window setContentSize:NSMakeSize(480,original.height)];
+                if (width) size(demo,480,original.height);
                 js(demo,@"closePanels();getSelection().removeAllRanges();travel(point(0,0));true");
                 pump(.15);
                 require([js(demo,@"(()=>{renderMargins();const p=document.querySelector('.pin'),r=p.getBoundingClientRect();return p.getAttribute('aria-label')==='Open margin note'&&!p.textContent&&p.querySelector('svg')&&r.width>0&&r.left>=book.getBoundingClientRect().right+4&&r.right<=innerWidth})()") boolValue],@"margin note stays in gutter");
             }
             require([js(demo,@"(()=>{state.notes.push(state.notes[0]);renderMargins();state.notes.pop();const p=document.querySelector('.pin');return p.textContent==='2'&&p.getBoundingClientRect().left>book.getBoundingClientRect().right})()") boolValue],@"stacked notes use a gutter count");
-            [demo.window setContentSize:original];pump(.12);
+            size(demo,original.width,original.height);
             require([js(demo,@"closePanels();getSelection().removeAllRanges();travel(point(0,0));askHere();thread.draft='Who planted the willows?';true") boolValue],@"draft");
             require(!demo.request && !demo.captured,@"writing never sends");
             require([js(demo,@"compose();sendQuestion();!!busy") boolValue],@"first ask");

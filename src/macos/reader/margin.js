@@ -58,6 +58,11 @@ function toggleMargin(panel, leave, open) {
   const place = leftAt[panel.id];
   // What is over it goes first.
   if (!panel.hidden) openGlance() ? closeGlance() : leave();
+  // Contents, Find or Marks took its place, and it is still waiting there.
+  else if (cover?.place?.panel === panel && canReopen(cover.place)) {
+    cover.place.focus ||= {};
+    closeGlance();
+  }
   else if (canReopen(place) && !place.empty) reopen({ ...place, focus: place.focus || {} });
   else open();
 }
@@ -132,18 +137,19 @@ function closeGlance(focus = true) {
 function makeWay(keep, back) {
   let went = null;
   const over = openGlance();
-  if (over === nav && keep) {
+  if (over === nav && keep && (navMode === 'Find' || !back || asideOf(nav))) {
     if (asideOf(nav)) return null;
     if (navMode === 'Find') {
       nav.classList.add('slim');
       dock();
       nav.querySelector('input').focus({ preventScroll: true });
+      if (back) return null;
       // What was under the list would cover the match. It waits for Back.
       if (canReopen(cover.place)) went = { place: cover.place, shut: true, turn: marginTurn };
       cover = { place: null, focus: null };
       return went;
     }
-    went = { marks: nav.scrollTop, cover };
+    went = { list: navMode, top: nav.scrollTop, seen: markSeen, cover, turn: marginTurn };
     hidePanels();
     view.focus({ preventScroll: true });
     return went;
@@ -160,7 +166,7 @@ function makeWay(keep, back) {
   if (place) place.focus ||= was?.place?.focus;
   if (onFullPage()) {
     fillPage(false);
-    if (place) went = { place };
+    if (place) went = { place, turn: marginTurn };
   }
   const panel = openMargin();
   if (panel && !asideOf(panel) && !back) {
@@ -172,10 +178,13 @@ function makeWay(keep, back) {
 // On the way back, what made way returns, unless the reader opened or closed something since.
 function bringBack(went) {
   if (!went) return;
-  if (went.marks !== undefined) {
-    openNav('Marks', went.marks, markSeen);
-    cover = went.cover;
-  } else if (canReopen(went.place) && (went.shut ? !openMargin() && went.turn === marginTurn : openMargin() === went.place.panel && sameView(went.place))) reopen(went.place);
+  const same = went.turn === marginTurn;
+  if (went.list) {
+    if (openMargin()) return;
+    markSeen = went.seen;
+    openNav(went.list, went.top, markSeen);
+    if (same) cover = went.cover;
+  } else if (same && canReopen(went.place) && (went.shut ? !openMargin() : openMargin() === went.place.panel && sameView(went.place))) reopen(went.place);
 }
 function sameView(place) {
   const now = marginPlace();

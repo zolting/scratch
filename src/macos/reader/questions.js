@@ -1159,8 +1159,8 @@ function askPlace() {
     top: askBody.scrollTop,
   };
 }
-const canReopenAsk = ({ view, thread: t, word: w }) =>
-  !state.disabled && (view === 'models' ? !busy && (!!w || state.threads.includes(t)) : view === 'compose' ? state.threads.includes(t) : view === 'map' || state.threads.some(indexed) || !!state.map);
+const canReopenAsk = ({ view, thread: t, word: w, from }) =>
+  !state.disabled && (view === 'models' ? !busy && (!!w || from?.view === 'map' || state.threads.includes(t)) : view === 'compose' ? state.threads.includes(t) : view === 'map' || state.threads.some(indexed) || !!state.map);
 function reopenAsk(place) {
   if (place.view === 'models') {
     thread = place.thread;
