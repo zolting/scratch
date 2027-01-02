@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Run the checks of GitHub's Mac job (.github/workflows/macos.yml), plus lint, before pushing.
+# Steps that don't depend on each other run together. Logs are kept when something fails.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+# Every part of every suite, whatever was being tried in this shell.
+unset READER_PART
+export PYTHONDONTWRITEBYTECODE=1
+out=$(mktemp -d) && [[ -d $out ]] || exit 1
+app=$out/Scratch.app
+binary=$app/Contents/MacOS/Scratch
+mkdir -p "$app"/Contents/{MacOS,Resources} &&
+  cp packaging/macos/Info.plist "$app/Contents/" &&
+  cp packaging/macos/Scratch.icns "$app/Contents/Resources/" || exit 1
+failed=0
+pids=()
+
+step() { # name, command...
+  local name=$1 began=$SECONDS; shift
+  if "$@" >"$out/$name.log" 2>&1; then
+    echo "ok      $name ($((SECONDS-began)) s)"
+  else
+    echo "FAILED  $name ($((SECONDS-began)) s): $out/$name.log"
+    tail -n 25 "$out/$name.log"
+    return 1
+  fi
+}
+beside() { step "$@" & pids+=($!); }
+now() { step "$@" || { failed=1; return 1; }; }
+fetch() { tools/blood-queue pkg fetch && git diff --exit-code -- package.lock; }
+check() { tools/blood-queue check && git diff --exit-code -- package.lock; }
+signed() {
+  codesign --verify --strict "$app" && codesign --verify --strict "$app/Contents/Resources/bridge/scratch-bridge"
+}
+package() {
+  ditto "$out/bridge" "$app/Contents/Resources/bridge" && codesign --force --sign - "$app" && signed
+}
+draft_tests() { # every third test, starting at $1
+  python3 - "$1" <<'PY'
+import sys, unittest
+sys.path.insert(0, "tools")
+def each(suite):
+    for t in suite:
+        if isinstance(t, unittest.TestSuite): yield from each(t)
+        else: yield t
+tests = list(each(unittest.defaultTestLoader.loadTestsFromName("test_agent_drafts")))[int(sys.argv[1])::3]
+assert tests, "no tests found"
+sys.exit(not unittest.TextTestRunner().run(unittest.TestSuite(tests)).wasSuccessful())
+PY
+}
+
+beside bridge-tests env -u SCRATCH_APP python3 packaging/bridge/test_bridge.py
+for part in 0 1 2; do beside "draft-tests-$part" draft_tests "$part"; done
+beside epub-provider python3 tools/test_epub_provider.py
+step bridge-build bash packaging/bridge/build.sh "$out/bridge" &
+bridge=$!
+# One compiler at a time, as tools/blood-queue asks.
+now fetch fetch
+now check check
+now lint tools/blood-queue lint
+packaged=
+now build tools/blood-queue build --release -o "$binary" && packaged=1
+wait "$bridge" || { failed=1; packaged=; }
+if [[ -n $packaged ]] && now package package; then
+  beside epub-probe env SCRATCH_APP="$binary" python3 tools/test_epub_probe.py
+  beside installed-app env SCRATCH_APP="$binary" python3 packaging/bridge/test_bridge.py BridgeTests.test_installed_app
+  beside reader-tests env SCRATCH_APP="$binary" tools/test-reader
+else
+  packaged=
+fi
+now tests tools/blood-queue test
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+if [[ -n $packaged ]]; then
+  # Alone, because it compares times.
+  now reader-bench env SCRATCH_APP="$binary" tools/reader-bench --check
+  now signature signed
+fi
+
+if [[ $failed != 0 ]]; then
+  echo "Some steps failed. Logs: $out"
+  exit 1
+fi
+rm -rf "$out"
+echo "All of it passed in $SECONDS s. GitHub also covers macOS 15 and Linux."

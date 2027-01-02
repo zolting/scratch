@@ -2,10 +2,7 @@
 // thread of its own, so Ask more continues from it.
 const wordCard = $('word');
 let word = null,
-  wordSide = null,
-  // A word looked up before any model was chosen, and the model picked for it here.
-  wordWaiting = null,
-  wordModel = null;
+  wordSide = null;
 const lookedUp = (t) => (t.word && t.turns[0]?.question === '?' ? t.turns[0] : null);
 const wordText = (t) => selectedSlices(t).map(spaced).join(' ').replace(/\s+/g, ' ').trim();
 // Anything longer is a passage, which needs a discussion.
@@ -45,6 +42,7 @@ function closeWord(back = true) {
   delete wordCard.dataset.shown;
   $('wordStatus').textContent = '';
   CSS.highlights?.delete('defining');
+  closeModels();
   forgetWord(t);
   if (focused && back) view.focus({ preventScroll: true });
 }
@@ -99,7 +97,7 @@ function drawWord(problem = '') {
       : waits
         ? ['Stop', stopWord]
         : !provider
-          ? ['Choose a model', chooseForWord]
+          ? ['Choose a model', null]
           : [turn || problem ? 'Try again' : busy ? '' : 'Look up', lookUp],
     note =
       problem ||
@@ -125,6 +123,7 @@ function drawWord(problem = '') {
       foot = node('div', '', 'foot');
     head.append(node('b', wordText(t)), button('Close', () => closeWord(), 'close'));
     if (name) foot.append(button(name, act));
+    if (name && !act) opensModels(foot.firstChild, '#word .foot button', t);
     foot.hidden = !name;
     wordCard.replaceChildren(head, node('div', '', 'answer'), node('p', '', 'error'), foot);
     wordCard.dataset.shown = shown;
@@ -143,41 +142,13 @@ function stopWord() {
   if (turn) refreshAsk(turn);
   drawWord();
 }
-function chooseForWord() {
-  wordWaiting = thread = word;
-  chooseModel();
-}
 function askMore() {
   thread = word;
   closeWord(false);
   compose();
 }
-// The models were opened from a word. Go back to it instead of opening a discussion. Only
-// a model picked here looks it up: another window's choice must never send this book's text.
-function resumeWord() {
-  const t = wordWaiting,
-    picked = !!wordModel && isModel(wordModel, bookModel);
-  wordWaiting = wordModel = null;
-  if (!t || thread !== t || t.turns.length) return false;
-  thread = null;
-  closePanels();
-  if (!passageLines(t)) {
-    forgetWord(t);
-    return true;
-  }
-  showWord(t);
-  if (picked) lookUp();
-  return true;
-}
-function dropWaiting() {
-  const t = wordWaiting;
-  wordWaiting = wordModel = null;
-  if (t && thread === t && !t.turns.length) thread = null;
-  forgetWord(t);
-}
 // Turning questions off or deleting them takes the card along.
 function dropWord() {
-  dropWaiting();
   closeWord(false);
 }
 // Beside the line when the margin has room, otherwise under it or above it. The side
@@ -218,6 +189,7 @@ function placeWord() {
       : side === 'under'
         ? last.bottom + 8 + 'px'
         : Math.max(top, Math.min(bottom - wordCard.offsetHeight, first.top - 18)) + 'px';
+  if (modelsFor && modelsOpen()) placeModels();
 }
 function installWords() {
   tailButton('define', 'Define', () => define(), 'Meta+Shift+J');
@@ -273,20 +245,8 @@ function spoilerChoice() {
   label();
   return b;
 }
-// Over its button, or under it when the button is near the top. That edge stays put
-// while the text changes.
 function placeSpoilers() {
-  const box = $('spoilers'),
-    at = $('askScope')?.getBoundingClientRect();
-  if (!at) return;
-  const width = box.offsetWidth || Math.min(300, innerWidth - 24),
-    over = at.top - 66,
-    under = innerHeight - at.bottom - 18,
-    above = over >= 180 || over >= under;
-  box.style.left = Math.max(12, Math.min(ask.getBoundingClientRect().right - width - 8, at.left)) + 'px';
-  box.style.top = above ? 'auto' : at.bottom + 6 + 'px';
-  box.style.bottom = above ? innerHeight - at.top + 6 + 'px' : 'auto';
-  box.style.maxHeight = (above ? over : under) + 'px';
+  if ($('askScope')) placeOver($('spoilers'), $('askScope'), 180);
 }
 function drawSpoilers() {
   const row = node('label'),

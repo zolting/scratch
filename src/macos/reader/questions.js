@@ -8,7 +8,7 @@ const ask = $('ask'),
   question = $('question'),
   questionLimit = 8192;
 // One field serves every draft, so the caret, undo and paragraphs survive a
-// trip through models, past questions or reading.
+// trip through past questions or reading.
 let askView = '',
   askHigh = false,
   fieldThread = null;
@@ -21,144 +21,6 @@ function keepCaret() {
   if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionEnd, question.selectionEnd, question.scrollTop]);
 }
 let setDisabled = () => {};
-let bookModel = {},
-  quickModels = [],
-  catalogs = null,
-  loadingModels = false;
-function modelKey() {
-  return JSON.stringify([bookModel.provider, bookModel.model]);
-}
-function useModel(model) {
-  bookModel = model || {};
-  provider = bookModel.model ? bookModel.label + ' · ' + bookModel.name : '';
-}
-const isModel = (a, b) => a.provider === b.provider && a.model === b.model;
-// The last model used in any book is the default for the next one.
-function rememberModel() {
-  if (!provider) return;
-  quickModels = [{ ...bookModel }, ...quickModels.filter((m) => !isModel(m, bookModel))];
-}
-function receiveModel(model) {
-  const old = modelKey();
-  useModel(model);
-  rememberModel();
-  if (old !== modelKey()) {
-    state.generation++;
-    mapError = '';
-    persist();
-  }
-  if (resumeWord()) return;
-  if (!ask.hidden && $('modelSearch')) leaveModels();
-  else if (askView === 'compose') drawComposer();
-  else if (askView === 'map') drawMap();
-}
-// Agents answer one at a time. Each joins the end of the list, so nothing
-// already on screen moves or loses focus.
-let showCatalog = null;
-function receiveModels({ group, done }) {
-  if (done) loadingModels = false;
-  catalogs ??= [];
-  if (group) catalogs.push(group);
-  if (!ask.hidden && $('modelSearch')) showCatalog(group);
-}
-let leaveModels = () => compose(),
-  modelsFrom = null;
-function chooseModel(refresh = false, place = null) {
-  if (busy || state.disabled || readOnly) return;
-  // Back to where it was opened from.
-  if (!refresh) {
-    const from = (modelsFrom = place ? place.from : !ask.hidden && !wordWaiting ? askPlace() : null);
-    leaveModels =
-      from?.view === 'map' ? () => showMap() : () => compose(true, from?.view === 'compose' ? { ...from, full: onFullPage() } : null);
-  }
-  if ((!catalogs || refresh) && !loadingModels) {
-    catalogs = null;
-    loadingModels = true;
-    send('models');
-  }
-  const search = node('input'),
-    results = node('div');
-  showAsk('models', marginTitle('Model', ['Back', () => leaveModels()]), [button('Refresh', () => chooseModel(true)), askControl(), closeControl(leaveAsk)], place);
-  search.id = 'modelSearch';
-  search.type = 'search';
-  search.placeholder = 'Search models';
-  search.setAttribute('aria-label', search.placeholder);
-  results.className = 'models';
-  const choices = () => Array.from(results.querySelectorAll('button'));
-  const offer = (m, detail) => {
-    const b = button(m.name, () => {
-      wordModel = m;
-      send('selectModel', { provider: m.provider, model: m.model });
-    });
-    b.title = m.model;
-    if (detail) b.append(node('small', detail));
-    b.setAttribute('aria-label', [m.name, m.label, detail].filter((x, i, all) => x && all.indexOf(x) === i).join(', '));
-    b.setAttribute('aria-pressed', isModel(m, bookModel));
-    results.append(b);
-  };
-  search.onkeydown = (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'ArrowDown') choices()[0]?.focus();
-    else if (e.key === 'Enter' && search.value.trim() && !e.repeat) choices()[0]?.click();
-    else return;
-    e.preventDefault();
-  };
-  results.onkeydown = (e) => {
-    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-    if (!step) return;
-    e.preventDefault();
-    (choices()[choices().indexOf(document.activeElement) + step] || (step < 0 ? search : document.activeElement)).focus();
-  };
-  const typed = () => search.value.trim().toLowerCase(),
-    fits = (m) => [m.label, m.name, m.model].join(' ').toLowerCase().includes(typed()),
-    status = node('p');
-  showCatalog = (group) => {
-    const rows = (group?.models || [])
-      .map((m) => ({ provider: group.provider, label: group.label, model: m.id, name: m.name }))
-      .filter(fits)
-      .sort((a, b) => (b.model === group.current) - (a.model === group.current));
-    const login = !rows.length && !typed() && group?.login;
-    if (rows.length || login) results.append(node('h3', group.label));
-    if (login) results.append(node('small', login));
-    for (const m of rows)
-      offer(m, m.model === group.current ? 'Default in ' + group.label : m.name !== m.model ? m.model : '');
-    const empty = !results.querySelector('h3');
-    status.textContent = loadingModels
-      ? catalogs?.length
-        ? 'Checking other agents…'
-        : 'Checking installed agents…'
-      : !empty
-        ? ''
-        : typed()
-          ? 'No matching models.'
-          : 'No agents found. Install Codex, Claude, OpenCode or Gemini, sign in, then refresh.';
-    status.hidden = !status.textContent;
-    results.append(status);
-  };
-  search.oninput = () => {
-    const held = results.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
-    results.replaceChildren();
-    for (const [title, rows] of [
-      ['Recent', quickModels.filter((m) => !m.favorite && fits(m)).slice(0, 4)],
-      ['Favorites from Agents', quickModels.filter((m) => m.favorite && fits(m))],
-    ]) {
-      if (rows.length) results.append(node('h3', title));
-      for (const m of rows) offer(m, m.label);
-    }
-    for (const group of catalogs || []) showCatalog(group);
-    showCatalog();
-    if (held) choices().find((b) => b.getAttribute('aria-label') === held)?.focus();
-  };
-  askBody.replaceChildren(
-    search,
-    node('small', 'The model sees your questions and the parts of the book they’re about.', 'aside'),
-    results
-  );
-  if (place) search.value = place.typed;
-  search.oninput();
-  search.focus();
-  if (place) askBody.scrollTop = place.top;
-}
 function setupQuestions(model, disabled, models) {
   state.disabled = !!disabled;
   quickModels = models || [];
@@ -213,6 +75,7 @@ function setupQuestions(model, disabled, models) {
   launch.append(node('span', 'Questions'));
   launch.id = 'launch';
   panelTools.ask = launch;
+  installModels();
   installWords();
   installIndex();
   tailButton('ask', 'Ask', () => askHere(), 'Meta+J');
@@ -317,8 +180,6 @@ function askAbout() {
 }
 // Put an unanswered question's passage back in hand. The draft stays with it.
 function leaveAsk() {
-  // Models opened from a word's card go back to it.
-  if (wordWaiting && resumeWord()) return;
   const t = ['index', 'map'].includes(askView) ? null : thread;
   closePanels();
   if (t?.b && (t.draft || !t.turns.length) && passageLines(t)) selectedRange(t);
@@ -1119,7 +980,7 @@ function sendQuestion(again = '') {
     return;
   }
   if (!provider) {
-    chooseModel();
+    openModels('#submitQuestion');
     return;
   }
   const words = again || thread.draft.trim();
@@ -1163,8 +1024,6 @@ function submit(t, words, sent) {
   send('ask', { id: turn.id, wire, model: bookModel, state: snapshot() });
 }
 function askPlace() {
-  if (askView === 'models')
-    return { view: 'models', thread, from: modelsFrom, word: wordWaiting, typed: $('modelSearch').value, top: askBody.scrollTop };
   if (askView === 'compose' && !thread) return null;
   return {
     view: askView,
@@ -1176,16 +1035,10 @@ function askPlace() {
     top: askBody.scrollTop,
   };
 }
-const canReopenAsk = ({ view, thread: t, word: w, from }) =>
-  !state.disabled && (view === 'models' ? !busy && (!!w || from?.view === 'map' || state.threads.includes(t)) : view === 'compose' ? state.threads.includes(t) : view === 'map' || state.threads.some(indexed) || !!state.map);
+const canReopenAsk = ({ view, thread: t }) =>
+  !state.disabled && (view === 'compose' ? state.threads.includes(t) : view === 'map' || state.threads.some(indexed) || !!state.map);
 function reopenAsk(place) {
-  if (place.view === 'models') {
-    thread = place.thread;
-    // A word without an answer leaves with its card. It is still waiting here.
-    if (place.word && !state.threads.includes(place.word)) state.threads.push(place.word);
-    wordWaiting = place.word;
-    chooseModel(false, place);
-  } else if (place.view === 'map') showMap(place.from, place);
+  if (place.view === 'map') showMap(place.from, place);
   else if (place.view === 'index') showIndex(true, place);
   else {
     thread = place.thread;
@@ -1452,7 +1305,6 @@ function markOutline() {
   if (at < box.scrollTop || at + now[0].offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = at - box.clientHeight / 3;
 }
 function compose(focus = true, place = null) {
-  if (resumeWord()) return;
   const others = state.threads.some((t) => t !== thread && indexed(t)) || thread.turns.length,
     title = marginTitle('Ask', others ? ['All questions', () => showIndex(true)] : null);
   if (others) title.id = 'allQuestions';
@@ -1505,21 +1357,29 @@ function drawComposer() {
         ? 'Ask about the book…'
         : 'Ask about this page or the book…';
   question.setAttribute('aria-label', question.placeholder);
-  const recipient = button(provider || 'Choose a model', () => chooseModel());
+  const recipient = button(provider || 'Choose a model', () => {});
+  opensModels(recipient, '#modelChoice');
   recipient.replaceChildren(node('span', bookModel.name || 'Choose a model'), icon('down'));
   recipient.id = 'modelChoice';
   // The main button already asks for the first choice.
   recipient.hidden = !provider;
   recipient.disabled = !!busy;
-  recipient.title = provider;
+  recipient.title = modelTitle();
   recipient.setAttribute('aria-label', provider ? 'Change model, ' + provider : 'Choose a model');
   $('askRoute').replaceChildren(recipient, spoilerChoice());
   $('askError').textContent = '';
   const action = $('submitQuestion'),
     asked = busy?.id;
-  action.textContent = here ? 'Stop' : !provider ? 'Choose model' : 'Send';
+  action.textContent = here ? 'Stop' : !provider ? 'Choose a model' : 'Send';
   action.title = here ? 'Stop' : action.textContent + ' · ⌘↩';
+  // The browser opens the menu from this button too.
+  action.popoverTargetElement = here || provider ? null : modelMenu;
   action.onclick = (e) => {
+    if (action.popoverTargetElement) {
+      modelsAt = '#submitQuestion';
+      modelsFor = null;
+      return;
+    }
     // The second click of a double-click lands on Stop. It was meant for Send.
     if (here && e.detail > 1) return;
     if (!here) {
@@ -1599,7 +1459,7 @@ function installComposer() {
     CSS.highlights?.delete('sought');
     syncSolid();
     $('spoilers').hidePopover();
-    dropWaiting();
+    if (!modelsFor) closeModels();
   }).observe(ask, { attributeFilter: ['hidden'] });
 }
 // A new width moves the line being written. Keep it in view.
@@ -1616,6 +1476,7 @@ function showCaret() {
 function fitAsk() {
   if (ask.hidden) return;
   if ($('spoilers').matches(':popover-open')) queueMicrotask(placeSpoilers);
+  if (modelsOpen()) queueMicrotask(placeModels);
   dock();
   const full = ask.classList.contains('full'),
     docked = ask.classList.contains('docked'),

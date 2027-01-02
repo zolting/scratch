@@ -89,7 +89,7 @@ Use the platform command modifier (Command on macOS, Ctrl on Linux). Scope comma
 | Book selection | Cmd Return, Cmd J, Shift Cmd J | Quote to the named note, ask from this selection, or define a word |
 | Reader | F6 | Go around the page, the margin and the Scratch note. In the existing reference search preserve its documented behavior. |
 | Composer | Return, Cmd Return, Escape | Newline, send, dismiss while retaining the draft. Return never sends, whatever the length. IME confirmation always wins. |
-| Model picker | Return, Up / Down | Choose the first match, move through models. Choosing never sends a question. It does look up the word when **Define** asked for a model. |
+| Model menu | Return, Up / Down, Escape | Choose the first match, move through models, go back one step. Choosing never sends a question. It does look up the word when **Define** asked for a model. |
 | Any reader surface | Escape | One step: a panel over the page, a full page, the margin. Back is a separate command. |
 
 Every action, including changing sheet height, undo, navigation and returning to a source, needs a focusable alternative. Expose ordered headings, paragraphs, lists, table relationships, figures, note references and back links to assistive technology across virtual page boundaries. Announce page position and answer completion once when relevant. Never announce every streaming token. Require visible focus, shape plus color, 24 pt minimum targets, 4.5:1 normal text contrast and 3:1 meaningful icon contrast. Validate with actual VoiceOver and Orca users or operators, including keyboard-only selection and 200% reading size. Missing host semantics are a release blocker for the affected workflow.

@@ -252,6 +252,9 @@ static NSArray *quickModels(NSString *base) {
         NSMutableDictionary *m=[modelRoute(@{@"provider":providers[row[@"provider"]] ?: @"",@"label":row[@"provider"],
             @"model":row[@"id"] ?: @"",@"name":row[@"name"] ?: @""}) mutableCopy];
         m[@"favorite"]=@YES;
+        // One used lately keeps its place, and its star.
+        for (NSMutableDictionary *known in rows)
+            if ([known[@"provider"] isEqual:m[@"provider"]] && [known[@"model"] isEqual:m[@"model"]]) known[@"favorite"]=@YES;
         addModel(rows,m);
     }
     return rows;
@@ -281,6 +284,10 @@ static const unsigned char writingScript[] = {
 
 static const unsigned char questionsScript[] = {
 #embed "questions.js"
+};
+
+static const unsigned char modelsScript[] = {
+#embed "models.js"
 };
 
 static const unsigned char wordsScript[] = {
@@ -433,6 +440,8 @@ static NSDictionary *looks;
 @property(strong) NSMutableDictionary<NSString *,NSTask *> *helpers;
 @property(copy) NSDictionary *model;
 @property(copy) NSArray *catalogs;
+// The models this book's menu shows. Another window may have pushed one out of the recent ones.
+@property(copy) NSArray *offered;
 @property(copy) NSString *request,*preparation;
 @property(strong) NSFileHandle *answerInput;
 #ifdef SCRATCH_BOOK_TEST
@@ -572,6 +581,7 @@ static NSDictionary *looks;
     html=[html stringByReplacingOccurrencesOfString:@"/* selection */" withString:[[NSString alloc] initWithBytes:selectionScript length:sizeof(selectionScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* writing */" withString:[[NSString alloc] initWithBytes:writingScript length:sizeof(writingScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* models */" withString:[[NSString alloc] initWithBytes:modelsScript length:sizeof(modelsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* words */" withString:[[NSString alloc] initWithBytes:wordsScript length:sizeof(wordsScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* index */" withString:[[NSString alloc] initWithBytes:indexScript length:sizeof(indexScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* contents */" withString:[[NSString alloc] initWithBytes:contentsScript length:sizeof(contentsScript) encoding:NSUTF8StringEncoding]];
@@ -692,7 +702,7 @@ static NSDictionary *looks;
                 self.edition=key;
                 self.art.types=art.types;
                 self.art.images=art.images;
-                NSArray *models=quickModels(self.base);
+                NSArray *models=self.offered=quickModels(self.base);
                 self.model=modelRoute(models.firstObject) ?: @{};
                 NSString *title=[doc[@"title"] length] ? doc[@"title"] : path.lastPathComponent.stringByDeletingPathExtension;
                 self.window.title=title;
@@ -870,18 +880,24 @@ static NSDictionary *looks;
         }
     }
     // Recent and favorite models work before the agents have answered.
-    for (NSDictionary *row in quickModels(_base))
+    for (NSDictionary *row in [_offered ?: @[] arrayByAddingObjectsFromArray:quickModels(_base)])
         if ([choice[@"provider"] isEqual:row[@"provider"]] && [choice[@"model"] isEqual:row[@"model"]]) {
             [self chooseModel:modelRoute(row)];return;
         }
 }
+- (void)offer:(NSDictionary *)model {
+    NSMutableArray *rows=[NSMutableArray arrayWithArray:_offered ?: @[]];
+    addModel(rows,model);
+    self.offered=rows;
+}
 - (void)chooseModel:(NSDictionary *)model {
     self.model=model;
+    [self offer:model];
     rememberModel(model);
     [self emit:@"model" value:model];
     // Other open books keep the recipient they show. Only an empty one is filled.
     for (SBReader *r in readers)
-        if (r!=self && r.edition && !r.locked && !r.model.count) {r.model=model;[r emit:@"model" value:model];}
+        if (r!=self && r.edition && !r.locked && !r.model.count) {r.model=model;[r offer:model];[r emit:@"model" value:model];}
 }
 - (void)stopQuestion {
     _request=nil;

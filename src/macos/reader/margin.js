@@ -91,9 +91,8 @@ function hideGlances() {
 function hidePanels() {
   const panel = openMargin(),
     place = marginPlace();
-  // The models are only a step inside a discussion. A deleted note has nothing to return to.
-  if (place?.view === 'models') leftAt.ask = place.from ? { ...place.from, panel, full: place.full } : leftAt.ask;
-  else if (place) leftAt[panel.id] = place;
+  // A deleted note has nothing to return to.
+  if (place) leftAt[panel.id] = place;
   else if (panel) delete leftAt[panel.id];
   hideGlances();
   goneItems.clear();
@@ -289,7 +288,7 @@ function syncLead() {
 // Escape takes one step: full page, beside the page, page.
 function stepOut() {
   if (openGlance()) closeGlance();
-  else if (openMargin() === ask && ['models', 'map'].includes(askView)) marginUp[1]();
+  else if (openMargin() === ask && askView === 'map') marginUp[1]();
   else if (onFullPage()) fillPage(false);
   else if (openMargin() === ask) leaveAsk();
   else leaveNote();
