@@ -12,8 +12,8 @@ let bookModel = {},
   allModels = false,
   // What was picked here, until the app confirms it.
   picked = null,
-  // Another window chose one while this menu was open. What is under it changes once it closes.
-  behind = false;
+  // What another window chose while the menu was open.
+  later = null;
 function modelKey() {
   return JSON.stringify([bookModel.provider, bookModel.model]);
 }
@@ -32,6 +32,16 @@ function rememberModel() {
 function receiveModel(model) {
   const old = modelKey(),
     mine = picked && isModel(picked, model) ? picked : null;
+  // Another window chose one while this menu is open. Its button would become Send or
+  // Prepare under a click meant to close it, so nothing changes until it has closed.
+  if (!mine && modelsOpen()) {
+    later = model;
+    return;
+  }
+  picked = later = null;
+  // Nor may the next key send: the keyboard leaves a button that changes what it does.
+  const held = !mine && document.activeElement?.closest('#submitQuestion, [data-act=go], #word .foot button'),
+    rest = held && (wordCard.contains(held) ? wordCard : askView === 'compose' ? question : askBody);
   useModel(model);
   rememberModel();
   if (old !== modelKey()) {
@@ -39,28 +49,14 @@ function receiveModel(model) {
     mapError = '';
     persist();
   }
-  // The menu's button may become Send or Prepare. A click meant to close the menu must not
-  // find it changed already.
-  if (!mine && modelsOpen()) {
-    behind = true;
-    if (allModels) modelMenu.querySelector('input').oninput();
-    else drawModels(false);
-    return;
-  }
-  drawModel();
-  if (!mine) return;
-  picked = null;
-  // Only a model picked here looks the word up. Another window's choice must never send
-  // this book's text.
-  if (word && mine.word === word && !word.turns.length) lookUp();
-  closeModels(mine.word ? wordCard : askView === 'compose' ? question : askBody.querySelector('[data-act=go]'));
-}
-// The name of the model, wherever it shows.
-function drawModel() {
-  behind = false;
   if (askView === 'compose') drawComposer();
   else if (askView === 'map') drawMap();
-  if (word && !word.turns.length) drawWord();
+  // Only a model picked here looks the word up. Another window's choice must never send
+  // this book's text.
+  if (word && !word.turns.length) mine?.word === word ? lookUp() : drawWord();
+  if (rest) handKeyboard(rest);
+  // A Return still held down opens the menu again at worst. It never prepares a book.
+  if (mine) closeModels(mine.word ? wordCard : askView === 'compose' ? question : askBody.querySelector('[data-act=model]'));
 }
 // Agents answer one at a time. Each joins the end of the list, so nothing
 // already on screen moves or loses focus.
@@ -102,17 +98,13 @@ function openModels(at) {
 }
 function closeModels(to = null) {
   if (!modelsOpen()) return;
-  // Its button may now send something. The next key must not.
-  if (to && behind) to = modelsFor ? wordCard : askView === 'compose' ? question : askBody;
   modelMenu.hidePopover();
   if (to?.getClientRects().length) handKeyboard(to);
 }
 function pickModel(m) {
   const t = modelsFor;
   if (isModel(m, bookModel)) {
-    closeModels(t ? wordCard : modelsButton());
-    // Another window may have chosen it first. The word still waits for this one.
-    if (t && t === word && !t.turns.length) lookUp();
+    closeModels(modelsButton());
     return;
   }
   picked = { ...m, word: t };
@@ -172,8 +164,8 @@ function drawCatalogs(results, foot, back) {
     status = node('p'),
     again = button('Refresh', () => {
       findModels();
-      search.focus();
       search.oninput();
+      search.focus();
     });
   search.id = 'modelSearch';
   search.type = 'search';
@@ -215,10 +207,13 @@ function drawCatalogs(results, foot, back) {
     status.hidden = !status.textContent;
     // With nothing to search, only the message and a way to look again.
     modelMenu.classList.toggle('none', none);
+    const held = document.activeElement === search;
     search.hidden = none;
+    search.autofocus = !none;
+    again.autofocus = none;
     results.append(status);
     again.disabled = loadingModels;
-    if (none && document.activeElement === document.body && modelsOpen()) again.focus();
+    if (none && held) again.focus();
     // The one Return picks.
     results.querySelector('.model')?.classList.add('first');
   };
@@ -271,11 +266,10 @@ function installModels() {
   paths.check = 'm5 12.5 4.5 4.5L19 7.5';
   modelMenu.addEventListener('beforetoggle', (e) => {
     if (e.newState === 'open') drawModels(false);
-    else {
-      picked = null;
-      if (behind) drawModel();
-    }
+    else picked = null;
   });
+  // Once it has closed and given the keyboard back.
+  modelMenu.addEventListener('toggle', () => later && receiveModel(later));
   // Going anywhere else closes it. Drawing its rows again goes nowhere.
   modelMenu.addEventListener('focusout', (e) => {
     if (e.relatedTarget && !modelMenu.contains(e.relatedTarget) && e.relatedTarget !== modelsButton()) closeModels();

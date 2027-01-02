@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# Freeze the agent bridge with its own Python. Writes dist/bridge/scratch-bridge, or to the
-# folder given.
+# Freeze the agent bridge with its own Python. Writes dist/bridge/scratch-bridge, or to a
+# new folder given.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 dest=${1:-dist/bridge}
+# Only its own output is ever replaced.
+if [[ $# -gt 0 && -e $dest ]]; then
+  echo "$dest already exists." >&2
+  exit 1
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "${PYTHON:-python3}" -m venv "$tmp/venv"

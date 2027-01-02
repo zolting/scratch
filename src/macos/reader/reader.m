@@ -885,14 +885,19 @@ static NSDictionary *looks;
             [self chooseModel:modelRoute(row)];return;
         }
 }
+- (void)offer:(NSDictionary *)model {
+    NSMutableArray *rows=[NSMutableArray arrayWithArray:_offered ?: @[]];
+    addModel(rows,model);
+    self.offered=rows;
+}
 - (void)chooseModel:(NSDictionary *)model {
     self.model=model;
-    self.offered=[_offered ?: @[] arrayByAddingObject:model];
+    [self offer:model];
     rememberModel(model);
     [self emit:@"model" value:model];
     // Other open books keep the recipient they show. Only an empty one is filled.
     for (SBReader *r in readers)
-        if (r!=self && r.edition && !r.locked && !r.model.count) {r.model=model;r.offered=[r.offered ?: @[] arrayByAddingObject:model];[r emit:@"model" value:model];}
+        if (r!=self && r.edition && !r.locked && !r.model.count) {r.model=model;[r offer:model];[r emit:@"model" value:model];}
 }
 - (void)stopQuestion {
     _request=nil;

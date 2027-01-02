@@ -166,7 +166,9 @@ static void modelDefault(NSString *base,NSString *path,NSString *other) {
     require(!r.catalogs && [r.model[@"model"] isEqual:@"studio/fav"] && recentModels.count==1,@"a favorite works before agents answer");
     check(r,@"provider==='Codex · Fav'&&$('submitQuestion').textContent==='Send'&&!$('modelChoice').hidden",@"ready to send after one choice");
     require([empty.model isEqual:r.model],@"fills another book with no model");
-    check(empty,@"provider==='Codex · Fav'&&modelsOpen()&&$('submitQuestion').textContent==='Choose a model'&&($('submitQuestion').click(),!modelsOpen()&&!busy&&!thread.turns.length)",@"a model from another window never turns the click that closes the menu into Send");
+    check(empty,@"!provider&&modelsOpen()&&$('submitQuestion').textContent==='Choose a model'&&(drawComposer(),$('submitQuestion').click(),$('submitQuestion').focus(),!modelsOpen()&&!busy&&!thread.turns.length)",@"a model from another window never turns the click that closes the menu into Send");
+    pump(.1);
+    check(empty,@"!busy&&document.activeElement===question",@"and the next key sends nothing");
     check(empty,@"provider==='Codex · Fav'&&question.value==='Kept'&&$('submitQuestion').textContent==='Send'&&!$('submitQuestion').disabled",@"its draft is ready too");
     r.catalogs=@[@{@"provider":@"claude",@"label":@"Claude",@"current":@"b",@"models":@[@{@"id":@"a",@"name":@"A"},@{@"id":@"b",@"name":@"B"}]}];
     [r selectModel:@{@"provider":@"claude",@"model":@"a"}];pump(.1);
@@ -585,8 +587,8 @@ static void wordFlow(NSString *base,NSString *path) {
     js(r,@"useModel(null);choose('river');define();true");
     check(r,@"!busy&&/Choose a model/.test(card())&&(press('Choose a model'),modelsOpen()&&ask.hidden&&wordText(word)==='river')",@"a word asks for a model first, from its card");
     check(r,@"document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));!modelsOpen()&&wordText(word)==='river'&&/Choose a model/.test(card())&&wordCard.contains(document.activeElement)",@"closing the menu leaves the word");
-    js(r,@"press('Choose a model');receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});window.stayed=modelsOpen()&&/Choose a model/.test(card());closeModels();true");pump(.1);
-    check(r,@"stayed&&ask.hidden&&!busy&&/Look up/.test(card())",@"a model chosen in another window sends nothing");
+    js(r,@"press('Choose a model');receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});drawWord();window.stayed=modelsOpen()&&/Choose a model/.test(card());wordCard.querySelector('.foot button').focus();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));true");pump(.1);
+    check(r,@"stayed&&!modelsOpen()&&ask.hidden&&!busy&&/Look up/.test(card())&&document.activeElement===wordCard",@"a model chosen in another window sends nothing");
     js(r,@"closeWord();useModel(null);choose('river');define();press('Choose a model');receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});[...modelMenu.querySelectorAll('.model')].find(b=>/Fixture/.test(b.textContent)).click();true");pump(.1);
     check(r,@"!modelsOpen()&&busy?.thread===word?.id",@"choosing that one here looks the word up");
     js(r,@"stopWord();closeWord();true");
@@ -1109,7 +1111,10 @@ static void mapFlow(NSString *base,NSString *path) {
     key(r,@"\033",53,0);
     check(r,@"(!modelsOpen()&&r0&&!!word&&wordCard.contains(document.activeElement)&&!wordCard.hidden&&ask.hidden&&!busy&&!word.turns.length)||[modelsOpen(),r0,!!word,wordCard.hidden,ask.hidden,askView,!!busy].join()",@"giving up on a first model goes back to the word");
     js(r,@"dropWord();thread=null;showMap('index');window.was=state.map;dropMap();askBody.querySelector('[data-act=go]').click();true");
-    check(r,@"(()=>{const go=askBody.querySelector('[data-act=go]'),on=modelsOpen();receiveModel({provider:'codex',label:'Codex · One',model:'studio/one',name:'One'});go.click();return on&&!modelsOpen()&&!preparing&&askBody.querySelector('[data-act=go]').textContent==='Prepare'})()",@"a model from another window never prepares the book");
+    js(r,@"window.on=modelsOpen();receiveModel({provider:'codex',label:'Codex · One',model:'studio/one',name:'One'});drawMap();window.held=modelsOpen()&&askBody.querySelector('[data-act=go]').textContent==='Choose a model';askBody.querySelector('[data-act=go]').click();askBody.querySelector('[data-act=go]').focus();true");pump(.1);
+    check(r,@"on&&held&&!modelsOpen()&&!preparing&&askBody.querySelector('[data-act=go]').textContent==='Prepare'&&document.activeElement===askBody||[on,held,modelsOpen(),!!preparing,document.activeElement.id].join()",@"a model from another window never prepares the book");
+    js(r,@"useModel(null);drawMap();askBody.querySelector('[data-act=go]').focus();receiveModel({provider:'codex',label:'Codex · One',model:'studio/one',name:'One'});true");
+    check(r,@"!preparing&&document.activeElement===askBody",@"not even when the menu had closed before");
     check(r,@"(()=>{const b=askBody.querySelector('[data-act=model]');b.click();const on=modelsOpen(),pad=node('div');pad.style.height='3000px';askBody.append(pad);askBody.scrollTop=2500;askBody.dispatchEvent(new Event('scroll'));const off=!modelsOpen();pad.remove();return on&&off||[on,off].join()})()",@"the menu leaves with its button");
     js(r,@"undoRemoval();showMap('index');dropMap();prepareBook();true");pump(.1);
     check(r,@"(undoRemoval(),!!preparing&&!summaries().length)",@"but not over new ones");
