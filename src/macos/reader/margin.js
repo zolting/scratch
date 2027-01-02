@@ -29,11 +29,13 @@ function focusIn(panel, el = document.activeElement) {
   return { el, name, k: alike(panel, name).indexOf(el), caret: el.matches('input[type=search]') ? [el.selectionStart, el.selectionEnd] : null };
 }
 // The app gives the keyboard to something the reader did not just click. The next key must
-// not remove anything, so Delete gives way to its text or its row, and selected text keeps
-// its caret.
+// not remove anything, so a button that deletes gives way to its row, its text or its panel,
+// and selected text keeps its caret.
 function handKeyboard(el) {
-  const own = el.matches('.danger') ? el.closest('.companion')?.querySelector('textarea') : el.closest('.item')?.firstChild;
-  if (own && own.getClientRects().length) el = own;
+  if (/^(Delete|Remove|Forget)\b/.test(nameOf(el))) {
+    const panel = el.closest('.panel');
+    el = [el.closest('.item')?.firstChild, panel?.querySelector('textarea'), panel === ask && askBody, view].find((x) => x && x.getClientRects().length);
+  }
   el.focus({ preventScroll: true });
   if (el.matches('textarea')) el.setSelectionRange(el.selectionEnd, el.selectionEnd);
 }
