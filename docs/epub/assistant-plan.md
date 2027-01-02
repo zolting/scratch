@@ -88,7 +88,7 @@ The small Codex model often takes “you” for the narrator and searches the bo
 | Claude Haiku | 9, 8, 3 | 9, 7, 4 |
 | Small Codex model | 12, 3, 5 | 10, 5, 5 |
 
-Step 4 was tried on eleven words and names in five books, with the same small Codex model, Haiku, Sonnet and DeepSeek Flash. All 44 definitions gave the sense the word has in its sentence, in 15 to 83 words and 2 to 13 seconds, and none needed a search. After one question in French, words in an English book were explained in French. “Quiz me on my words” always asked about a word from the list.
+Step 4 was tried on thirteen words and names in five books, with the small Codex model, Haiku, Sonnet and DeepSeek Flash. All 52 definitions gave the sense the word has in its sentence, in 16 to 64 words and 2 to 10 seconds, and none needed a search. After one question in French, a word in an English book was explained in French. “Which words have I looked up?” was right every time. Quizzes asked about a word from the list, but the small Codex model once mixed up two of them.
 
 - **Earlier answers only on request.** Sent along with every search, they made Haiku search less and repeat its old mistakes: 3 bad answers became 7.
 - **What didn't help the search:** exact phrases, spreading results over the chapters, word endings, the last mention of a name, the question's own words and the paragraphs around each match. Telling the model how many passages hold each word made Haiku's answers worse. None of it was kept. `READ:` wasn't built, since a second search finds the rest of a scene.
