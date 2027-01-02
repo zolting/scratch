@@ -3,6 +3,7 @@
 BridgeTests runs the real --bridge process against fake CLIs that speak the same
 protocols. Run with python3 -B tools/test_agent_drafts.py.
 """
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -40,7 +41,11 @@ def log(kind, value):
 if sys.argv[1:] == ["features", "list"]:
     print("shell_tool stable true\nhooks stable true")
     sys.exit()
-log("start", dict(args=sys.argv[1:], env=dict(os.environ), cwd=os.getcwd(), pid=os.getpid()))
+agent = ""
+if "--agent" in sys.argv:
+    agent = (Path(sys.argv[sys.argv.index("--gemini-dir") + 1]) / "config/agents" / (sys.argv[sys.argv.index("--agent") + 1] + ".md")).read_text()
+    assert "\nmainAgent: true\ntools: [" in agent
+log("start", dict(args=sys.argv[1:], env=dict(os.environ), cwd=os.getcwd(), pid=os.getpid(), agent=agent))
 if setup.get("exit"):
     sys.exit(3)
 time.sleep(setup.get("delay", 0))
@@ -101,12 +106,18 @@ class Turn:
             self.say("**None.**" if part["text"].startswith("licence") else "Mara is in\n" + part["where"] + ".")
             return self.end("", "done")
         if prompt.startswith("Search the web"):
-            if "slow" in prompt:
+            words = prompt.splitlines()[-1]
+            if "slow" in words:
                 time.sleep(60)
-            self.tool() if "tools" in prompt else self.search()
-            page = dict(title="A\nreview", url="https://example.com/a", text="A critic loved it.")
+            # Google's own addresses are temporary. See setUp for where they lead.
+            given = "https://vertexaisearch.cloud.google.com/x/a" if me == "agy" else "https://example.com/a"
+            if "tools" in words:
+                self.tool()
+            elif "never" not in words:
+                self.search("" if me == "agy" else given + "b and " + given + ("x" if "invented" in words else "/") + " too")
+            page = dict(title="A\nreview", url=given.replace("/x/a", "/invented") if "invented" in words else given, text="A critic loved it.")
             bad = [dict(page, url=u) for u in ("javascript:alert(1)", "https://a@example.com/", "https://", "file:///etc/hosts", 3)]
-            self.say("Here they are [1]:\n```json\n" + json.dumps([*bad, page, page, 7, dict(page, url="https://example.com/b", text="")]) + "\n```")
+            self.say("Here they are [1]:\n```json\n" + json.dumps([*bad, page, page, 7, dict(page, url="https://example.com/ab", text="")]) + "\n```")
             return self.end("", "done")
         if prompt.startswith("What pages on the web say"):
             rows = json.loads(prompt.splitlines()[-1]) if prompt.endswith("]") else []
@@ -190,9 +201,9 @@ def codex():
             self.note("item/agentMessage/delta", itemId="a", delta=text)
         def tool(self):
             self.note("item/started", item=dict(type="mcpToolCall", id="t"))
-        def search(self):
+        def search(self, given):
             self.note("item/started", item=dict(type="webSearch", id="w"))
-            self.note("item/completed", item=dict(type="webSearch", id="w"))
+            self.note("item/completed", item=dict(type="webSearch", id="w", results=[dict(snippet=given)]))
         def ask(self):
             out(dict(id=900, method="item/commandExecution/requestApproval", params={}))
         def is_stop(self, message):
@@ -263,8 +274,10 @@ def claude():
             self.event(type="content_block_delta", delta=dict(type="text_delta", text=text))
         def tool(self):
             self.event(type="content_block_start", content_block=dict(type="tool_use"))
-        def search(self):
+        def search(self, given):
             self.event(type="content_block_start", content_block=dict(type="tool_use", name="WebSearch"))
+            out(dict(type="user", session_id=session, message=dict(role="user", content=[
+                dict(type="tool_result", content="Links: " + json.dumps([dict(url=given)]))])))
         def ask(self):
             out(dict(type="control_request", request_id="q", request=dict(subtype="can_use_tool")))
         def is_stop(self, message):
@@ -300,9 +313,9 @@ def acp():
             self.update("agent_message_chunk", content=dict(type="text", text=text))
         def tool(self):
             self.update("tool_call", toolCallId="t")
-        def search(self):
+        def search(self, given):
             self.update("tool_call", toolCallId="w", title="websearch" if me == "opencode" else "search_web")
-            self.update("tool_call_update", toolCallId="w", status="completed")
+            self.update("tool_call_update", toolCallId="w", status="completed", content=[dict(content=dict(type="text", text=given))])
         def ask(self):
             out(dict(jsonrpc="2.0", id=900, method="session/request_permission", params=dict(sessionId=session)))
         def is_stop(self, message):
@@ -419,13 +432,17 @@ class BridgeTests(unittest.TestCase):
             path = self.bin / command
             path.write_text(f"#!{sys.executable}\n{FAKE}")
             path.chmod(0o755)
+        self.curl = self.root / "curl"
+        self.curl.write_text('#!/bin/sh\nfor last; do :; done\n'
+                             'case $last in */a) printf https://example.com/a;; */bad) printf javascript:x;; */slow) exec sleep 60;; esac\n')
+        self.curl.chmod(0o755)
 
     def book(self, *answers, **request):
         """Run one book request. Each search gets the next answer. Returns the replies and the last one."""
         parts = request.pop("lines", [])
         process = subprocess.Popen(
             [sys.executable, "-IB", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); import agent_drafts as a\n"
-             + "".join(f"a.{k} = {v}\n" for k, v in request.pop("constants", {}).items()) + "a.main()",
+             + "".join(f"a.{k} = {v}\n" for k, v in dict(request.pop("constants", {}), CURL=repr(str(self.curl))).items()) + "a.main()",
              str(TOOLS), "--book"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8"))
@@ -562,6 +579,11 @@ class BridgeTests(unittest.TestCase):
                 replies = self.book(**route, wire=json.dumps(dict(allowed, question="web tools")))
                 self.assertEqual([r["pages"] for r in replies if "pages" in r], [None])
                 self.assertEqual(replies[-1]["response"]["answer"], "I couldn't check.")
+                # A page must come from a search. One the model made up is left out.
+                replies = self.book(**route, wire=json.dumps(dict(allowed, question="web never")))
+                self.assertEqual([r["pages"] for r in replies if "pages" in r], [None])
+                replies = self.book(**route, wire=json.dumps(dict(allowed, question="web invented")))
+                self.assertEqual([r["pages"] for r in replies if "pages" in r], [[]])
                 # Nothing is looked up while spoilers are avoided, whatever the model asks for.
                 before = len(self.log(name, "prompt"))
                 replies = self.book(**route, wire=json.dumps(dict(self.PAYLOAD, question="web it")))
@@ -586,11 +608,11 @@ class BridgeTests(unittest.TestCase):
             self.book(**route, wire=json.dumps(allowed))
             def has(start):
                 return ('web_search="live"' in start["args"] or "WebSearch" in start["args"]
-                        or "websearch" in start["env"].get("OPENCODE_CONFIG_CONTENT", ""))
-            if name != "gemini":
-                starts = [has(start) for start in self.log(name, "start")]
-                half = len(starts) // 2     # Claude starts again once its model is known
-                self.assertEqual(starts, [False] * half + [True] * half, name)
+                        or "websearch" in start["env"].get("OPENCODE_CONFIG_CONTENT", "")
+                        or start.get("agent", "").partition("tools: ")[2].startswith("[search_web]"))
+            starts = [has(start) for start in self.log(name, "start")]
+            half = len(starts) // 2     # Claude starts again once its model is known
+            self.assertEqual(starts, [False] * half + [True] * half, name)
 
     def test_book_pages(self):
         row = dict(title="T", url="https://example.com/é", text="x")
@@ -602,22 +624,33 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual([p["url"] for p in pages], [f"http://example.com/{i}" for i in range(6)])
         self.assertLess(len(json.dumps(pages, ensure_ascii=False).encode()), 16 * 1024)
         self.assertEqual(agent_drafts.book_pages('[{"url": "https://example.com", "text": "x"}]')[0]["title"], "https://example.com")
-        for url in ("https://example.com/a\\b", "https://example.com:x y", "ftp://example.com", "https://[", "https://user:pass@example.com"):
+        for url in ("https://example.com/a\\b", "https://example.com:x y", "ftp://example.com", "https://[", "https://example.com:99999/a", "https://user:pass@example.com"):
             self.assertFalse(agent_drafts.book_link(url), url)
-        # Google's own addresses lead somewhere else. Any other is left as it is.
-        self.assertEqual(agent_drafts.book_direct("https://example.com/a"), "https://example.com/a")
-        asked = []
-        class Server:
-            def __init__(self, host, timeout): asked.append(host)
-            def request(self, how, path): asked.append((how, path))
-            def getresponse(self): return self
-            def getheader(self, name): return lead
-            def close(self): pass
-        temporary = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/x"
-        with patch.object(agent_drafts.http.client, "HTTPSConnection", Server):
-            for lead, end in (("https://example.com/b", "https://example.com/b"), ("javascript:x", temporary), (None, temporary)):
-                self.assertEqual(agent_drafts.book_direct(temporary), end)
-        self.assertEqual(asked[:2], ["vertexaisearch.cloud.google.com", ("HEAD", "/grounding-api-redirect/x")])
+
+    def test_book_pages_come_from_a_search(self):
+        def kept(url, found):
+            return bool(asyncio.run(agent_drafts.book_checked(dict(url=url), found)))
+        for url, found in (("https://example.com/a", '"https://example.com/a"'), ("http://www.example.com/a/", "(https://example.com/a)"),
+                           ("https://example.com/a", "See https://www.example.com/a. Then"), ("https://example.com/é(1)", "https://example.com/é(1)\\n")):
+            self.assertTrue(kept(url, found), url)
+        for url, found in (("https://example.com/a", "https://example.com/ab"), ("https://example.com/a", "https://example.com/a/b"),
+                           ("https://example.com", "https://example.com.evil.org/"), ("https://example.com/a", "https://my.example.com/a"),
+                           ("https://example.com/a", "https://example.com/a?b=c"), ("https://example.com/a", "https://exampleXcom/a"),
+                           ("https://example.com/a", "")):
+            self.assertFalse(kept(url, found), (url, found))
+        # Google's own addresses count only when they lead somewhere.
+        google = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/"
+        with patch.object(agent_drafts, "CURL", str(self.curl)):
+            for end, url in (("a", "https://example.com/a"), ("bad", None), ("none", None)):
+                page = asyncio.run(agent_drafts.book_checked(dict(url=google + end), google + end))
+                self.assertEqual(page and page["url"], url, end)
+            # Giving up doesn't wait for it.
+            began = time.monotonic()
+            with self.assertRaises(asyncio.TimeoutError):
+                asyncio.run(asyncio.wait_for(agent_drafts.book_direct(google + "slow"), 0.3))
+            self.assertLess(time.monotonic() - began, 3)
+        with patch.object(agent_drafts, "CURL", "/missing/curl"):
+            self.assertIsNone(asyncio.run(agent_drafts.book_checked(dict(url=google + "a"), "")))
 
     def test_book_waits_for_writing_but_not_for_silence(self):
         for name in NAMES:
@@ -740,7 +773,7 @@ class BridgeTests(unittest.TestCase):
                 # A line drawn above the sources isn't part of the answer. One inside it is.
                 (f"One.\n\n---\n\nTwo.\n\n---\n\n---SOURCES---\n{listed}", ("One.\n\n---\n\nTwo.", sources)),
                 ("By the bank, probably.", ("By the bank, probably.", [])),
-                ("One critic did [w1]. Another (w2, w3) [w4] didn't [note].", ("One critic did. Another didn't [note].", [])),
+                ("The symbol is f(w1) = x[w1], or [w1].", ("The symbol is f(w1) = x[w1], or [w1].", [])),
                 ('By the bank.\n---SOURCES---\n[{"id": "a1", "quo', ("By the bank.", [])),
                 ('By the bank.\n---SOURCES---\n["a1", 4]', ("By the bank.", [])),
                 ("By the bank.\n---SOURCES---\nNone.", ("By the bank.", [])),
@@ -756,6 +789,8 @@ class BridgeTests(unittest.TestCase):
                 ("It says:\n> ---SOURCES---\nThat ends it.", ("It says:\n> ---SOURCES---\nThat ends it.", [])),
                 (f"It says:\n> SEARCH: the attic\n---SOURCES---\n{listed}", ("It says:\n> SEARCH: the attic", sources))):
             self.assertEqual(agent_drafts.book_reply(raw), dict(answer=expected[0], sources=expected[1]))
+        self.assertEqual(agent_drafts.book_reply("One did [w1].[w2] Another (w1, w2) didn't [w3]: x[w1].", {"w1", "w2"})["answer"],
+                         "One did. Another didn't [w3]: x[w1].")
         for raw in ("", " \n", "---SOURCES---\n[]"):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 agent_drafts.book_reply(raw)

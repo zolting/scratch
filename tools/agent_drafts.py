@@ -17,7 +17,6 @@ Rules the code below keeps:
 import argparse
 import asyncio
 import fcntl
-import http.client
 import json
 import os
 from pathlib import Path
@@ -303,6 +302,7 @@ class Engine:
         self.current = ""
         self.level = ""
         self.requested = ("", "")
+        self.found = []     # what searches of the web returned, as it came
 
     def add(self, key, name, levels=()):
         if identifier(key) and len(self.models) < 1024:
@@ -583,7 +583,10 @@ class Codex(Engine):
                     current = params["itemId"]
                 elif method in ("item/started", "item/completed"):
                     item = params["item"]
-                    if item["type"] not in self.quiet and not (self.web and item["type"] == "webSearch"):
+                    if self.web and item["type"] == "webSearch":
+                        if method == "item/completed":
+                            self.found.append(json.dumps(item, ensure_ascii=False))
+                    elif item["type"] not in self.quiet:
                         live.tool()
                     elif item["type"] == "agentMessage":
                         if item.get("phase") not in (None, "final_answer"):
@@ -701,6 +704,10 @@ class Claude(Engine):
                     if delta.get("type") == "text_delta":
                         live.delta(delta["text"], reset=reset)
                         reset = False
+            elif kind == "user" and self.web:
+                parts = (event.get("message") or {}).get("content")
+                self.found += [json.dumps(part, ensure_ascii=False) for part in parts if isinstance(part, dict)
+                               and part.get("type") == "tool_result" and not part.get("is_error")] if isinstance(parts, list) else []
             elif kind == "assistant" and not event.get("error"):
                 actual = brief((event.get("message") or {}).get("model"))
                 if actual:
@@ -872,6 +879,8 @@ class Acp(Engine):
             elif kind in ("tool_call", "tool_call_update"):
                 if not self.web or not self.searching(update):
                     live.tool()
+                elif update.get("status") == "completed":
+                    self.found.append(json.dumps(update, ensure_ascii=False))
 
     async def interrupt(self):
         await self.write({"jsonrpc": "2.0", "method": "session/cancel",
@@ -914,6 +923,12 @@ class Gemini(Acp):
         # none of the person's allow rules, MCP servers, hooks or plugins.
         folder = self.home / "profile" / "antigravity-cli"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Its own web search obeys no permission. An agent has only the tools it lists.
+        agents = self.home / "profile" / "config" / "agents"
+        agents.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (agents / "scratch.md").write_text(
+            "---\nname: scratch\ndescription: Answers in text.\nmainAgent: true\n"
+            f"tools: [{', '.join(self.search_tools if self.web else ())}]\n---\nAnswer in plain text.\n")
         settings = {"toolPermission": "strict", "permissions": {"deny": list(self.deny)}}
         try:
             theirs = json.loads((Path.home() / ".gemini/antigravity-cli/settings.json").read_text())
@@ -921,7 +936,7 @@ class Gemini(Acp):
         except (OSError, ValueError, TypeError):
             pass
         save(folder / "settings.json", settings)
-        await super().spawn(*args, "--gemini-dir", str(self.home / "profile"),
+        await super().spawn(*args, "--agent", "scratch", "--gemini-dir", str(self.home / "profile"),
                             "--include-default-customizations=false")
 
     def catalog(self, options):
@@ -2138,6 +2153,7 @@ BOOK_READERS = 6        # parts read at the same time
 BOOK_FINDS, BOOK_SEARCHES, BOOK_QUERY = 24, 3, 400
 BOOK_MAX = 600          # the whole answer. Silence ends it sooner, after TURN_SECONDS
 BOOK_WEB_PAGES, BOOK_WEB_SECONDS = 6, 90   # found by one search of the web, and the time it can take
+CURL = "/usr/bin/curl"   # the bundled Python has no TLS
 BOOK_LOOKUP = 20        # for the reader to answer a search on this machine
 BOOK_WORDS = 200        # looked up
 BOOK_ASKED_LIST, BOOK_ASKED_FULL = 40, 3   # questions from other discussions, alone and with their answers
@@ -2309,14 +2325,17 @@ def book_query(raw):
     return (found[1].lower(), clip(brief(found[2]), BOOK_QUERY).strip()) if found else ("", "")
 
 
-def book_reply(raw):
+def book_reply(raw, pages=()):
     # A request that names nothing to find is no part of the answer.
     ask, end = book_ask(raw), book_end(raw)
     answer = raw[:min([len(raw)] + [m.start() for m in (ask, end) if m])]
     # Some models also draw a line above their sources.
     answer = re.sub(r"(?:\n[ \t]*-{3,}[ \t]*)?\s*$", "", answer)
-    # Small models number their pages in the text anyway.
-    answer = re.sub(r"[ \t]*[\[(]w\d+(?:[,; ]+w\d+)*[\])]", "", answer).strip()
+    if pages:
+        # Small models number the pages they cite in the text anyway.
+        page = f"(?:{'|'.join(pages)})"
+        answer = re.sub(rf"(?:[ \t]+|(?<![\w)\]]))[\[(]{page}(?:[,; ]+{page})*[\])]", "", answer)
+    answer = answer.strip()
     if not answer:
         raise ValueError
     sources = []
@@ -2346,6 +2365,7 @@ async def book_provider(key, model="", prompt="", report=None, look=None, watch=
                     {"id": k, "name": v[0]} for k, v in engine.models.items()]}
             await engine.select(model, "")
             await engine.prepare()
+            pages = set()
             # One more turn than needed, for a model that overlooks its last search.
             for used in range(BOOK_SEARCHES + 2):
                 live = BookReply(report)
@@ -2358,7 +2378,7 @@ async def book_provider(key, model="", prompt="", report=None, look=None, watch=
                     raise ValueError
                 kind, query = book_query(raw)
                 if not query:
-                    return {"response": book_reply(raw)}
+                    return {"response": book_reply(raw, pages)}
                 if live.shown:
                     report({"text": "", "reset": True})
                 prompt = BOOK_DONE
@@ -2367,6 +2387,7 @@ async def book_provider(key, model="", prompt="", report=None, look=None, watch=
                     engine.progress = time.monotonic()
                     last = used + 1 == BOOK_SEARCHES
                     if kind == "web":
+                        pages.update(row["id"] for row in rows or ())
                         prompt = (BOOK_OFFLINE if rows is None else BOOK_PAGES) + (BOOK_DONE if last else BOOK_THEN)
                     elif kind == "recall":
                         prompt = BOOK_ASKED + (BOOK_DONE if last else BOOK_THEN)
@@ -2385,7 +2406,7 @@ def book_link(url):
         return False
     try:
         parts = urllib.parse.urlsplit(url)
-        return bool(parts.hostname) and "@" not in parts.netloc and "\\" not in url
+        return bool(parts.hostname) and parts.port != 0 and "@" not in parts.netloc and "\\" not in url
     except ValueError:
         return False
 
@@ -2408,20 +2429,33 @@ def book_pages(raw):
     return []
 
 
-def book_direct(url):
-    """Google gives its results temporary addresses. Ask it where one leads, without going there."""
-    parts = urllib.parse.urlsplit(url)
-    if (parts.scheme, parts.netloc) != ("https", "vertexaisearch.cloud.google.com"):
-        return url
-    server = http.client.HTTPSConnection(parts.netloc, timeout=4)
+async def book_direct(url):
+    """Where one of Google's temporary addresses leads, asked without going there.
+    Only an address that a search really gave leads anywhere."""
+    process = await asyncio.create_subprocess_exec(
+        CURL, "-q", "-sI", "-m", "4", "--proto", "=https", "-o", "/dev/null", "-w", "%{redirect_url}", "--", url,
+        env=environment((), {}), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL)
     try:
-        server.request("HEAD", parts.path)
-        found = server.getresponse().getheader("Location")
-    except (OSError, http.client.HTTPException, ValueError):
-        found = None
+        found, _ = await process.communicate()
     finally:
-        server.close()
-    return found if book_link(found) else url
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    return found.decode("utf-8", "replace")
+
+
+async def book_checked(page, found):
+    """A page with its lasting address, or nothing when no search returned it."""
+    url = page["url"]
+    if url.startswith("https://vertexaisearch.cloud.google.com/"):
+        try:
+            url = await book_direct(url)
+        except OSError:
+            return None
+        return dict(page, url=url) if book_link(url) else None
+    name = re.escape(re.sub(r"^https?://(?:www\.)?|/+$", "", url))
+    return page if re.search(rf"//(?:www\.)?{name}/*(?!\.?[\w/%?=&#~+-])", found) else None
 
 
 async def book_web(key, model, query, watch):
@@ -2439,10 +2473,12 @@ async def book_web(key, model, query, watch):
             raw = await engine.send({"prompt": BOOK_WEB_ASK + compact(query), "attachment": "", "used": model}, BookReply())
         finally:
             await engine.close()
+    if not engine.found:
+        raise Failure("Nothing was searched.")
+    # Results may be JSON inside JSON.
+    found = re.sub(r"\\+(?:/|(u0026))", lambda m: "&" if m[1] else "/", "\n".join(engine.found))
     pages = book_pages(raw) if isinstance(raw, str) else []
-    for page, url in zip(pages, await asyncio.gather(*(asyncio.to_thread(book_direct, page["url"]) for page in pages))):
-        page["url"] = url
-    return pages
+    return [page for page in await asyncio.gather(*(book_checked(page, found) for page in pages)) if page]
 
 
 async def book_summary(key, model, prompt):
