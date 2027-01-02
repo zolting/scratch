@@ -15,7 +15,7 @@ function definable(s) {
 }
 function define(keyed = tail.contains(document.activeElement)) {
   const s = selection();
-  if (readOnly || state.disabled || !definable(s)) return;
+  if (readOnly || state.disabled || !definable(s) || !passageLines(s)) return;
   let t = state.threads.find(
     (x) => same(x.a, s.a) && same(x.b, s.b) && ['verified', 'sending'].includes(lookedUp(x)?.status)
   );
@@ -64,6 +64,7 @@ function forgetWord(t) {
 }
 function lookUp() {
   const t = word;
+  if (!t) return;
   // One word gives way to the next. A question being answered does not.
   const turn = busy,
     old = turn && state.threads.find((x) => x.id === turn.thread);

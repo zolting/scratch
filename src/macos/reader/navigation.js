@@ -623,6 +623,7 @@ function reached() {
 }
 // Reading again hides what comes after this page, until it is read once more.
 function startReread() {
+  if (dirty) active = capture();
   const before = state.coverage,
     origin = originPoint,
     depth = historyStack.length;
@@ -747,6 +748,11 @@ function showFind() {
 }
 // The first step goes to the nearest match from here, not the top of the book.
 function nextHit(dir) {
+  // Matches found during a look ahead are out of reach once the reader is back.
+  if (!showLater && hitLimit - reached() > enough) {
+    findHits();
+    if (!nav.hidden) drawHits();
+  }
   if (!hits.length) return;
   if (hit >= 0) {
     goHit((hit + dir + hits.length) % hits.length);

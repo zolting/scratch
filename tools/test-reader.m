@@ -17,14 +17,14 @@ static void pump(double seconds) {
     }
 }
 static id js(SBReader *r, NSString *source) {
-    __block id result; __block BOOL done=NO;
+    __block id result; __block BOOL done=NO,threw=NO;
     [r.web evaluateJavaScript:source completionHandler:^(id value,NSError *error){
-        if(error) NSLog(@"JS: %@",error);
+        if(error) {threw=YES;NSLog(@"JS: %@",error);}
         if([value isKindOfClass:NSArray.class]) NSLog(@"%@",value);
         result=value; done=YES;
     }];
     for(int i=0;!done && i<300;i++)pump(.02);
-    require(done,source); return result;
+    require(done && !threw,source); return result;
 }
 static void replace(Class type,SEL name,id block) {
     Method method=class_getInstanceMethod(type,name);
@@ -575,9 +575,14 @@ static void wordFlow(NSString *base,NSString *path) {
     key(r,@"z",6,NSEventModifierFlagCommand);
     check(r,@"limitOf(thread)===doc.total&&$('spoilers').matches(':popover-open')&&originPoint?.i===chapters.length-1&&document.activeElement===$('spoilers').querySelector('input')",@"Command Z undoes a reread and its place");
     check(r,@"(()=>{const b=$('spoilers').getBoundingClientRect(),q=$('askScope').getBoundingClientRect();return inside($('spoilers'))&&b.top>=60&&!overlaps(b,q)&&$('spoilers').scrollHeight<=$('spoilers').clientHeight+1})()",@"the spoiler setting is whole and clear of its button");
+    js(r,@"$('spoilers').hidePopover();closePanels();change({...prefs,pages:false});travel(point(0,0));originPoint=null;state.coverage=[];window.late=point(chapters.length-1,40);active=late;dirty=true;true");
+    check(r,@"(()=>{const t={a:point(0,0),turns:[]},ok=limitOf(t)===pageEnd()&&limitOf(t)<chapters.at(-1).start;askHere(true);const here=thread.a.i===0&&(f=>f.limit===pageEnd()&&f.excerpts.length>0&&f.excerpts.every(x=>endOf(x.range)<=pageEnd()))(freeze(thread,'Why?'));closePanels();state.threads=state.threads.filter(t=>t.turns.length);thread=null;return ok&&here})()",@"scrolling back leaves the place ahead at once");
+    check(r,@"(()=>{query='river';hitLimit=doc.total+9000;hits=[{i:chapters.length-1,a:0,b:5}];hit=-1;showLater=false;nextHit(1);const ok=hits.every(h=>chapters[h.i].start+h.b<=hitLimit)&&hitLimit<chapters.at(-1).start+5;query='';return ok})()",@"Find next checks its matches again");
+    js(r,@"change({...prefs,pages:true});state.coverage=chapters.map((c,i)=>[i,0,c.text.length]);travel(point(chapters.length-1,0));true");
     check(r,@"(()=>{const keep=chapters.map(c=>c.start),total=doc.total;chapters.forEach((c,i)=>c.start+=i*9000);state.coverage=[[0,0,chapters[0].text.length]];const far=reached()===furthest()&&furthest()<9000;state.coverage.push([chapters.length-1,0,1]);const close=reached()===furthest();chapters.forEach((c,i)=>c.start=keep[i]);return far&&close})()",@"going back from a look ahead leaves it out");
     // A lookup cut short by closing the book is gone when it opens again.
-    js(r,@"query='';$('spoilers').hidePopover();closePanels();choose('river');define();true");pump(.3);
+    check(r,@"closePanels();travel(point(chapters.length-1,0));selectedRange({a:point(0,0),b:point(0,1)});define(true);!word&&!busy",@"a word off the page can't be looked up");
+    check(r,@"query='';travel(point(0,0));choose('river');define();!!word&&busy?.thread===word.id",@"one more word");pump(.3);
     [r.window performClose:nil];pump(.4);
     r=start(base,path);
     check(r,@"!readOnly&&!state.threads.some(t=>t.word)",@"a word cut short leaves nothing behind");

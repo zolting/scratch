@@ -263,8 +263,7 @@ function threads() {
           thread = t;
           compose();
         });
-      list.append(
-        listItem(row, 'Delete question', () => {
+      const item = listItem(row, 'Delete question', () => {
           if (busy?.thread === t.id) stopQuestion();
           state.threads = state.threads.filter((x) => x !== t);
           if (thread === t) thread = null;
@@ -276,16 +275,21 @@ function threads() {
           });
           persist();
           draw();
-        })
-      );
+        });
+      item.dataset.thread = t.id;
+      list.append(item);
     }
     if (!list.children.length) list.append(node('p', typed ? 'No matches.' : 'No questions yet.', 'empty'));
   }
   input.oninput = draw;
   drawPast = () => {
-    const held = list.contains(document.activeElement);
+    const held = document.activeElement,
+      at = list.contains(held) && held.closest('[data-thread]');
+    if (!at) return draw();
+    const k = [...at.querySelectorAll('button')].indexOf(held);
     draw();
-    if (held) input.focus();
+    const now = [...list.children].find((x) => x.dataset.thread === at.dataset.thread);
+    (now?.querySelectorAll('button')[k] || input).focus();
   };
   input.setAttribute('aria-label', input.placeholder);
   askBody.replaceChildren(input, list);
@@ -312,6 +316,7 @@ function resumable(s) {
 }
 function askHere(fresh = false) {
   if (readOnly || state.disabled) return;
+  if (dirty) active = capture();
   const s = selection(),
     a = s?.a || active;
   if (!fresh && resumable(s)) {
@@ -676,8 +681,12 @@ function pageEnd() {
   const page = visibleText().at(-1);
   return page ? chapters[page[0]].start + page[2] : 0;
 }
-// A page with only a picture still has a place.
-const hereEnd = () => Math.max(pageEnd(), chapters[active.i].start + offsetOf(active));
+// A page with only a picture still has a place. While the text is scrolling, the saved
+// place is still the one it left.
+function hereEnd() {
+  const p = dirty ? capture() : active;
+  return pageEnd() || chapters[p.i].start + offsetOf(p);
+}
 // The page on screen and the text around the passage, up to the limit, most useful
 // first. A selection speaks for itself, unless the reader has turned the page since.
 function nearby(t, limit) {
