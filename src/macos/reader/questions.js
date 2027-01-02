@@ -288,7 +288,7 @@ function askHere(fresh = false) {
       if (openGlance()) closeGlance(false);
     } else if (ask.hidden && canReopen(place) && place.view === 'compose' && place.thread === thread) reopen({ ...place, full: false }, false);
     else compose();
-    question.focus({ preventScroll: true });
+    handKeyboard(question);
     return;
   }
   state.threads = state.threads.filter((t) => t === word || (!spent(t) && (t.draft || t.turns.length || t.saved)));
@@ -1448,7 +1448,7 @@ function compose(focus = true, place = null) {
   if (found && thread.turns.includes(found.turn)) showSought(found);
   else if (place) holdReading(place.hold);
   else showLatest();
-  if (focus) question.focus({ preventScroll: true });
+  if (focus) handKeyboard(question);
 }
 // The limit is UTF-8 bytes, so accents, CJK and emoji use it up faster than a
 // character count suggests. Report size. Never understate what is over, or

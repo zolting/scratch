@@ -25,10 +25,16 @@ const nameOf = (el) => el.id || el.getAttribute('aria-label') || el.textContent,
   alike = (panel, name) => stopsIn(panel).filter((x) => nameOf(x) === name);
 function focusIn(panel, el = document.activeElement) {
   if (!panel.contains(el)) return null;
-  // Nothing comes back with Delete under the next key.
-  if (el.matches('.danger')) el = panel.querySelector('textarea') || el;
   const name = nameOf(el);
   return { el, name, k: alike(panel, name).indexOf(el), caret: el.matches('input[type=search]') ? [el.selectionStart, el.selectionEnd] : null };
+}
+// The app gives the keyboard to something the reader did not just click. The next key must
+// not remove anything, so Delete gives way to its text, and selected text keeps its caret.
+function handKeyboard(el) {
+  const text = el.matches('.danger') && el.closest('.companion')?.querySelector('textarea');
+  if (text && text.getClientRects().length) el = text;
+  el.focus({ preventScroll: true });
+  if (el.matches('textarea')) el.setSelectionRange(el.selectionEnd, el.selectionEnd);
 }
 function focusAgain(panel, held) {
   if (!held) {
@@ -37,9 +43,9 @@ function focusAgain(panel, held) {
   }
   const el = panel.contains(held.el) && held.el.getClientRects().length ? held.el : held.name && alike(panel, held.name)[held.k];
   if (el) {
-    el.focus({ preventScroll: true });
+    handKeyboard(el);
     if (held.caret && writingIn(el)) el.setSelectionRange(...held.caret);
-  } else if (panel === ask && askView === 'compose') question.focus({ preventScroll: true });
+  } else if (panel === ask && askView === 'compose') handKeyboard(question);
   // Anything else gave the keyboard to one of its own as it opened.
   else if (!panel.contains(document.activeElement)) (panel === ask ? askBody : view).focus({ preventScroll: true });
 }
@@ -137,7 +143,7 @@ function closeGlance(focus = true) {
       panel = openMargin();
     // The reader may be writing there already.
     if (!panel?.contains(document.activeElement)) {
-      if (to?.isConnected && to !== document.body && to.getClientRects().length) to.focus({ preventScroll: true });
+      if (to?.isConnected && to !== document.body && to.getClientRects().length) handKeyboard(to);
       // What is under it was drawn again since, when it took the place of Contents or Find.
       else if (panel && was?.held) focusAgain(panel, was.held);
       else view.focus({ preventScroll: true });
@@ -243,8 +249,8 @@ function labelPage(panel) {
 function pageControl(panel) {
   const b = button('Full page', () => {
     fillPage(!panel.classList.contains('full'));
-    panel.querySelector('textarea:not([hidden])')?.focus({ preventScroll: true });
-    if (!panel.contains(document.activeElement)) b.focus({ preventScroll: true });
+    const text = panel.querySelector('textarea');
+    handKeyboard(text?.getClientRects().length ? text : b);
   });
   b.className = 'fill';
   return b;
@@ -287,7 +293,7 @@ function nextSurface() {
   const panel = !$('zoom').open && openMargin();
   if (panel && !panel.contains(document.activeElement)) {
     const stops = stopsIn(panel);
-    (stops.find((x) => x.matches('textarea')) || stops.find((x) => x.matches('input, .row')) || stops[0]).focus({ preventScroll: true });
+    handKeyboard(stops.find((x) => x.matches('textarea')) || stops.find((x) => x.matches('input, .row')) || stops[0]);
     return;
   }
   // The page has the keyboard when the reader comes back.
