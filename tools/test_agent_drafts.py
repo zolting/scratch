@@ -63,6 +63,9 @@ def lines():
         yield json.loads(line)
 source = lines()
 
+# Searching for an address doesn't make it a result.
+asked = "critics https://example.com/invented "
+
 class Turn:
     """Runs the scenario in one prompt through a provider's own vocabulary."""
     def run(self, prompt, texts):
@@ -112,12 +115,12 @@ class Turn:
             if "slow" in words:
                 time.sleep(60)
             # Google's own addresses are temporary. See setUp for where they lead.
-            given = "https://vertexaisearch.cloud.google.com/x/a" if me == "agy" else "https://example.com/a"
+            given = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/a" if me == "agy" else "https://example.com/a"
             if "tools" in words:
                 self.tool()
             elif "never" not in words:
                 self.search("" if me == "agy" else given + "b and " + given + ("x" if "invented" in words else "/") + " too")
-            page = dict(title="A\nreview", url=given.replace("/x/a", "/invented") if "invented" in words else given, text="A critic loved it.")
+            page = dict(title="A\nreview", url="https://example.com/invented" if "invented" in words else given, text="A critic loved it.")
             bad = [dict(page, url=u) for u in ("javascript:alert(1)", "https://a@example.com/", "https://", "file:///etc/hosts", 3)]
             self.say("Here they are [1]:\n```json\n" + json.dumps([*bad, page, page, 7, dict(page, url="https://example.com/ab", text="")]) + "\n```")
             return self.end("", "done")
@@ -205,7 +208,7 @@ def codex():
             self.note("item/started", item=dict(type="mcpToolCall", id="t"))
         def search(self, given):
             self.note("item/started", item=dict(type="webSearch", id="w"))
-            self.note("item/completed", item=dict(type="webSearch", id="w", results=[dict(snippet=given)]))
+            self.note("item/completed", item=dict(type="webSearch", id="w", query=asked, results=[dict(snippet=given)]))
         def ask(self):
             out(dict(id=900, method="item/commandExecution/requestApproval", params={}))
         def is_stop(self, message):
@@ -279,7 +282,7 @@ def claude():
         def search(self, given):
             self.event(type="content_block_start", content_block=dict(type="tool_use", name="WebSearch"))
             out(dict(type="user", session_id=session, message=dict(role="user", content=[
-                dict(type="tool_result", content="Links: " + json.dumps([dict(url=given)]))])))
+                dict(type="tool_result", content='Web search results for query: "' + asked + '"\n\nLinks: ' + json.dumps([dict(url=given)]))])))
         def ask(self):
             out(dict(type="control_request", request_id="q", request=dict(subtype="can_use_tool")))
         def is_stop(self, message):
@@ -317,7 +320,7 @@ def acp():
             self.update("tool_call", toolCallId="t")
         def search(self, given):
             self.update("tool_call", toolCallId="w", **(dict(title="websearch") if me == "opencode" else dict(name="search_web", title="On Web")))
-            self.update("tool_call_update", toolCallId="w", status="completed", content=[dict(content=dict(type="text", text=given))])
+            self.update("tool_call_update", toolCallId="w", status="completed", rawInput=dict(query=asked), content=[dict(content=dict(type="text", text=given))])
         def ask(self):
             out(dict(jsonrpc="2.0", id=900, method="session/request_permission", params=dict(sessionId=session)))
         def is_stop(self, message):
@@ -671,12 +674,16 @@ class BridgeTests(unittest.TestCase):
     def test_book_pages_come_from_a_search(self):
         def kept(url, found):
             return bool(asyncio.run(agent_drafts.book_checked(dict(url=url), found)))
-        for url, found in (("https://example.com/a", '"https://example.com/a"'), ("http://www.example.com/a/", "(https://example.com/a)"),
-                           ("https://example.com/a", "See https://www.example.com/a. Then"), ("https://example.com/%C3%A9(1)", "https://example.com/é(1)\\n"), ("https://example.com/%C3%A9", '"https://example.com/%c3%a9"')):
+        for url, found in (("https://example.com/a", '"https://example.com/a"'), ("https://example.com/a/", "(https://example.com/a)"),
+                           ("https://example.com/a", "See https://example.com/a. Then"), ("https://example.com/a", "One\nhttps://example.com/a/, two"), ("https://example.com/%C3%A9(1)", "https://example.com/é(1)\\n"), ("https://example.com/%C3%A9", '"https://example.com/%c3%a9"')):
             self.assertTrue(kept(url, found), url)
         for url, found in (("https://example.com/a", "https://example.com/ab"), ("https://example.com/a", "https://example.com/a/b"),
                            ("https://example.com", "https://example.com.evil.org/"), ("https://example.com/a", "https://my.example.com/a"),
                            ("https://example.com/a", "https://example.com/a?b=c"), ("https://example.com/a", "https://exampleXcom/a"),
+                           ("https://example.com", "https://example.com:8443/a"), ("http://example.com/a", "https://example.com/a"),
+                           ("https://www.example.com/a", "https://example.com/a"), ("https://example.com/a", "https://example.com/a(1)"),
+                           ("https://example.com/a", "https://go.example.org/?to=https://example.com/a"),
+                           ("https://vertexaisearch.cloud.google.com/a", "https://vertexaisearch.cloud.google.com/a/b"),
                            ("https://example.com/a", "")):
             self.assertFalse(kept(url, found), (url, found))
         # Google's own addresses count only when they lead somewhere.
@@ -830,6 +837,8 @@ class BridgeTests(unittest.TestCase):
                 ("It says:\n> ---SOURCES---\nThat ends it.", ("It says:\n> ---SOURCES---\nThat ends it.", [])),
                 (f"It says:\n> SEARCH: the attic\n---SOURCES---\n{listed}", ("It says:\n> SEARCH: the attic", sources))):
             self.assertEqual(agent_drafts.book_reply(raw), dict(answer=expected[0], sources=expected[1]))
+        for kept in ("It reads `[w1]`.", "As is:\n```\nx = y [w1]\n```", "It says:\n> see [w1] there", "It says “[w1]”."):
+            self.assertEqual(agent_drafts.book_reply(kept, {"w1"})["answer"], kept)
         self.assertEqual(agent_drafts.book_reply("One did [w1].[w2] Another (w1, w2) didn't [w3]: x[w1].", {"w1", "w2"})["answer"],
                          "One did. Another didn't [w3]: x[w1].")
         for raw in ("", " \n", "---SOURCES---\n[]"):

@@ -273,6 +273,14 @@ def identifier(value):
             and value == brief(value))
 
 
+def all_text(value):
+    """Every string in a provider's own structure, each on its own line."""
+    if isinstance(value, str):
+        return value
+    rows = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return "\n".join(filter(None, map(all_text, rows)))
+
+
 def option_rows(options):
     for option in options or []:
         if "options" in option:
@@ -302,7 +310,7 @@ class Engine:
         self.current = ""
         self.level = ""
         self.requested = ("", "")
-        self.found = []     # what searches of the web returned, as it came
+        self.found = []     # the text that each finished search of the web returned
 
     def add(self, key, name, levels=()):
         if identifier(key) and len(self.models) < 1024:
@@ -585,7 +593,7 @@ class Codex(Engine):
                     item = params["item"]
                     if self.web and item["type"] == "webSearch":
                         if method == "item/completed":
-                            self.found.append(json.dumps(item, ensure_ascii=False))
+                            self.found.append(all_text(item.get("results")))
                     elif item["type"] not in self.quiet:
                         live.tool()
                     elif item["type"] == "agentMessage":
@@ -706,8 +714,10 @@ class Claude(Engine):
                         reset = False
             elif kind == "user" and self.web:
                 parts = (event.get("message") or {}).get("content")
-                self.found += [json.dumps(part, ensure_ascii=False) for part in parts if isinstance(part, dict)
-                               and part.get("type") == "tool_result" and not part.get("is_error")] if isinstance(parts, list) else []
+                for part in parts if isinstance(parts, list) else ():
+                    if isinstance(part, dict) and part.get("type") == "tool_result" and not part.get("is_error"):
+                        # It opens with the words that were searched, which prove nothing.
+                        self.found.append(re.sub(r"\AWeb search results for query: .*", "", all_text(part.get("content"))))
             elif kind == "assistant" and not event.get("error"):
                 actual = brief((event.get("message") or {}).get("model"))
                 if actual:
@@ -882,7 +892,7 @@ class Acp(Engine):
                 if not self.web or not self.searching(update):
                     live.tool()
                 elif update.get("status") == "completed":
-                    self.found.append(json.dumps(update, ensure_ascii=False))
+                    self.found.append(all_text(update.get("content")))
 
     async def interrupt(self):
         await self.write({"jsonrpc": "2.0", "method": "session/cancel",
@@ -2338,7 +2348,9 @@ def book_reply(raw, pages=()):
     if pages:
         # Small models number the pages they cite in the text anyway.
         page = f"(?:{'|'.join(pages)})"
-        answer = re.sub(rf"(?:[ \t]+|(?<![\w)\]]))[\[(]{page}(?:[,; ]+{page})*[\])]", "", answer)
+        code = r"(```.*?(?:```|\Z)|`[^`\n]*`|^[ \t]*>[^\n]*)"     # or a quotation, kept as it is
+        answer = re.sub(rf"{code}|(?:[ \t]+|(?<![\w)\]“\"]))[\[(]{page}(?:[,; ]+{page})*[\])]",
+                        lambda m: m[1] or "", answer, flags=re.S | re.M)
     answer = answer.strip()
     if not answer:
         raise ValueError
@@ -2449,7 +2461,7 @@ async def book_direct(url):
     """Where one of Google's temporary addresses leads, asked without going there.
     Only an address that a search really gave leads anywhere."""
     process = await asyncio.create_subprocess_exec(
-        CURL, "-q", "-sI", "-m", "4", "--proto", "=https", "-o", "/dev/null", "-w", "%{redirect_url}", "--", url,
+        CURL, "-q", "-g", "-sI", "-m", "4", "--proto", "=https", "-o", "/dev/null", "-w", "%{redirect_url}", "--", url,
         env=environment((), {}), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL)
     try:
@@ -2464,14 +2476,15 @@ async def book_direct(url):
 async def book_checked(page, found):
     """A page with its lasting address, or nothing when no search returned it."""
     url = page["url"]
-    if url.startswith("https://vertexaisearch.cloud.google.com/"):
+    if re.fullmatch(r"https://vertexaisearch\.cloud\.google\.com/grounding-api-redirect/[\w=-]+", url):
         try:
             url = await book_direct(url)
         except OSError:
             return None
         return dict(page, url=book_link(url)) if book_link(url) else None
-    name = re.escape(re.sub(r"^https?://(?:www\.)?|/+$", "", url))
-    return page if re.search(rf"//(?:www\.)?{name}/*(?!\.?[\w/%?=&#~+-])", ascii_link(found)) else None
+    # The same address, whole: no part of a longer one, and not one inside another.
+    whole = rf"(?<![\w/=?&#%:]){re.escape(url.rstrip('/'))}/?(?![\w/%?=&#~+@$*-]|[.:,;!()][\w/%?])"
+    return page if re.search(whole, ascii_link(found)) else None
 
 
 async def book_web(key, model, query, watch):
