@@ -63,6 +63,11 @@ static SBReader *start(NSString *base,NSString *path) {
     settleFocus(r);
     return r;
 }
+// Saving and closing take longer on a busy machine. Wait for them, not for a fixed time.
+static void until(BOOL (^done)(void),NSString *what) {
+    for (int i=0;i<500 && !done();i++) pump(.02);
+    require(done(),what);
+}
 static void check(SBReader *r,NSString *source,NSString *what) { require([js(r,source) boolValue],what); }
 // AppKit can constrain a window to the runner's desktop. Test the requested
 // WebKit viewport even on small screens and wait for the reader's reflow.
@@ -473,11 +478,9 @@ int main(int argc,char **argv) {
         require([js(r,@"(()=>{let last=Infinity;for(let i=lastPage;i>=0;i--){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x>=last)return false;last=x}return true})()") boolValue],@"every reverse turn retreats");
         check(r,@"(()=>{const last=lastPage;change({...prefs,pages:false});if(book.scrollHeight<=view.clientHeight)return false;change({...prefs,pages:true});goPage(lastPage);return lastPage===last&&capture().i===chapters.length-1})()",@"last page remains reachable after switching back from scroll");
         js(r,@"startup=false;change({...prefs,pages:false});restore(point(2,520));settle();true");
-        pump(.7);
-        require([r.record[@"state"][@"anchor"][@"byte"] intValue]>390,@"resume inside sentence");
-        require([r.record[@"state"][@"anchor"][@"i"] intValue]==2,@"cross chapter");
-        [r.window performClose:nil];pump(.4);
-        require(r.closed,@"close");
+        until(^{return (BOOL)([r.record[@"state"][@"anchor"][@"i"] intValue]==2 && [r.record[@"state"][@"anchor"][@"byte"] intValue]>390);},@"resume inside a sentence in another chapter");
+        [r.window performClose:nil];
+        until(^{return r.closed;},@"close");
         require([NSFileManager.defaultManager moveItemAtPath:file toPath:moved error:nil],@"move");
         SBReader *again=start(base,moved);
         require([again.record[@"state"][@"anchor"][@"i"] intValue]==2,@"resume");
