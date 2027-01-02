@@ -49,6 +49,9 @@ function validateState() {
                 (u.limit === undefined || Number.isSafeInteger(u.limit)) &&
                 [u.asked, u.words, u.map].every((n) => n === undefined || Number.isSafeInteger(n)) &&
                 (u.recalled === undefined || (Array.isArray(u.recalled) && u.recalled.every((x) => typeof x?.turn === 'string'))) &&
+                (u.web === undefined || (Array.isArray(u.web) && u.web.every((x) => typeof x === 'string'))) &&
+                (u.pages === undefined ||
+                  (Array.isArray(u.pages) && u.pages.every((x) => typeof x?.title === 'string' && webHost(x.url)))) &&
                 Array.isArray(u.excerpts) &&
                 u.excerpts.every(
                   (x) =>

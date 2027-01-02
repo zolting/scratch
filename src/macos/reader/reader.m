@@ -707,7 +707,8 @@ static NSMutableSet<SBReader *> *readers;
 
 // Catalog requests have no book data. A send has only the chosen route and
 // the exact question, history and excerpts already frozen in the reader. Its
-// helper can then ask for passages, which the reader finds and sends back. Preparing
+// helper can then ask for passages, which the reader finds and sends back, or for leave
+// to look up a few words on the web. Preparing
 // a book sends its parts after the request, each on its own line, as they are read.
 - (void)bridge:(NSDictionary *)request then:(NSArray<NSString *> *)parts {
     NSString *op=request[@"op"];
@@ -746,6 +747,10 @@ static NSMutableSet<SBReader *> *readers;
             [reader emit:@"search" value:@{@"id":ticket,@"query":reply[@"search"]}];
         else if ([reply[@"recall"] isKindOfClass:NSString.class])
             [reader emit:@"recall" value:@{@"id":ticket,@"query":reply[@"recall"]}];
+        else if ([reply[@"web"] isKindOfClass:NSString.class])
+            [reader emit:@"web" value:@{@"id":ticket,@"query":reply[@"web"]}];
+        else if (reply[@"pages"])
+            [reader emit:@"pages" value:@{@"id":ticket,@"pages":reply[@"pages"]}];
         else last=reply;
     };
     void (^finish)(NSDictionary *)=^(NSDictionary *reply){
@@ -947,6 +952,17 @@ static NSMutableSet<SBReader *> *readers;
         if (!_quote) scratch_book_event(_origin,322,_ticket);
     } else if ([op isEqual:@"pair"]) [self pair];
     else if ([op isEqual:@"switch"]) [_origin makeKeyAndOrderFront:nil];
+    else if ([op isEqual:@"browse"] && [value isKindOfClass:NSString.class]) {
+        // A page that an answer cites. Nothing else opens from here.
+        NSURL *url=[NSURL URLWithString:value];
+        if (url.host.length && !url.user && !url.password && [@[@"http",@"https"] containsObject:url.scheme.lowercaseString]) {
+#ifdef SCRATCH_BOOK_TEST
+            self.captured=url.absoluteString;
+#else
+            [NSWorkspace.sharedWorkspace openURL:url];
+#endif
+        }
+    }
     else if ([op isEqual:@"copy"] && [value isKindOfClass:NSString.class]) {
         [NSPasteboard.generalPasteboard clearContents];
         [NSPasteboard.generalPasteboard setString:value forType:NSPasteboardTypeString];

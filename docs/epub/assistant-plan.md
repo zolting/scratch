@@ -21,6 +21,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 | No passages chosen in advance | Ranking a French question against an English book found nothing useful, and scores could not tell a question about the book from a general one. |
 | Spoiler limit | It follows the furthest place read. Going back from page 200 to page 50 hides nothing. **Start a reread** sets it back. A jump ahead counts only once a few pages have been read there, or one look at the last chapter would open the whole book for good. |
 | **Avoid spoilers** | Replaces “Up to here / Whole book”. On by default, remembered for each book. While it is on, web search is off. |
+| The web | Only for the world outside the book, and only when the answer may use all of it. The session with the book has no tools, and the one with the web has no book. |
 | Index counts | Discussions and words are counted separately: “2 discussions · 9 words”. |
 | Scratch owns the history | A provider session may speed things up, but can always be rebuilt from what Scratch saved. |
 | Book summaries | They hold nothing the reader wrote, so any model chosen later may receive them. Up to 48 KB go with a question. |
@@ -34,7 +35,7 @@ Screens: [Books · One conversation](https://app.paper.design/file/01MAJ37THB0Z8
 4. **Word card. Done.** Define and Ask, close button, Escape and Stop, “Ask more” that continues without asking again. Also **Avoid spoilers**, the furthest-place limit and **Start a reread**. Looked-up words go as a compact list, so “quiz me on my words” covers more than the forty latest questions.
 5. **Discussions and index. Done.** Folded follow-ups, a wider reading view, chapters with words grouped, a “Recent” order, an “About the book itself” group at the top, and search over questions and answers that opens the exact exchange. A question is about the book itself when it was asked from the index, since its wording can't tell.
 6. **Book map. Done.** “Prepare this book” lets an agent read all of it once and write up to ninety words on each part, about ninety parts at most. It answers vague questions, guides searches and is never evidence. Only on request, because the whole text leaves the Mac. Each part is summarized alone, and only parts already read are used.
-7. **Web search**, with **Avoid spoilers** off.
+7. **Web search. Done.** With **Avoid spoilers** off, for what lies outside the book. A separate session searches and sees only a few words, never the book. The pages an answer cites are links under it.
 
 **Maybe: one live session per discussion.** Keep it while the model, limit and history stay the same, otherwise start again from saved history. It would keep found passages for the next follow-up. Starting fresh takes about 0.6 s with Claude and 1.1 s with Gemini, so speed alone is a small gain.
 
@@ -98,6 +99,8 @@ Step 6 was compared before it was built, and again as it ships. Two novels were 
 | Claude Sonnet, the same | 7.4 | 7.8 | 9, 6 |
 
 Errors of fact fell from 32 to 22 in those 68 pairs. The first prompts let the model lean on a summary for exact words and sums, and ordinary questions gained nothing. Now it must search for those. A part now comes with the end of the one before it, so that “he” has a name. In 39 parts of one novel, the small Codex model's errors went from 24 to 10. Haiku made about 30 either way, mostly mixing up who did what. Preparing took 14 seconds for *Hamlet*, in 25 parts, and two to three minutes for a novel in about 80.
+
+Step 7 was tried with the small Codex model, Haiku, DeepSeek Flash and Gemini. All sixteen questions about the world outside the book, such as recent films or other translations, went to the web once. Answers came in 13 to 40 seconds, and in 81 and 143 with Gemini. Of 42 other questions, two did: who edited the edition, and what the author had lived through. Of 56 cited addresses, one led nowhere. A reader who gave a name and an injury with the question had neither in the words that were searched.
 
 - **Earlier answers only on request.** Sent along with every search, they made Haiku search less and repeat its old mistakes: 3 bad answers became 7.
 - **What didn't help the search:** exact phrases, spreading results over the chapters, word endings, the last mention of a name, the question's own words and the paragraphs around each match. Telling the model how many passages hold each word made Haiku's answers worse. None of it was kept. `READ:` wasn't built, since a second search finds the rest of a scene.

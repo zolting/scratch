@@ -467,6 +467,7 @@ function outgoing(f) {
     page: f.page,
     excerpts: passages(f.excerpts, f.limit),
     map: f.map,
+    web: f.web,
   });
 }
 // Avoiding spoilers, a question sees the book up to the furthest place read, or to the end
@@ -861,6 +862,8 @@ function freeze(t, question) {
       // A word is explained by its sentence.
       map: t.word && !t.turns.length ? [] : summariesUpTo(limit),
       mode: state.whole ? 'whole' : 'here',
+      // A page on the web may tell the end. A word is explained by the book.
+      web: !!state.whole && !(t.word && !t.turns.length),
       provider,
       route: modelKey(),
       generation: state.generation,
@@ -895,6 +898,31 @@ function searchAsked({ id, query }) {
   send('found', { id, wire: JSON.stringify({ asked }), state: snapshot() });
   showProgress();
 }
+// The model asks for the web in words of its own, which another session then looks up. They
+// are all that leaves. The record of them is saved before that.
+let webPages = [];
+function searchWeb({ id, query }) {
+  if (!busy || busy.id !== id || busy.generation !== state.generation || busy.mode !== 'whole') return;
+  reading = 'Searching the web…';
+  (busy.web ??= []).push(query);
+  send('found', { id, wire: JSON.stringify({ web: true }), state: snapshot() });
+  showProgress();
+}
+function receivePages({ id, pages }) {
+  if (!busy || busy.id !== id || busy.generation !== state.generation) return;
+  reading = pages?.length ? 'Reading what it found on the web…' : 'Thinking…';
+  webPages.push(...(pages || []).filter((p) => typeof p?.id === 'string' && typeof p.title === 'string' && typeof p.text === 'string' && webHost(p.url)));
+  showProgress();
+}
+// The site a page is on, or nothing when the address isn't one for a browser.
+function webHost(url) {
+  try {
+    const { protocol, hostname, username, password } = new URL(url);
+    return typeof url === 'string' && ['http:', 'https:'].includes(protocol) && !username && !password ? hostname.replace(/^www\./, '') : '';
+  } catch {
+    return '';
+  }
+}
 // Models straighten quotes and dashes and collapse spaces. Match through that
 // and point at the book's own characters.
 function plainText(text) {
@@ -917,8 +945,11 @@ function locate(text, quote) {
 // An answer stands on its own. A quote becomes a link only when the book has it.
 function verify(turn, result) {
   if (!result || typeof result.answer !== 'string' || !result.answer.trim()) return false;
-  const sources = [];
-  for (const src of Array.isArray(result.sources) ? result.sources.slice(0, 6) : []) {
+  const sources = [],
+    pages = [];
+  for (const src of Array.isArray(result.sources) ? result.sources.slice(0, 12) : []) {
+    const page = webPages.find((p) => p.id === src?.id);
+    if (page && !pages.some((p) => p.url === page.url)) pages.push({ title: page.title, url: page.url });
     const item = turn.excerpts.find((e) => e.id === src?.id),
       text = item && extract(item.range),
       found = item && typeof src.quote === 'string' && locate(text, src.quote);
@@ -930,6 +961,7 @@ function verify(turn, result) {
   }
   turn.answer = result.answer.trim();
   turn.sources = sources;
+  if (pages.length) turn.pages = pages;
   turn.unknown = guesses(turn);
   return true;
 }
@@ -943,7 +975,7 @@ function guesses(turn) {
     ),
     said = (text, name) =>
       new RegExp('(?<![\\p{L}\\p{N}])' + name.replace(/[’']/g, "[’']") + '(?![\\p{L}\\p{N}])', 'u').test(text),
-    asked = [turn.book, turn.question].join(' '),
+    asked = [turn.book, turn.question, ...webPages.map((p) => p.title + ' ' + p.text)].join(' '),
     read = names.size
       ? chapters
           .filter((c) => c.start < turn.limit)
@@ -1032,7 +1064,7 @@ function showProgress() {
   fitAsk();
   if (following && thread.turns.at(-1) === busy) showLatest();
 }
-const waiting = (turn) => (turn.answer ? '' : turn.searches || turn.recalled ? reading : 'Thinking…');
+const waiting = (turn) => (turn.answer ? '' : turn.searches || turn.recalled || turn.web ? reading : 'Thinking…');
 function stopQuestion() {
   if (!busy) return;
   busy.status = 'interrupted';
@@ -1078,11 +1110,12 @@ function submit(t, words, sent) {
     throw Error('Questions for this book have run out of room. Delete some older ones to continue.');
   const turn = { ...f, id: newID(), date: Date.now(), status: 'sending' };
   // Worked out again for each question, so not worth saving.
-  for (const key of ['chapters', 'context', 'language', 'page', 'written']) delete turn[key];
+  for (const key of ['chapters', 'context', 'language', 'page', 'web', 'written']) delete turn[key];
   turn.asked = f.asked.rows.length;
   if (f.asked.words.length) turn.words = f.asked.words.length;
   turn.map = f.map.length;
   busy = turn;
+  webPages = [];
   // A word looked up beside a discussion doesn't move it.
   if (thread === t) {
     following = true;
@@ -1744,14 +1777,23 @@ function showTurn(turn) {
       section.append(
         node('p', 'Not in this much of the book: ' + turn.unknown.join(', ') + '. The model may be relying on memory.', 'error')
       );
-    const sources = node('div', '', 'sources');
-    if (turn.sources.length) section.append(sources);
+    const sources = node('div', '', 'sources'),
+      { pages = [] } = turn;
+    if (turn.sources.length || pages.length) section.append(sources);
     for (const src of turn.sources) {
       // A quotation can run from a heading into its text. Keep them apart.
       const words = spaced([src.a.i, offsetOf(src.a), offsetOf(src.b)]).replace(/\s+/g, ' ');
       const row = listRow(words, '', () => showInBook(src.a, src.b));
       row.firstChild.classList.add('quoted');
       row.setAttribute('aria-label', 'Show in book: ' + words);
+      sources.append(row);
+    }
+    for (const { title, url } of pages) {
+      // Some agents only give the site's name for a title.
+      const site = title === webHost(url) ? '' : webHost(url),
+        row = listRow(title, site, () => send('browse', url));
+      row.setAttribute('aria-label', 'Open in your browser: ' + title + (site && ', ' + site));
+      row.title = url;
       sources.append(row);
     }
   } else {
@@ -1805,6 +1847,7 @@ function showTurn(turn) {
         shared.append(
           node('small', 'Searched the book' + (turn.mode === 'whole' ? ' for ' + turn.searches.join(' · ') : ''), 'aside')
         );
+      if (turn.web) shared.append(node('small', 'Searched the web for ' + turn.web.join(' · '), 'aside'));
       for (const x of turn.excerpts) shared.append(node('blockquote', spaced(x.range).trim()));
     },
     { once: true }

@@ -782,7 +782,11 @@ static void mapFlow(NSString *base,NSString *path) {
     js(r,@"(()=>{const k=chapters[21].text.search(/\\w{4}/);travel(point(21,k));showMap('index');selectedRange({a:point(21,k),b:point(21,k+4)});define();if(busy)stopQuestion();window.was=[askView,!!word,ask.hidden].join();chooseForWord();was+=askView})();true");
     key(r,@"\033",53,0);
     check(r,@"(was==='map,true,falsemodels'&&askView!=='map')||was+askView+!!busy",@"leaving the models goes back to the word");
-    js(r,@"dropWord();thread=null;showMap('index');dropMap();prepareBook();true");pump(.1);
+    // A word waiting for its first model gets its card back, and nothing was sent.
+    js(r,@"window.r0=false;closePanels();dropWord();useModel(null);(()=>{const k=301+chapters[21].text.slice(300).search(/ [a-z]{5}/);travel(point(21,k));selectedRange({a:point(21,k),b:point(21,k+5)});define()})();r0=!!word&&!busy;[...wordCard.querySelectorAll('button')].find(b=>b.textContent==='Choose a model').click();r0=r0&&askView==='models';true");
+    key(r,@"\033",53,0);
+    check(r,@"(r0&&!!word&&!wordCard.hidden&&ask.hidden&&!busy&&!word.turns.length)||[r0,!!word,wordCard.hidden,ask.hidden,askView,!!busy].join()",@"giving up on a first model goes back to the word");
+    js(r,@"useModel({provider:'codex',label:'Codex · One',model:'studio/one',name:'One'});dropWord();thread=null;showMap('index');dropMap();prepareBook();true");pump(.1);
     check(r,@"(undoRemoval(),!!preparing&&!summaries().length)",@"but not over new ones");
     js(r,@"setDisabled(true);true");
     check(r,@"!preparing&&!canPrepare()",@"turning questions off stops it");
@@ -923,16 +927,39 @@ int main(int argc,char **argv) {
             for(int i=0;demo.request && i<200;i++)pump(.025);
             require([js(demo,@"thread.turns.at(-1).status==='verified'&&thread.turns.at(-1).answer==='By the bank.'") boolValue],@"mock answer through native bridge");
             // The agent asks for more of the book, and the reader answers it.
+            BOOL webbed=NO;
             require([js(demo,@"state.whole=true;thread.draft='look it up';sendQuestion();!!busy") boolValue],@"send a question that needs a search");
             [demo bridge:@{@"op":@"ask",@"provider":demo.model[@"provider"],@"model":demo.model[@"model"],@"wire":demo.captured} then:nil];
             for(int i=0;demo.request && i<200;i++)pump(.025);
             require([js(demo,@"(()=>{state.whole=false;const u=thread.turns.at(-1);return u.status==='verified'&&u.answer==='Mara planted them.'&&u.searches.join()==='Mara willows'})()") boolValue],@"search through native bridge");
+            // Only with spoilers allowed can the web be searched, in words the record shows.
+            require([js(demo,@"(()=>{const here=JSON.parse(outgoing(freeze(thread,'web it'))).web;state.whole=true;const word={id:'w',word:true,a:thread.a,b:thread.b,turns:[]};state.threads.push(word);const looked=freeze(word,'?').web;state.threads.pop();thread.draft='web it';sendQuestion();return !here&&!looked&&!!busy})()") boolValue],@"send a question that needs the web");
+            [demo bridge:@{@"op":@"ask",@"provider":demo.model[@"provider"],@"model":demo.model[@"model"],@"wire":demo.captured} then:nil];
+            for(int i=0;demo.request && !webbed && i<200;i++) {
+                pump(.01);
+                webbed=[js(demo,@"/^Searching the web|^Reading what it found on the web/.test(reading)&&!!busy?.web") boolValue];
+            }
+            require(webbed && [[demo.store load:demo.edition][@"state"][@"threads"] description].length && [[[demo.store load:demo.edition][@"state"][@"threads"] description] containsString:@"critics web it"],@"what it looks for is saved first");
+            for(int i=0;demo.request && i<1200;i++)pump(.025);
+            check(demo,@"(()=>{state.whole=false;const u=thread.turns.at(-1),row=$(u.id).querySelector('.sources .row');const saw=JSON.stringify([u.status,u.answer,u.web,u.pages,u.sources,row&&[...row.children].map(x=>x.textContent),row?.title]);return saw===JSON.stringify(['verified','A critic did.',['critics web it'],[{title:'A review',url:'https://example.com/a'}],[],['A review','example.com'],'https://example.com/a'])||saw})()",@"the page an answer cites");
+            check(demo,@"(()=>{const u=thread.turns.at(-1),was=u.pages;u.pages=[{title:'example.com',url:'https://www.example.com/a'}];const x=showTurn(u).querySelector('.sources .row');u.pages=was;return x.textContent==='example.com'&&x.getAttribute('aria-label')==='Open in your browser: example.com'})()",@"a site's name shows once");
+            js(demo,@"$(thread.turns.at(-1).id).querySelector('.shared summary').click();true");pump(.1);
+            check(demo,@"$(thread.turns.at(-1).id).querySelector('.shared').innerText.includes('Searched the web for critics web it')",@"the words that left are shown");
+            js(demo,@"$(thread.turns.at(-1).id).querySelector('.sources .row').click();true");pump(.1);
+            require([demo.captured isEqual:@"https://example.com/a"],@"a cited page opens in the browser");
+            js(demo,@"for(const x of ['file:///etc/hosts','javascript:1','scratch-art://book/1','https://','https://a:b@example.com/','https://a@example.com/',3])send('browse',x);true");pump(.1);
+            require([demo.captured isEqual:@"https://example.com/a"],@"nothing else opens");
+            // Stopped half-way, it keeps the record of what left. Later pages change nothing.
+            require([js(demo,@"state.whole=true;thread.draft='web it';sendQuestion();!!busy") boolValue],@"ask the web again");
+            check(demo,@"(()=>{const {id}=busy,turn=busy;searchWeb({id:'old',query:'x'});const wrong=!!turn.web;searchWeb({id,query:'some words'});const waiting=$(id).querySelector('.error').textContent;receivePages({id,pages:null});const without=$(id).querySelector('.error').textContent;receivePages({id,pages:[]});const none=$(id).querySelector('.error').textContent;stopQuestion();receivePages({id,pages:[{id:'w1',title:'A',url:'https://example.com/',text:'x'}]});state.whole=false;const saw=[wrong,waiting,without,none,turn.status,turn.web.join(),webPages.length].join();return saw==='false,Searching the web…,Thinking…,Thinking…,interrupted,some words,0'||saw})()",@"stopping while it searches the web");
+            check(demo,@"(()=>{state.whole=false;thread.draft='web it';sendQuestion();const {id}=busy,turn=busy;searchWeb({id,query:'x'});stopQuestion();return !turn.web})()",@"the web stays closed while spoilers are avoided");
             js(demo,@"thread.saved=true;thread.draft='Unsent';persist();true");
             [demo.window performClose:nil];pump(.4);
             SBReader *reopened=start(base,[dir stringByAppendingPathComponent:name]);
             require([js(reopened,@"state.threads.some(t=>t.saved&&t.draft==='Unsent')&&!busy&&state.notes[0].body==='PRIVATE_NOTE'") boolValue],@"draft and margin survived");
             require([js(reopened,@"(()=>{const old=state;state={threads:[{}]};validateState();const locked=readOnly&&flush()===null;state=old;return locked})()") boolValue],@"malformed thread locks recovery");
             require([js(reopened,@"(()=>{const old=state,ok=(recalled,asked)=>{const a=point(0,0);readOnly=false;state={threads:[{id:'t',a,draft:'',turns:[{thread:'t',question:'?',excerpts:[],history:[],recalled,asked}]}]};validateState();const open=!readOnly;readOnly=true;state=old;return open};return ok(undefined)&&ok([{turn:'x'}])&&ok([],2)&&!ok([],{rows:[]})&&!ok(null)&&!ok([null])})()") boolValue],@"a malformed recall locks recovery");
+            check(reopened,@"(()=>{const old=state,ok=(web,pages)=>{const a=point(0,0);readOnly=false;state={threads:[{id:'t',a,draft:'',turns:[{thread:'t',question:'?',excerpts:[],history:[],web,pages}]}]};validateState();const open=!readOnly;readOnly=true;state=old;return open},page={title:'A',url:'https://example.com/'};return ok()&&ok(['x'],[page])&&!ok('x')&&!ok([3])&&!ok([],[{...page,url:'javascript:1'}])&&!ok([],[{...page,url:'https://a:b@example.com/'}])&&!ok([],[{...page,url:[page.url]}])&&!ok([],[{url:page.url}])&&!ok([],[null])&&!ok([],page)})()",@"malformed web pages lock recovery");
             [reopened.window close];pump(.15);
             reopened=start(base,[dir stringByAppendingPathComponent:name]);
             js(reopened,@"send('forget');true");pump(.15);

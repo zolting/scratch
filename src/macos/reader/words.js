@@ -312,7 +312,7 @@ function drawSpoilers() {
     node(
       'p',
       state.whole
-        ? 'Answers can use the whole book.'
+        ? 'Answers can use the whole book, and the web for what’s outside it.'
         : limit >= doc.total
           ? 'You’ve read to the end, so answers can use the whole book.'
           : 'Answers use the first ' + share + '% of the book, as far as you’ve read. The model may still know the rest.'
