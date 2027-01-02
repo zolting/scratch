@@ -86,10 +86,13 @@ static void size(SBReader *r,CGFloat w,CGFloat h) {
 // Real key events, so default actions such as a new line are covered too.
 static void key(SBReader *r,NSString *chars,unsigned short code,NSEventModifierFlags flags) {
     [r.window makeFirstResponder:r.web];
+    int sent=[js(r,@"if(!window.keysUp){window.keysUp=1;window.addEventListener('keyup',()=>window.keysUp++,true)}window.keysUp") intValue];
     for (NSNumber *type in @[@(NSEventTypeKeyDown),@(NSEventTypeKeyUp)])
         [r.window sendEvent:[NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint modifierFlags:flags
             timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:r.window.windowNumber context:nil
             characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code]];
+    // macOS looks at each key first, which can take a while on a busy machine.
+    for (int i=0;i<250 && !r.closed && [js(r,@"window.keysUp") intValue]<=sent;i++) pump(.02);
     pump(.06);
 }
 static NSString *passages=@"window.pick=(from,to,i=0)=>{const t=chapters[i].text,x=t.indexOf(from),y=t.indexOf(to,x)+to.length;getSelection().removeAllRanges();selectedRange({a:point(i,x),b:point(i,y)});placeTail();return tail.hidden?'hidden':tail.dataset.place};"
