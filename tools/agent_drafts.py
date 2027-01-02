@@ -2034,7 +2034,8 @@ BOOK_MAX = 600          # the whole answer. Silence ends it sooner, after TURN_S
 BOOK_LOOKUP = 20        # for the reader to answer a search on this machine
 BOOK_LINE = 4 * BOOK_WIRE
 BOOK_PACE = 1 / 15
-BOOK_SEARCH = re.compile(r"^[ \t*_`-]*SEARCH:[ \t*_`]*(.*?)[ \t*_`]*$", re.M)
+# Small models may ask right after a sentence, on the same line.
+BOOK_SEARCH = re.compile(r"(?:^|(?<=[.!?…] ))[ \t*_`-]*SEARCH:[ \t*_`]*(.*?)[ \t*_`]*$", re.M)
 BOOK_SOURCES = re.compile(r"(?:^[ \t*_`#>-]*(?:SOURCES|--[ \t]*(?i:sources))|---SOURCES---)[ \t*_`:-]*(?=\[|$)", re.M)
 BOOK_LIST = re.compile(r"\s*(?:```\w*\s*)?(?:\[\s*(?:[\]{\"]|$)|$)")
 
@@ -2049,29 +2050,28 @@ def book_end(text):
 
 
 def book_ask(text):
-    """A line that asks for a search. It opens the reply, or ends one without sources:
-    an answer that has them only quotes a book that holds such a line."""
+    """A line that asks for a search. It opens the reply, or ends one that names no
+    sources: an answer that has some only quotes a book that holds such a line."""
     end = book_end(text)
     body = text[:end.start()] if end else text
+    sourced = end and re.search(r"\w", text[end.end():])
     for m in BOOK_SEARCH.finditer(body):
         if "`" in m[1]:
             continue    # `SEARCH: words` inside a sentence
-        if not body[:m.start()].strip() or not end and not body[m.end():].strip():
+        if not body[:m.start()].strip() or not sourced and not body[m.end():].strip():
             return m
     return None
 
 
 def book_visible(text):
     """What can be shown of a reply still being written. Control lines never appear."""
-    cuts = [m.start() for m in (book_ask(text), book_end(text)) if m]
-    if cuts:
-        return text[:min(cuts)].rstrip()
     start = text.rfind("\n") + 1
     word = text[start:].strip(" \t*_`#>-")
     # The last line may be the start of one. Wait until it can't be.
-    if any(mark.startswith(word) for mark in ("SEARCH:", "SOURCES")):
-        return text[:start].rstrip()
-    return text
+    if not book_end(text) and any(mark.startswith(word) for mark in ("SEARCH:", "SOURCES")):
+        text = text[:start]
+    cuts = [m.start() for m in (book_ask(text), book_end(text)) if m]
+    return text[:min(cuts, default=len(text))].rstrip()
 
 
 class BookReply:

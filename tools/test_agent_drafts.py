@@ -527,11 +527,14 @@ class BridgeTests(unittest.TestCase):
                            ("SEARCH: " + "é" * 400, "é" * 200), ("It reads:\nSEARCH: the attic\nA note.", ""),
                            ("SEARCH: Mara\n---SOURCES---\n[]", "Mara"), ("It says:\n> SEARCH: the attic", ""),
                            ("`SEARCH: attic` is a command.\n---SOURCES---\n[]", ""),
-                           ("It says:\nSEARCH: the attic\n---SOURCES---\n[]", ""), (f"By the bank.\n---SOURCES---\n{listed}", "")):
+                           ("Not yet. SEARCH: “the attic”", "“the attic”"), ("Use SEARCH: words.", ""),
+                           ("Not yet.\nSEARCH: the attic\n---SOURCES---\n[]", "the attic"),
+                           (f"It says:\nSEARCH: the attic\n---SOURCES---\n{listed}", ""), (f"By the bank.\n---SOURCES---\n{listed}", "")):
             self.assertEqual(agent_drafts.book_query(raw), query)
         # Every prefix of a reply shows only its answer.
         for raw, answer in ((f"By the bank.\n\n- One\n---SOURCES---\n{listed}", "By the bank.\n\n- One"),
                             ("SEARCH: Mara", ""), ("Hm.\nSEARCH: Mara", "Hm."), ("SEARCH: Mara\n---SOURCES---\n[]", ""),
+                            ("Hm.\nSEARCH: Mara\n---SOURCES---\n[]", "Hm."),
                             ("It says:\n> SEARCH: attic\n---SOURCES---\n[]", "It says:\n> SEARCH: attic")):
             for end in range(len(raw) + 1):
                 shown = agent_drafts.book_visible(raw[:end])
