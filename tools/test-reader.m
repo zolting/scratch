@@ -290,7 +290,7 @@ static void panels(NSString *base,NSString *path) {
     js(r,@"goPage(0);settle(false);true");
     check(r,@"/^\\d+ pages? left in chapter$/.test($('left').textContent)&&(goPage(lastPage),settle(false),$('left').textContent==='')",@"pages left in the chapter");
     check(r,@"(()=>{const h=document.createElement('h1');h.innerHTML='Chapter 3<br/>The Bend';return wordsOf(h)==='Chapter 3 The Bend'})()",@"broken headings read as words");
-    check(r,@"(()=>{const h=document.createElement('h2'),p=chapters[0].el.querySelector('p:nth-of-type(2)')||chapters[0].el.querySelector('p');h.textContent='The Bend';p.before(h);let ok=true,low=0;for(let pad=0;pad<400&&ok;pad+=12){h.style.marginTop=pad+'px';const a=h.getBoundingClientRect(),b=p.getClientRects()[0];low=Math.max(low,a.bottom);ok=b.left<a.right&&b.left>=a.left-1}h.remove();return ok&&low>view.getBoundingClientRect().bottom-160})()",@"a heading never ends a page alone");
+    check(r,@"(()=>{const h=document.createElement('h2'),p=chapters[0].el.querySelector('p:nth-of-type(2)')||chapters[0].el.querySelector('p');h.textContent='The Bend';p.before(h);const v=view.getBoundingClientRect(),out=[];let ok=true,low=0;for(let pad=0;pad<400&&ok;pad+=12){h.style.marginTop=pad+'px';const a=h.getBoundingClientRect(),b=p.getClientRects()[0];low=Math.max(low,a.bottom);ok=b.left<a.right&&b.left>=a.left-1;out.push([pad,a.left,a.right,a.top,a.bottom,b.left,b.top].map(Math.round).join(' '))}h.remove();return ok&&low>v.bottom-160||[low,v.top,v.bottom,...out.slice(-3)].join(', ')})()",@"a heading never ends a page alone");
     [r.window performClose:nil];pump(.3);
 }
 static void questionFlow(NSString *base,NSString *path) {
@@ -627,7 +627,7 @@ static void gettingAround(NSString *base,NSString *path) {
     see(@"open(A);showInBook(B.a,B.b);thread=B;compose();backOne();thread===B&&!ask.hidden&&same(active,A.a)",@"or changes the discussion");
     // The button puts the margin away and brings it back.
     see(@"open(A);midway();$('launch').click();const shut=ask.hidden&&document.activeElement===view;$('launch').click();shut&&still()&&ask.contains(document.activeElement)||still()",@"Questions brings back the same line");
-    see(@"showIndex(true);const i=askBody.querySelector('input');i.value='paragraph';i.dispatchEvent(new Event('input'));askBody.scrollTop=20;leaveAsk();$('launch').click();askView==='index'&&askBody.querySelector('input').value==='paragraph'&&askBody.scrollTop===20||[askView,askBody.scrollTop,askBody.scrollHeight,askBody.clientHeight].join()",@"a search too");
+    see(@"showIndex(true);const i=askBody.querySelector('input');i.value='paragraph';i.dispatchEvent(new Event('input'));askBody.scrollTop=12;const at=askBody.scrollTop;leaveAsk();$('launch').click();at>0&&askView==='index'&&askBody.querySelector('input').value==='paragraph'&&askBody.scrollTop===at||[askView,askBody.scrollTop,askBody.scrollHeight,askBody.clientHeight].join()",@"a search too");
     see(@"closePanels();travel(point(0,0));askHere(true);closePanels();$('launch').click();askView==='index'",@"an empty question does not count");
     // A glance covers it for a moment.
     see(@"open(A);midway();question.focus();toggleType();const beside=!ask.hidden&&ask.classList.contains('docked')&&!covered();press('Escape');beside&&$('type').hidden&&document.activeElement===question&&still()",@"Aa opens over the margin");
