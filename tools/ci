@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Run what GitHub's Mac job runs (.github/workflows/macos.yml), plus lint, before pushing.
+# Steps that don't depend on each other run together. Logs of failed steps are kept.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+out=$(mktemp -d)
+app=$out/Scratch.app
+export SCRATCH_APP=$app/Contents/MacOS/Scratch
+export PYTHONDONTWRITEBYTECODE=1
+
+step() { # name, command...
+  local name=$1 began=$SECONDS; shift
+  if "$@" >"$out/$name.log" 2>&1; then
+    echo "ok      $name ($((SECONDS-began)) s)"
+  else
+    echo "FAILED  $name ($((SECONDS-began)) s): $out/$name.log"
+    tail -n 25 "$out/$name.log"
+    touch "$out/failed"
+    return 1
+  fi
+}
+lock_unchanged() { git diff --exit-code -- package.lock; }
+sign() {
+  codesign --force --sign - "$app" && codesign --verify --strict "$app" &&
+    codesign --verify --strict "$app/Contents/Resources/bridge/scratch-bridge"
+}
+
+draft_tests() { # every third test, starting at $1
+  python3 - "$1" <<'PY'
+import sys, unittest
+sys.path.insert(0, "tools")
+def each(suite):
+    for t in suite:
+        if isinstance(t, unittest.TestSuite): yield from each(t)
+        else: yield t
+tests = list(each(unittest.defaultTestLoader.loadTestsFromName("test_agent_drafts")))[int(sys.argv[1])::3]
+assert tests, "no tests found"
+sys.exit(not unittest.TextTestRunner().run(unittest.TestSuite(tests)).wasSuccessful())
+PY
+}
+
+mkdir -p "$app"/Contents/{MacOS,Resources}
+cp packaging/macos/Info.plist "$app/Contents/"
+cp packaging/macos/Scratch.icns "$app/Contents/Resources/"
+
+step bridge-tests env -u SCRATCH_APP python3 packaging/bridge/test_bridge.py &
+for part in 0 1 2; do step "draft-tests-$part" draft_tests "$part" & done
+step epub-provider python3 tools/test_epub_provider.py &
+step bridge-build bash packaging/bridge/build.sh &
+bridge=$!
+# One compiler at a time, as tools/blood-queue asks.
+step check tools/blood-queue check
+step lock lock_unchanged
+step lint tools/blood-queue lint
+if step build tools/blood-queue build --release -o "$SCRATCH_APP" && wait "$bridge"; then
+  ditto dist/bridge "$app/Contents/Resources/bridge"
+  step sign sign
+  step epub-probe python3 tools/test_epub_probe.py &
+  step installed-app python3 packaging/bridge/test_bridge.py BridgeTests.test_installed_app &
+  step reader-tests tools/test-reader &
+  built=1
+fi
+step tests tools/blood-queue test
+wait
+# Alone, because it measures time.
+[[ -z ${built:-} ]] || step reader-bench tools/reader-bench --check
+
+if [[ -e $out/failed ]]; then
+  echo "Some steps failed. Logs: $out"
+  exit 1
+fi
+/usr/bin/grep -h "^Ran " "$out"/draft-tests-*.log
+rm -rf "$out"
+echo "All of it passed in $SECONDS s. GitHub also covers macOS 15 and Linux."
