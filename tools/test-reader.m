@@ -79,7 +79,7 @@ static void check(SBReader *r,NSString *source,NSString *what) {
 static void size(SBReader *r,CGFloat w,CGFloat h) {
     NSSize target=NSMakeSize(w,h);
     // The page has its new size a moment before it hears of it and lays itself out again.
-    js(r,@"window.sized??=(addEventListener('resize',()=>{window.sized=innerWidth+'x'+innerHeight}),innerWidth+'x'+innerHeight);true");
+    js(r,@"window.sized||(window.sized=(addEventListener('resize',()=>{window.sized=innerWidth+'x'+innerHeight}),innerWidth+'x'+innerHeight));true");
     [r.window setContentSize:target];
     if (!NSEqualSizes(r.web.bounds.size,target)) [r.web setFrameSize:target];
     NSString *ready=[NSString stringWithFormat:@"window.sized==='%.0fx%.0f' && !startup && (!doc || !prefs.pages || stride===view.clientWidth)",w,h];
