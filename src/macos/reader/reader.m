@@ -279,6 +279,10 @@ static const unsigned char questionsScript[] = {
 #embed "questions.js"
 };
 
+static const unsigned char wordsScript[] = {
+#embed "words.js"
+};
+
 static NSString *workerPath(void) {
 #ifdef SCRATCH_BOOK_TEST
     return NSProcessInfo.processInfo.arguments[1];
@@ -543,6 +547,7 @@ static NSMutableSet<SBReader *> *readers;
     html=[html stringByReplacingOccurrencesOfString:@"/* selection */" withString:[[NSString alloc] initWithBytes:selectionScript length:sizeof(selectionScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* writing */" withString:[[NSString alloc] initWithBytes:writingScript length:sizeof(writingScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* words */" withString:[[NSString alloc] initWithBytes:wordsScript length:sizeof(wordsScript) encoding:NSUTF8StringEncoding]];
     [_web loadHTMLString:html baseURL:nil];
 #ifndef SCRATCH_BOOK_TEST
     [_window makeKeyAndOrderFront:nil];

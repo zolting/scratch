@@ -42,7 +42,7 @@ The river book is an illustrative fixture. Keep this sequence reproducible with 
 
 1. **Offline reader · C0–C3.** Prove the loader, text layout and accessibility. Deliver complete navigation and durable reading progress. A person should be able to finish a novel in airplane mode.
 2. **Reading and writing · C4.** Deliver margin notes, a reading notebook and verified source links into ordinary notes. A researcher should be able to reconstruct where each quotation came from.
-3. **Optional Ask · C5–C6.** Default to **Up to here** with no per-question prompt. Prove what leaves the device and what stays outside the conversation. A reader should be able to ask forty questions without once being interrupted while reading.
+3. **Optional Ask · C5–C6.** Default to **Avoid spoilers** with no per-question prompt. Prove what leaves the device and what stays outside the conversation. A reader should be able to ask forty questions without once being interrupted while reading.
 
 The [first pull request](delivery.md#first-pull-request) tests feasibility before UI work. The [user stories](delivery.md#user-stories-and-acceptance) define done. Advance only when the relevant gate passes.
 

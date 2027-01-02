@@ -12,12 +12,12 @@ A new book starts at its body landmark or first readable section. Its cover and 
 
 | Action | Visible location | Resume after closing | Available to Ask |
 | --- | --- | --- | --- |
-| Turn or scroll normally | Next text | Settled reading anchor | Everything [up to here](questions.md#up-to-here) |
+| Turn or scroll normally | Next text | Settled reading anchor | Everything [read so far](questions.md#avoid-spoilers) |
 | Change type, resize or switch flow | Same sentence, reflowed | Same logical point | No expansion from reflow |
 | Peek at a note, image, link or citation | Preview over or beside the page | Unchanged | Unchanged |
-| Visit a Find hit, TOC entry, bookmark or full citation | Temporary location with **Back to [chapter]** in the footer | Previous reading anchor | Up to the page on screen |
-| Turn a page at the destination | New reading location, retain Back | Newly settled anchor | Up to the page on screen |
-| Back from a visit | Prior passage and focus | Restore that reading position | Up to that page |
+| Visit a Find hit, TOC entry, bookmark or full citation | Temporary location with **Back to [chapter]** in the footer | Previous reading anchor | Read so far, or up to the page on screen when that is later |
+| Turn a page at the destination | New reading location, retain Back | Newly settled anchor | The same |
+| Back from a visit | Prior passage and focus | Restore that reading position | Read so far |
 
 Nested visits push a bounded stack of locations with focus and selection. **Back** unwinds one level. Steps through matches or citations share one level. The way back sits in the footer, never over the text, and leaves after ten turns. Cmd [ still works. Escape closes one open surface or clears selection. It never silently commits a jump or turns a page. If a temporary destination is still visible at quit, resume at the saved anchor. Jump history is separate from note Undo.
 
@@ -51,7 +51,7 @@ Nested visits push a bounded stack of locations with focus and selection. **Back
 
 ## Write without changing the book
 
-Select across runs, paragraphs and page boundaries by pointer or keyboard. Dragging near an edge extends once per controlled turn. Double-click selects a word. Offer **Highlight**, **Note**, **Quote to [destination]**, **Copy with source** and **Ask** when enabled. Right-click and Commands expose the same actions.
+Select across runs, paragraphs and page boundaries by pointer or keyboard. Dragging near an edge extends once per controlled turn. Double-click selects a word. Offer **Highlight**, **Note**, **Quote to [destination]**, **Copy with source** and, when Ask is enabled, **Define** for a word or short phrase and **Ask**. Right-click and Commands expose the same actions.
 
 The toolbar is a small tail on the selection, in a slightly deeper tone of the same color. It appears on release and continues the last selected line when the space after it is empty. Otherwise it moves to clear space above or below. It never covers the selection or the words that follow. Icons have no permanent labels. Hover or keyboard focus names the action and the full quote destination without moving the icons, and previews the mark or quote without saving anything. Arrow keys move between actions and the selection stays. When saved data needs recovery, only **Copy with source** is offered.
 
@@ -75,10 +75,10 @@ Use the platform command modifier (Command on macOS, Ctrl on Linux). Scope comma
 | Reading | Left / Right | Physical page turn in Pages, respecting progression |
 | Reading | Tab to text, then Enter | Enter caret navigation. Arrows move by grapheme or line, Shift extends across pages. Escape leaves selection mode. |
 | Reader | Cmd F, Return / Shift Return | Book search, next / previous visible match |
-| Book selection | Cmd Return, Cmd J | Quote to the named note, or ask from this selection |
+| Book selection | Cmd Return, Cmd J, Shift Cmd J | Quote to the named note, ask from this selection, or define a word |
 | Reader paired with note | F6 | Transfer focus. In the existing reference search preserve its documented behavior. |
 | Composer | Return, Cmd Return, Escape | Newline, send, dismiss while retaining the draft. Return never sends, whatever the length. IME confirmation always wins. |
-| Model picker | Return, Up / Down | Choose the first match, move through models. Choosing never sends. |
+| Model picker | Return, Up / Down | Choose the first match, move through models. Choosing never sends a question. It does look up the word when **Define** asked for a model. |
 | Any reader surface | Escape | Close the top layer first. Back is a separate command. |
 
 Every action, including changing sheet height, undo, navigation and returning to a source, needs a focusable alternative. Expose ordered headings, paragraphs, lists, table relationships, figures, note references and back links to assistive technology across virtual page boundaries. Announce page position and answer completion once when relevant. Never announce every streaming token. Require visible focus, shape plus color, 24 pt minimum targets, 4.5:1 normal text contrast and 3:1 meaningful icon contrast. Validate with actual VoiceOver and Orca users or operators, including keyboard-only selection and 200% reading size. Missing host semantics are a release blocker for the affected workflow.

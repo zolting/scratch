@@ -23,6 +23,10 @@ const tailIcons = {
     'M9 6.9H14.8Q17.5 6.9 17.5 9.6V14L14 17.5H9Q6.4 17.5 6.4 14.9V9.5Q6.4 6.9 9 6.9Z',
     'M4.1 1.55H10.6Q13.5 1.55 13.5 4.5V4.95H8.7Q3.95 4.95 3.95 9.5V13.6Q1.15 13.5 1.15 10.7V4.5Q1.15 1.55 4.1 1.55Z M13 17.55V14.8Q13 13 14.8 13H17.65Z',
   ],
+  define: [
+    'M16.2 13.4V2.4H6.6Q3.8 2.4 3.8 5.2V15.4Q3.8 17.6 6 17.6H16.2M3.8 15.4Q3.8 13.4 6 13.4H16.2',
+    'M7.6 6.1Q7.6 5.3 8.4 5.3H12.4Q13.2 5.3 12.95 6.05L12.3 8.1Q12.05 8.85 11.25 8.85H8.4Q7.6 8.85 7.6 8.05Z',
+  ],
   ask: [
     'M9 2.75H11.6Q18.35 2.75 18.35 9.25Q18.35 15.75 11.6 15.75H8.5L3.4 18.3 4.2 13.95Q1.65 12.25 1.65 9.25Q1.65 2.75 9 2.75ZM6 9.25H9.3',
     'M11.1 7.92Q11.1 7.27 11.75 6.92L13.45 6Q14.1 5.65 14.1 6.3V10.58Q14.1 11.23 13.45 11.58L11.75 12.5Q11.1 12.85 11.1 12.2Z',
@@ -241,8 +245,12 @@ function placeTail() {
     .querySelector('[data-action=highlight]')
     .setAttribute('aria-label', findMark('Highlight', selection()) ? 'Remove highlight' : 'Highlight');
   // Recovery can only copy. Nothing else here would be saved.
-  for (const b of tail.querySelectorAll('button'))
-    b.hidden = b.dataset.action !== 'copy' && (readOnly || (b.dataset.action === 'ask' && !!state.disabled));
+  const offered = {
+    copy: true,
+    ask: !readOnly && !state.disabled,
+    define: !readOnly && !state.disabled && definable(selection()),
+  };
+  for (const b of tail.querySelectorAll('button')) b.hidden = !(offered[b.dataset.action] ?? !readOnly);
   const { height, button: cell, ends, gap, edge } = tailShape,
     width = ends + cell * tail.querySelectorAll('button:not([hidden])').length,
     v = view.getBoundingClientRect(),
