@@ -264,7 +264,7 @@ static void panels(NSString *base,NSString *path) {
     js(r,@"change({...original});travel(point(0,0));window.box=e=>e.getBoundingClientRect();window.quietly=()=>$('warning').hidden;window.press=(key,more={},on=view)=>on.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...more}));true");
     check(r,@"openNav('Contents');nav.classList.contains('docked')&&box(nav).right<box(book).left",@"Contents docks beside the page");
     check(r,@"view.click();turn(1);const open=!nav.hidden;goPage(0);active=capture();open&&!nav.hidden",@"it stays open while reading");
-    check(r,@"togglePanel('type');nav.hidden&&!$('settings').hidden&&box(book).right<box($('settings')).left",@"one panel at a time");
+    check(r,@"toggleType();nav.hidden&&!$('settings').hidden&&box(book).right<box($('settings')).left",@"one panel at a time");
     size(r,620,720);
     check(r,@"closePanels();notebook();const n=box($('notes'));!$('notes').classList.contains('docked')&&n.bottom<=box($('foot')).top&&inside($('notes'))",@"a sheet leaves the footer in reach");
     size(r,1100,860);
@@ -502,7 +502,7 @@ static void wordFlow(NSString *base,NSString *path) {
     check(r,@"openNav('Find');!!word&&nav.classList.contains('docked')&&clear()",@"a docked panel moves the card along");
     js(r,@"closePanels();closeWord();true");
     size(r,1500,860);
-    check(r,@"goPage(0);active=capture();choose('willows');define();const was=wordSide;togglePanel('type');const p=openPanel();was==='beside'&&!!word&&p.classList.contains('docked')&&clear()&&!overlaps(wordCard.getBoundingClientRect(),p.getBoundingClientRect())",@"a docked panel never lies under the card");
+    check(r,@"goPage(0);active=capture();choose('willows');define();const was=wordSide;toggleType();const p=openGlance();was==='beside'&&!!word&&p.classList.contains('docked')&&clear()&&!overlaps(wordCard.getBoundingClientRect(),p.getBoundingClientRect())",@"a docked panel never lies under the card");
     js(r,@"closePanels();closeWord();true");
     size(r,480,640);
     check(r,@"goPage(0);active=capture();choose('In April');define();openNav('Find');const gone=!word;closePanels();state.threads=state.threads.filter(t=>wordText(t)==='willows');stopQuestion();gone",@"a panel over the page closes the card");
@@ -599,6 +599,106 @@ static void wordFlow(NSString *base,NSString *path) {
     check(r,@"!readOnly&&!state.threads.some(t=>t.word)",@"a word cut short leaves nothing behind");
     [r.window performClose:nil];pump(.3);
 }
+// Going to a place and back. See docs/epub/navigation.md.
+static void gettingAround(NSString *base,NSString *path) {
+    SBReader *r=start(base,path);
+    // A block of its own, so each step can name what it looks at.
+    void (^see)(NSString *,NSString *)=^(NSString *source,NSString *what){check(r,[NSString stringWithFormat:@"{%@}",source],what);};
+    size(r,1280,860);
+    js(r,@"change({...original});window.P=runs.filter(x=>x.t.length>160&&!x.t.parentElement.closest('a,pre,table,h1,h2,h3,h4'));"
+        "window.talk=(k,n)=>{const x=P[k],t={id:newID(),a:point(x.i,x.start),b:point(x.i,x.start+40),draft:'',turns:[]};for(let j=0;j<n;j++)t.turns.push({id:newID(),thread:t.id,question:'Question '+j+' of '+k+'?',answer:('A paragraph of the answer that goes on for a while. '.repeat(8)+'\\n\\n').repeat(8),status:'verified',mode:'here',route:modelKey(),generation:state.generation,provider:'Offline',date:Date.now()-(n-j)*6e4,history:[],excerpts:[excerpt([x.i,x.start,x.start+40])],sources:[],limit:30});state.threads.push(t);return t};"
+        "state.coverage=chapters.map((c,i)=>[i,0,c.text.length]);window.A=talk(60,4);window.B=talk(200,2);"
+        "window.open=t=>{closePanels();travel(t.a);thread=t;compose()};"
+        // Halfway through an earlier answer, by the words at the top.
+        "window.midway=()=>{foldTurn(A.turns[1],true);showTurnTop(A.turns[1].id);askBody.scrollTop+=300;following=false;window.was=askBody.scrollTop};"
+        "window.still=()=>!ask.hidden&&askView==='compose'&&thread===A&&(Math.abs(askBody.scrollTop-was)<2||'at '+askBody.scrollTop+', not '+was);"
+        "window.box=e=>e.getBoundingClientRect();window.inside=b=>b.width>0&&b.left>=0&&b.right<=innerWidth;window.press=(key,o={})=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...o}));"
+        "window.seen=x=>document.querySelector(x)?.getClientRects().length>0;"
+        "const real=send;window.ops=[];send=(op,v)=>{ops.push(op);if(!['switch','close'].includes(op))real(op,v)};true");
+    // The book moves and the margin stays.
+    see(@"open(A);midway();showInBook(B.a,B.b);const there=still();backOne();there===true&&same(active,A.a)&&still()",@"a cited passage and Back leave the answer where it was");
+    see(@"forwardOne();same(active,B.a)&&CSS.highlights.get('shown').size===1&&historyStack.length>0&&(forwardOne(),same(active,B.a))&&(backOne(),same(active,A.a))&&still()",@"forward undoes Back once");
+    see(@"forwardOne();visit(point(1,0));const none=!forwardStack.length;backOne();backOne();none&&same(active,A.a)",@"a new visit ends the way forward");
+    see(@"showInBook(B.a,B.b);leaveAsk();backOne();ask.hidden&&same(active,A.a)",@"Back never opens what was closed");
+    see(@"open(A);showInBook(B.a,B.b);thread=B;compose();backOne();thread===B&&!ask.hidden&&same(active,A.a)",@"or changes the discussion");
+    // The button puts the margin away and brings it back.
+    see(@"open(A);midway();$('launch').click();const shut=ask.hidden&&document.activeElement===view;$('launch').click();shut&&still()&&ask.contains(document.activeElement)||still()",@"Questions brings back the same line");
+    see(@"showIndex(true);const i=askBody.querySelector('input');i.value='paragraph';i.dispatchEvent(new Event('input'));askBody.scrollTop=60;leaveAsk();$('launch').click();askView==='index'&&askBody.querySelector('input').value==='paragraph'&&askBody.scrollTop===60",@"a search too");
+    see(@"closePanels();travel(point(0,0));askHere(true);closePanels();$('launch').click();askView==='index'",@"an empty question does not count");
+    // A glance covers it for a moment.
+    see(@"open(A);midway();question.focus();toggleType();const beside=!ask.hidden&&ask.classList.contains('docked')&&!covered();press('Escape');beside&&$('type').hidden&&document.activeElement===question&&still()",@"Aa opens over the margin");
+    see(@"toggleNav('Contents');const away=ask.hidden&&!nav.hidden;nav.querySelector('.bar > button').click();away&&document.activeElement===question&&still()",@"closing Contents uncovers the discussion");
+    see(@"openNav('Find');toggleNav('Find');still()",@"closing Find too");
+    see(@"toggleNav('Contents');const b=nav.querySelectorAll('.row')[1];b.click();const ok=nav.hidden&&still();travel(A.a);ok",@"and so does choosing a chapter");
+    see(@"const call=[...book.querySelectorAll('a[data-ref]')].find(isCall);travel(toPoint(call,0));const kept=still();call.focus();call.click();const over=!$('peek').hidden&&!ask.hidden&&$('peekBar').querySelector('h2').textContent==='Footnote';press('Escape');kept===true&&over&&$('peek').hidden&&document.activeElement===call&&still()",@"a footnote opens over the page beside the discussion");
+    see(@"closePanels();selectedRange({a:A.a,b:A.b});editNote();const f=$('notes').querySelector('textarea');f.value='Half a thought';f.oninput();f.setSelectionRange(4,4);openNav('Find');const away=$('notes').hidden;press('Escape');const g=$('notes').querySelector('textarea');away&&document.activeElement===g&&g.value==='Half a thought'&&g.selectionStart===4&&state.notes.length===1",@"a note waits under Find with its caret");
+    see(@"closePanels();selectedRange({a:B.a,b:B.b});editNote();openNav('Find');const none=state.notes.length===1;press('Escape');const kept=!!writing&&state.notes.length===2;leaveNote();none&&kept&&state.notes.length===1",@"even one not begun");
+    // One ladder.
+    see(@"open(A);midway();$('askPage').click();ask.classList.contains('full')&&seen('#back')&&$('back').textContent==='All questions'&&!seen('#aa')&&!seen('#launch')&&!seen('#askBar .up')&&!seen('#askBar .shut')&&$('askPage').textContent==='Show the page'&&inside(box($('askPage')))&&box($('askPage')).top<52",@"a full page has one way up and one way back to the book");
+    see(@"question.focus();press('Escape');const beside=!ask.classList.contains('full')&&!ask.hidden&&document.activeElement===question&&seen('#aa')&&seen('#askBar .up');beside&&still()",@"Escape goes from the full page to beside the page");
+    see(@"press('Escape');ask.hidden&&!ops.includes('close')",@"and then to the page");
+    see(@"open(A);$('askPage').click();$('back').click();const list=askView==='index'&&ask.classList.contains('full')&&!seen('#back');press('Escape');list&&askView==='index'&&!ask.classList.contains('full')&&seen('#back')",@"the arrow goes up inside the margin");
+    see(@"showTarget({name:'River walks',status:5});const named=$('back').textContent==='River walks'&&$('back').title==='Back to River walks';showTarget({name:'',status:5});named&&$('back').textContent==='Scratch'",@"the way out is called by its name");
+    see(@"open(A);midway();$('askPage').click();showInBook(B.a,B.b);const beside=!ask.classList.contains('full')&&same(active,B.a);backOne();const full=ask.classList.contains('full')&&thread===A;press('Escape');beside&&full&&still()",@"Back returns to the full page");
+    see(@"$('askPage').click();showInBook(B.a,B.b);leaveAsk();backOne();ask.hidden",@"unless the discussion was closed since");
+    see(@"open(A);midway();chooseModel();const m=askView==='models';press('Escape');const back=still();showMap('compose');press('Escape');m&&back===true&&still()",@"a model and the summaries give the line back");
+    see(@"$('notes').classList.contains('full')||(closePanels(),editNote(state.notes[0]),$('notes').querySelector('.fill').click(),$('back').textContent==='All notes'&&box($('notes')).width===innerWidth&&seen('#notes .fill')&&!seen('#aa')&&($('back').click(),!writing&&$('notes').classList.contains('full')&&!seen('#back'))&&(press('Escape'),!$('notes').classList.contains('full')&&!$('notes').hidden)&&(press('Escape'),$('notes').hidden))",@"a note's full page works the same way");
+    // Keys reach the page from a field.
+    js(r,@"open(A);visit(B.a,B.b,{trail:'ask'});question.focus();true");
+    key(r,@"[",33,NSEventModifierFlagCommand);
+    see(@"same(active,A.a)&&document.activeElement===question",@"Back works while writing");
+    key(r,@"]",30,NSEventModifierFlagCommand);
+    see(@"same(active,B.a)&&document.activeElement===question",@"so does forward");
+    js(r,@"window.from0=page;window.px=prefs.size;true");
+    key(r,@"\uF72D",121,0);
+    see(@"page===from0+1&&document.activeElement===question",@"Page Down turns from an empty field");
+    key(r,@"d",2,NSEventModifierFlagCommand);
+    see(@"state.marks.length===1&&state.marks[0].kind==='Bookmark'&&document.activeElement===question",@"a bookmark from the field");
+    key(r,@"+",24,NSEventModifierFlagCommand);
+    see(@"prefs.size===px+1&&document.activeElement===question",@"the text size from the field");
+    key(r,@"-",27,NSEventModifierFlagCommand);
+    key(r,@"a",0,0);
+    see(@"question.value==='a'",@"the caret is still in it");
+    js(r,@"window.from0=page;true");
+    key(r,@"\uF72D",121,0);
+    see(@"page===from0&&question.value==='a'",@"a field with words keeps its own keys");
+    js(r,@"question.select();document.execCommand('delete');query='the';hit=-1;true");
+    key(r,@"g",5,NSEventModifierFlagCommand);
+    see(@"hit>=0&&CSS.highlights.get('found')?.size===1&&document.activeElement===question&&!ask.hidden",@"the next match from the field");
+    js(r,@"ops=[];window.from0=page;midway();askBody.focus();askBody.scrollTop=0;true");
+    key(r,@"\uF72D",121,0);
+    see(@"page===from0&&askBody.scrollTop>100",@"Page Down reads on in the answer that has the keyboard");
+    see(@"question.focus();press('F6');const note=ops.join()==='switch'&&document.activeElement===view;press('F6');const margin=document.activeElement===question&&ops.length===1;press('F6');note&&margin&&ops.length===2",@"F6 goes around the page, the margin and the note");
+    see(@"open(A);$('askPage').click();askBody.scrollTop=0;question.focus();window.from0=page;window.marks=state.marks.length;press('PageDown');press('d',{metaKey:true});view.focus();press(' ');press('ArrowRight');const ok=page===from0&&askBody.scrollTop>200&&state.marks.length===marks;press('Escape');ok",@"on a full page the keys read the discussion");
+    // Lists keep their place.
+    js(r,@"closePanels();state.marks=[];state.notes=Array.from({length:40},(_,k)=>{const x=P[k*9];return{id:newID(),a:point(x.i,x.start),b:point(x.i,x.start+60),text:'text '+k,body:'body '+k}});paintNotes();travel(point(P[300].i,P[300].start));window.list=$('notes');window.entries=()=>[...list.querySelectorAll('.entry')];window.shown=e=>{const b=box(e),l=box(list);return b.bottom>l.top+40&&b.top<l.bottom};true");
+    see(@"notebook();const e=document.activeElement.closest('.entry'),k=entries().indexOf(e);list.scrollTop>300&&shown(e)&&Math.abs(state.notes[k].a.i-active.i)<2",@"the Notebook opens at this chapter");
+    see(@"list.scrollTop=1500;window.was=list.scrollTop;const e=entries().filter(shown)[1];window.mine=e.querySelectorAll('.row')[1];const words=mine.textContent;mine.click();const up=list.querySelector('.up');up.textContent==='All notes'&&!!writing&&(up.click(),Math.abs(list.scrollTop-was)<2&&document.activeElement.textContent===words)",@"All notes returns to the row");
+    see(@"const e=document.activeElement.closest('.entry'),k=entries().indexOf(e),top=list.scrollTop;e.querySelector('[aria-label=\"Delete note\"]').click();const g=entries()[k];state.notes.length===39&&g.textContent==='Note deletedUndo'&&g.contains(document.activeElement)&&Math.abs(list.scrollTop-top)<2&&(press('ArrowDown'),document.activeElement===entries()[k+1].querySelector('.row'))&&(press('ArrowUp'),document.activeElement.textContent==='Undo')&&(document.activeElement.click(),state.notes.length===40&&/body/.test(document.activeElement.textContent)&&!list.querySelector('.gone')&&Math.abs(list.scrollTop-top)<2)",@"a deleted note leaves Undo in its row");
+    see(@"window.m=state.notes[5];editNote(m);[...list.querySelectorAll('button')].find(b=>b.textContent==='Delete').click();const line=!list.hidden&&!state.notes.includes(m)&&list.querySelector('.gone').textContent==='Note deletedUndo';press('z',{metaKey:true});line&&state.notes.includes(m)&&writing===m&&(leaveNote(),true)",@"a note deleted from its card comes back to it");
+    see(@"editNote(m);const f=list.querySelector('textarea');f.setSelectionRange(2,2);noteButton.click();const shut=list.hidden;noteButton.click();const same=writing===m&&list.querySelector('textarea').selectionStart===2;press('Enter',{metaKey:true});const done=list.hidden;noteButton.click();shut&&same&&done&&!writing&&!list.hidden",@"its button brings a note back until it is done");
+    js(r,@"closePanels();state.marks=Array.from({length:60},(_,k)=>{const x=P[k*6];return{id:newID(),kind:'Highlight',label:'m '+k,a:point(x.i,x.start),b:point(x.i,x.start+40)}});paintMarks();true");
+    see(@"openNav('Marks');const row=document.activeElement,at=nav.scrollTop;at>200&&row.matches('.row')&&(row.nextSibling.click(),state.marks.length===59&&nav.scrollTop===at&&document.activeElement.textContent==='Undo'&&/Highlight removed/.test(nav.innerText))&&(document.activeElement.click(),state.marks.length===60&&nav.scrollTop===at&&document.activeElement.matches('.row'))",@"Marks opens at this chapter and keeps its place");
+    see(@"nav.querySelectorAll('.item')[3].lastChild.click();closeGlance();openNav('Marks');!nav.querySelector('.gone')&&removals.length>0&&undoRemoval()",@"Undo leaves the list with it, and Command Z still works");
+    // The progress bar is a look, not a move.
+    see(@"closePanels();originPoint=null;travel(A.a);settle();const from=active,t=box($('track'));$('track').dispatchEvent(new MouseEvent('click',{clientX:t.left+t.width*.9,clientY:t.top+1,bubbles:true}));const looked=same(originPoint,from)&&same(snapshot().anchor,from)&&!same(active,from)&&!$('jumpBack').hidden;turn(1);looked&&!originPoint&&same(snapshot().anchor,active)",@"the progress bar visits");
+    // A narrow window gives the page back for a visit, and the panel on the way back.
+    size(r,900,860);
+    see(@"open(A);midway();const sheet=!ask.classList.contains('docked');showInBook(B.a,B.b);const read=ask.hidden&&same(active,B.a);backOne();sheet&&read&&same(active,A.a)&&still()",@"Back reopens the discussion a narrow window closed");
+    see(@"toggleNav('Contents');nav.querySelectorAll('.row')[1].click();const read=ask.hidden&&nav.hidden;backOne();read&&still()",@"a chapter chosen over it too");
+    see(@"closePanels();notebook();list.scrollTop=1500;window.was=list.scrollTop;entries().find(shown).querySelector('.row').click();const read=list.hidden;backOne();read&&!list.hidden&&Math.abs(list.scrollTop-was)<2",@"the Notebook comes back at its row");
+    see(@"closePanels();openNav('Marks');nav.scrollTop=700;const at=nav.scrollTop;nav.querySelectorAll('.item')[30].firstChild.click();const read=nav.hidden;backOne();read&&!nav.hidden&&navMode==='Marks'&&nav.scrollTop===at",@"and so does Marks");
+    see(@"open(A);showInBook(B.a,B.b);openNav('Find');const i=nav.querySelector('input');i.value='the';i.oninput();press('Enter');const b=box(nav);window.first=hit;nav.classList.contains('slim')&&!covered()&&document.activeElement===i&&b.top>=box(view).bottom-1&&b.height<50&&/^\\d+ of /.test(nav.querySelector('h3').textContent)&&!seen('#nav .row')&&seen('#nav .steps')",@"Find steps through matches in the footer's place");
+    see(@"press('Enter');const on=hit===first+1;nav.querySelector('[aria-label=\"Previous match\"]').click();const back=hit===first;nav.querySelector('input').click();const wide=!nav.classList.contains('slim')&&seen('#nav .row');on&&back&&wide&&(nav.querySelector('.row[aria-current]').click(),nav.classList.contains('slim')&&document.activeElement===nav.querySelector('input'))&&(press('Escape'),nav.hidden)",@"its list comes back to choose from");
+    see(@"open(A);midway();openNav('Find');press('Enter');press('Escape');const read=nav.hidden&&ask.hidden&&document.activeElement===view;backOne();read&&still()",@"the discussion under it waits for Back");
+    // Nothing that can have the keyboard loses part of its ring to the edge it scrolls under.
+    see(@"closePanels();showIndex();const out=[...askBody.querySelectorAll('input,button,summary')].filter(x=>x.getClientRects().length&&!x.closest('.tools')).filter(x=>{x.focus();const s=getComputedStyle(x),o=parseFloat(s.outlineOffset)+parseFloat(s.outlineWidth),b=box(x),v=box(askBody);return s.outlineStyle!=='none'&&(b.left-o<v.left-.5||b.right+o>v.right+.5)}).map(x=>x.textContent||x.type);closePanels();!out.length||out.join()",@"focus rings are whole");
+    for (NSArray *s in @[@[@1280,@860],@[@900,@700],@[@480,@720]]) {
+        size(r,[s[0] doubleValue],[s[1] doubleValue]);
+        see(@"(()=>{const out=[];const all=()=>{const q=[...document.querySelectorAll('header button, .companion .bar button, .companion .bar summary')].filter(x=>x.getClientRects().length).map(x=>[x.textContent||x.title,box(x)]);for(const [n,a] of q){if(a.left<0||a.right>innerWidth)out.push(n+' out');for(const [m,b] of q)if(n!==m&&a.left<b.right-1&&b.left<a.right-1&&a.top<b.bottom-1&&b.top<a.bottom-1&&b.top<52)out.push(n+' over '+m)}};open(A);$('askPage').click();all();showIndex(true);all();closePanels();editNote(state.notes[0]);list.querySelector('.fill').click();all();$('back').click();all();closePanels();return !out.length||out.join()})()",[NSString stringWithFormat:@"the bar of a full page fits at %@",s]);
+    }
+    [r.window performClose:nil];pump(.3);
+}
 // Everything asked, by chapter or by date, and long discussions that fold.
 static void indexFlow(NSString *base,NSString *path) {
     SBReader *r=start(base,path);
@@ -662,7 +762,7 @@ static void indexFlow(NSString *base,NSString *path) {
     check(r,@"!ask.classList.contains('full')",@"the next question starts beside its page");
     for (NSArray *s in @[@[@1060,@800],@[@900,@700],@[@480,@720]]) {
         size(r,[s[0] doubleValue],[s[1] doubleValue]);
-        check(r,@"(()=>{const fits=e=>{const b=e.getBoundingClientRect();return b.left>=0&&b.right<=innerWidth&&e.scrollWidth<=e.clientWidth+1};const all=[];for(const full of [false,true]){ask.classList.remove('full');thread=big;compose();if(full)$('askPage').click();all.push(fits($('askBar')),fits(askBody),$('submitQuestion').getBoundingClientRect().bottom<=innerHeight);showIndex();all.push(fits($('askBar')),fits(askBody),fits(askBody.querySelector('.tools')))}closePanels();return all.every(Boolean)||JSON.stringify(all)})()===true",[NSString stringWithFormat:@"everything fits at %@",s]);
+        check(r,@"(()=>{const fits=e=>{const b=e.getBoundingClientRect();return b.left>=0&&b.right<=innerWidth&&e.scrollWidth<=e.clientWidth+1};const all=[];for(const full of [false,true]){ask.classList.remove('full');thread=big;compose();if(full)$('askPage').click();all.push(fits($('askBar')),fits(askBody),$('submitQuestion').getBoundingClientRect().bottom<=innerHeight);showIndex();all.push(fits($('askBar')),fits(askBody),fits(askBody.querySelector('.tools')))}closePanels();return all.every(Boolean)||JSON.stringify(all)})()",[NSString stringWithFormat:@"everything fits at %@",s]);
     }
     size(r,1280,860);
     // Asking from the index is about the book. Asking on a page stays with its chapter.
@@ -676,7 +776,7 @@ static void indexFlow(NSString *base,NSString *path) {
     check(r,@"(()=>{const at=(t,q)=>{const f=findWords(t,[q]);return f&&t.slice(...f)};const box=node('div');drawAnswer(box,'In 北京**大学** and\\nthere.\\n\\nNext one.');return at('ßabc e\u0301','abc')==='abc'&&at('Œuf… cafe\u0301 noir','cafe')==='cafe\u0301'&&at('a… b… cœur vif','coeur')==='cœur'&&at('a ｶﾞ b','ガ')==='ｶﾞ'&&at('\u1112\u1161\u11ab\u1100\u1173\u11af.','한글')==='\u1112\u1161\u11ab\u1100\u1173\u11af'&&at('x','y')===null&&findIn(box,['北京大学']).toString()==='北京大学'&&findIn(box,['and there']).toString()==='and\\nthere'&&/^there\\.\\s*Next$/.test(findIn(box,['there. next']).toString())&&(showIndex(),hunt('\u0301').length===0)&&/No matches/.test(askBody.innerText)})()",@"found words are marked exactly");
     js(r,@"window.wordy=made(0,'',[['One\\ntwo\\nthree\\nfour\\nfive\\nsix\\nseven\\nquokka?','No.'],['More?','Yes.'],['Still?','Yes.']]);showIndex();hunt('quokka')[0].click();true");
     check(r,@"(()=>{const b=[...CSS.highlights.get('sought')][0].getBoundingClientRect(),v=askBody.getBoundingClientRect();return !askBody.querySelector('.asked.long')&&!!$(wordy.turns[0].id).querySelector('.answer')&&b.height>0&&b.bottom<=v.bottom&&(state.threads=state.threads.filter(t=>t!==wordy),thread=null,true)})()",@"words far down a long question are shown");
-    check(r,@"(()=>{showIndex();hunt('fewer floods')[0].focus();drawIndex();const kept=document.activeElement===askBody.querySelector('[data-turn]');thread=big;closePanels();travel(point(0,0));showIndex();askHere();const here=thread!==big;thread=big;closePanels();showIndex();visit(point(2,0),null,{keep:true});const back=historyStack.at(-1).question===null;closePanels();thread=null;return kept&&here&&back})()",@"the list keeps its place, and never brings back another discussion");
+    check(r,@"(()=>{showIndex();hunt('fewer floods')[0].focus();drawIndex();const kept=document.activeElement===askBody.querySelector('[data-turn]');thread=big;closePanels();travel(point(0,0));showIndex();askHere();const here=thread!==big;thread=big;closePanels();showIndex();visit(point(2,0),null,{keep:true});backOne();const back=askView==='index'&&!ask.hidden;closePanels();thread=null;return kept&&here&&back})()",@"the list keeps its place, and never brings back another discussion");
     check(r,@"(()=>{thread=big;compose();$('askPage').click();const shown=()=>$('askOutline').getClientRects().length>0,wide=shown();showInBook(point(0,0),point(0,9));return wide&&!shown()&&!ask.hidden})()",@"the outline leaves with the full page");
     js(r,@"compose();$('askPage').click();window.outlined=()=>$('askOutline').getClientRects().length>0;true");
     BOOL wide=[js(r,@"outlined()") boolValue];size(r,900,860);
@@ -692,11 +792,11 @@ static void indexFlow(NSString *base,NSString *path) {
     js(r,@"state.threads=state.threads.filter(x=>x!==slow);thread=null;closePanels();true");
     // Deleting can be undone from the list and from the discussion.
     js(r,@"openQuestion(big);[...ask.querySelectorAll('.more button')].find(b=>b.textContent==='Delete question').click();true");
-    check(r,@"askView==='index'&&!state.threads.includes(big)&&!thread&&!/Part 2/.test(titles().join())",@"a discussion deletes itself");
+    check(r,@"(()=>{const row=askBody.querySelector('.gone');return askView==='index'&&!state.threads.includes(big)&&!thread&&row.textContent==='Question deletedUndo'&&row.contains(document.activeElement)&&!row.closest('.group').querySelector('small').textContent})()",@"a discussion deletes itself and its row offers it back");
     key(r,@"z",6,NSEventModifierFlagCommand);
-    check(r,@"state.threads.includes(big)&&/Part 2/.test(titles().join())",@"Command Z brings it back");
+    check(r,@"state.threads.includes(big)&&/Part 2/.test(titles().join())&&!askBody.querySelector('.gone')",@"Command Z brings it back");
     js(r,@"[...askBody.querySelectorAll('.item')].find(x=>x.dataset.thread===big.id).lastChild.click();true");
-    check(r,@"!state.threads.includes(big)&&ask.contains(document.activeElement)&&undoRemoval()&&state.threads.includes(big)",@"deleting a row keeps the keyboard in the list");
+    check(r,@"!state.threads.includes(big)&&document.activeElement.textContent==='Undo'&&(document.activeElement.click(),state.threads.includes(big))&&!removals.length&&document.activeElement.closest('.item').dataset.thread===big.id",@"deleting a row keeps the keyboard in the list");
     check(r,@"(()=>{const t=made(0,'river',[['ΚΟΣΜΟΣ?','Ο ΚΟΣΜΟΣ.']]);showIndex();const a=hunt('κοσμος').length,w=findWords('ΚΟΣΜΟΣ',['κοσ']);openQuestion(t);made(0,'river',[['Later?','No.']]);thread=state.threads.at(-1);compose();[...ask.querySelectorAll('.more button')].find(b=>b.textContent==='Delete question').click();const fresh=!askBody.querySelector('input').value;state.threads.splice(state.threads.indexOf(t),1);removals.length=0;showIndex();return a===1&&w.join()==='0,3'&&fresh})()",@"Greek is found in any case, and a deleted discussion returns to its own search");
     key(r,@"\033",53,0);
     until(^{return [js(r,@"ask.hidden&&document.activeElement===view") boolValue];},@"Escape closes the index");
@@ -972,6 +1072,7 @@ int main(int argc,char **argv) {
         if (runs(@"panels")) {reset();panels(base,bend);}
         if (runs(@"ask")) {reset();questionFlow(base,bend);}
         if (runs(@"words")) {reset();wordFlow(base,bend);}
+        if (runs(@"around")) {reset();gettingAround(base,[dir stringByAppendingPathComponent:@"notes.epub"]);}
         if (runs(@"index")) {reset();indexFlow(base,bend);}
         if (runs(@"map")) {reset();mapFlow(base,file);}
         if (runs(@"model")) {reset();modelDefault(base,bend,[dir stringByAppendingPathComponent:@"two.epub"]);}

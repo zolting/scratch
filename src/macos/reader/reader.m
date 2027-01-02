@@ -267,6 +267,10 @@ static const unsigned char navigationScript[] = {
 #embed "navigation.js"
 };
 
+static const unsigned char marginScript[] = {
+#embed "margin.js"
+};
+
 static const unsigned char selectionScript[] = {
 #embed "selection.js"
 };
@@ -559,6 +563,7 @@ static NSMutableSet<SBReader *> *readers;
     _wanted=picker ? @"pick" : @"";
     NSString *html=[[NSString alloc] initWithBytes:shell length:sizeof(shell) encoding:NSUTF8StringEncoding];
     html=[html stringByReplacingOccurrencesOfString:@"/* navigation */" withString:[[NSString alloc] initWithBytes:navigationScript length:sizeof(navigationScript) encoding:NSUTF8StringEncoding]];
+    html=[html stringByReplacingOccurrencesOfString:@"/* margin */" withString:[[NSString alloc] initWithBytes:marginScript length:sizeof(marginScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* selection */" withString:[[NSString alloc] initWithBytes:selectionScript length:sizeof(selectionScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* writing */" withString:[[NSString alloc] initWithBytes:writingScript length:sizeof(writingScript) encoding:NSUTF8StringEncoding]];
     html=[html stringByReplacingOccurrencesOfString:@"/* questions */" withString:[[NSString alloc] initWithBytes:questionsScript length:sizeof(questionsScript) encoding:NSUTF8StringEncoding]];

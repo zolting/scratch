@@ -195,7 +195,7 @@ function placeWord() {
   }
   const first = lines[0],
     last = lines.at(-1),
-    panel = openPanel(),
+    panel = openMargin() || openGlance(),
     edge = panel && panel.id !== 'nav' ? panel.getBoundingClientRect().left : innerWidth,
     page = (v.left + v.right + book.clientWidth) / 2 + slid,
     free = edge - page,

@@ -1,6 +1,6 @@
 # Reader and writing contract
 
-[Overview](README.md) · [Questions](questions.md) · [Engineering](engineering.md) · [Release tests](delivery.md)
+[Overview](README.md) · [Getting around](navigation.md) · [Questions](questions.md) · [Engineering](engineering.md) · [Release tests](delivery.md)
 
 ## Start and return
 
@@ -15,11 +15,11 @@ A new book starts at its body landmark or first readable section. Its cover and 
 | Turn or scroll normally | Next text | Settled reading anchor | Everything [read so far](questions.md#avoid-spoilers) |
 | Change type, resize or switch flow | Same sentence, reflowed | Same logical point | No expansion from reflow |
 | Peek at a note, image, link or citation | Preview over or beside the page | Unchanged | Unchanged |
-| Visit a Find hit, TOC entry, bookmark or full citation | Temporary location with **Back to [chapter]** in the footer | Previous reading anchor | Read so far, or up to the page on screen when that is later |
+| Visit a Find hit, bookmark, footnote, full citation or place on the progress bar | Temporary location with **Back to [chapter]** in the footer | Previous reading anchor | Read so far, or up to the page on screen when that is later |
 | Turn a page at the destination | New reading location, retain Back | Newly settled anchor | The same |
 | Back from a visit | Prior passage and focus | Restore that reading position | Read so far |
 
-Nested visits push a bounded stack of locations with focus and selection. **Back** unwinds one level. Steps through matches or citations share one level. The way back sits in the footer, never over the text, and leaves after ten turns. Cmd [ still works. Escape closes one open surface or clears selection. It never silently commits a jump or turns a page. If a temporary destination is still visible at quit, resume at the saved anchor. Jump history is separate from note Undo.
+Nested visits push a bounded stack of locations with focus and selection. **Back** unwinds one level. Steps through matches or citations share one level. The way back sits in the footer, never over the text, and leaves after ten turns. Cmd [ still works and Cmd ] goes forward. Escape goes down one step or clears selection. It never silently commits a jump or turns a page. If a temporary destination is still visible at quit, resume at the saved anchor. Jump history is separate from note Undo.
 
 ## Read comfortably for an hour
 
@@ -33,7 +33,7 @@ Nested visits push a bounded stack of locations with focus and selection. **Back
 
 ## Navigate and find
 
-**Contents** shows nested sections, current section, bookmarks and highlights. Fall back to headings or numbered sections. Anchor a bookmark to the selection or first visible line. Bookmarks, highlights and questions have different shapes and labels. Removing a highlight must not delete an attached note. Cmd Z restores a removed mark, note or question.
+**Contents** shows nested sections, current section, bookmarks and highlights. Fall back to headings or numbered sections. Anchor a bookmark to the selection or first visible line. Bookmarks, highlights and questions have different shapes and labels. Removing a highlight must not delete an attached note. Removing a mark, note or question from its list leaves **Undo** in its row, and Cmd Z restores it.
 
 **Find** searches the complete local index across inline markup, case and equivalent Unicode forms. Group hits in spine order with chapter, highlighted phrase and surrounding words. Label partial counts while indexing. Find next/previous traverses only visible results. Hold back matches past the furthest page reached in one row such as “Show 2 later in the book”. Keep this choice for the current search session. Revealing snippets never grants model access. Whole-book search is available with Ask disabled.
 
@@ -76,9 +76,9 @@ Use the platform command modifier (Command on macOS, Ctrl on Linux). Scope comma
 | Reading | Tab to text, then Enter | Enter caret navigation. Arrows move by grapheme or line, Shift extends across pages. Escape leaves selection mode. |
 | Reader | Cmd F, Return / Shift Return | Book search, next / previous visible match |
 | Book selection | Cmd Return, Cmd J, Shift Cmd J | Quote to the named note, ask from this selection, or define a word |
-| Reader paired with note | F6 | Transfer focus. In the existing reference search preserve its documented behavior. |
+| Reader | F6 | Go around the page, the margin and the Scratch note. In the existing reference search preserve its documented behavior. |
 | Composer | Return, Cmd Return, Escape | Newline, send, dismiss while retaining the draft. Return never sends, whatever the length. IME confirmation always wins. |
 | Model picker | Return, Up / Down | Choose the first match, move through models. Choosing never sends a question. It does look up the word when **Define** asked for a model. |
-| Any reader surface | Escape | Close the top layer first. Back is a separate command. |
+| Any reader surface | Escape | One step: a panel over the page, a full page, the margin. Back is a separate command. |
 
 Every action, including changing sheet height, undo, navigation and returning to a source, needs a focusable alternative. Expose ordered headings, paragraphs, lists, table relationships, figures, note references and back links to assistive technology across virtual page boundaries. Announce page position and answer completion once when relevant. Never announce every streaming token. Require visible focus, shape plus color, 24 pt minimum targets, 4.5:1 normal text contrast and 3:1 meaningful icon contrast. Validate with actual VoiceOver and Orca users or operators, including keyboard-only selection and 200% reading size. Missing host semantics are a release blocker for the affected workflow.

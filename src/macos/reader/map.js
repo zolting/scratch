@@ -198,22 +198,22 @@ function drawMap() {
 }
 // Where closing it goes back to.
 let mapFrom = 'index',
-  mapTop = 0;
-function showMap(from = mapFrom) {
+  mapTop = 0,
+  mapHold = null;
+function showMap(from = mapFrom, place = null) {
+  if (!ask.hidden && askView === 'compose') mapHold = readingHold();
   mapFrom = from;
   if (mapError === 'deleted') mapError = '';
-  const back = button(from === 'index' ? 'All questions' : 'Back', leaveMap);
-  back.title = '';
+  const back = marginTitle('', [from === 'index' ? 'All questions' : 'Back', leaveMap]);
   back.id = 'leaveMap';
-  back.prepend(icon('prev'));
-  showAsk('map', back, [button('Close', leaveAsk, 'close')]);
+  showAsk('map', back, [askControl(), closeControl(leaveAsk)], place);
   askBody.replaceChildren(node('div', '', 'prepare'));
   fillMap();
   (askBody.querySelector('[data-act=go]') || back).focus({ preventScroll: true });
 }
 function leaveMap() {
   if (mapFrom === 'compose' && thread) {
-    compose();
+    compose(true, { hold: mapHold, full: onFullPage() });
     return;
   }
   showIndex();

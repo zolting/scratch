@@ -64,6 +64,11 @@ function indexGroupsOf(list) {
   return groups;
 }
 function questionRow(t) {
+  if (goneItems.has(t)) {
+    const row = goneRow(t, 'Question deleted');
+    row.dataset.thread = t.id;
+    return row;
+  }
   const first = t.turns[0],
     last = t.turns.at(-1),
     more = t.turns.length - 1,
@@ -78,13 +83,9 @@ function questionRow(t) {
   if (last) row.append(node('span', more ? counted(more, 'follow-up') + ' · ' + last.question.replace(/\s+/g, ' ') : gist(last), 'gist'));
   row.append(node('small', notes.join(' · ')));
   const item = listItem(row, 'Delete question', () => {
-    const k = indexStops().indexOf(row);
     dropQuestion(t);
     drawIndex();
-    // Out of the search field, where Command Z would undo typing instead.
-    const stops = indexStops(),
-      next = stops[Math.min(k, stops.length - 1)];
-    (next?.matches('input') ? askBody : next).focus();
+    askBody.querySelector(`[data-thread="${t.id}"] button`)?.focus({ preventScroll: true });
   });
   item.dataset.thread = t.id;
   return item;
@@ -110,8 +111,9 @@ function wordsRow(list) {
 function groupBox(group, open) {
   const box = node('details', '', 'group'),
     head = node('summary'),
-    talks = group.list.filter((t) => !justWord(t)),
-    [terms, words] = wordsRow(group.list.filter(justWord)),
+    rows = group.list.filter((t) => goneItems.has(t) || !justWord(t)),
+    talks = rows.filter((t) => !goneItems.has(t)),
+    [terms, words] = wordsRow(group.list.filter((t) => !rows.includes(t))),
     counts = [talks.length && counted(talks.length, 'discussion'), words.length && counted(words.length, 'word')].filter(Boolean),
     key = indexOrder + group.title,
     // What a closed chapter holds, in its latest question.
@@ -123,8 +125,8 @@ function groupBox(group, open) {
   } else head.append(node('span', words.slice(0, 20).join(', '), 'gist'));
   head.onclick = () => indexGroups.set(key, !box.open);
   box.dataset.group = key;
-  box.open = indexGroups.get(key) ?? open;
-  box.append(head, ...talks.map(questionRow));
+  box.open = talks.length < rows.length || (indexGroups.get(key) ?? open);
+  box.append(head, ...rows.map(questionRow));
   if (words.length) box.append(terms);
   return box;
 }
@@ -212,17 +214,20 @@ function forgetSearch() {
   indexFor = null;
 }
 // Returning from a discussion finds the same search, place and row.
-function showIndex(back = false) {
+function showIndex(back = false, place = null) {
   const input = node('input'),
     finder = node('div', '', 'finder'),
     tools = node('div', '', 'tools'),
     orders = node('div', '', 'choices'),
     list = node('div'),
     status = node('h3'),
-    from = back && thread;
+    from = back && !place && thread;
   // The search belongs to the discussion opened from it, not to one begun in the book since.
-  if (!back || (thread && thread !== indexFor)) forgetSearch();
-  showAsk('index', 'Questions', [pageControl(), button('Close', leaveAsk, 'close')]);
+  if (place) {
+    [indexQuery, indexTurn, indexFor] = place.search;
+    indexTop = place.top;
+  } else if (!back || (thread && thread !== indexFor)) forgetSearch();
+  showAsk('index', marginTitle('Questions', null), [askControl(), closeControl(leaveAsk)], place);
   for (const [order, name] of [
     ['chapter', 'By chapter'],
     ['recent', 'Recent'],
@@ -240,6 +245,7 @@ function showIndex(back = false) {
       drawIndex();
     }),
     fresh = button('New question', () => askAbout());
+  fresh.title = 'Ask about the book';
   fresh.className = 'fresh';
   tools.append(orders, saved, fresh);
   input.type = 'search';
@@ -274,7 +280,7 @@ function showIndex(back = false) {
       for (const x of found.slice(0, 200)) list.append(foundRow(x, words));
       if (found.length > 200) list.append(node('p', 'Only the latest 200 are shown.', 'empty'));
     } else {
-      const shown = state.threads.filter((t) => indexed(t) && (!indexSaved || t.saved)),
+      const shown = [...state.threads, ...goneItems.keys()].filter((t) => indexed(t) && (!indexSaved || t.saved)),
         groups = indexGroupsOf(shown),
         // A short list needs no folding.
         all = indexOrder === 'recent' || indexSaved || shown.filter((t) => !justWord(t)).length <= 8;
@@ -296,7 +302,7 @@ function showIndex(back = false) {
     const now = [...list.querySelectorAll('[data-thread],[data-group],[data-turn]')].find((x) =>
       ['thread', 'group', 'turn'].every((name) => x.dataset[name] === owner.dataset[name])
     );
-    (now?.matches('button') ? now : now?.querySelector('summary') || now?.querySelectorAll('button')[k] || input).focus({ preventScroll: true });
+    (now?.matches('button') ? now : now?.querySelector('summary') || now?.querySelectorAll('button')[k] || now?.querySelector('button') || input).focus({ preventScroll: true });
   };
   drawIndex();
   askBody.scrollTop = indexTop;
@@ -309,8 +315,11 @@ function showIndex(back = false) {
     }
     (row.matches('button') ? row : row.firstChild).focus({ preventScroll: true });
     row.scrollIntoView({ block: 'nearest' });
-  } else if (back) askBody.focus();
-  else {
+  } else if (back) {
+    const undo = list.querySelector('.gone button');
+    (undo || askBody).focus({ preventScroll: true });
+    undo?.scrollIntoView({ block: 'nearest' });
+  } else {
     input.focus({ preventScroll: true });
     const now = list.querySelector('[data-here]');
     if (now && now.offsetTop > askBody.clientHeight * 0.7) now.scrollIntoView({ block: 'start' });
@@ -340,10 +349,11 @@ function dropQuestion(t) {
   };
   back.question = true;
   removals.push(back);
+  if (!ask.hidden) goneItems.set(t, back);
   persist();
 }
 // Up and Down move through the list, as they do in Contents.
-const indexStops = () => [...askBody.querySelectorAll('input,summary,.row,.terms button')].filter((x) => x.getClientRects().length);
+const indexStops = () => [...askBody.querySelectorAll('input,summary,.row,.terms button,.gone button')].filter((x) => x.getClientRects().length);
 function installIndex() {
   askBody.addEventListener('keydown', (e) => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
