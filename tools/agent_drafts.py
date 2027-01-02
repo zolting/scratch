@@ -2484,9 +2484,11 @@ async def book_checked(page, found):
             return None
         return dict(page, url=book_link(url)) if book_link(url) else None
     # The same address, whole: no part of a longer one, and not one inside another.
-    whole = rf"(?<![\w/=?&#%:]){re.escape(url.rstrip('/'))}/?(?![\w/%?=&#~+@$*-]|[.:,;!()][\w/%?])"
+    # A title can hold punctuation or end with "!", so what could belong to the address counts as part of it.
+    whole = rf"(?<![\w/=?&#%:]){re.escape(url.rstrip('/'))}/?(?![\w/%?=&#~+@$*!-]|[.:,;'()][\w/%?])"
     # Or with the quotes and full stops of other scripts right around it.
-    apart = re.sub(r"[^\x00-\x7f\w]|(?<=[^\x00-\x7f])(?=https?://)", " ", found)
+    stops = "。，、；）」』】》〉"
+    apart = re.sub(rf"(?<=[!-~])[{stops}]|[”’“»›](?=[\s{stops}\"'.,:;)\]\\]|$)|(?<=[^\x00-\x7f])(?=https?://)", " ", found)
     return page if re.search(whole, ascii_link(found) + "\n" + ascii_link(apart)) else None
 
 

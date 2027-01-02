@@ -678,6 +678,9 @@ class BridgeTests(unittest.TestCase):
         for url, found in (("https://example.com/a", '"https://example.com/a"'), ("https://example.com/a/", "(https://example.com/a)"),
                            ("https://example.com/a", "See https://example.com/a. Then"), ("https://example.com/a", "One\nhttps://example.com/a/, two"),
                            ("https://example.com/a", "“https://example.com/a”"), ("https://example.com/a", "評価はhttps://Example.com/a。次"),
+                           ("https://example.com/a", "（https://example.com/a）、"), ("https://example.com/a", "«https://example.com/a»."),
+                           ("https://example.com/a", "'https://example.com/a', two"), ("https://example.com/a's_b", '"https://example.com/a\'s_b"'),
+                           ("https://example.com/a!", '"https://example.com/a!"'), ("https://example.com/a%E2%80%99s", "https://example.com/a’s"),
                            ("https://example.com/%E2%80%93a", "https://example.com/–a"), ("https://example.com/%C3%A9(1)", "https://example.com/é(1)\\n"), ("https://example.com/%C3%A9", '"https://example.com/%c3%a9"')):
             self.assertTrue(kept(url, found), url)
         for url, found in (("https://example.com/a", "https://example.com/ab"), ("https://example.com/a", "https://example.com/a/b"),
@@ -685,6 +688,9 @@ class BridgeTests(unittest.TestCase):
                            ("https://example.com/a", "https://example.com/a?b=c"), ("https://example.com/a", "https://exampleXcom/a"),
                            ("https://example.com", "https://example.com:8443/a"), ("http://example.com/a", "https://example.com/a"),
                            ("https://www.example.com/a", "https://example.com/a"), ("https://example.com/a", "https://example.com/a(1)"),
+                           ("https://example.com/a", "https://example.com/a's_b"), ("https://example.com/a", "https://example.com/a’s_b"),
+                           ("https://example.com/1914", "https://example.com/1914–1918"), ("https://example.com/a", '"https://example.com/a!"'),
+                           ("https://example.com/%E5%A8%98", '"https://example.com/娘！"'), ("https://example.com/%E5%A8%98", "https://example.com/娘、花"),
                            ("https://example.com/a", "https://go.example.org/?to=https://example.com/a"),
                            ("https://vertexaisearch.cloud.google.com/a", "https://vertexaisearch.cloud.google.com/a/b"),
                            ("https://example.com/a", "")):
