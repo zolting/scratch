@@ -284,7 +284,7 @@ function fillMap() {
       const other = act(bookModel.name, 'model', () => {});
       opensModels(other, '#askBody [data-act=model]');
       other.append(icon('down'));
-      other.title = provider;
+      other.title = modelTitle();
       other.setAttribute('aria-label', 'Change model, ' + provider);
       other.disabled = !!busy;
       actions.append(other);

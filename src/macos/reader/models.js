@@ -25,7 +25,9 @@ const isModel = (a, b) => a.provider === b.provider && a.model === b.model;
 // The last model used in any book is the default for the next one.
 function rememberModel() {
   if (!provider) return;
-  quickModels = [{ ...bookModel }, ...quickModels.filter((m) => !isModel(m, bookModel))];
+  // One starred in Agents stays a favorite.
+  const { favorite } = quickModels.find((m) => isModel(m, bookModel)) || {};
+  quickModels = [{ ...bookModel, favorite }, ...quickModels.filter((m) => !isModel(m, bookModel))];
 }
 function receiveModel(model) {
   const old = modelKey(),
@@ -78,10 +80,11 @@ function findModels() {
 const modelsOpen = () => modelMenu.matches(':popover-open'),
   modelsButton = () => document.querySelector(modelsAt || '#modelChoice'),
   // Each once: the one in use, the last few, then the favorites starred in Agents.
+  once = (list) => list.filter((m, k) => m.model && list.findIndex((x) => isModel(x, m)) === k),
   ownModels = () =>
-    [bookModel, ...quickModels.filter((m) => !m.favorite).slice(0, 4), ...quickModels.filter((m) => m.favorite)].filter(
-      (m, k, all) => m.model && all.findIndex((x) => isModel(x, m)) === k
-    );
+    once([...once([bookModel, ...quickModels.filter((m) => !m.favorite)]).slice(0, 4), ...quickModels.filter((m) => m.favorite)]),
+  // The whole of it, for a tooltip. The name alone may belong to two of them.
+  modelTitle = () => provider + (bookModel.name === bookModel.model ? '' : '\n' + bookModel.model);
 // The browser opens and closes the menu from its button, and a click outside closes it too.
 function opensModels(b, at, t = null) {
   b.popoverTargetElement = modelMenu;
@@ -138,7 +141,14 @@ function drawModels(all) {
   modelMenu.classList.remove('none');
   const results = node('div', '', 'list'),
     foot = node('div', '', 'foot');
-  foot.append(node('small', 'The model sees your questions and the parts of the book they’re about.'));
+  foot.append(
+    node(
+      'small',
+      modelsAt.startsWith('#askBody')
+        ? 'Preparing sends the whole book to this model.'
+        : 'The model sees your questions and the parts of the book they’re about.'
+    )
+  );
   if (allModels) drawCatalogs(results, foot, own.length > 0);
   else {
     const more = button('All models', () => {
@@ -170,10 +180,14 @@ function drawCatalogs(results, foot, back) {
   search.autofocus = true;
   search.placeholder = 'Search models';
   search.setAttribute('aria-label', search.placeholder);
+  status.setAttribute('role', 'status');
   again.title = 'Ask the installed agents again';
   if (!catalogs) findModels();
-  if (back) head.append(button('Recent models', ownAgain, 'prev'));
-  head.append(search, again);
+  if (back) {
+    const up = button('Back', ownAgain);
+    up.className = 'up';
+    head.append(up, again, search);
+  } else head.append(search, again);
   const words = () => search.value.trim().toLowerCase(),
     fits = (m) => [m.label, m.name, m.model].join(' ').toLowerCase().includes(words());
   showCatalog = (group) => {
@@ -188,19 +202,25 @@ function drawCatalogs(results, foot, back) {
       const unclear = twin(m, rows) || (m.name !== m.model && !(m.label + ' ' + m.name).toLowerCase().includes(words()));
       results.append(modelRow(m, unclear ? m.model : m.model === group.current ? 'Default' : '', unclear));
     }
+    const none = !loadingModels && !catalogs?.some((x) => x.models?.length || x.login);
     status.textContent = loadingModels
       ? catalogs?.length
         ? 'Checking other agents…'
         : 'Checking installed agents…'
-      : results.querySelector('h3')
+      : results.querySelector('.model, .login')
         ? ''
-        : words()
+        : !none
           ? 'No matching models.'
           : 'No agents found. Install Codex, Claude, OpenCode or Gemini, sign in, then refresh.';
     status.hidden = !status.textContent;
-    modelMenu.classList.toggle('none', !loadingModels && !words() && !results.querySelector('h3'));
+    // With nothing to search, only the message and a way to look again.
+    modelMenu.classList.toggle('none', none);
+    search.hidden = none;
     results.append(status);
     again.disabled = loadingModels;
+    if (none && document.activeElement === document.body && modelsOpen()) again.focus();
+    // The one Return picks.
+    results.querySelector('.model')?.classList.add('first');
   };
   search.oninput = () => {
     const held = results.contains(document.activeElement) && nameOf(document.activeElement);
@@ -221,19 +241,23 @@ function ownAgain() {
 // Over its button, or under it when the button is near the top. That edge stays put while
 // the text changes.
 function placeOver(box, b, wanted) {
-  // It clears the whole card of a word.
-  const { left } = b.getBoundingClientRect(),
-    at = (b.closest('#word') || b).getBoundingClientRect(),
-    right = (b.closest('.companion')?.getBoundingClientRect().right ?? innerWidth - 4) - 8,
+  // It clears the whole card of a word, and stays within the sides of what its button is in.
+  const card = b.closest('#word'),
+    sides = (card || b.closest('#composer, .companion'))?.getBoundingClientRect() || { left: 12, right: innerWidth - 12 },
+    at = (card || b).getBoundingClientRect(),
+    left = Math.max(at.left, sides.left),
+    right = Math.min(sides.right, innerWidth - 12),
     over = at.top - 66,
     under = innerHeight - at.bottom - 18,
     above = over >= wanted || over >= under,
+    width = Math.min(300, innerWidth - 24),
     // With too little room either way it stands over its button instead.
     tight = Math.max(over, under) < wanted * 0.7;
-  box.style.left = Math.max(12, Math.min(right - Math.min(300, innerWidth - 24), left)) + 'px';
+  box.style.left = Math.max(12, Math.min(right - width, left)) + 'px';
+  box.classList.toggle('over', above || tight);
   box.style.top = tight || above ? 'auto' : at.bottom + 6 + 'px';
   box.style.bottom = tight ? '12px' : above ? innerHeight - at.top + 6 + 'px' : 'auto';
-  box.style.setProperty('--room', (tight ? innerHeight - 24 : above ? over : under) + 'px');
+  box.style.setProperty('--room', (tight ? innerHeight - 78 : above ? over : under) + 'px');
 }
 function placeModels() {
   const b = modelsButton(),
@@ -265,8 +289,11 @@ function installModels() {
     const rows = [...modelMenu.querySelectorAll('.model')],
       search = modelMenu.querySelector('input'),
       step = { ArrowDown: 1, ArrowUp: -1 }[e.key],
-      k = rows.indexOf(document.activeElement);
-    if (step) (rows[k + step] || (step < 0 && search) || document.activeElement).focus();
+      k = rows.indexOf(document.activeElement),
+      stops = stopsIn(modelMenu).filter((x) => !x.disabled);
+    // Past the last one is the first again. The rest of the window is behind it.
+    if (e.key === 'Tab') stops.at((stops.indexOf(document.activeElement) + (e.shiftKey ? -1 : 1)) % stops.length)?.focus();
+    else if (step) (rows[k + step] || (step < 0 && search) || document.activeElement).focus();
     else if (e.key === 'Enter' && e.target === search) {
       if (search.value.trim() && !e.repeat) rows[0]?.click();
     } else return;

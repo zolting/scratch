@@ -147,7 +147,7 @@ static void modelDefault(NSString *base,NSString *path,NSString *other) {
     SBReader *r=start(base,path);
     check(r,@"!provider&&!quickModels.length",@"no model to begin with");
     js(r,@"askHere();true");
-    check(r,@"$('modelChoice').hidden&&$('submitQuestion').textContent==='Choose model'",@"one way to choose the first model");
+    check(r,@"$('modelChoice').hidden&&$('submitQuestion').textContent==='Choose a model'",@"one way to choose the first model");
     js(r,@"question.focus();document.execCommand('insertText',false,'Why?');true");
     key(r,@"\r",36,0);
     check(r,@"askView==='compose'&&question.value==='Why?\\n'",@"Return adds a line before a model is chosen");
@@ -166,7 +166,7 @@ static void modelDefault(NSString *base,NSString *path,NSString *other) {
     require(!r.catalogs && [r.model[@"model"] isEqual:@"studio/fav"] && recentModels.count==1,@"a favorite works before agents answer");
     check(r,@"provider==='Codex · Fav'&&$('submitQuestion').textContent==='Send'&&!$('modelChoice').hidden",@"ready to send after one choice");
     require([empty.model isEqual:r.model],@"fills another book with no model");
-    check(empty,@"provider==='Codex · Fav'&&modelsOpen()&&$('submitQuestion').textContent==='Choose model'&&($('submitQuestion').click(),!modelsOpen()&&!busy&&!thread.turns.length)",@"a model from another window never turns the click that closes the menu into Send");
+    check(empty,@"provider==='Codex · Fav'&&modelsOpen()&&$('submitQuestion').textContent==='Choose a model'&&($('submitQuestion').click(),!modelsOpen()&&!busy&&!thread.turns.length)",@"a model from another window never turns the click that closes the menu into Send");
     check(empty,@"provider==='Codex · Fav'&&question.value==='Kept'&&$('submitQuestion').textContent==='Send'&&!$('submitQuestion').disabled",@"its draft is ready too");
     r.catalogs=@[@{@"provider":@"claude",@"label":@"Claude",@"current":@"b",@"models":@[@{@"id":@"a",@"name":@"A"},@{@"id":@"b",@"name":@"B"}]}];
     [r selectModel:@{@"provider":@"claude",@"model":@"a"}];pump(.1);
@@ -180,6 +180,9 @@ static void modelDefault(NSString *base,NSString *path,NSString *other) {
     check(r,@"(()=>{const s=$('modelSearch');tap('Enter');const stayed=modelsOpen();tap('ArrowDown');const rows=modelMenu.querySelectorAll('.model'),first=document.activeElement===rows[0];tap('ArrowDown');const second=document.activeElement===rows[1];s.oninput();const held=document.activeElement.textContent==='A';tap('ArrowUp');tap('ArrowUp');return stayed&&first&&second&&held&&document.activeElement===s})()",@"keyboard moves through models");
     check(r,@"(()=>{const s=$('modelSearch'),top=()=>s.getBoundingClientRect().top,was=top();s.value='zzz';s.oninput();const still=top()===was&&/No matching/.test(modelMenu.textContent);tap('Escape');const back=!allModels&&document.activeElement.textContent==='All models';tap('Escape');return still&&back&&!modelsOpen()&&!ask.hidden&&document.activeElement===$('modelChoice')})()",@"Escape takes one step, and the field stays put");
     check(r,@"(()=>{catalogs.push({provider:'opencode',label:'OpenCode',current:'',models:[{id:'one/twin',name:'Twin'},{id:'two/twin',name:'Twin'},{id:'three/solo',name:'Solo'}]});$('modelChoice').click();modelMenu.querySelector('.foot .model').click();const s=$('modelSearch'),say=q=>{s.value=q;s.oninput();return rowsOf()};const all=say('tw')+' '+say('solo')+' '+say('three/');closeModels();catalogs.pop();return all==='OpenCode|Twinone/twin|Twintwo/twin OpenCode|Solo OpenCode|Solothree/solo'||all})()",@"an ID shows only when the name is not enough");
+    check(r,@"(()=>{$('modelChoice').click();const rows=[...modelMenu.querySelectorAll('.model')];rows.at(-1).focus();tap('Tab');const first=document.activeElement===rows[0];modelMenu.focus();tap('ArrowDown');const on=document.activeElement===rows[0];tap('Tab');const second=document.activeElement===rows[1];closeModels();return first&&on&&second||[first,on,second].join()})()",@"Tab stays in the menu, and a click beside a row keeps its keys");
+    check(r,@"(()=>{const old=catalogs,own=quickModels,now=bookModel;quickModels=[];bookModel={};catalogs=[];openModels('#modelChoice');const s=$('modelSearch'),none=/No agents found/.test(modelMenu.textContent)&&s.hidden&&!s.getClientRects().length&&modelMenu.offsetHeight<200;closeModels();catalogs=old;quickModels=own;bookModel=now;return none})()",@"nothing to search without an agent");
+    check(r,@"(()=>{const old=quickModels,now={...bookModel},m=k=>({provider:'x',label:'X',model:'m'+k,name:'M'+k});quickModels=[{...m(0),favorite:true}];for(const k of [0,1,2,3,4,5]){useModel(m(k));rememberModel()}const said=ownModels().map(x=>x.name).join();quickModels=old;useModel(now);return said==='M5,M4,M3,M2,M0'||said})()",@"four recent models, and a favorite stays one after it is used");
     js(r,@"catalogs.push({provider:'codex',label:'Codex',current:'',models:[{id:'studio/fav',name:'Fav'}]});$('modelChoice').click();modelMenu.querySelector('.foot .model').click();true");
     js(r,@"$('modelSearch').value='fav';$('modelSearch').oninput();$('modelSearch').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));true");pump(.1);
     check(r,@"provider==='Codex · Fav'&&!modelsOpen()&&askView==='compose'&&document.activeElement===question&&!busy",@"Return picks a match and never sends");
@@ -1238,7 +1241,7 @@ int main(int argc,char **argv) {
                 }
             }
             demo.model=@{};
-            require([js(demo,@"thread.draft='Unsent';useModel(null);compose();askView==='compose'&&$('submitQuestion').textContent==='Choose model'") boolValue],@"write before choosing a model");
+            require([js(demo,@"thread.draft='Unsent';useModel(null);compose();askView==='compose'&&$('submitQuestion').textContent==='Choose a model'") boolValue],@"write before choosing a model");
             require(!demo.catalogs,@"opening Ask never looks for agents");
             js(demo,@"$('submitQuestion').click();modelMenu.querySelector('.foot .model')?.click();true");
             for(int i=0;!demo.catalogs && i<200;i++)pump(.025);

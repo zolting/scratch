@@ -1364,13 +1364,13 @@ function drawComposer() {
   // The main button already asks for the first choice.
   recipient.hidden = !provider;
   recipient.disabled = !!busy;
-  recipient.title = provider;
+  recipient.title = modelTitle();
   recipient.setAttribute('aria-label', provider ? 'Change model, ' + provider : 'Choose a model');
   $('askRoute').replaceChildren(recipient, spoilerChoice());
   $('askError').textContent = '';
   const action = $('submitQuestion'),
     asked = busy?.id;
-  action.textContent = here ? 'Stop' : !provider ? 'Choose model' : 'Send';
+  action.textContent = here ? 'Stop' : !provider ? 'Choose a model' : 'Send';
   action.title = here ? 'Stop' : action.textContent + ' · ⌘↩';
   // The browser opens the menu from this button too.
   action.popoverTargetElement = here || provider ? null : modelMenu;

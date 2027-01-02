@@ -252,6 +252,9 @@ static NSArray *quickModels(NSString *base) {
         NSMutableDictionary *m=[modelRoute(@{@"provider":providers[row[@"provider"]] ?: @"",@"label":row[@"provider"],
             @"model":row[@"id"] ?: @"",@"name":row[@"name"] ?: @""}) mutableCopy];
         m[@"favorite"]=@YES;
+        // One used lately keeps its place, and its star.
+        for (NSMutableDictionary *known in rows)
+            if ([known[@"provider"] isEqual:m[@"provider"]] && [known[@"model"] isEqual:m[@"model"]]) known[@"favorite"]=@YES;
         addModel(rows,m);
     }
     return rows;
