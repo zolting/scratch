@@ -13,6 +13,13 @@ let askView = '',
   askHigh = false,
   fieldThread = null;
 const fieldPlaces = new WeakMap();
+// Called before a panel changes, so the newest caret is the one that comes back.
+// Only the caret: text that came back selected would be replaced by the next key.
+function keepCaret() {
+  const field = writing && $('notes').querySelector('textarea');
+  if (field) fieldPlaces.set(writing, [field.selectionEnd, field.selectionEnd]);
+  if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionEnd, question.selectionEnd, question.scrollTop]);
+}
 let setDisabled = () => {};
 let bookModel = {},
   quickModels = [],
@@ -54,11 +61,16 @@ function receiveModels({ group, done }) {
   if (group) catalogs.push(group);
   if (!ask.hidden && $('modelSearch')) showCatalog(group);
 }
-let leaveModels = () => compose();
-function chooseModel(refresh = false) {
+let leaveModels = () => compose(),
+  modelsFrom = null;
+function chooseModel(refresh = false, place = null) {
   if (busy || state.disabled || readOnly) return;
   // Back to where it was opened from.
-  if (!refresh) leaveModels = askView === 'map' && !ask.hidden && !wordWaiting ? () => showMap() : () => compose();
+  if (!refresh) {
+    const from = (modelsFrom = place ? place.from : !ask.hidden && !wordWaiting ? askPlace() : null);
+    leaveModels =
+      from?.view === 'map' ? () => showMap() : () => compose(true, from?.view === 'compose' ? { ...from, full: onFullPage() } : null);
+  }
   if ((!catalogs || refresh) && !loadingModels) {
     catalogs = null;
     loadingModels = true;
@@ -66,7 +78,7 @@ function chooseModel(refresh = false) {
   }
   const search = node('input'),
     results = node('div');
-  showAsk('models', 'Model', [button('Refresh', () => chooseModel(true)), button('Close', () => leaveModels(), 'close')]);
+  showAsk('models', marginTitle('Model', ['Back', () => leaveModels()]), [button('Refresh', () => chooseModel(true)), askControl(), closeControl(leaveAsk)], place);
   search.id = 'modelSearch';
   search.type = 'search';
   search.placeholder = 'Search models';
@@ -142,8 +154,10 @@ function chooseModel(refresh = false) {
     node('small', 'The model sees your questions and the parts of the book they’re about.', 'aside'),
     results
   );
+  if (place) search.value = place.typed;
   search.oninput();
   search.focus();
+  if (place) askBody.scrollTop = place.top;
 }
 function setupQuestions(model, disabled, models) {
   state.disabled = !!disabled;
@@ -191,7 +205,7 @@ function setupQuestions(model, disabled, models) {
   // Labelled, since this is the only way back to what was asked before.
   const launch = tool(
     'Questions',
-    () => (!ask.hidden ? leaveAsk() : state.threads.some(indexed) || state.map ? showIndex() : askHere()),
+    () => toggleMargin(ask, leaveAsk, () => (state.threads.some(indexed) || state.map ? showIndex() : askHere())),
     'ask'
   );
   launch.append(node('span', 'Questions'));
@@ -218,7 +232,7 @@ function setupQuestions(model, disabled, models) {
     state.disabled = value;
     enabled();
     persist();
-    if (value && !ask.hidden) closePanels();
+    if (value && (!ask.hidden || cover?.place?.panel === ask)) closePanels();
   };
   $('disableAsk').hidden = false;
   $('disableAsk').onclick = () => send('disable', !state.disabled);
@@ -260,7 +274,9 @@ function passageLines(t) {
 // Without a selection, return to the question already open or still on this page.
 function resumable(s) {
   if (s || !thread || !state.threads.includes(thread)) return false;
-  return (!ask.hidden && askView !== 'index') || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : !thread.about && same(thread.a, active));
+  // It may be waiting under Contents, Find or Marks.
+  const under = cover?.place;
+  return (!ask.hidden && askView !== 'index') || (under?.view === 'compose' && under.thread === thread) || busy?.thread === thread.id || (thread.b ? !!passageLines(thread) : !thread.about && same(thread.a, active));
 }
 function askHere(fresh = false) {
   if (readOnly || state.disabled) return;
@@ -268,7 +284,12 @@ function askHere(fresh = false) {
   const s = selection(),
     a = s?.a || active;
   if (!fresh && resumable(s)) {
-    compose();
+    const place = leftAt.ask;
+    if (openMargin() === ask && askView === 'compose') {
+      if (openGlance()) closeGlance(false);
+    } else if (ask.hidden && canReopen(place) && place.view === 'compose' && place.thread === thread) reopen({ ...place, full: false }, false);
+    else compose();
+    handKeyboard(question);
     return;
   }
   state.threads = state.threads.filter((t) => t === word || (!spent(t) && (t.draft || t.turns.length || t.saved)));
@@ -293,6 +314,8 @@ function askAbout() {
 }
 // Put an unanswered question's passage back in hand. The draft stays with it.
 function leaveAsk() {
+  // Models opened from a word's card go back to it.
+  if (wordWaiting && resumeWord()) return;
   const t = ['index', 'map'].includes(askView) ? null : thread;
   closePanels();
   if (t?.b && (t.draft || !t.turns.length) && passageLines(t)) selectedRange(t);
@@ -1129,25 +1152,80 @@ function submit(t, words, sent) {
   rememberModel();
   send('ask', { id: turn.id, wire, model: bookModel, state: snapshot() });
 }
-function showAsk(mode, title, controls) {
+function askPlace() {
+  if (askView === 'models')
+    return { view: 'models', thread, from: modelsFrom, word: wordWaiting, typed: $('modelSearch').value, top: askBody.scrollTop };
+  if (askView === 'compose' && !thread) return null;
+  return {
+    view: askView,
+    thread: askView === 'compose' ? thread : null,
+    empty: askView === 'compose' && !indexed(thread),
+    hold: readingHold(),
+    from: mapFrom,
+    search: [indexQuery, indexTurn, indexFor],
+    top: askBody.scrollTop,
+  };
+}
+const canReopenAsk = ({ view, thread: t, word: w, from }) =>
+  !state.disabled && (view === 'models' ? !busy && (!!w || from?.view === 'map' || state.threads.includes(t)) : view === 'compose' ? state.threads.includes(t) : view === 'map' || state.threads.some(indexed) || !!state.map);
+function reopenAsk(place) {
+  if (place.view === 'models') {
+    thread = place.thread;
+    // A word without an answer leaves with its card. It is still waiting here.
+    if (place.word && !state.threads.includes(place.word)) state.threads.push(place.word);
+    wordWaiting = place.word;
+    chooseModel(false, place);
+  } else if (place.view === 'map') showMap(place.from, place);
+  else if (place.view === 'index') showIndex(true, place);
+  else {
+    thread = place.thread;
+    compose(false, place);
+  }
+}
+// The line at the top of what is being read, whatever a new width does to the lines. An
+// answer still being followed has no such line.
+const readBlocks = (box) => [...box.querySelectorAll('.answer > *, .asked, .row, summary')].filter((x) => x.getClientRects().length);
+function readingHold() {
+  if (askView === 'compose' && following && busy?.thread === thread?.id) return null;
+  const top = askBody.getBoundingClientRect().top,
+    block = readBlocks(askBody).find((x) => x.getBoundingClientRect().bottom > top + 8),
+    box = block?.closest('section') || askBody;
+  return block ? { id: box.id, k: readBlocks(box).indexOf(block), y: block.getBoundingClientRect().top - top } : null;
+}
+function holdReading(held) {
+  const box = held && $(held.id),
+    block = box && readBlocks(box)[held.k];
+  if (block) askBody.scrollTop += block.getBoundingClientRect().top - askBody.getBoundingClientRect().top - held.y;
+  else if (askView === 'compose') showLatest();
+}
+function showAsk(mode, title, controls, place = null) {
   cancelCoverage();
   closeWord(false);
+  marginTurn++;
   const opening = ask.hidden;
-  if (openPanel() !== ask) hidePanels();
+  if (opening) hidePanels();
+  else {
+    hideGlances();
+    if (mode !== 'index') goneItems.clear();
+  }
   ask.hidden = false;
   syncTools();
   ask.dataset.view = askView = mode;
   quiet(false);
+  if (place) ask.classList.toggle('full', !!place.full);
   if (opening) {
-    // It starts beside the page again.
-    ask.classList.remove('full', 'wide');
-    forgetSearch();
+    // Anything new starts beside the page.
+    if (!place) {
+      ask.classList.remove('full', 'wide');
+      forgetSearch();
+    }
     const p = thread && passageLines(thread);
     askHigh = !!p && p.top + p.bottom > innerHeight;
     $('askStatus').textContent = '';
   }
   const bar = $('askBar');
-  bar.replaceChildren(typeof title === 'string' ? node('h2', title) : title, ...controls);
+  bar.replaceChildren(title, ...controls);
+  labelPage(ask);
   askBody.replaceChildren();
   $('askOutline').hidden = true;
   CSS.highlights?.delete('sought');
@@ -1170,7 +1248,7 @@ function moreMenu() {
   const list = node('div'),
     t = thread;
   list.append(
-    button('New question', () => (t.about ? askAbout() : askHere(true))),
+    button(t.about ? 'Ask about the book' : 'Ask about this page', () => (t.about ? askAbout() : askHere(true))),
     save
   );
   if (!t.about) list.append(button('Show in book', () => showInBook(t.a, t.b)));
@@ -1184,44 +1262,20 @@ function moreMenu() {
       dropQuestion(t);
       // Back to the search it was opened from, and to no other.
       if (t !== indexFor) forgetSearch();
-      if (state.threads.some(indexed)) showIndex(true);
+      if (indexed(t) || state.threads.some(indexed)) showIndex(true);
       else closePanels();
     })
   );
   d.append(label, list);
   return d;
 }
-// A discussion can fill the window. The book comes back when it does.
-function pageControl() {
-  const b = button('', () => {
-    // Keep what was being read where it was, whatever the new width does to the lines.
-    const top = askBody.getBoundingClientRect().top,
-      held = [...askBody.querySelectorAll('.answer > *, .asked, .row, summary')].find((x) => x.getBoundingClientRect().bottom > top + 8),
-      was = held?.getBoundingClientRect().top;
-    ask.classList.toggle('full');
-    label();
-    fitAsk();
-    if (held) askBody.scrollTop += held.getBoundingClientRect().top - was;
-    if (askView !== 'compose') return;
-    drawOutline();
-    showCaret();
-    question.focus({ preventScroll: true });
-  });
-  const label = () => {
-    b.textContent = ask.classList.contains('full') ? 'Show the page' : 'Full page';
-    b.setAttribute('aria-label', b.textContent);
-    b.title = '';
-  };
-  b.label = label;
+function askControl() {
+  const b = pageControl(ask);
   b.id = 'askPage';
-  label();
   return b;
 }
 function showInBook(a, b) {
-  ask.classList.remove('full');
-  fitAsk();
-  $('askPage')?.label();
-  visit(a, b, { trail: 'ask', keep: true });
+  visit(a, b, { trail: 'ask ' + thread?.id });
 }
 // The start of an exchange goes to the top, so a long answer reads from its first line.
 function showTurnTop(id) {
@@ -1375,16 +1429,12 @@ function markOutline() {
   const at = now[0].offsetTop;
   if (at < box.scrollTop || at + now[0].offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = at - box.clientHeight / 3;
 }
-function compose(focus = true) {
+function compose(focus = true, place = null) {
   if (resumeWord()) return;
-  let title = 'Ask';
-  if (state.threads.some((t) => t !== thread && indexed(t)) || thread.turns.length) {
-    title = button('All questions', () => showIndex(true));
-    title.title = '';
-    title.id = 'allQuestions';
-    title.prepend(icon('prev'));
-  }
-  showAsk('compose', title, [moreMenu(), pageControl(), button('Close', leaveAsk, 'close')]);
+  const others = state.threads.some((t) => t !== thread && indexed(t)) || thread.turns.length,
+    title = marginTitle('Ask', others ? ['All questions', () => showIndex(true)] : null);
+  if (others) title.id = 'allQuestions';
+  showAsk('compose', title, [moreMenu(), askControl(), closeControl(leaveAsk)], place);
   if (thread.b) {
     const quote = node('blockquote', selectedSlices(thread).map(spaced).join(' ').replace(/\s+/g, ' ').slice(0, 600));
     quote.id = 'askPassage';
@@ -1397,8 +1447,9 @@ function compose(focus = true) {
   const found = sought;
   sought = null;
   if (found && thread.turns.includes(found.turn)) showSought(found);
+  else if (place) holdReading(place.hold);
   else showLatest();
-  if (focus) question.focus({ preventScroll: true });
+  if (focus) handKeyboard(question);
 }
 // The limit is UTF-8 bytes, so accents, CJK and emoji use it up faster than a
 // character count suggests. Report size. Never understate what is over, or
@@ -1415,6 +1466,7 @@ function drawComposer() {
   if (!thread) return;
   const here = busy?.thread === thread.id;
   if (fieldThread !== thread) {
+    keepCaret();
     fieldThread = thread;
     question.value = '';
   }
@@ -1472,19 +1524,16 @@ function installComposer() {
   for (const type of ['wheel', 'pointerdown', 'keydown'])
     askBody.addEventListener(type, () => (following = false), { passive: true });
   askBody.addEventListener('scroll', markOutline, { passive: true });
-  const keep = () => {
-    if (fieldThread) fieldPlaces.set(fieldThread, [question.selectionStart, question.selectionEnd, question.scrollTop]);
-  };
   question.addEventListener('input', () => {
     thread.draft = question.value;
     $('askError').textContent = '';
     drawDraft();
     fitAsk();
     if (question.selectionEnd === question.value.length) showCaret();
-    keep();
+    keepCaret();
     saveDraft();
   });
-  for (const type of ['keyup', 'pointerup', 'blur']) question.addEventListener(type, keep);
+  for (const type of ['keyup', 'pointerup', 'blur']) question.addEventListener(type, keepCaret);
   question.addEventListener('paste', (e) => {
     const text = e.clipboardData?.getData('text/plain') || '',
       length = question.value.length - (question.selectionEnd - question.selectionStart) + text.length;
@@ -1544,8 +1593,9 @@ function showCaret() {
 function fitAsk() {
   if (ask.hidden) return;
   if ($('spoilers').matches(':popover-open')) queueMicrotask(placeSpoilers);
+  dock();
   const full = ask.classList.contains('full'),
-    docked = dock(),
+    docked = ask.classList.contains('docked'),
     passage = askView !== 'index' && thread && passageLines(thread),
     head = document.querySelector('header').offsetHeight,
     top = 60,

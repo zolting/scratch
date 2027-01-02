@@ -195,7 +195,7 @@ function placeWord() {
   }
   const first = lines[0],
     last = lines.at(-1),
-    panel = openPanel(),
+    panel = openMargin() || openGlance(),
     edge = panel && panel.id !== 'nav' ? panel.getBoundingClientRect().left : innerWidth,
     page = (v.left + v.right + book.clientWidth) / 2 + slid,
     free = edge - page,
@@ -240,7 +240,7 @@ function installWords() {
         e.stopImmediatePropagation();
         $('spoilers').hidePopover();
         $('askScope')?.focus();
-      } else if (e.key === 'Escape' && word && !ask.contains(e.target)) {
+      } else if (e.key === 'Escape' && word && ![openMargin(), openGlance()].some((panel) => panel?.contains(e.target))) {
         e.preventDefault();
         e.stopImmediatePropagation();
         closeWord();

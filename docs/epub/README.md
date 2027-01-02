@@ -10,6 +10,7 @@ Baseline `57167ee` on `dev`, Blood 0.0.30. The [current app guide](../blood-ui.m
 
 | Start here | What it settles |
 | --- | --- |
+| [Getting around](navigation.md) | Every place, the ways in and out, Back, Escape and the keys |
 | [Reader and writing](reader.md) | Opening, typography, navigation, selection, layout, controls and accessibility |
 | [Ask about a book](questions.md) | Spoiler boundary, optional sharing controls, retrieval, citations, history and failure behavior |
 | [Book assistant plan](assistant-plan.md) | Decisions and next steps for the redesign of Ask |

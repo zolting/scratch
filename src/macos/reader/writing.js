@@ -1,4 +1,24 @@
-let writing, pendingCitation;
+let writing,
+  pendingCitation,
+  // The notes in the Notebook when it isn't all of them, and how far down it was left, if
+  // the open note came from it.
+  fewNotes = null,
+  notebookTop = null;
+function notesPlace() {
+  if ($('notes').dataset.gone) return null;
+  const empty = !!writing && !writing.body.trim();
+  return { view: writing ? 'note' : 'notebook', note: writing, fewNotes, notebookTop, top: $('notes').scrollTop, empty };
+}
+const canReopenNotes = ({ note, fewNotes: some }) =>
+  note ? !note.body.trim() || state.notes.includes(note) : !some || some.some((m) => state.notes.includes(m));
+function reopenNotes({ note, fewNotes: some, notebookTop: listTop, top, full }) {
+  if (note) {
+    editNote(note, full);
+    notebookTop = listTop;
+    $('notes').querySelector('textarea').setSelectionRange(...fieldPlaces.get(note));
+  } else notebook(some, top, null, full);
+  $('notes').scrollTop = top;
+}
 function leaveNote() {
   const m = writing,
     kept = m?.body.trim();
@@ -15,13 +35,18 @@ function dropEmptyNote() {
   paintNotes();
 }
 function removeNote(m) {
+  const notes = $('notes');
   state.notes = state.notes.filter((n) => n !== m);
-  removals.push(() => {
+  const restore = () => {
     state.notes.push(m);
     persist();
     paintNotes();
-    if (!$('notes').hidden && !writing) notebook();
-  });
+    if (notes.hidden || writing) return;
+    if (notes.dataset.gone) editNote(m, onFullPage());
+    else notebook(fewNotes, notes.scrollTop, m, onFullPage());
+  };
+  removals.push(restore);
+  if (!notes.hidden) goneItems.set(m, restore);
   persist();
   paintNotes();
 }
@@ -81,7 +106,7 @@ function setupWriting() {
   state.notes ??= [];
   state.citations ??= [];
   paths.notes = 'M5 3h15v18H5zM3 8h4M3 16h4M11 8h5M11 12h4';
-  noteButton = tool('Notebook', () => ($('notes').hidden ? notebook() : leaveNote()), 'notes');
+  noteButton = tool('Notebook', () => toggleMargin($('notes'), leaveNote, () => notebook()), 'notes');
   panelTools.notes = noteButton;
   tailButton('note', 'Note', () => editNote());
   quoteButton = tailButton('quote', 'Choose insertion point', () => quote(false), 'Meta+Enter');
@@ -91,6 +116,7 @@ function setupWriting() {
 }
 function showTarget({ name, status }) {
   targetName = name;
+  syncLead();
   if (status === 9 && pendingCitation) {
     state.citations = state.citations.filter((c) => c.id !== pendingCitation);
     persist();
@@ -109,50 +135,87 @@ function paintNotes() {
   paintPassages('annotated', state.notes);
   renderMargins();
 }
-function showNotes(title) {
+function showNotes(title, up, full) {
   const notes = $('notes');
-  closePanels();
+  marginTurn++;
+  if (notes.hidden) hidePanels();
+  else {
+    hideGlances();
+    dropEmptyNote();
+  }
   notes.hidden = false;
+  notes.classList.toggle('full', full);
+  delete notes.dataset.gone;
   quiet(false);
   const bar = node('div', '', 'bar');
-  bar.append(node('h2', title), expandControl(notes), button('Close', leaveNote, 'close'));
+  bar.append(marginTitle(title, up), pageControl(notes), closeControl(leaveNote));
   notes.replaceChildren(bar);
+  labelPage(notes);
   notes.scrollTop = 0;
   dock();
   syncTools();
 }
-function notebook(subset = state.notes) {
-  showNotes('Notebook');
-  const list = $('notes');
-  if (!subset.length)
+const allNotes = (held) => ['All notes', () => notebook(null, notebookTop, held, onFullPage())];
+// It opens at this chapter, or where it was left with the note that was open in hand.
+function notebook(some = null, top = null, held = null, full = false) {
+  showNotes('Notebook', some && allNotes(null), full);
+  fewNotes = some;
+  const list = $('notes'),
+    shown = inOrder([...(some || state.notes), ...goneItems.keys()].filter((m, k, all) => all.indexOf(m) === k && (goneItems.has(m) || state.notes.includes(m)))),
+    rows = new Map();
+  if (!shown.length)
     list.append(node('p', 'Select a passage and choose Note, or just start typing.', 'empty'));
-  for (const m of [...subset].sort((x, y) => x.a.i - y.a.i || x.a.byte - y.a.byte)) {
-    const entry = node('div', '', 'entry'),
-      quoted = listRow(m.text.replace(/\s+/g, ' '), '', () => visit(m.a, m.b, { trail: 'notes', keep: true }));
+  for (const m of shown) {
+    const entry = node('div', '', 'entry');
+    if (goneItems.has(m)) {
+      entry.append(goneRow(m, 'Note deleted'));
+      list.append(entry);
+      rows.set(m, entry.querySelector('button'));
+      continue;
+    }
+    const quoted = listRow(m.text.replace(/\s+/g, ' '), '', () => visit(m.a, m.b, { trail: 'notes', keep: true }));
     quoted.firstChild.classList.add('quoted');
     quoted.setAttribute('aria-label', 'Show in book: ' + m.text.slice(0, 200));
     entry.append(
       quoted,
-      listItem(listRow(m.body, chapters[m.a.i].title, () => editNote(m)), 'Delete note', () => {
+      listItem(listRow(m.body, chapters[m.a.i].title, () => editNote(m, onFullPage())), 'Delete note', () => {
         removeNote(m);
-        notebook(subset === state.notes ? state.notes : subset.filter((n) => state.notes.includes(n)));
+        notebook(fewNotes, list.scrollTop, m, onFullPage());
       })
     );
     list.append(entry);
+    rows.set(m, held === m ? entry.querySelector('.item .row') : quoted);
   }
-  (list.querySelector('.row') || list.querySelector('button')).focus({ preventScroll: true });
+  const first = rows.has(held) ? held : shown.length ? nearest(shown) : null,
+    row = rows.get(first) || list.querySelector('button');
+  if ((top === null || (held && !rows.has(held))) && rows.get(first)) list.scrollTop = row.closest('.entry').offsetTop - list.firstChild.offsetHeight;
+  else list.scrollTop = top || 0;
+  row.focus({ preventScroll: true });
+  if (rows.has(held)) row.scrollIntoView({ block: 'nearest' });
 }
-function editNote(existing) {
+// A note deleted from its own card leaves one line in its place.
+function showDeleted(m) {
+  const full = onFullPage();
+  showNotes('Note', allNotes(null), full);
+  $('notes').dataset.gone = m.id;
+  $('notes').append(goneRow(m, 'Note deleted'));
+  $('notes').querySelector('.gone button').focus({ preventScroll: true });
+}
+function editNote(existing, full = false) {
   if (readOnly) return;
   const s = selection();
   if (!existing && (!s || s.text.length > 32000)) {
     warn('Select a shorter passage.');
     return;
   }
+  keepCaret();
   const m = existing || { id: newID(), a: s.a, b: s.b, text: s.text, body: '' };
-  showNotes('Note');
+  if ($('notes').hidden) notebookTop = null;
+  else if (!writing && !$('notes').dataset.gone) notebookTop = $('notes').scrollTop;
+  showNotes('Note', allNotes(m), full);
+  goneItems.clear();
   writing = m;
-  if (!existing) state.notes.push(m);
+  if (!state.notes.includes(m)) state.notes.push(m);
   getSelection().removeAllRanges();
   paintNotes();
   const field = node('textarea'),
@@ -160,7 +223,7 @@ function editNote(existing) {
     remove = button('Delete', () => {
       removeNote(m);
       writing = null;
-      closePanels();
+      showDeleted(m);
     });
   field.value = m.body;
   field.placeholder = 'Write a note…';
@@ -174,11 +237,13 @@ function editNote(existing) {
     if (e.key !== 'Enter' || !e.metaKey || e.isComposing) return;
     e.preventDefault();
     leaveNote();
+    // It is done, so its button goes to the Notebook.
+    delete leftAt.notes;
   };
   remove.className = 'danger';
   remove.hidden = !m.body.trim();
   foot.id = 'noteFoot';
-  foot.append(button('All notes', () => notebook()), remove);
+  foot.append(remove);
   $('notes').append(node('blockquote', m.text), field, foot);
   field.focus();
   field.setSelectionRange(field.value.length, field.value.length);
@@ -222,7 +287,12 @@ function openCitation(link) {
 document.addEventListener(
   'keydown',
   (e) => {
-    if (!doc || e.isComposing || e.target.closest('textarea,input')) return;
+    if (!doc || e.isComposing) return;
+    if (e.key === 'F6') {
+      e.preventDefault();
+      nextSurface();
+    }
+    if (e.target.closest('textarea,input')) return;
     if (
       !e.metaKey &&
       !e.ctrlKey &&
@@ -241,10 +311,6 @@ document.addEventListener(
       }
       return;
     }
-    if (e.key === 'F6') {
-      e.preventDefault();
-      send('switch');
-    }
     if (e.metaKey && e.key === 'Enter' && selection()) {
       e.preventDefault();
       quote(false);
@@ -252,6 +318,7 @@ document.addEventListener(
   },
   true
 );
+$('notes').addEventListener('keydown', (e) => stepRows($('notes'), e));
 window.addEventListener('focus', () => {
   if (doc && !selection() && !pendingCitation) send('target');
 });

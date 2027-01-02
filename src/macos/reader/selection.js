@@ -226,7 +226,7 @@ function placeTail() {
     tailDragging ||
     !doc ||
     sketch ||
-    openPanel()?.classList.contains('docked') === false ||
+    covered() ||
     !s.rangeCount ||
     s.isCollapsed ||
     !book.contains(s.anchorNode) ||
