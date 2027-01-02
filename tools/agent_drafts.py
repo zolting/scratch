@@ -2175,7 +2175,7 @@ def book_prompt(wire):
     if not re.fullmatch(r"[A-Za-z0-9-]{2,35}", obj["language"]):
         raise ValueError
     written = obj.pop("written")
-    if written and written not in BOOK_LANGUAGES:
+    if not isinstance(written, str) or written and written not in BOOK_LANGUAGES:
         raise ValueError
     return (BOOK_INSTRUCTIONS + compact(obj)
             + BOOK_REMINDER.format(obj["language"], f", in {BOOK_LANGUAGES[written]}" if written else ""))

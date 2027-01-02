@@ -442,10 +442,13 @@ const commonWords = {
   pt: 'o os do da é e que quem por como não para este uma em',
 };
 function languageOf(texts) {
-  // Some scripts name their language.
-  const script = { ja: /[\p{sc=Hiragana}\p{sc=Katakana}]/u, ko: /\p{sc=Hangul}/u, zh: /\p{sc=Han}/u },
-    written = Object.keys(script).find((code) => script[code].test(texts[0]));
-  if (written) return written;
+  // Some scripts name their language, unless they are only quoted in another one.
+  const count = (script) => texts[0]?.match(script)?.length || 0,
+    kana = count(/[\p{sc=Hiragana}\p{sc=Katakana}]/gu),
+    hangul = count(/\p{sc=Hangul}/gu),
+    han = count(/\p{sc=Han}/gu),
+    others = count(/(?:(?![\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Han}])\p{L})+/gu);
+  if (kana + hangul + han > others) return hangul > kana + han ? 'ko' : kana > han / 10 ? 'ja' : 'zh';
   const words = texts.flatMap((x) => x.toLowerCase().match(/\p{L}+/gu) || []),
     [first, second] = Object.entries(commonWords)
       .map(([code, list]) => {
@@ -506,12 +509,14 @@ function eligible(turn, limit = limitOf(thread)) {
     (turn.limit ?? (turn.history.length ? doc.total : Math.max(...turn.excerpts.map((x) => endOf(x.range))))) <= limit
   );
 }
-// Whole paragraphs, with short neighbors joined and long ones split by sentence.
-function passagesOf(i) {
-  const c = chapters[i];
-  if (c.passages) return c.passages;
-  const ends = [...breaksOf(c), c.text.length];
-  c.passages = [];
+// Whole paragraphs, with short neighbors joined and long ones split by sentence. Where
+// the limit falls inside a chapter, what follows it must not decide where they are cut.
+function passagesOf(i, limit) {
+  const c = chapters[i],
+    stop = whole(c.text, Math.min(c.text.length, limit - c.start)),
+    out = [];
+  if (stop === c.text.length && c.passages) return c.passages;
+  const ends = [...breaksOf(c).filter((at) => at < stop), stop];
   let from = 0;
   for (const [k, end] of ends.entries()) {
     if (end - from < 400 && k < ends.length - 1) continue;
@@ -519,13 +524,14 @@ function passagesOf(i) {
       const stops = [...c.text.slice(from + 600, from + 1400).matchAll(/[.!?…]["”’)]*\s/g)],
         last = stops.at(-1),
         to = last ? from + 600 + last.index + last[0].length : whole(c.text, from + 1400);
-      c.passages.push([i, from, to]);
+      out.push([i, from, to]);
       from = to;
     }
-    if (c.text.slice(from, end).trim()) c.passages.push([i, from, end]);
+    if (c.text.slice(from, end).trim()) out.push([i, from, end]);
     from = end;
   }
-  return c.passages;
+  if (stop === c.text.length) c.passages = out;
+  return out;
 }
 // Never cut a character in half.
 function whole(text, at) {
@@ -647,24 +653,25 @@ function gather(t) {
 // never even scored. What the model already has is left out.
 function lookup(query, limit, taken) {
   const wanted = new Set(terms(query)),
+    parts = query.match(wordParts) || [],
+    // The text only has pairs of Chinese or Japanese characters. Look for the words
+    // themselves too, since one may be a single character or a longer name.
+    unspacedWords = new Set(parts.filter((w) => unspacedStart.test(w))),
     // Names start with a capital. Scripts without spaces have none to tell them by.
-    names = new Set((query.match(wordParts) || []).filter((w) => /^\p{Lu}/u.test(w) || unspacedStart.test(w)).map((w) => terms(w)[0])),
-    // One Chinese or Japanese character can be a word, and the text only has pairs.
-    alone = [...wanted].filter((w) => [...w].length === 1),
+    names = new Set([...unspacedWords, ...parts.filter((w) => /^\p{Lu}/u.test(w)).flatMap(terms)]),
     overlaps = (list, [i, a, b]) => list.some(([j, x, y]) => i === j && a < y && x < b),
     pool = [],
     seen = new Map();
   for (const [i, c] of chapters.entries()) {
     if (c.start >= limit) break;
-    for (const [, a, end] of passagesOf(i)) {
-      const b = whole(c.text, Math.min(end, limit - c.start));
-      if (a >= b || mostlyLinks([i, a, b])) continue;
+    for (const range of passagesOf(i, limit)) {
+      if (mostlyLinks(range)) continue;
       const counts = new Map(),
-        text = spaced([i, a, b]),
+        text = spaced(range),
         words = terms(text),
-        p = { range: [i, a, b], counts, length: words.length, k: pool.length };
+        p = { range, counts, length: words.length, k: pool.length };
       for (const w of words) if (wanted.has(w)) counts.set(w, (counts.get(w) || 0) + 1);
-      for (const w of alone) if (text.includes(w)) counts.set(w, text.split(w).length - 1);
+      for (const w of unspacedWords) if (text.includes(w)) counts.set(w, text.split(w).length - 1);
       for (const w of counts.keys()) {
         const s = seen.get(w);
         seen.set(w, { n: (s?.n || 0) + 1, first: s?.first || p });
@@ -702,7 +709,7 @@ function lookup(query, limit, taken) {
     const before = pool[best[0].k - 1];
     if (before?.range[0] === best[0].range[0]) add(before);
     // A name is explained where it first comes up, which ranking alone can miss.
-    const known = [...names].filter((w) => seen.get(w)?.n > 2);
+    const known = [...names].filter((w) => seen.has(w));
     for (const w of known.sort((x, y) => seen.get(x).n - seen.get(y).n).slice(0, 4)) add(seen.get(w).first);
     best.forEach(add);
   }
