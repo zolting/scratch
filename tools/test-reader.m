@@ -1,0 +1,448 @@
+// Compile and run via tools/test-reader. Uses a private catalog and the real worker.
+#define SCRATCH_BOOK_TEST 1
+#import "../src/macos/reader/reader.m"
+void *blood_mac_nswindow(uint64_t host){return NULL;}
+
+BOOL scratch_book_event(NSWindow *origin,int64_t kind,int64_t ticket){return NO;}
+static void require(BOOL value, NSString *what) {
+    if (!value) { NSLog(@"Reader test failed: %@",what); exit(1); }
+}
+static void pump(double seconds) {
+    NSDate *until=[NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (until.timeIntervalSinceNow>0) {
+        NSEvent *event=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]
+            inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (event) [NSApp sendEvent:event];
+    }
+}
+static id js(SBReader *r, NSString *source) {
+    __block id result; __block BOOL done=NO;
+    [r.web evaluateJavaScript:source completionHandler:^(id value,NSError *error){
+        if(error) NSLog(@"JS: %@",error);
+        if([value isKindOfClass:NSArray.class]) NSLog(@"%@",value);
+        result=value; done=YES;
+    }];
+    for(int i=0;!done && i<300;i++)pump(.02);
+    require(done,source); return result;
+}
+// Show a window without taking part in the desktop around it. It must not catch
+// the pointer, stop painting when covered or react when another app is focused.
+static void isolate(SBReader *r) {
+    r.window.alphaValue=.01;r.window.ignoresMouseEvents=YES;[r.window orderFront:nil];
+    SEL occlusion=NSSelectorFromString(@"_setWindowOcclusionDetectionEnabled:");
+    if ([r.web respondsToSelector:occlusion]) ((void (*)(id,SEL,BOOL))[r.web methodForSelector:occlusion])(r.web,occlusion,NO);
+}
+static void settleFocus(SBReader *r) {
+    js(r,@"for(const t of ['blur','focus'])window.addEventListener(t,e=>{if(e.target===window&&e.isTrusted)e.stopImmediatePropagation()},true);true");
+}
+static SBReader *start(NSString *base,NSString *path) {
+    SBReader *r=[SBReader new];
+    r.base=base;
+    [readers addObject:r];
+    [r show:path picker:NO];isolate(r);
+    for(int i=0;!r.record[@"state"][@"anchor"] && i<250;i++) pump(.04);
+    for(int i=0;i<150 && ![js(r,@"!!doc&&!startup") boolValue];i++)pump(.03);
+    require(r.record[@"state"][@"anchor"]!=nil,@"first presentation");
+    settleFocus(r);
+    return r;
+}
+static void check(SBReader *r,NSString *source,NSString *what) { require([js(r,source) boolValue],what); }
+// AppKit can constrain a window to the runner's desktop. Test the requested
+// WebKit viewport even on small screens and wait for the reader's reflow.
+static void size(SBReader *r,CGFloat w,CGFloat h) {
+    NSSize target=NSMakeSize(w,h);
+    [r.window setContentSize:target];
+    if (!NSEqualSizes(r.web.bounds.size,target)) [r.web setFrameSize:target];
+    NSString *ready=[NSString stringWithFormat:@"innerWidth==%.0f && innerHeight==%.0f && !startup && (!prefs.pages || stride===view.clientWidth)",w,h];
+    for (int i=0;i<60;i++) {
+        pump(.03);
+        if ([js(r,ready) boolValue]) return;
+    }
+    NSLog(@"Viewport wanted %@, got %@",NSStringFromSize(target),js(r,@"JSON.stringify({innerWidth,innerHeight,startup,stride})"));
+    require(NO,@"reader viewport settled");
+}
+// Real key events, so default actions such as a new line are covered too.
+static void key(SBReader *r,NSString *chars,unsigned short code,NSEventModifierFlags flags) {
+    [r.window makeFirstResponder:r.web];
+    for (NSNumber *type in @[@(NSEventTypeKeyDown),@(NSEventTypeKeyUp)])
+        [r.window sendEvent:[NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint modifierFlags:flags
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:r.window.windowNumber context:nil
+            characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code]];
+    pump(.06);
+}
+static NSString *passages=@"window.pick=(from,to,i=0)=>{const t=chapters[i].text,x=t.indexOf(from),y=t.indexOf(to,x)+to.length;getSelection().removeAllRanges();selectedRange({a:point(i,x),b:point(i,y)});placeTail();return tail.hidden?'hidden':tail.dataset.place};"
+    "window.touches=b=>tailPage.selected.some(r=>overlaps({left:b.left,right:b.right,top:b.top+1,bottom:b.bottom-1},r));"
+    "window.inside=e=>{const b=e.getBoundingClientRect();return b.width>0&&b.left>=0&&b.top>=0&&b.right<=innerWidth&&b.bottom<=innerHeight};"
+    "window.type=(text,all)=>{question.focus();if(all)question.select();document.execCommand('insertText',false,text)};"
+    "state.coverage=[[0,0,chapters[0].text.length]];true";
+static void selectionTail(SBReader *r) {
+    js(r,passages);
+    // Every size, spacing, palette and width keeps the Tail clear of the selection.
+    for (NSNumber *width in @[@1060,@480,@1400]) {
+        size(r,width.doubleValue,800);
+        for (NSNumber *flow in @[@"true",@"false"])
+            check(r,[NSString stringWithFormat:@"(()=>{for(const size of [14,21,42])for(const lead of [1.25,1.5,2]){change({...prefs,pages:%@,size,lead,theme:size%%3});travel(point(0,0));for(const [from,to] of [['A river leaves','in the trees.'],['willows ran','long arc'],['In April','October'],['By','June']]){pick(from,to);if(tail.hidden)continue;const b=tail.getBoundingClientRect();if(!inside(tail)||touches(b))return false;if(tail.dataset.place==='line'&&tailPage.blocked.some(q=>overlaps({left:b.left,right:b.right,top:b.top+1,bottom:b.bottom-1},q)))return false}}return true})()",flow],[NSString stringWithFormat:@"tail placement at %@",width]);
+    }
+    size(r,1060,800);
+    js(r,@"change({...prefs,pages:true,size:21,lead:1.5,theme:0});travel(point(0,0));showTarget({name:'River walks',status:5});true");
+    check(r,@"pick('A river leaves','in the trees.')==='line'&&Math.abs(tailSpot.left-tailPage.last.right-4)<.1&&tailSpot.top>tailPage.first.bottom",@"tail continues a wrapped line");
+    check(r,@"['above','below'].includes(pick('willows ran','long arc'))",@"tail leaves following words alone");
+    check(r,@"Array.from(tail.querySelectorAll('button:not([hidden])')).map(b=>b.getAttribute('aria-label')).join()==='Highlight,Note,Quote to River walks,Copy with source,Ask'",@"five named actions in order");
+    check(r,@"!tail.innerText.trim()",@"no permanent labels");
+    // Keyboard focus names an action, keeps the selection and moves nothing.
+    check(r,@"(()=>{pick('A river leaves','in the trees.');const text=getSelection().toString(),lefts=()=>Array.from(tail.querySelectorAll('button')).map(b=>b.getBoundingClientRect().left).join(),was=lefts(),list=tail.querySelectorAll('button');list[0].focus();list[0].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));list[1].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));return document.activeElement===quoteButton&&getSelection().toString()===text&&lefts()===was})()",@"keyboard keeps the selection");
+    pump(.15);
+    check(r,@"!tail.hidden&&document.activeElement===quoteButton&&getSelection().toString().startsWith('A river')&&(tailHover=quoteButton,describeTail(),tailLabel.textContent==='Quote to River walks⌘ ↩')&&!tailTrace.hidden",@"focus reveals the destination and a trace");
+    check(r,@"(()=>{const before=JSON.stringify(state);tailHover=null;describeTail();if(tailTrace.hidden===quoteButton.matches(':focus-visible'))return false;quoteButton.blur();pick('A river leaves','in the trees.');for(const b of tail.querySelectorAll('button')){tailHover=b;describeTail()}tailHover=tail.querySelector('[data-action=highlight]');describeTail();const on=CSS.highlights.has('trial');tailHover=null;describeTail();return on&&!CSS.highlights.has('trial')&&tailTrace.hidden&&JSON.stringify(state)===before})()",@"previews never change saved data");
+    check(r,@"(()=>{const name='<b>Projects</b> / River restoration / Field notebook for the long October walk, second draft';showTarget({name,status:5});tailHover=quoteButton;describeTail();return tailLabel.hidden&&tailTip.textContent.startsWith('Quote to '+name)&&!tailTip.querySelector('b')&&inside(tailTip)&&!touches(tailTip.getBoundingClientRect())})()",@"a long destination is shown in full as text");
+    check(r,@"showTarget({name:'',status:5});tailHover=quoteButton;describeTail();const none=quoteButton.getAttribute('aria-label')==='Choose insertion point'&&tailTrace.hidden;tailHover=null;none",@"no destination, no quote preview");
+    check(r,@"(()=>{setDisabled(true);placeTail();const four=tail.getBoundingClientRect().width===146;setDisabled(false);placeTail();return four&&tail.getBoundingClientRect().width===178})()",@"Ask off leaves four actions");
+    js(r,@"window.dispatchEvent(new PointerEvent('pointercancel'));true");
+    check(r,@"tail.hidden&&!getSelection().isCollapsed",@"cancel hides the tail only");
+    js(r,@"pick('A river leaves','in the trees.');window.dispatchEvent(new Event('blur'));window.left=tail.hidden;window.dispatchEvent(new Event('focus'));true");pump(.15);
+    check(r,@"left&&!tail.hidden&&getSelection().toString().startsWith('A river')",@"the tail returns with its window");
+    js(r,@"pick('A river leaves','in the trees.');change({...prefs,size:30});true");pump(.15);
+    check(r,@"!tail.hidden&&!touches(tail.getBoundingClientRect())",@"tail follows a reflow");
+    js(r,@"tail.querySelector('[data-action=highlight]').click();true");pump(.1);
+    check(r,@"state.marks.length===1&&tail.hidden",@"highlight from the tail");
+    [r.window performClose:nil];pump(.3);
+}
+// The last model used is the default everywhere. Agents favorites cover the first time.
+static void modelDefault(NSString *base,NSString *path,NSString *other) {
+    NSArray *saved=recentModels;
+    NSString *file=[base stringByAppendingString:@".model-favorites"];
+    recentModels=nil;
+    SBReader *r=start(base,path);
+    check(r,@"!provider&&!quickModels.length",@"no model to begin with");
+    js(r,@"askHere();true");
+    check(r,@"$('modelChoice').hidden&&$('submitQuestion').textContent==='Choose model'&&/once for all your books/.test($('askShares').textContent)",@"one way to choose the first model");
+    js(r,@"question.focus();document.execCommand('insertText',false,'Why?');true");
+    key(r,@"\r",36,0);
+    check(r,@"askView==='compose'&&question.value==='Why?\\n'&&$('askHint').textContent==='⌘↩ choose model · ↩ new line'",@"Return adds a line before a model is chosen");
+    key(r,@"\r",36,NSEventModifierFlagCommand);
+    check(r,@"askView==='models'&&!busy&&!thread.turns.length",@"Command Return asks for a model first");
+    js(r,@"compose();true");
+    for(int i=0;!r.catalogs && i<200;i++)pump(.025);
+    r.catalogs=nil;
+    SBReader *empty=start(base,other);
+    js(empty,@"askHere();question.focus();document.execCommand('insertText',false,'Kept');true");
+    [@"[{\"id\":\"studio/fav\",\"name\":\"Fav\",\"provider\":\"Codex\"},{\"id\":\"x\",\"name\":\"X\",\"provider\":\"Unknown\"},{\"id\":7},\"bad\"]" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [r selectModel:@{@"provider":@"unknown",@"model":@"x"}];
+    require(!r.model.count && !recentModels.count,@"unknown routes are refused");
+    [r selectModel:@{@"provider":@"codex",@"model":@"studio/fav"}];pump(.1);
+    require(!r.catalogs && [r.model[@"model"] isEqual:@"studio/fav"] && recentModels.count==1,@"a favorite works before agents answer");
+    check(r,@"provider==='Codex · Fav'&&$('submitQuestion').textContent==='Send'&&!$('modelChoice').hidden",@"ready to send after one choice");
+    require([empty.model isEqual:r.model],@"fills another book with no model");
+    check(empty,@"provider==='Codex · Fav'&&question.value==='Kept'&&$('submitQuestion').textContent==='Send'&&!$('submitQuestion').disabled",@"its draft is ready too");
+    r.catalogs=@[@{@"provider":@"claude",@"label":@"Claude",@"current":@"b",@"models":@[@{@"id":@"a",@"name":@"A"},@{@"id":@"b",@"name":@"B"}]}];
+    [r selectModel:@{@"provider":@"claude",@"model":@"a"}];pump(.1);
+    require([empty.model[@"model"] isEqual:@"studio/fav"],@"never changes a recipient another book shows");
+    check(r,@"(()=>{catalogs=[{provider:'claude',label:'Claude',current:'b',models:[{id:'a',name:'A'},{id:'b',name:'B'}]}];chooseModel();const t=Array.from(ask.querySelectorAll('.models h3,.models button')).map(x=>x.textContent);return t.join('|')==='Recent|AClaude|FavCodex|Claude|BDefault in Claude|Aa'&&ask.querySelector('.models button').getAttribute('aria-pressed')==='true'})()",@"recent models first, then each agent's default");
+    check(r,@"(()=>{const s=$('modelSearch'),key=(e,k)=>e.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));key(s,'Enter');const stayed=askView==='models';key(s,'ArrowDown');const rows=ask.querySelectorAll('.models button'),first=document.activeElement===rows[0];key(rows[0],'ArrowDown');const second=document.activeElement===rows[1];s.oninput();const held=document.activeElement.textContent==='FavCodex';key(document.activeElement,'ArrowUp');key(document.activeElement,'ArrowUp');return stayed&&first&&second&&held&&document.activeElement===s})()",@"keyboard moves through models");
+    js(r,@"$('modelSearch').value='fav';$('modelSearch').oninput();$('modelSearch').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));true");pump(.1);
+    check(r,@"provider==='Codex · Fav'&&askView==='compose'&&document.activeElement===question&&!busy",@"Return picks a match and never sends");
+    require(!r.captured && !empty.captured,@"choosing shares nothing");
+    [r.window performClose:nil];[empty.window performClose:nil];pump(.4);
+    r=start(base,path);
+    require([r.model[@"model"] isEqual:@"studio/fav"],@"last used is the default");
+    [r.window performClose:nil];pump(.3);
+    recentModels=nil;
+    r=start(base,path);
+    js(r,@"askHere();true");
+    check(r,@"provider==='Codex · Fav'&&/^Your favorite from Agents/.test($('askShares').textContent)",@"an Agents favorite is the first default");
+    require(!recentModels.count && !r.catalogs && !r.captured,@"a default alone runs and shares nothing");
+    [r.window performClose:nil];pump(.3);
+    // An update keeps the recipient chosen in an earlier build over a favorite.
+    savedChoice=@{@"provider":@"claude",@"label":@"Claude",@"model":@"a",@"name":@"A"};
+    r=start(base,path);
+    js(r,@"askHere();true");
+    require([r.model isEqual:savedChoice] && !recentModels.count,@"the earlier choice stays");
+    check(r,@"provider==='Claude · A'&&!/favorite/.test($('askShares').textContent)&&quickModels.map(m=>m.model).join()==='a,studio/fav'",@"a favorite is offered, not swapped in");
+    [r selectModel:@{@"provider":@"codex",@"model":@"studio/fav"}];
+    require(recentModels.count==2 && [recentModels[1] isEqual:savedChoice],@"the earlier choice becomes a recent model");
+    require([quickModels(base).firstObject[@"model"] isEqual:@"studio/fav"],@"a later choice wins over the earlier build's");
+    [r.window performClose:nil];pump(.3);
+    recentModels=nil;
+    savedChoice=@{@"provider":@"claude"};
+    require([quickModels(base).firstObject[@"model"] isEqual:@"studio/fav"],@"an incomplete earlier choice is skipped");
+    savedChoice=nil;
+    [@"not json" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    require(!quickModels(base).count,@"a damaged favorites file is ignored");
+    [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+    recentModels=saved;
+}
+// A damaged record opens for reading only. The tail then offers only a copy.
+static void recovery(NSString *base,NSString *path) {
+    SBReader *r=start(base,path);
+    NSString *record=[[base stringByAppendingString:@".books"] stringByAppendingPathComponent:r.edition];
+    [r.window performClose:nil];pump(.4);
+    require([NSFileManager.defaultManager fileExistsAtPath:record],@"saved record");
+    [@"damaged" writeToFile:record atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    r=[SBReader new];r.base=base;[readers addObject:r];
+    [r show:path picker:NO];isolate(r);
+    for(int i=0;i<300 && ![js(r,@"typeof doc!=='undefined'&&!!doc&&!startup") boolValue];i++)pump(.03);
+    require(r.locked,@"damaged record locks");
+    settleFocus(r);
+    js(r,passages);
+    check(r,@"readOnly&&pick('A river leaves','in the trees.')==='line'",@"the tail opens in recovery");
+    check(r,@"Array.from(tail.querySelectorAll('button')).filter(b=>b.offsetWidth).map(b=>b.getAttribute('aria-label')).join()==='Copy with source'",@"recovery offers only a copy");
+    check(r,@"(()=>{const b=tail.getBoundingClientRect(),c=tail.querySelector('[data-action=copy]').getBoundingClientRect();return b.width===50&&c.width===32&&c.left>=b.left&&c.right<=b.right&&inside(tail)&&!touches(b)})()",@"the tail fits one action");
+    check(r,@"(()=>{const text=getSelection().toString(),b=tail.querySelector('[data-action=copy]');b.focus();for(const k of ['ArrowRight','ArrowLeft','End','Home'])document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));return document.activeElement===b&&getSelection().toString()===text&&!tail.hidden})()",@"keys stay on the one action");
+    // Record messages instead of sending them, so the clipboard stays alone.
+    check(r,@"(()=>{const sent=window.sent=[],old=send;send=(...a)=>sent.push(a);for(const [key,metaKey] of [['Enter',true],['j',true],['x',false]])view.dispatchEvent(new KeyboardEvent('keydown',{key,metaKey,bubbles:true,cancelable:true}));const quiet=!sent.length&&ask.hidden&&$('notes').hidden;tail.querySelector('[data-action=copy]').click();send=old;return quiet&&sent.length===1&&sent[0][0]==='copy'&&sent[0][1].startsWith('A river leaves')})()",@"copy works and shortcuts change nothing");
+    check(r,@"(()=>{for(const [from,to] of [['willows ran','long arc'],['In April','October']]){pick(from,to);if(tail.hidden||tail.getBoundingClientRect().width!==50||touches(tail.getBoundingClientRect()))return false}return true})()",@"recovery placement stays clear");
+    [r.window performClose:nil];pump(.4);
+    require([[NSString stringWithContentsOfFile:record encoding:NSUTF8StringEncoding error:nil] isEqual:@"damaged"],@"the damaged record is untouched");
+}
+static void questionFlow(NSString *base,NSString *path) {
+    SBReader *r=start(base,path);
+    // The default 636pt column needs another 424pt for the dock and margins.
+    size(r,1100,860);
+    js(r,passages);
+    js(r,@"window.long='The narrator keeps saying that a river leaves a record, and I follow that as a claim about soil and willows. But it also reads as though it is about memory, because the farmer points at the whole field when he is asked about a single ford. Is the author setting up the landscape as a witness, or am I reading that into it because of the still water on the first page?\\n\\nI would also like to understand the order of events. The shortcut happens in April, the bend goes quiet by June, and the visit with the map is in October. Does the text say how long the channel took to dry out, and does anything explain why the willows follow the arc when the map shows nothing there? Please point me to the exact lines, since I am writing this up for a small reading group and want to quote them accurately.';change({...original});travel(point(0,0));pick('A river leaves','in the trees.');askHere();true");
+    pump(.1);
+    check(r,@"tail.hidden&&document.activeElement===question&&$('submitQuestion').disabled&&question.clientHeight<60&&CSS.highlights.get('asking').size===1",@"a short question opens small");
+    check(r,@"ask.classList.contains('docked')&&book.getBoundingClientRect().right<ask.getBoundingClientRect().left&&book.getBoundingClientRect().left>=24",@"docked beside the whole column");
+    size(r,1059,800);
+    check(r,@"!ask.classList.contains('docked')&&inside(ask)",@"sheet below the docking threshold");
+    size(r,1060,800);
+    check(r,@"ask.classList.contains('docked')&&book.getBoundingClientRect().right<ask.getBoundingClientRect().left&&book.getBoundingClientRect().left>=24",@"docked at the threshold");
+    size(r,1100,860);
+    // Return always starts a line, at any length. Only Command Return submits.
+    js(r,@"window.hint=()=>$('askHint').textContent;type('Why the field?');true");
+    check(r,@"hint()==='⌘↩ send · ↩ new line'&&question.getAttribute('aria-keyshortcuts')==='Meta+Enter'",@"one set of keys");
+    key(r,@"\r",36,0);
+    check(r,@"question.value==='Why the field?\\n'&&!busy&&!review&&!thread.turns.length&&hint()==='⌘↩ send · ↩ new line'",@"Return adds a line to a short question");
+    key(r,@"\r",36,NSEventModifierFlagShift);
+    check(r,@"question.value==='Why the field?\\n\\n'&&!busy&&!thread.turns.length",@"Shift Return adds a line too");
+    js(r,@"type('',true);question.value='';question.dispatchEvent(new Event('input'));true");
+    key(r,@"\r",36,NSEventModifierFlagCommand);
+    check(r,@"!busy&&!thread.turns.length&&question.value===''",@"an empty question is never sent");
+    js(r,@"type('Why the field?',true);true");
+    check(r,@"(()=>{for(const metaKey of [false,true])for(const init of [{isComposing:true},{keyCode:229},{repeat:true}])question.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',metaKey,bubbles:true,cancelable:true,...init}));return !busy&&!review&&!thread.turns.length&&question.value==='Why the field?'})()",@"IME and held keys never send");
+    check(r,@"(()=>{const confirm=new KeyboardEvent('keydown',{key:'Enter',keyCode:229,bubbles:true,cancelable:true});question.dispatchEvent(confirm);return !confirm.defaultPrevented})()",@"IME confirmation is left to WebKit");
+    // The limit counts UTF-8 bytes. Say so in any script.
+    check(r,@"draftLimit('a'.repeat(7372))===''&&draftLimit('a'.repeat(7373))==='0.7 KB left of 8 KB.'&&draftLimit('a'.repeat(8192))==='Almost at the 8 KB limit.'",@"room left");
+    check(r,@"[['a',8193,'0.1'],['a',9216,'1.0'],['a',9217,'1.1'],['é',4608,'1.0'],['河',3072,'1.0'],['🧑‍🔬',1024,'3.0']].every(([c,n,kb])=>draftLimit(c.repeat(n))==='Too long to send: '+kb+' KB over the 8 KB limit. The whole draft is kept.')",@"size over the limit in any script");
+    js(r,@"type('河'.repeat(2731),true);true");
+    check(r,@"$('submitQuestion').disabled&&$('askLimit').textContent.startsWith('Too long to send: 0.1 KB over')&&(type('河'.repeat(2730),true),!$('submitQuestion').disabled&&$('askLimit').textContent==='Almost at the 8 KB limit.')",@"the notice and Send agree at the boundary");
+    // Two paragraphs fit, with every control in view at each size.
+    js(r,@"type(long,true);true");
+    check(r,@"question.value===long&&question.scrollHeight<=question.clientHeight+1",@"two paragraphs fit beside the book");
+    NSArray *sizes=@[@[@1060,@800],@[@900,@700],@[@480,@720],@[@480,@360],@[@1400,@900]];
+    for (NSArray *s in sizes) {
+        size(r,[s[0] doubleValue],[s[1] doubleValue]);
+        for (NSString *type in @[@"21",@"42"])
+            check(r,[NSString stringWithFormat:@"change({...prefs,size:%@,theme:%@});inside(ask)&&inside(question)&&inside($('submitQuestion'))&&inside($('askScope'))&&inside($('modelChoice'))&&question.value===long&&question.clientHeight>=40&&document.activeElement===question&&question.scrollTop+question.clientHeight>=question.scrollHeight-1",type,type.intValue>21?@"2":@"0"],[NSString stringWithFormat:@"composer at %@ type %@",s,type]);
+    }
+    size(r,480,720);
+    js(r,@"change({...prefs,size:21,theme:0});travel(point(0,0));compose();true");
+    check(r,@"question.clientHeight>280&&!$('askPassage').hidden",@"a long draft takes the room and quotes its passage");
+    check(r,@"type('Why?',true);$('askPassage').hidden&&ask.getBoundingClientRect().top>passageLines(thread).bottom",@"a short one leaves the passage in view");
+    // The draft, caret and paragraphs survive every detour.
+    js(r,@"type(long,true);question.setSelectionRange(120,140);question.dispatchEvent(new Event('keyup'));window.safe=()=>question.value===long&&question.selectionStart===120&&question.selectionEnd===140&&thread.draft===long;true");
+    check(r,@"reviewQuestion('visited');askView==='review'&&askBody.textContent.includes(long)&&!question.offsetHeight&&inside($('submitQuestion'))&&document.activeElement===askBody",@"review shows the exact question");
+    key(r,@"\r",36,0);
+    check(r,@"!busy&&!!review",@"Return never sends from review");
+    check(r,@"(()=>{for(const init of [{isComposing:true},{keyCode:229},{repeat:true}])askBody.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',metaKey:true,bubbles:true,cancelable:true,...init}));return !busy&&!!review})()",@"IME and held keys never send from review");
+    key(r,@"\033",53,0);
+    check(r,@"askView==='compose'&&!review&&safe()&&document.activeElement===question",@"Escape returns from review to the caret");
+    check(r,@"$('submitQuestion').textContent==='Review first'&&hint()==='⌘↩ review · ↩ new line'",@"a reviewed draft says so");
+    key(r,@"\r",36,NSEventModifierFlagCommand);
+    check(r,@"askView==='review'&&!!review&&!busy&&!thread.turns.length",@"one Command Return opens the review and stops there");
+    key(r,@"\033",53,0);
+    check(r,@"safe()&&(thread.reviewed=false,threads(),compose(),safe())",@"questions and back");
+    check(r,@"chooseModel();compose();safe()",@"models and back");
+    check(r,@"state.whole=true;invalidate();const kept=safe();state.whole=false;invalidate();kept&&safe()",@"scope changes keep the draft");
+    check(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'A very long model name '.repeat(8)});compose();safe()&&inside($('modelChoice'))&&inside($('askScope'))&&inside($('submitQuestion'))",@"a long model name leaves room for the rest");
+    js(r,@"receiveModel({provider:'fixture',label:'Offline',model:'fixture',name:'Fixture'});ask.querySelector('#askBar button[aria-label^=Expand]').click();true");
+    check(r,@"ask.classList.contains('full')&&safe()&&document.activeElement===question&&inside(ask)",@"expand keeps the caret");
+    js(r,@"ask.querySelector('#askBar button[aria-pressed],#askBar button[aria-label^=Return]').click();true");
+    key(r,@"\033",53,0);pump(.1);
+    check(r,@"ask.hidden&&!CSS.highlights.has('asking')&&getSelection().toString().startsWith('A river')&&!tail.hidden",@"Escape returns to the passage");
+    js(r,@"getSelection().removeAllRanges();true");
+    check(r,@"askHere();safe()&&state.threads.length===1",@"Ask resumes the draft on this page");
+    // Nothing is cut off or sent when a paste is too long.
+    js(r,@"window.huge=(long+'\\n\\n').repeat(12);type(huge,true);true");
+    check(r,@"question.value===huge&&thread.draft===huge&&$('submitQuestion').disabled&&/Too long to send/.test($('askLimit').textContent)&&inside($('askLimit'))&&question.scrollTop>0",@"a long paste is kept whole");
+    key(r,@"\r",36,NSEventModifierFlagCommand);
+    check(r,@"!busy&&!thread.turns.length&&thread.draft.startsWith(huge)&&/Too long/.test($('askError').textContent)",@"a long paste is never sent");
+    check(r,@"(()=>{const data=new DataTransfer();data.setData('text/plain','x'.repeat(100001));const e=new ClipboardEvent('paste',{clipboardData:data,cancelable:true,bubbles:true});question.dispatchEvent(e);return e.defaultPrevented&&question.value.startsWith(huge)&&/Nothing was pasted/.test($('askError').textContent)})()",@"an oversized paste is refused, not cut");
+    // Sending, interruption and retry keep paragraphs and the next draft.
+    js(r,@"type(long,true);true");
+    require(!r.captured,@"nothing sent while drafting");
+    key(r,@"\r",36,NSEventModifierFlagCommand);
+    check(r,@"!!busy&&busy.question===long&&question.value===''&&$('submitQuestion').textContent==='Stop'&&inside($('submitQuestion'))&&document.activeElement===question",@"Command Return sends once");
+    NSDictionary *wire=[NSJSONSerialization JSONObjectWithData:[r.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    require([wire[@"question"] componentsSeparatedByString:@"\n\n"].count==2,@"paragraphs reach the agent");
+    check(r,@"$('submitQuestion').dispatchEvent(new MouseEvent('click',{detail:2,bubbles:true}));!!busy",@"a double-click on Send never stops it");
+    js(r,@"type('And next?');true");
+    key(r,@"\r",36,0);
+    check(r,@"!!busy&&thread.turns.length===1&&question.value==='And next?\\n'",@"Return while answering adds a line");
+    js(r,@"type('And next?',true);true");
+    key(r,@"\r",36,NSEventModifierFlagCommand);
+    check(r,@"!!busy&&thread.turns.length===1&&question.value==='And next?'&&/draft is kept/.test($('askError').textContent)",@"Command Return while answering keeps the next draft");
+    check(r,@"$('submitQuestion').click();!busy&&thread.turns[0].status==='interrupted'&&question.value==='And next?'",@"Stop keeps the next draft");
+    check(r,@"(()=>{type('',true);question.value='';question.dispatchEvent(new Event('input'));Array.from(askBody.querySelectorAll('button')).find(b=>b.textContent==='Retry…').click();return question.value===long&&$('submitQuestion').textContent==='Review first'&&!busy})()",@"retry restores both paragraphs for review");
+    pump(.5);
+    [r.window performClose:nil];pump(.4);
+    r=start(base,path);
+    js(r,passages);
+    check(r,@"state.threads.length===1&&state.threads[0].draft.split('\\n\\n').length===2",@"draft survives closing the book");
+    // Unread passages are labelled before anything is sent.
+    check(r,@"state.coverage=[];pick('Maps are kinder','lower ground.');askHere();/Only this selection/.test(askBody.textContent)",@"an unread selection is disclosed");
+    check(r,@"closePanels();getSelection().removeAllRanges();exceptionThread=null;compose();/won’t be sent/.test(askBody.textContent)",@"an old permission is not restored");
+    require(!r.captured,@"no surprise request");
+    [r.window performClose:nil];pump(.3);
+}
+int main(int argc,char **argv) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+        readers=[NSMutableSet set];
+        recentModels=@[@{@"provider":@"fixture",@"label":@"Offline",@"model":@"fixture",@"name":@"Fixture"}];
+        NSString *dir=NSProcessInfo.processInfo.arguments[2];
+        NSString *base=[dir stringByAppendingPathComponent:@"notes.json"];
+        NSString *file=[dir stringByAppendingPathComponent:@"long.epub"];
+        NSString *moved=[dir stringByAppendingPathComponent:@"moved.epub"];
+        if (argc==4) {
+            SBReader *reader=start(base,NSProcessInfo.processInfo.arguments[3]);
+            require([js(reader,@"(()=>{const last=runs.at(-1);const p=point(last.i,last.start);travel(p);const r=new Range();r.selectNodeContents(last.t);return Array.from(r.getClientRects()).some(b=>b.left>=0&&b.left<innerWidth)})()") boolValue],@"last passage");
+            require(!reader.captured && !reader.request,@"no provider access");
+            [reader.window performClose:nil];pump(.25);
+            return 0;
+        }
+        // tools/test-reader runs each part in its own process and directory.
+        NSString *part=NSProcessInfo.processInfo.environment[@"READER_PART"],*bend=[dir stringByAppendingPathComponent:@"bend.epub"];
+        BOOL (^runs)(NSString *)=^BOOL(NSString *name){return !part || [part isEqual:name];};
+        if (runs(@"book")) {
+        SBReader *r=start(base,file);
+        require([js(r,@"chapters.length") intValue]==40,@"spine order");
+        size(r,1024,720);
+        check(r,@"change({...original});travel(point(0,0));prefs.pages&&page===0",@"start at the first page");
+        NSString *shot=NSProcessInfo.processInfo.environment[@"READER_SNAPSHOT"];
+        if (shot) {
+            __block BOOL done=NO;
+            [r.web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *image, NSError *error){
+                NSBitmapImageRep *rep=[NSBitmapImageRep imageRepWithData:image.TIFFRepresentation];
+                [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:shot atomically:YES];
+                done=YES;
+            }];
+            for(int i=0;!done && i<250;i++) pump(.02);
+            require(done,@"snapshot deadline");
+        }
+        NSLog(@"Checking %@",js(r,@"JSON.stringify({pages:lastPage+1,stride,width:book.clientWidth,height:book.clientHeight,scrollWidth:book.scrollWidth,scrollHeight:book.scrollHeight})"));
+        check(r,@"lastPage+1>=chapters.length && stride>0",@"120,000 words must span at least 40 pages");
+        check(r,@"book.clientHeight===view.clientHeight-2*parseFloat(getComputedStyle(view).paddingTop)&&book.scrollWidth>book.clientWidth&&book.scrollHeight<=book.clientHeight+1",@"long book overflows horizontally within the page");
+        require([js(r,@"(()=>{let last=-1;for(let i=0;i<=lastPage;i++){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x<=last)return [i,last,x];last=x}return true})()") isEqual:@YES],@"every page advances");
+        require([js(r,@"(()=>{const range=new Range();range.selectNodeContents(runs.at(-1).t);const end=Array.from(range.getClientRects()).at(-1),v=view.getBoundingClientRect();return end.left>=v.left&&end.right<=v.right&&end.top>=v.top&&end.bottom<=v.bottom})()") boolValue],@"last line reachable");
+        require([js(r,@"(()=>{let last=Infinity;for(let i=lastPage;i>=0;i--){goPage(i);const p=capture(),x=chapters[p.i].start+offsetOf(p);if(x>=last)return false;last=x}return true})()") boolValue],@"every reverse turn retreats");
+        check(r,@"(()=>{const last=lastPage;change({...prefs,pages:false});if(book.scrollHeight<=view.clientHeight)return false;change({...prefs,pages:true});goPage(lastPage);return lastPage===last&&capture().i===chapters.length-1})()",@"last page remains reachable after switching back from scroll");
+        js(r,@"startup=false;change({...prefs,pages:false});restore(point(2,520));settle();true");
+        pump(.7);
+        require([r.record[@"state"][@"anchor"][@"byte"] intValue]>390,@"resume inside sentence");
+        require([r.record[@"state"][@"anchor"][@"i"] intValue]==2,@"cross chapter");
+        [r.window performClose:nil];pump(.4);
+        require(r.closed,@"close");
+        require([NSFileManager.defaultManager moveItemAtPath:file toPath:moved error:nil],@"move");
+        SBReader *again=start(base,moved);
+        require([again.record[@"state"][@"anchor"][@"i"] intValue]==2,@"resume");
+        require([again.store.recent count]==1,@"one edition");
+        require(![NSFileManager.defaultManager fileExistsAtPath:base],@"no note writes");
+        [again.window close];
+        NSString *platePath=[dir stringByAppendingPathComponent:@"plate.epub"];
+        SBReader *plate=start(base,platePath);
+        require([js(plate,@"change({...prefs,pages:true});restore(point(1,0));settle();!chapters[1].text.trim()&&chapters[1].el.querySelector('img').getBoundingClientRect().width>0&&snapshot().anchor.i===1") boolValue],@"capture illustration between text sections");
+        require([js(plate,@"change({...prefs,size:26});capture().i===1") boolValue],@"illustration survives reflow");
+        [plate.window performClose:nil];pump(.4);
+        plate=start(base,platePath);
+        require([js(plate,@"active.i===1&&capture().i===1") boolValue],@"resume on illustration");
+        [plate.window close];
+        }
+        for (NSString *name in @[@"demo.epub",@"two.epub"]) {
+            if (!runs(name)) continue;
+            SBReader *demo=start(base,[dir stringByAppendingPathComponent:name]);
+            require([js(demo,@"outline[0].title") isEqual:@"Part 1"],@"EPUB 2/3 table of contents");
+            require([js(demo,@"book.querySelector('a').click();$('preview').textContent") containsString:@"meander"],@"nonlinear note");
+            require([js(demo,@"closePanels();openNav('Find');const q=nav.querySelector('input');q.value='Mara';q.oninput();!nav.textContent.includes('Mara')&&hits.length===1") boolValue],@"unread search result hidden");
+            require([js(demo,@"hits[0].click();hits[0].click();active.i>0&&snapshot().anchor.i===0&&!state.coverage.length") boolValue],@"visiting never earns progress");
+            require([js(demo,@"returnHome();selectedRange({a:point(0,2),b:point(0,7)});mark('Highlight');state.marks.length===1&&active.i===0") boolValue],@"select and highlight");
+            require([js(demo,@"book.querySelector('img').src.startsWith('scratch-art://book/')") boolValue],@"safe local figure");
+            require([js(demo,@"(()=>{const a=point(0,20);active=a;restore(a);selectedRange({a,b:point(0,31)});const text=getSelection().toString();for(let i=0;i<200;i++)change({...prefs,pages:i%2===0,size:i%3?21:42});return !!text&&getSelection().toString()===text&&same(active,a)})()") boolValue],@"200 reflows preserve selection");
+            require([js(demo,@"change({...prefs,pages:false});travel(point(0,0));visibleText().length>0") boolValue],@"scroll coverage");
+            js(demo,@"window.touches=b=>tailPage.selected.some(r=>overlaps({left:b.left,right:b.right,top:b.top+1,bottom:b.bottom-1},r));change({...prefs,pages:true,size:21});true");
+            js(demo,@"book.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));selectedRange({a:point(0,0),b:point(0,8)});true");
+            pump(.12);
+            require([js(demo,@"!getSelection().isCollapsed&&$('selection').hidden") boolValue],@"no selection menu during drag");
+            js(demo,@"book.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));true");
+            pump(.12);
+            require([js(demo,@"(()=>{const m=tail.getBoundingClientRect(),r=getSelection().getRangeAt(0).getClientRects()[0];return tail.dataset.place==='line'&&m.width===178&&m.height===32&&Math.abs(m.left-r.right-4)<1&&m.right<=innerWidth-8&&m.top<r.bottom&&m.bottom>r.top})()") boolValue],@"tail continues a finished line on release");
+            require([js(demo,@"(()=>{const text=chapters[0].text;for(let i=0;i+4<text.length;i+=4){const r=interval(point(0,i),point(0,i+4));if(!r)continue;const line=r.getBoundingClientRect();if(line.top<160||line.bottom>innerHeight-100)continue;book.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));getSelection().setBaseAndExtent(r.endContainer,r.endOffset,r.startContainer,r.startOffset);book.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));const m=tail.getBoundingClientRect();return m.width>0&&tail.dataset.place!=='line'&&!touches(m)&&(tail.dataset.place!=='above'||m.bottom<=tailPage.first.top)}return false})()") boolValue],@"reverse drag stays clear of the selection");
+            require([js(demo,@"visit(point(2,0));$('adopt').click();visit(point(4,0));backOne();!originPoint&&snapshot().anchor.i===2") boolValue],@"back after adopting");
+            require([js(demo,@"selectedRange({a:point(0,0),b:point(0,8)});editNote();let field=$('notes').querySelector('textarea');field.value='PRIVATE_NOTE';field.oninput();leaveNote();notebook();state.notes.length===1") boolValue],@"one annotation");
+            NSSize original=demo.web.bounds.size;
+            for (int width=0;width<2;width++) {
+                if (width) [demo.window setContentSize:NSMakeSize(480,original.height)];
+                js(demo,@"closePanels();getSelection().removeAllRanges();travel(point(0,0));true");
+                pump(.15);
+                require([js(demo,@"(()=>{renderMargins();const p=document.querySelector('.pin'),r=p.getBoundingClientRect();return p.getAttribute('aria-label')==='Open margin note'&&!p.textContent&&p.querySelector('svg')&&r.width>0&&r.left>=book.getBoundingClientRect().right+4&&r.right<=innerWidth})()") boolValue],@"margin note stays in gutter");
+            }
+            require([js(demo,@"(()=>{state.notes.push(state.notes[0]);renderMargins();state.notes.pop();const p=document.querySelector('.pin');return p.textContent==='2'&&p.getBoundingClientRect().left>book.getBoundingClientRect().right})()") boolValue],@"stacked notes use a gutter count");
+            [demo.window setContentSize:original];pump(.12);
+            require([js(demo,@"closePanels();getSelection().removeAllRanges();travel(point(0,0));state.coverage=[[0,0,chapters[0].text.length]];askHere();thread.draft='Who planted the willows?';reviewQuestion('visited');!!review") boolValue],@"local review");
+            require(!demo.request && !demo.captured,@"review never sends");
+            require([js(demo,@"compose();thread.draft='Who planted the willows?';sendQuestion();!!review&&!busy&&(sendQuestion(),!!busy)") boolValue],@"first ask");
+            require(demo.captured.length && ![demo.captured containsString:@"Mara"] && ![demo.captured containsString:@"PRIVATE_NOTE"],@"bounded request");
+            [demo answer:demo.request result:@{@"answer":@"Not supported",@"sources":@[]}];
+            require([js(demo,@"thread.turns[0].status==='unsupported'") boolValue],@"unsupported answer");
+            require([js(demo,@"state.whole=true;invalidate();thread.draft='Who planted the willows?';reviewQuestion('whole');review.excerpts.some(x=>x.text.includes('Mara'))") boolValue],@"whole-book evidence");
+            require([js(demo,@"(()=>{const idx=review.excerpts.findIndex(x=>x.text.includes('Mara'));Array.from(ask.querySelectorAll('button')).filter(b=>b.textContent==='Remove excerpt')[idx].click();compose();sendQuestion();return !busy&&!!review&&!review.excerpts.some(x=>x.text.includes('Mara'))})()") boolValue],@"removed text stays excluded on cancel");
+            require([js(demo,@"sendQuestion();!!busy") boolValue],@"send reviewed");
+            require(![demo.captured containsString:@"Mara"],@"removed excerpt absent");
+            NSString *old=demo.request;
+            js(demo,@"state.whole=false;invalidate();true");
+            [demo answer:old result:@{@"answer":@"stale"}];
+            require([js(demo,@"!busy&&thread.turns.at(-1).status==='interrupted'") boolValue],@"late response discarded");
+            require([js(demo,@"(()=>{const i=chapters.findIndex(c=>c.text.includes('Mara')),a=point(i,0),b=point(i,chapters[i].text.length);const t={id:newID(),a,b,turns:[],draft:'trees'};exceptionThread=t.id;const first=freeze(t,'visited');invalidate();const later=freeze(t,'visited');return outgoing(first).includes('Mara')&&!outgoing(later).includes('Mara')})()") boolValue],@"no re-pinning of unread text after reset");
+            if ([name isEqual:@"demo.epub"]) {
+                for (int i=0;i<40;i++) {
+                    require([js(demo,@"thread.draft='Where are the trees?';sendQuestion();!!busy") boolValue],@"direct send");
+                    NSDictionary *outgoing=[NSJSONSerialization JSONObjectWithData:[demo.captured dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                    NSDictionary *ex=[outgoing[@"excerpts"] firstObject];
+                    require(ex && ![demo.captured containsString:@"Mara"],@"no broad history");
+                    [demo answer:demo.request result:@{@"answer":@"See the passage.",@"sources":@[@{@"id":ex[@"id"],@"quote":i==0?@"invented":ex[@"text"]}]}];
+                    require([js(demo,i==0?@"thread.turns.at(-1).status==='unsupported'":@"thread.turns.at(-1).status==='verified'") boolValue],@"only verbatim evidence");
+                }
+            }
+            demo.model=@{};
+            require([js(demo,@"thread.draft='Unsent';useModel(null);compose();askView==='compose'&&$('submitQuestion').textContent==='Choose model'") boolValue],@"write before choosing a model");
+            require(!demo.catalogs,@"opening Ask never looks for agents");
+            js(demo,@"$('submitQuestion').click();true");
+            for(int i=0;!demo.catalogs && i<200;i++)pump(.025);
+            require(demo.catalogs.count==1 && [demo.catalogs[0][@"provider"] isEqual:@"codex"],@"isolated mock catalog");
+            require([js(demo,@"$('modelSearch').value='studio/one';$('modelSearch').oninput();ask.querySelector('.models button').click();true") boolValue],@"first use model picker");
+            pump(.12);
+            require([js(demo,@"provider==='Codex · One'&&ask.querySelector('textarea').value==='Unsent'&&!thread.turns.some(eligible)") boolValue],@"model switch keeps draft and excludes prior history");
+            require([js(demo,@"thread.draft='Where are the trees?';sendQuestion();!!busy") boolValue],@"send via chosen model");
+            [demo bridge:@{@"op":@"ask",@"provider":demo.model[@"provider"],@"model":demo.model[@"model"],@"wire":demo.captured} catalog:NO];
+            for(int i=0;demo.request && i<200;i++)pump(.025);
+            require([js(demo,@"thread.turns.at(-1).status==='verified'&&thread.turns.at(-1).answer==='By the bank.'") boolValue],@"mock answer through native bridge");
+            js(demo,@"thread.saved=true;thread.draft='Unsent';persist();true");
+            [demo.window performClose:nil];pump(.4);
+            SBReader *reopened=start(base,[dir stringByAppendingPathComponent:name]);
+            require([js(reopened,@"state.threads.some(t=>t.saved&&t.draft==='Unsent')&&!busy&&state.notes[0].body==='PRIVATE_NOTE'") boolValue],@"draft and margin survived");
+            require([js(reopened,@"(()=>{const old=state;state={threads:[{}]};validateState();const locked=readOnly&&flush()===null;state=old;return locked})()") boolValue],@"malformed thread locks recovery");
+            [reopened.window close];pump(.15);
+            reopened=start(base,[dir stringByAppendingPathComponent:name]);
+            js(reopened,@"send('forget');true");pump(.15);
+            require(reopened.closed&&![reopened.store load:reopened.edition].count,@"forget stays deleted");
+        }
+        void (^reset)(void)=^{[NSFileManager.defaultManager removeItemAtPath:[base stringByAppendingString:@".books"] error:nil];};
+        if (runs(@"tail")) {reset();selectionTail(start(base,bend));}
+        if (runs(@"recovery")) {reset();recovery(base,bend);}
+        if (runs(@"ask")) {reset();questionFlow(base,bend);}
+        if (runs(@"model")) {reset();modelDefault(base,bend,[dir stringByAppendingPathComponent:@"two.epub"]);}
+        NSLog(@"Reader OK");
+    }
+}

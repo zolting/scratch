@@ -1,0 +1,356 @@
+namespace scratch
+
+// C0 only. Keep this binary route independent of the note store and provider bridge.
+priv const BOOK_INPUT:u64=67108864
+priv const BOOK_MARKUP:u64=4194304
+priv const BOOK_SPINE:u64=2048
+
+@derive(std.Json)
+priv struct BookInspection {
+    status:str="ok"
+    package_path:str=""
+    order:Vec<str>=[]
+    opened:Vec<str>=[]
+    image_pages:Vec<str>=[]
+    no_text:Vec<str>=[]
+    nonlinear:Vec<str>=[]
+    unsupported:Vec<str>=[]
+    ignored_fonts:bool=false
+    first_text_ns:u64=0
+    text_bytes:u64=0
+}
+
+priv fn book_attr(token:xml.Token,buf:[u8],name:str)->str {
+    if token.attr(buf,name) is .Some(a) {return a.value(buf)}
+    ""
+}
+
+priv fn book_scanner()->xml.Scanner {
+    xml.Scanner.with_options(xml.Options {max_buffer_bytes:BOOK_MARKUP,max_token_bytes:65536,max_attributes:256})
+}
+
+// Scanner returns lexical tokens. Check pairing before changing section state.
+priv struct BookXml {
+    stack:Vec<str>=[]
+    seen:bool=false
+}
+
+priv fn book_tag(mut doc:BookXml,token:xml.Token,buf:[u8],root:str)->bool {
+    if token.kind is .StartTag || token.kind is .EmptyTag {
+        if doc.stack.is_empty() {
+            if doc.seen || !token.named(buf,root) {return false}
+            doc.seen=true
+        }
+        if doc.stack.len()>=96 {return false}
+        if token.kind is .StartTag {
+            doc.stack.push(std.text.from_utf8_slice(token.qualified(buf)) ?? return false)
+        }
+    } else if token.kind is .EndTag {
+        let opening=doc.stack.pop() ?? return false
+        if !std.bytes.eq(token.qualified(buf),opening) {return false}
+    }
+    true
+}
+
+// The package API returns only linear HTML. Account for every original itemref,
+// including a skipped item in the middle of an otherwise readable publication.
+priv fn book_spine(data:[u8],mut index:BookIndex,mut report:BookInspection)->str {
+    let doc=BookXml {}
+    let sc=book_scanner()
+    sc.try_push(data) ?? return "invalid-package"
+    sc.finish()
+    let field=""
+    let metadata=false
+    let spine=false
+    let layout=false
+    let value=""
+    let count=0u64
+    let manifest=false
+    let ids=std.BTreeMap.new<str,u64>()
+    let base=std.path.parent(report.package_path) ?? ""
+    let paths=0u64
+    let order_bytes=0u64
+    loop {
+        let step=sc.next() ?? return "invalid-package"
+        let .Token {token}=step else {break}
+        let buf=sc.buffer()
+        if !book_tag(mut doc,token,buf,"package") {return "invalid-package"}
+        match token.kind {
+            .StartTag | .EmptyTag=>{
+                if token.kind is .StartTag && token.named(buf,"spine") {
+                    spine=true
+                    index.rtl=book_attr(token,buf,"page-progression-direction")=="rtl"
+                }
+                if metadata && token.kind is .StartTag {
+                    if token.named(buf,"title") && index.title.is_empty() {field="title"}
+                    if token.named(buf,"creator") && index.author.is_empty() {field="creator"}
+                    if token.named(buf,"language") && index.language.is_empty() {field="language"}
+                }
+                if token.kind is .StartTag && token.named(buf,"metadata") {metadata=true}
+                if metadata && token.kind is .StartTag && token.named(buf,"meta") && book_attr(token,buf,"property")=="rendition:layout" {
+                    layout=true
+                    value=""
+                }
+                if token.kind is .StartTag && token.named(buf,"manifest") {manifest=true}
+                if manifest && token.named(buf,"item") {
+                    let id=book_attr(token,buf,"id")
+                    let href=book_attr(token,buf,"href")
+                    let media=book_attr(token,buf,"media-type")
+                    if id.is_empty() || media.is_empty() || ids.contains(id) {return "invalid-package"}
+                    let .Some(path)=book_resolve(base,href) else {return "invalid-path"}
+                    paths+=path.len()
+                    if paths>BOOK_MARKUP || index.items.len()>=8192 {return "manifest-limit"}
+                    ids.insert(id.clone(),index.items.len())
+                    index.items.push(epub.ManifestItem {id,href,media_type:media,path,properties:book_attr(token,buf,"properties")})
+                }
+                if !spine || !token.named(buf,"itemref") {continue}
+                count+=1
+                if count>BOOK_SPINE {return "spine-limit"}
+                let id=book_attr(token,buf,"idref")
+                if id.is_empty() {return "invalid-package"}
+                if book_attr(token,buf,"linear")=="no" {report.nonlinear.push(id);continue}
+                let properties=book_attr(token,buf,"properties")
+                for prop in std.text.split_whitespace(properties) {
+                    if prop=="rendition:layout-pre-paginated" {
+                        report.unsupported.push(id)
+                        return "fixed-layout"
+                    }
+                }
+                let item=ids.get_cloned(id) ?? return "missing-resource"
+                let mime=index.items[item].media_type
+                if mime!="application/xhtml+xml" && mime!="text/html" {report.unsupported.push(id);continue}
+                order_bytes+=index.items[item].path.len()
+                if order_bytes>BOOK_MARKUP {return "manifest-limit"}
+                index.order.push(item)
+            }
+            .Text | .Cdata=>if !field.is_empty() {
+                let raw=token.content(buf)
+                if raw.len()>4096 {return "metadata-limit"}
+                let part=if token.kind is .Cdata {std.text.from_utf8_lossy(raw)} else {xml.decode(raw)}
+                if index.title.len()+index.author.len()+index.language.len()+part.len()>8192 {return "metadata-limit"}
+                match field {"title"=>index.title.push(part),"creator"=>index.author.push(part),_=>index.language.push(part)}
+            } else if layout {
+                let content=token.content(buf)
+                if content.len()>64-value.len() {return "invalid-layout"}
+                let decoded=if token.kind is .Cdata {std.text.from_utf8_lossy(content)} else {xml.decode(content)}
+                if decoded.len()>64-value.len() {return "invalid-layout"}
+                value.push(decoded)
+            }
+            .EndTag=>{
+                if !field.is_empty() && token.named(buf,field) {field=""}
+                if token.named(buf,"metadata") {metadata=false}
+                if token.named(buf,"spine") {spine=false}
+                if token.named(buf,"manifest") {manifest=false}
+                if layout && token.named(buf,"meta") {
+                    if value.trim()=="pre-paginated" {return "fixed-layout"}
+                    layout=false
+                }
+            }
+            _=>{}
+        }
+    }
+    if !doc.seen || !doc.stack.is_empty() || metadata || manifest || spine || layout {return "invalid-package"}
+    if !report.unsupported.is_empty() {return "unsupported-spine"}
+    if index.order.is_empty() {return "no-linear-html"}
+    "ok"
+}
+
+// Ignore only known obfuscation declarations targeting unambiguous optional
+// font resources. Anything else (including an unreadable declaration) fails closed.
+priv fn book_font_only(data:[u8],items:[epub.ManifestItem])->bool {
+    if data.len()>1048576 {return false}
+    let fonts=std.BTreeMap.new<str,bool>()
+    for item in items {
+        let font=match item.media_type {
+            "application/vnd.ms-opentype" | "application/font-woff" | "application/font-woff2" |
+            "application/font-sfnt" | "application/x-font-ttf" | "application/x-font-opentype"=>true
+            _=>item.media_type.starts_with("font/")
+        }
+        let unique=!fonts.contains(item.path)
+        fonts.insert(item.path.clone(),font && unique)
+    }
+    let doc=BookXml {}
+    let sc=book_scanner()
+    sc.try_push(data) ?? return false
+    sc.finish()
+    let inside=false
+    let method=false
+    let reference=false
+    let found=false
+    loop {
+        let step=sc.next() ?? return false
+        let .Token {token}=step else {break}
+        let buf=sc.buffer()
+        if !book_tag(mut doc,token,buf,"encryption") {return false}
+        if token.kind is .EndTag && token.named(buf,"EncryptedData") {
+            if !inside || !method || !reference {return false}
+            found=true
+            inside=false
+        }
+        if !(token.kind is .StartTag) && !(token.kind is .EmptyTag) {continue}
+        if token.named(buf,"EncryptedData") {
+            if inside {return false}
+            inside=true
+            method=false
+            reference=false
+        } else if token.named(buf,"EncryptionMethod") {
+            let alg=book_attr(token,buf,"Algorithm")
+            if !inside || method || (alg!="http://www.idpf.org/2008/embedding" && alg!="http://ns.adobe.com/pdf/enc#RC") {return false}
+            method=true
+        } else if token.named(buf,"CipherReference") {
+            let path=""
+            std.enc.push_percent_decode(mut path,book_attr(token,buf,"URI")) ?? return false
+            if path.contains("\\") || std.path.is_abs(path) || std.path.has_win_prefix(path) ||
+                path!=std.path.normalize(path) || path.starts_with("../") {return false}
+            if !inside || reference || fonts.get_cloned(path)!=.Some(true) {return false}
+            reference=true
+        } else if token.named(buf,"CipherValue") {return false}
+    }
+    found && !inside && doc.stack.is_empty()
+}
+
+// Count text only. No presentation or persistence should use this concatenation.
+priv fn book_text(data:[u8])->(str,bool) fails {html.ParseError} {
+    let tree=html.parse(data,html.ParseOptions {
+        max_input_bytes:BOOK_MARKUP,max_depth:96,max_nodes:100000,max_attrs:150000
+    })?
+    let nodes=tree.nodes()
+    let pending:Vec<u64>=[0]
+    let image=false
+    let text=""
+    while !pending.is_empty() {
+        let id=pending.pop() ?? break
+        let tag=nodes[id].tag
+        if tag=="head" || tag=="title" || tag=="script" || tag=="style" || tag=="template" ||
+            tag=="noscript" || tag=="iframe" || tag=="object" || tree.has_attr(id,"hidden") ||
+            tree.attr(id,"aria-hidden")==.Some("true") {continue}
+        if tag=="img" || tag=="image" || tag=="svg" {image=true}
+        if nodes[id].kind is .Text {text.push(nodes[id].text)}
+        let children=tree.children(id)
+        let k=children.len
+        while k>0 {k-=1;pending.push(children[k])}
+    }
+    (move text,image)
+}
+
+priv fn book_open_error(e:epub.Error)->str {
+    match e {
+        .Zip(error)=>match error {
+            .Unsupported {feature:.Encrypted}=>"protected"
+            .Unsupported {feature:.EnhancedDeflate}=>"enhanced-deflate"
+            .Unsupported {..}=>"unsupported-zip"
+            .InvalidName {..}=>"invalid-path"
+            .EntryTooLarge {..} | .InflatedTooLarge {..}=>"entry-limit"
+            .AggregateTooLarge {..}=>"aggregate-limit"
+            .ArchiveTooLarge {..}=>"archive-limit"
+            .TooManyEntries {..}=>"entry-count-limit"
+            .CrcMismatch=>"crc"
+            .Missing=>"missing-resource"
+            .DuplicateEntry=>"duplicate-entry"
+            .Truncated=>"truncated"
+            .Overlap | .Malformed | .SizeMismatch=>"invalid-zip"
+        }
+        .EmptySpine=>"no-linear-html"
+        .DuplicateSpinePath=>"duplicate-spine"
+        .TooManySpineItems=>"spine-limit"
+        .SpineTooLarge=>"spine-bytes-limit"
+        .MetadataTooLarge=>"metadata-limit"
+        .TooManyManifestItems | .ManifestPathTooLarge=>"manifest-limit"
+        .InvalidPath=>"invalid-path"
+        .InvalidMimetype=>"invalid-mimetype"
+        .MissingRootfile | .MissingManifestItem=>"missing-resource"
+        .Xml(_) | .DuplicateManifestId=>"invalid-package"
+    }
+}
+
+priv fn book_markup_error(e:html.ParseError)->str {
+    match e {
+        .InputTooLarge {..}=>"markup-limit"
+        .InvalidUtf8 {..}=>"invalid-utf8"
+        .NodeLimit {..}=>"node-limit"
+        .AttrLimit {..}=>"attribute-limit"
+        .DepthLimit {..}=>"depth-limit"
+    }
+}
+
+priv fn book_open(move data:std.bytes.Bytes)->epub.Book fails {epub.Error} {
+    epub.Book.open(data.view_of(),epub.Options {
+        max_archive_bytes:BOOK_INPUT,max_entries:8192,max_entry_bytes:16777216,
+        max_inflated_bytes:134217728,max_inflate_bytes:16777216,
+        max_manifest_items:8192,max_spine_items:BOOK_SPINE,max_spine_bytes:33554432
+    })?
+}
+
+priv fn inspect_epub(move data:std.bytes.Bytes,start:u64,mut report:BookInspection)->str needs { std.sys.Clock } {
+    let book=book_open(move data) catch {e=>return book_open_error(e)}
+    let declared=true
+    let encryption=book.read_resource("META-INF/encryption.xml") catch {
+        e=>match e {
+            .Zip(.Missing)=>{declared=false;[]}
+            _=>return "protected"
+        }
+    }
+    if declared {
+        if !book_font_only(encryption.view_of(),book.manifest()) {return "protected"}
+        report.ignored_fonts=true
+    }
+    report.package_path=book.package_path().to_owned()
+    let opf=book.read_resource(report.package_path) ?? return "invalid-package"
+    if opf.len()>BOOK_MARKUP {return "package-limit"}
+    let index=BookIndex {}
+    let status=book_spine(opf.view_of(),mut index,mut report)
+    if status!="ok" {return status}
+    let chapters=book.chapters()
+    if chapters.len!=index.order.len() {return "unsupported-spine"}
+    for i in 0..chapters.len {
+        let chapter=chapters[i]
+        if chapter.path!=index.items[index.order[i]].path {return "invalid-path"}
+        book_count(chapter.bytes.view_of(),chapter.path,start,mut report) catch {e=>return book_markup_error(e)}
+    }
+    book_result(report)
+}
+
+priv fn book_count(data:[u8],path:str,start:u64,mut report:BookInspection) needs {std.sys.Clock} fails {html.ParseError} {
+    let (text,image)=book_text(data)?
+    report.order.push(path.clone())
+    if text.trim().is_empty() {
+        if image {report.image_pages.push(path.clone())} else {report.no_text.push(path.clone())}
+        return
+    }
+    report.opened.push(path.clone())
+    if report.text_bytes==0 {report.first_text_ns=std.sys.Clock.now()-start}
+    report.text_bytes+=text.len()
+}
+
+priv fn book_result(report:BookInspection)->str {
+    if report.text_bytes==0 {return "empty-text"}
+    if !report.no_text.is_empty() {return "incomplete-text"}
+    "ok"
+}
+
+priv fn epub_probe(path:str,eager:bool)->u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    std.sys.Stdio.eprintln("epub-probe-ready")
+    let start=std.sys.Clock.now()
+    let report=BookInspection {}
+    if path=="--baseline" {std.sys.Stdio.write_out(std.json.encode(report)) ?? return 2;return 0}
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,BOOK_INPUT) catch {
+        std.sys.IoError {..}=>{
+            report.status="unreadable"
+            if book_oversize(path) {report.status="archive-limit"}
+            std.sys.Stdio.write_out(std.json.encode(report)) ?? return 2
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("epub-probe-loaded")
+    let doc=BookDocument {}
+    let images=std.bytes.Bytes.new()
+    let status=if eager {inspect_epub(move data,start,mut report)} else {inspect_archive(move data,start,mut report,mut doc,mut images)}
+    report.status=status
+    std.sys.Stdio.write_out(std.json.encode(report)) ?? return 2
+    if report.status=="ok" {0} else {1}
+}
+
+priv fn book_oversize(path:str)->bool needs {std.sys.Fs} {
+    let st=std.sys.Fs.lstat(path) ?? return false
+    st.kind is .File && st.len>BOOK_INPUT
+}

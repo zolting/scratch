@@ -1,0 +1,151 @@
+namespace scratch
+
+// Same pinned ZIP validator and CRC checks as epub.Book. Keep only one
+// inflated chapter alive and preserve repeated spine occurrences.
+priv struct BookIndex {
+    items:Vec<epub.ManifestItem>=[]
+    order:Vec<u64>=[]
+    title:str=""
+    author:str=""
+    language:str=""
+    rtl:bool=false
+}
+
+priv fn book_resolve(base:str,href:str,resource:bool=true)->Option<str> {
+    let end=href.len()
+    for i in 0..end {
+        if resource && (href.byte(i)==35 || href.byte(i)==63) {end=i;break}
+    }
+    let decoded=""
+    std.enc.push_percent_decode(mut decoded,href[0..end]) ?? return .None
+    if decoded.is_empty() || decoded.len()+base.len()+1>65535 || std.path.is_abs(decoded) ||
+        std.path.has_win_prefix(decoded) || decoded.contains("\\") || decoded.contains(":") {return .None}
+    for c in decoded.chars() {if c==0 {return .None}}
+    let path=std.path.normalize(if base.is_empty() {decoded} else {std.path.join(base,decoded)})
+    if path=="." || path==".." || path.starts_with("../") {return .None}
+    .Some(move path)
+}
+
+priv fn book_root(data:[u8])->Option<str> {
+    let doc=BookXml {}
+    let sc=book_scanner()
+    sc.try_push(data) ?? return .None
+    sc.finish()
+    let path=""
+    let preferred=false
+    loop {
+        let step=sc.next() ?? return .None
+        let .Token {token}=step else {break}
+        let buf=sc.buffer()
+        if !book_tag(mut doc,token,buf,"container") {return .None}
+        if !(token.kind is .StartTag) && !(token.kind is .EmptyTag) {continue}
+        if !token.named(buf,"rootfile") {continue}
+        let href=book_attr(token,buf,"full-path")
+        if href.trim().is_empty() {continue}
+        let opf=book_attr(token,buf,"media-type")=="application/oebps-package+xml"
+        if path.is_empty() || (opf && !preferred) {path=href.trim().clone();preferred=opf}
+    }
+    if !doc.stack.is_empty() {return .None}
+    book_resolve("",path,false)
+}
+
+priv fn book_zip(move data:std.bytes.Bytes,opts:zip.Options)->zip.Archive fails {zip.Error} {
+    zip.Archive.from_bytes_with(data.view_of(),opts)?
+}
+
+priv fn book_resource(archive:zip.Archive,path:str,opts:zip.Options,limit:u64)->Vec<u8> fails {zip.Error} {
+    let index=archive.find(path) ?? fail zip.Error.Missing
+    let size=archive.entries()[index].uncompressed_size
+    if size>limit {fail zip.Error.EntryTooLarge {size,limit}}
+    archive.bytes_at(index,opts)?
+}
+
+priv fn inspect_archive(move data:std.bytes.Bytes,start:u64,mut report:BookInspection,mut doc:BookDocument,mut images:std.bytes.Bytes)->str needs {std.sys.Clock} {
+    let opts=zip.Options {max_archive_bytes:BOOK_INPUT,max_entries:8192,max_entry_bytes:16777216,
+        max_inflated_bytes:134217728,max_inflate_bytes:16777216}
+    let archive=book_zip(move data,opts) catch {e=>return book_open_error(.Zip(e))}
+    let entries=archive.entries()
+    if entries.len==0 || entries[0].path!="mimetype" || entries[0].uncompressed_size!=epub.MIMETYPE.len() || !(entries[0].method is .Stored) {return "invalid-mimetype"}
+    let mime=book_resource(archive,"mimetype",opts,64) catch {e=>return book_open_error(.Zip(e))}
+    if !std.bytes.eq(mime.view_of(),epub.MIMETYPE) {return "invalid-mimetype"}
+    let container=book_resource(archive,epub.CONTAINER_PATH,opts,BOOK_MARKUP) catch {e=>return book_open_error(.Zip(e))}
+    let .Some(path)=book_root(container.view_of()) else {return "invalid-container"}
+    report.package_path=path.clone()
+    let encrypted=archive.find("META-INF/encryption.xml").is_some()
+    let opf=book_resource(archive,path,opts,BOOK_MARKUP) catch {
+        e=>{
+            if encrypted {return "protected"}
+            if e is .EntryTooLarge {..} {return "package-limit"}
+            return book_open_error(.Zip(e))
+        }
+    }
+    let index=BookIndex {}
+    let status=book_spine(opf.view_of(),mut index,mut report)
+    if encrypted {
+        if status!="ok" {return "protected"}
+        let declaration=book_resource(archive,"META-INF/encryption.xml",opts,1048576) ?? return "protected"
+        if !book_font_only(declaration.view_of(),index.items.view_of()) {return "protected"}
+        report.ignored_fonts=true
+    }
+    if status!="ok" {return status}
+    let total=0u64
+    for i in index.order {
+        let name=index.items[i].path
+        let pos=archive.find(name) ?? return "missing-resource"
+        let size=entries[pos].uncompressed_size
+        if size>BOOK_MARKUP {return "markup-limit"}
+        total+=size
+        if total>33554432 {return "spine-bytes-limit"}
+    }
+    doc.title=index.title.trim().clone()
+    doc.author=index.author.trim().clone()
+    doc.language=index.language.trim().clone()
+    doc.rtl=index.rtl
+    let output=0u64
+    for i in index.order {
+        let name=index.items[i].path
+        let chapter=archive.bytes(name,opts) catch {e=>return book_open_error(.Zip(e))}
+        if !doc.edition.is_empty() {
+            let (body,count,image)=book_markup(chapter.view_of()) catch {e=>return book_markup_error(e)}
+            if count==0 && !image {return "incomplete-text"}
+            if count>0 {report.opened.push(name.clone())} else {report.image_pages.push(name.clone())}
+            report.text_bytes+=count
+            output+=body.len()
+            if output>50331648 {return "document-limit"}
+            doc.sections.push(BookSection {path:name.clone(),body})
+            continue
+        }
+        book_count(chapter.view_of(),name,start,mut report) catch {e=>return book_markup_error(e)}
+    }
+    if !doc.edition.is_empty() {
+        let extra=4194304u64
+        for item in index.items {
+            let nav=item.media_type=="application/x-dtbncx+xml" || item.properties.contains("nav")
+            if !nav && item.media_type!="application/xhtml+xml" && item.media_type!="text/html" {continue}
+            let linear=for pos in index.order {if index.items[pos].path==item.path {break true}} else {false}
+            if linear {continue}
+            let pos=archive.find(item.path) ?? continue
+            let size=entries[pos].uncompressed_size
+            if size==0 || size>extra {continue}
+            extra-=size
+            let bytes=archive.bytes(item.path,opts) ?? continue
+            let (body,_,_)=book_markup(bytes.view_of()) ?? continue
+            output+=body.len()
+            if output>50331648 {break}
+            doc.extras.push(BookSection {path:item.path.clone(),body,linear:false})
+        }
+        let budget=std.num.min(16777216u64,(60000000u64-std.num.min(output,60000000u64))/2)
+        for item in index.items {
+            if doc.art.len()>=256 {break}
+            if item.media_type!="image/jpeg" && item.media_type!="image/png" {continue}
+            let pos=archive.find(item.path) ?? continue
+            let size=entries[pos].uncompressed_size
+            if size==0 || size>4194304 || size>budget {continue}
+            budget-=size
+            let image=archive.bytes(item.path,opts) ?? continue
+            doc.art.push(BookArt {path:item.path.clone(),size:image.len()})
+            images.push_bytes(image.view_of())
+        }
+    }
+    book_result(report)
+}

@@ -42,6 +42,7 @@ if sys.argv[1:] == ["features", "list"]:
 log("start", dict(args=sys.argv[1:], env=dict(os.environ), cwd=os.getcwd(), pid=os.getpid()))
 if setup.get("exit"):
     sys.exit(3)
+time.sleep(setup.get("delay", 0))
 sessions = home / (me + ".sessions")
 sessions.mkdir(exist_ok=True)
 def out(value):
@@ -61,6 +62,14 @@ class Turn:
         if prompt.startswith("Earlier messages in this Scratch"):
             prompt = texts[texts.index(prompt) + 1]
         self.begin()
+        if prompt.startswith("Answer a reading question"):
+            data = json.loads(prompt.splitlines()[-1])
+            if data["question"] == "invoke":
+                self.tool()
+            excerpt = data["excerpts"][0]
+            self.say(json.dumps(dict(answer="By the bank.", sources=[
+                dict(id=excerpt["id"], quote=excerpt["text"])])))
+            return self.end("", "done")
         word = prompt.split()[0]
         if word == "crash":
             os._exit(9)
@@ -346,6 +355,57 @@ class BridgeTests(unittest.TestCase):
             path = self.bin / command
             path.write_text(f"#!{sys.executable}\n{FAKE}")
             path.chmod(0o755)
+
+    def test_book_bridge(self):
+        def run(**request):
+            result = subprocess.run(
+                [sys.executable, "-IB", str(TOOLS / "agent_drafts.py"), "--book"],
+                input=json.dumps(request), text=True, capture_output=True, check=True, timeout=15,
+                env=dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8"))
+            self.assertEqual(result.stderr, "")
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        groups = [line["catalog"] for line in run(op="models")]
+        self.assertEqual({row["provider"] for row in groups}, set(NAMES))
+        payload = dict(question="Where?", history=[], excerpts=[dict(id="a1", text="The river bank.")])
+        for row in groups:
+            name = row["provider"]
+            with self.subTest(provider=name):
+                self.assertTrue(row["models"], row)
+                self.assertIn(row["current"], ["", *(m["id"] for m in row["models"])])
+                self.assertFalse(self.log(name, "prompt"))
+                route = dict(op="ask", provider=name, model=row["models"][0]["id"])
+                for question in ("First?", "Second?"):
+                    wire = dict(payload, question=question)
+                    [reply] = run(**route, wire=json.dumps(wire))
+                    self.assertEqual(reply, dict(response=dict(answer="By the bank.", sources=[
+                        dict(id="a1", quote="The river bank.")])))
+                    texts = self.log(name, "prompt")[-1]
+                    self.assertEqual(json.loads(next(t for t in texts if t.startswith(
+                        "Answer a reading question")).splitlines()[-1]), wire)
+                    self.assertNotIn("First?" if question == "Second?" else "Second?", str(texts))
+                self.assertFalse(self.folder(name).exists())
+                self.assertEqual(run(**route, wire=json.dumps(dict(payload, notes="private"))),
+                                 [{"error": "invalid"}])
+                self.assertEqual(len(self.log(name, "prompt")), 2)
+                self.assertIn("error", run(**route, wire=json.dumps(dict(payload, question="invoke")))[0])
+
+    def test_book_catalogs_arrive_one_agent_at_a_time(self):
+        (self.home / f"{COMMANDS['codex']}.json").write_text('{"delay": 60}')
+        process = subprocess.Popen(
+            [sys.executable, "-IB", str(TOOLS / "agent_drafts.py"), "--book"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(SECRETS, HOME=str(self.home), PATH=str(self.bin), LANG="C.UTF-8", LC_ALL="C.UTF-8"))
+        with process:
+            process.stdin.write(b'{"op": "models"}')
+            process.stdin.close()
+            # The stalled agent would hold these back until its own deadline.
+            first = [json.loads(process.stdout.readline())["catalog"]["provider"] for _ in NAMES[1:]]
+            self.assertEqual(sorted([*first, "codex"]), sorted(NAMES))
+            self.assertIsNone(process.poll())
+            process.terminate()
+            self.assertEqual(process.wait(8), 0)
+            self.assertEqual((process.stdout.read(), process.stderr.read()), (b"", b""))
 
     def start(self, names=NAMES, send_buffer=None, **constants):
         """Run a bridge. Returns the process and one client per provider."""

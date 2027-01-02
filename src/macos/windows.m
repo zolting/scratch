@@ -166,6 +166,7 @@ static BOOL appCommand(NSInteger tag) {
         case 160: case 186: case 187: case 188: // Settings and status item
         case 1000: case 1001:                  // Quick capture
         case 2001: case 2021:                  // New Window, Bring All to Front
+        case 2311: case 2312:                  // Open Book, Books
         case 2028:                             // Show Scratchpad
             return YES;
         default: return NO;
@@ -783,4 +784,10 @@ uint64_t scratch_status_click(uint64_t handle, uint64_t tag, const uint8_t *tip,
     [item.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown];
     item.button.toolTip = text(tip, length);
     return (uint64_t)(__bridge void *)statusMenu;
+}
+
+// Resolve the weak origin at send time. A closed note may have released its host.
+BOOL scratch_book_event(NSWindow *origin, int64_t kind, int64_t ticket) {
+    uint64_t host=origin ? hostFor(origin) : 0;
+    return host && blood_ui_post_event(host,kind,0,ticket,0);
 }
